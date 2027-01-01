@@ -99,6 +99,10 @@ pub(super) const fn status_of(error: PoseTraceError) -> ObservationStatus {
 /// With Fire and Scintillation in `wanted` this traces five views, the pose and the four turned
 /// views of its rock; without, one. A request that cannot be traced gives a trace whose sums
 /// carry no numbers and say why.
+///
+/// # Panics
+///
+/// Never in practice: a trace gives no answer only when it is cancelled, and this one is not.
 #[must_use]
 pub fn trace_pose_set(
     stone: FinishedStone<'_>,
@@ -195,12 +199,10 @@ fn trace_ledgers(
 ) -> Result<Option<TracedPose>, PoseTraceError> {
     // The tone of a pleochroic or zoned stone reads the path of every leaf per axis and zone.
     let keeps_paths = eval.tone_accumulator().wants_principal_paths();
-    let center = match cancelled {
-        Some(stop) => {
-            trace_pose_ledger_cancellable(eval, pose, grid, false, THREADS, keeps_paths, stop)
-        }
-        None => trace_pose_ledger(eval, pose.0, pose.1, grid, THREADS, keeps_paths).map(Some),
-    };
+    let center = cancelled.map_or_else(
+        || trace_pose_ledger(eval, pose.0, pose.1, grid, THREADS, keeps_paths).map(Some),
+        |stop| trace_pose_ledger_cancellable(eval, pose, grid, false, THREADS, keeps_paths, stop),
+    );
     let Some(ledger) = center? else {
         return Ok(None);
     };
@@ -208,10 +210,10 @@ fn trace_ledgers(
         let Some(turns) = trace_rock_turns_while(eval, &ledger, ROCK_DEG, THREADS, cancelled)? else {
             return Ok(None);
         };
-        let spreads = match cancelled {
-            Some(stop) => leaf_spreads_while(stone, eval, &ledger, stop),
-            None => Some(leaf_spreads(stone, eval, &ledger)),
-        };
+        let spreads = cancelled.map_or_else(
+            || Some(leaf_spreads(stone, eval, &ledger)),
+            |stop| leaf_spreads_while(stone, eval, &ledger, stop),
+        );
         let Some(spreads) = spreads else {
             return Ok(None);
         };
@@ -223,6 +225,10 @@ fn trace_ledgers(
 }
 
 /// The figures of `trace` under `sky` with the head `head`.
+///
+/// # Panics
+///
+/// Never in practice: a sum gives no answer only when it is cancelled, and this one is not.
 #[must_use]
 pub fn sum_pose_figures(trace: &PoseTrace, sky: &Sky, head: Head) -> ObservedOpticalMetrics {
     sum_pose_figures_while(trace, sky, head, || false)

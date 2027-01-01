@@ -147,9 +147,11 @@ pub(in crate::color::metrics) fn trace_rock_turns_while(
         half: center.half,
         half_cell_shift: false,
     };
-    let trace = |frame| match cancelled {
-        Some(stop) => square_ledger_cancellable(eval, square, frame, threads, false, stop),
-        None => square_ledger(eval, square, frame, threads, false).map(Some),
+    let trace = |frame| {
+        cancelled.map_or_else(
+            || square_ledger(eval, square, frame, threads, false).map(Some),
+            |stop| square_ledger_cancellable(eval, square, frame, threads, false, stop),
+        )
     };
     let mut ledgers = [None, None, None, None];
     for (place, frame) in ledgers.iter_mut().zip(frames) {
