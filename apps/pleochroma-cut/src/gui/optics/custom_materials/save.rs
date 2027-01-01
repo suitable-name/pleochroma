@@ -1,93 +1,82 @@
 //! Saving and deleting a custom material: the checks, the database write and the update of the
 //! render context's own copy behind the material editor's two buttons. No Slint in here.
+//!
+//! The checks and derivations of a save are the editor crate's
+//! [`resolve_material_save`], which the browser's dialog calls too. This module converts the
+//! desktop dialog's values into its form, adds the desktop's own sections and writes the
+//! resolved record.
+
+mod publication;
+#[cfg(test)]
+mod tests;
+
+use publication::{AuthoredDispersion, PersistedOptics, publish_saved_material};
+#[cfg(test)]
+pub(super) use publication::{DeletedCustomMaterial, forget_traced};
+pub(super) use publication::{
+    SavedCustomMaterial, publish_deleted_material, select_in_library_view,
+};
 
 use super::{
-    crystal_axis::DefaultAxisForm,
+    super::draft_session::Drafts,
     gem_data_form::GemDataForm,
-    inclusions::{PhysicsForm, ResolvedPhysics},
+    inclusions::{PhysicsForm, SectionTexts, section_texts},
+    transaction::{
+        DraftRevision, EditorSource, SideRows, copy_variants, variant_rows, write_material,
+    },
 };
+#[cfg(test)]
+use super::transaction::source_of;
 use crate::{
-    bridge::render_thread::{RenderContext, resolve_material},
+    bridge::render_thread::RenderContext,
     gui::{
-        is_c_axis_override_available,
-        optics::{
-            crystal_optics::{
-                MaterialSaveFields, crystal_system_from_index, custom_material_gem_data_from_rows,
-                custom_material_specific_gravity_from_rows, is_biaxial,
-                optical_character_from_index, save_gem_material_fields,
-            },
-            dispersion_editor::model_from_save_json,
+        optics::crystal_optics::{
+            MaterialSaveFields, custom_gem_data_from_columns, material_params,
         },
+        rough_colour::material_zones::{self, SaveZones},
     },
 };
 use pleochroma::optics::{
-    chromophore::ChromophoreCatalogue,
     fluorescence::Fluorescence,
-    materials::{
-        GemMaterial,
-        body_color::{BODY_COLOR_PRESETS, preset_index_for_rgb},
+    materials::{GemMaterial, OpticalCharacter},
+    zoning::ZonedAbsorption,
+};
+use pleochroma_cut_core::material::{RayBandRows, crystal_system_from_name};
+use pleochroma_editor::{
+    embedded_material::embedded_name_problem,
+    material::custom_material_name_problem,
+    material_editor::{
+        CarriedMaterial, DefaultAxisForm, LibraryMaterialRecord, MaterialForm, ResolvedSave,
+        check_zoning_fits, curves::curves_keep, form::Keep, kept_side, optical_character_from_index,
+        recipe_fluorescence, resolve_material_save, save_failed_text,
     },
 };
-use pleochroma_cut_core::{
-    material::{
-        ColorMode, RayBandRows, absorption_bands_to_json, absorption_ray_bands_to_json,
-        with_library_bands, with_library_ray_bands,
+use pleochroma_vault::{
+    db::sqlite::{ColorVariantRows, Database},
+    model::{
+        material::CustomMaterialRow,
+        zoning::{MaterialColorVariantRow, MaterialPatternRow, MaterialZoningRow},
     },
-    native::dispersion_model_to_json,
 };
-use pleochroma_vault::db::sqlite::Database;
+use rusqlite::Connection;
 use slint::SharedString;
 use std::sync::{Arc, Mutex};
+#[cfg(test)]
+use std::sync::PoisonError;
 
-/// The built-in [`GemMaterial`] name that `name` collides with (ASCII case ignored), if any.
-///
-/// Checked before any save reaches the database: a custom material under a built-in's name
-/// would be preferred by `EditorMaterialLookup` and `resolve_material` wherever the built-in is
-/// selected, silently replacing its optics.
-pub(super) fn built_in_name_collision(name: &str) -> Option<String> {
-    GemMaterial::all_materials()
-        .into_iter()
-        .map(|m| m.name)
-        .find(|builtin| builtin.eq_ignore_ascii_case(name))
-}
+/// Why a delete is refused that does not name the saved material the dialog shows.
+pub(super) const DELETE_NEEDS_ITS_NAME: &str =
+    "Delete removes the saved material this editor was opened on. Put its name back first.";
 
-/// The material editor's "Custom (keep)" swatch index -- one past
-/// [`BODY_COLOR_PRESETS`]' fixed table. Selected by
-/// [`color_index_for_absorption_rgb`] when a saved material's `absorption_rgb`
-/// matches none of the nine presets exactly (authored outside the dialog, e.g. by an
-/// imported `.asc`/template, or by a preset a future build adds); handled by
-/// [`apply_custom_material_save`] as "keep whatever this name's row already has",
-/// never as Clear.
-pub(in crate::gui::optics) const CUSTOM_KEEP_COLOR_INDEX: i32 = 9;
+/// Why a delete is refused when the dialog shows no saved material.
+pub(super) const DELETE_NOT_SAVED: &str = "This material is not saved yet.";
 
-/// [`BODY_COLOR_PRESETS`]' index -> rgb direction, for [`apply_custom_material_save`].
-///
-/// The nine swatches of `color_presets.slint` (index 0 "Clear" through 8 "Amber") are this
-/// table in the same order. Both this function and [`color_index_for_absorption_rgb`] resolve
-/// against it, as does the design's own body-color override. An out-of-range index falls back
-/// to Clear.
-pub(in crate::gui::optics) fn absorption_rgb_for_color_index(color_idx: i32) -> [f32; 3] {
-    usize::try_from(color_idx)
-        .ok()
-        .and_then(|i| BODY_COLOR_PRESETS.get(i))
-        .map_or([0.0, 0.0, 0.0], |preset| preset.absorption_rgb)
-}
-
-/// [`BODY_COLOR_PRESETS`]' rgb -> index direction (exact match, via [`preset_index_for_rgb`]),
-/// for the pre-fill of `push_selected_custom_material_fields`. `None` when `rgb` matches no
-/// preset: the caller then pre-fills [`CUSTOM_KEEP_COLOR_INDEX`] instead of "Clear".
-#[must_use]
-pub(in crate::gui::optics) fn color_index_for_absorption_rgb(rgb: [f32; 3]) -> Option<i32> {
-    preset_index_for_rgb(rgb).and_then(|i| i32::try_from(i).ok())
-}
-
-/// The "Save Custom Material" dialog's raw field values, exactly as the
-/// `on_save_custom_material` Slint callback hands them over. Bundled into its
-/// own struct purely to keep [`apply_custom_material_save`] under clippy's
-/// argument-count lint.
-pub(super) struct CustomMaterialForm {
+/// The dialog's values, read on the window thread before the save job starts.
+pub(in crate::gui::optics) struct CustomMaterialForm {
     /// The material name field, not yet trimmed.
     pub(super) name: SharedString,
+    /// The names the open design uses for its own materials.
+    pub(super) taken_names: Vec<String>,
     /// The refractive index field.
     pub(super) ri: f32,
     /// The dispersion field.
@@ -101,11 +90,11 @@ pub(super) struct CustomMaterialForm {
     /// The optical-character combo's selected index.
     pub(super) optical_character_idx: i32,
     /// The biaxial delta/beta/alpha field (meaningful only for the two biaxial
-    /// optical characters -- see [`apply_custom_material_save`]'s own body).
+    /// optical characters -- see [`editor_form`]).
     pub(super) biaxial_delta_beta_alpha: f32,
     /// The specific-gravity number field, `0.0` meaning "not recorded" -- see
-    /// [`apply_custom_material_save`]'s own body for how that sentinel becomes
-    /// `None` rather than a literal zero-density material.
+    /// [`editor_form`] for how that sentinel becomes a blank field rather than a
+    /// literal zero-density material.
     pub(super) specific_gravity: f32,
     /// Whether this save should also switch the live render's selected
     /// material, rather than only writing the database/in-memory
@@ -118,489 +107,586 @@ pub(super) struct CustomMaterialForm {
     /// for the plain refractive-index-and-dispersion path. A usable model replaces `ri` and
     /// `disp` with its own `n_d` and `n_F - n_C`.
     pub(super) dispersion_model_json: SharedString,
-    /// The seven-band body colour of the path-aware L*C*h editor (`gui::optics::dialog_color`),
-    /// `None` when the colour came from a preset or the material has none. Ignored while the
-    /// physics colour is the active mode (the recipe colours the material then). The legacy
+    /// The seven-band body color of the path-aware L*C*h editor (`gui::optics::dialog_color`),
+    /// `None` when the color came from a preset or the material has none. Ignored while the
+    /// physics color is the active mode (the recipe colors the material then). The legacy
     /// triple is written either way.
     pub(super) body_bands: Option<Vec<[f32; 3]>>,
-    /// The per-direction body colour of a uniaxial or biaxial material (the colour editor's rows,
-    /// `gui::optics::dialog_color`), `None` for the single colour above. Used only when its
+    /// The per-direction body color of a uniaxial or biaxial material (the color editor's rows,
+    /// `gui::optics::dialog_color`), `None` for the single color above. Used only when its
     /// directions fit the optical character the form chooses (two for a uniaxial one, three for a
-    /// biaxial one); otherwise the legacy triple colours the material. Ignored while the physics
-    /// colour is the active mode.
+    /// biaxial one); otherwise the legacy triple colors the material. Ignored while the physics
+    /// color is the active mode.
     pub(super) body_rays: Option<RayBandRows>,
     /// The Crystal Axis row's default direction (`DefaultAxisForm::default()` = Not Set). Dropped
     /// for an isotropic material and, without a biaxial character, its Second Axis.
     pub(super) default_axis: DefaultAxisForm,
     /// The per-axis curves, the inclusion families and the play-of-color structure the dialog
-    /// holds. `None` means nothing was authored: the stored row keeps its data (and the live
-    /// copy is rebuilt from it). The dialog always sends `Some`, so a blank section clears the
-    /// column and a rename carries what the dialog showed.
-    pub(super) physics: Option<PhysicsForm>,
-    /// The Gem Data section's entries. `None` means nothing was authored: the stored row keeps
-    /// its gem data. The dialog always sends `Some`, so blank fields clear what was stored.
-    pub(super) gem_data: Option<GemDataForm>,
+    /// holds; a blank section clears the column.
+    pub(super) physics: PhysicsForm,
+    /// The Gem Data section's entries; a blank section clears the column.
+    pub(super) gem_data: GemDataForm,
+    /// The "Zone Geometry Relative to Stone Size" check box: `None` when the dialog did not
+    /// draw it, and the stored zones then keep their form.
+    pub(super) relative_to_stone: Option<bool>,
 }
 
-/// The render-physics data the row called `name` already stores, for a save that authored none.
-fn stored_physics(db: &Arc<Mutex<Database>>, name: &str) -> ResolvedPhysics {
-    db.lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get_custom_material(name)
-        .ok()
-        .flatten()
-        .as_ref()
-        .map_or_default(ResolvedPhysics::from_row)
-}
-
-/// The gem data JSON the stored material `name` holds, `None` when it has none or is not stored.
-fn stored_gem_data_json(db: &Arc<Mutex<Database>>, name: &str) -> Option<String> {
-    db.lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get_custom_material(name)
-        .ok()
-        .flatten()
-        .and_then(|r| r.gem_data_json)
-}
-
-/// The render context's trace selection before an explicit apply overwrote it: the material
-/// name, the design's colour override and the unresolved-material refusal.
-pub(super) struct PreviousTrace {
-    /// `RenderContext::material_name`.
-    name: String,
-    /// `RenderContext::material_override`.
-    material_override: Option<GemMaterial>,
-    /// `RenderContext::material_unresolved`.
-    unresolved: Option<String>,
-}
-
-/// Puts back the trace selection `previous` recorded (and marks the render dirty), so a
-/// refused apply leaves the picture tracing the material the design really has.
-pub(super) fn restore_trace(ctx: &mut RenderContext, previous: PreviousTrace) {
-    ctx.material_name = previous.name;
-    ctx.material_override = previous.material_override;
-    ctx.material_unresolved = previous.unresolved;
-    ctx.dirty = true;
-}
-
-/// A successfully applied "Save Custom Material": everything the callback needs
-/// to show the right toast and refresh the UI afterward.
-pub(super) struct SavedCustomMaterial {
-    /// The trimmed material name that was actually saved/selected.
-    pub(super) trimmed_name: String,
-    /// Whether this save overwrote an existing custom material of the same
-    /// name, rather than adding a new one.
-    pub(super) overwrote_existing: bool,
-    /// The freshly saved material's crystal-axis override availability. `None`
-    /// when the save did not apply to the live render, since availability is
-    /// only meaningful for whatever material is currently selected there.
-    pub(super) c_axis_available: Option<bool>,
-    /// The refreshed custom-material list to push into the material combo.
-    pub(super) custom_list: Arc<Vec<GemMaterial>>,
-    /// Whether this save also switched the live render's material, for the
-    /// toast wording below.
-    pub(super) applied_to_live_render: bool,
-    /// What the render context traced before the apply overwrote it, set when
-    /// `applied_to_live_render`; restored with [`restore_trace`] when the design refuses the
-    /// apply as busy.
-    pub(super) previous_trace: Option<PreviousTrace>,
-    /// The specific gravity now on file for this material, read back from
-    /// `RenderContext::custom_material_specific_gravity` -- `None` when the
-    /// dialog's SG field was left at its "not recorded" sentinel, in which
-    /// case the toast says nothing about it.
-    pub(super) specific_gravity: Option<f64>,
-    /// The sentence for a zone update that failed after the material row and the render context
-    /// were saved. The save still succeeded, so the callback refreshes the pickers and shows this
-    /// as a warning.
-    pub(super) zones_warning: Option<String>,
-}
-
-/// The absorption color a saved material gets: the swatch preset for `color_idx`, or --
-/// for [`CUSTOM_KEEP_COLOR_INDEX`] -- whatever the same-named row already stores.
-fn resolve_absorption_rgb(db: &Arc<Mutex<Database>>, name: &str, color_idx: i32) -> [f32; 3] {
-    if color_idx == CUSTOM_KEEP_COLOR_INDEX {
-        // "Custom (keep)" leaves the color alone: reuse the `absorption_rgb` this name's saved
-        // row already holds. The dialog pre-fills this index for a stored color that matches no
-        // fixed preset (see `color_index_for_absorption_rgb`). A name with no saved row falls
-        // back to Clear.
-        db.lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get_custom_material(name)
-            .ok()
-            .flatten()
-            .map_or([0.0f32, 0.0, 0.0], |r| r.absorption_rgb)
-    } else {
-        absorption_rgb_for_color_index(color_idx)
-    }
-}
-
-/// Validates `form` (blank name, or one colliding with a built-in material), saves it to the
-/// database, and updates the render context's in-memory custom-material list. This is the save
-/// callback's work minus the toast, so the save can be tested without a window. `Err` carries
-/// the message to toast on a validation or database failure.
-#[expect(
-    clippy::too_many_lines,
-    reason = "one linear validate -> color -> persist -> publish sequence; the steps share the locals"
-)]
+/// Exercises the same transaction outside the material editor, as a dialog opened on the form's
+/// name would.
+#[cfg(test)]
 pub(super) fn apply_custom_material_save(
     db: &Arc<Mutex<Database>>,
     render_ctx: &Arc<Mutex<RenderContext>>,
     form: CustomMaterialForm,
 ) -> Result<SavedCustomMaterial, String> {
-    let CustomMaterialForm {
-        name,
-        ri,
-        disp,
-        biref,
-        color_idx,
-        crystal_system_idx,
-        optical_character_idx,
-        biaxial_delta_beta_alpha,
-        specific_gravity,
-        apply_to_live_render,
-        color_recipe_json,
-        dispersion_model_json,
-        body_bands,
-        body_rays,
-        default_axis,
-        physics,
-        gem_data,
-    } = form;
-    // A blank name, or one that collides with a built-in material, is refused here whatever the
-    // dialog checked: this is the authoritative check, and the only one that knows the full
-    // built-in list.
-    let trimmed = name.trim().to_string();
-    if trimmed.is_empty() {
-        return Err("A material name is required.".to_string());
-    }
-    if let Some(builtin) = built_in_name_collision(&trimmed) {
-        return Err(format!(
-            "'{trimmed}' is a built-in material name -- saving a custom \
-             material under it would silently shadow '{builtin}' everywhere \
-             this design's material is used. Rename it first."
-        ));
-    }
-
-    // The Dispersion section's coefficient model, re-checked here whatever the dialog
-    // believed: a blank text is the plain refractive-index path, anything else must pass
-    // `DispersionModel::validate` or nothing is written. A usable model is the curve the
-    // stone is traced with, so the row's `ri` and `disp` become its own `n_d` and
-    // `n_F - n_C` (what an older build, or the Simple mode, would show for it) and the
-    // stored text is the canonical re-serialisation, not whatever the dialog sent.
-    let dispersion_model = model_from_save_json(&dispersion_model_json)?;
-    let (ri, disp) = dispersion_model
-        .as_ref()
-        .map_or((ri, disp), |m| (m.n_d(), m.delta_f_c()));
-    let dispersion_model_text = dispersion_model.as_ref().map(dispersion_model_to_json);
-
-    // The dialog hands over the full `ColorMode` JSON whenever the material has (or had) a
-    // recipe: both payloads are persisted, and saving while fantasy is active keeps the recipe.
-    let input_json = color_recipe_json.trim();
-    let parsed = ColorMode::from_json(input_json);
-    let mut mode = parsed.clone();
-    if let Some(mode) = mode.as_mut() {
-        // The dialog's preset row is the fantasy payload, unless it is "Custom (keep)".
-        if color_idx != CUSTOM_KEEP_COLOR_INDEX {
-            mode.fantasy_rgb = absorption_rgb_for_color_index(color_idx);
-        }
-    }
-    // What an older build reads as `absorption_rgb`: the fantasy triple, or while physics is
-    // active the nearest legacy color of the recipe.
-    let abs_rgb = mode.as_ref().map_or_else(
-        || resolve_absorption_rgb(db, &trimmed, color_idx),
-        ColorMode::fallback_rgb,
-    );
-    // A payload the swatch row left alone is stored exactly as it came: re-serialising it could
-    // change the last digit of an amount, and saving without a change must not rewrite the
-    // material (the physics editor may be hidden, so nobody asked for a change).
-    let color_json =
-        match mode.as_ref() {
-            None => None,
-            Some(m) if parsed.as_ref() == Some(m) => Some(input_json.to_string()),
-            Some(m) => Some(m.try_to_json().ok_or_else(|| {
-                "The color recipe holds a number that cannot be stored.".to_string()
-            })?),
-        };
-    let color_recipe_opt = color_json.as_deref();
-    let is_physics = mode.as_ref().is_some_and(ColorMode::is_physics);
-    // The glow of the recipe (empty for fantasy or a recipe without emitters), resolved from the
-    // catalogue's elements and concentrations.
-    let glow = mode.as_ref().map_or_else(
-        || Fluorescence::new(Vec::new()),
-        |m| m.fluorescence(ChromophoreCatalogue::global()),
-    );
-
-    let mut new_mat = dispersion_model.map_or_else(
-        || GemMaterial::new_custom(&trimmed, ri, disp, biref, abs_rgb),
-        |model| GemMaterial::new_custom_with_dispersion(&trimmed, model, biref, abs_rgb),
-    );
-    if let Some(mode) = mode.as_ref().filter(|m| m.is_physics()) {
-        // Rendered from the stored resolved bands, never a re-resolve. Per millimetre
-        // (`with_chromophore_absorption` tags them so).
-        new_mat = new_mat.with_chromophore_absorption(mode.resolve_tensor());
-    }
-    // The L*C*h editor's bands colour a fantasy material; a physics recipe wins over them.
-    let band_rows = body_bands.filter(|rows| !is_physics && !rows.is_empty());
-    let bands_json = band_rows.as_deref().and_then(absorption_bands_to_json);
-    if let Some(rows) = band_rows.as_deref() {
-        new_mat = with_library_bands(new_mat, rows);
-    }
-
-    // The dialog always sends a definite combo selection (its initial values mirror what
-    // `new_custom` infers), so an in-range index overrides the inference. Only an out-of-range
-    // index, which the combo cannot produce, leaves `new_custom`'s inference in place.
-    if let Some(cs) = crystal_system_from_index(crystal_system_idx) {
-        new_mat.crystal_system = cs;
-    }
-    if let Some(oc) = optical_character_from_index(optical_character_idx) {
-        new_mat.optical_character = oc;
-    }
-    // `biaxial_delta_beta_alpha` only means anything for the two biaxial
-    // variants (see that field's own doc comment on `GemMaterial`) -- storing
-    // it unconditionally would leave a stale nonzero value on a material the
-    // user switched back to uniaxial/isotropic.
-    new_mat.biaxial_delta_beta_alpha =
-        is_biaxial(new_mat.optical_character).then_some(biaxial_delta_beta_alpha);
-
-    // The per-direction colour replaces the single one, but only now that the optical character is
-    // settled: its directions must be the ones this character has (a material switched back to
-    // isotropic keeps its triple, never rows of the wrong rank). Stored in the same column as the
-    // single form, so an older build falls back to the triple.
-    let ray_rows = body_rays.filter(|rays| !is_physics && rays.fits(new_mat.optical_character));
-    let ray_json = ray_rows.as_ref().and_then(absorption_ray_bands_to_json);
-    if let (Some(rays), Some(_)) = (ray_rows.as_ref(), ray_json.as_ref()) {
-        new_mat = with_library_ray_bands(new_mat, rays);
-    }
-    let bands_json = ray_json.or(bands_json);
-
-    // The vault guard for the save below is a temporary that drops at the end of its statement;
-    // an `if let` scrutinee would keep it alive for the whole arm.
-    // `0.0` (the Gem Data field's own "not recorded" sentinel, a blank field, matching
-    // `material_editor_dialog.slint`'s `sg_val` doc comment) is stored as `None`
-    // rather than a literal zero-density material.
-    let sg = (specific_gravity > 0.0001).then_some(specific_gravity);
-    // The character is settled above, so the default axis is checked against the saved material.
-    let axis = default_axis.resolved(new_mat.optical_character);
-    // The render-physics sections, checked against the saved character before anything is
-    // written: a curve or structure that cannot be used refuses the whole save.
-    let physics = physics
-        .as_ref()
-        .map(|form| form.resolve(new_mat.optical_character))
-        .transpose()?;
-    let physics_texts = physics
-        .as_ref()
-        .map(|p| (p.per_axis_text(), p.families_text(), p.structure_text()));
-    // The entered gem data, checked before anything is written: a Mohs figure off the scale or a
-    // care note over its limit refuses the whole save.
-    let gem_data_text = gem_data
-        .as_ref()
-        .map(|form| {
-            // A name with no stored table of its own takes the unread keys of the material the
-            // dialog was filled from (a save under a new name); an empty dialog has no origin.
-            let stored = stored_gem_data_json(db, &trimmed).or_else(|| {
-                (!form.origin.is_empty())
-                    .then(|| stored_gem_data_json(db, &form.origin))
-                    .flatten()
-            });
-            form.to_json(stored.as_deref())
-        })
-        .transpose()?;
-    let save_result = save_gem_material_fields(
-        &db.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
-        &new_mat,
-        &MaterialSaveFields {
-            ri,
-            dispersion: disp,
-            birefringence: biref,
-            absorption_rgb: abs_rgb,
-            specific_gravity: sg,
-            color_recipe_json: color_recipe_opt,
-            dispersion_model_json: dispersion_model_text.as_deref(),
-            absorption_bands_json: bands_json.as_deref(),
-            c_axis_tilt_deg: axis.tilt_deg,
-            c_axis_azimuth_deg: axis.azimuth_deg,
-            c_axis_second_azimuth_deg: axis.second_deg,
-            per_axis_dispersion_json: physics_texts.as_ref().map(|t| t.0.as_str()),
-            inclusion_families_json: physics_texts.as_ref().map(|t| t.1.as_str()),
-            structure_json: physics_texts.as_ref().map(|t| t.2.as_str()),
-            gem_data_json: gem_data_text.as_deref(),
-        },
-    );
-    if let Err(e) = save_result {
-        return Err(format!("Could not save '{trimmed}': {e}"));
-    }
-    // The saved default axis is part of the live material too, baked in the way the library row
-    // bakes it when it loads (`LibraryMaterial::gem_material`), so the render follows the save.
-    let orientation = axis.tilt_deg.zip(axis.azimuth_deg).map(|(tilt, azimuth)| {
-        pleochroma_cut_core::CrystalOrientation::from_angles(
-            f64::from(tilt),
-            f64::from(azimuth),
-            axis.second_deg.map(f64::from),
-        )
-    });
-    let new_mat = pleochroma_cut_core::material::with_default_orientation(new_mat, orientation);
-    // The per-axis curves, inclusion families and structure the way the library row applies them
-    // when it loads, so the live copy traces what the row stores: the dialog's sections, or the
-    // stored row's when the save authored none.
-    let applied_physics = physics.unwrap_or_else(|| stored_physics(db, &trimmed));
-    let new_mat = applied_physics.apply(new_mat, orientation);
-    // A material that has stored zones (an adopted "<plan> - <design> color") keeps them
-    // through an edit of its other optics, because the in-memory material is rebuilt from the
-    // dialog and carries none. Looked up before `render_ctx` is locked below.
-    // A failed zone update does not stop the save (the material row is written and the render
-    // context follows it below); it is reported as this save's error at the end.
-    let mut zones_error: Option<String> = None;
-    let new_mat = {
-        use crate::gui::rough_colour::{material_zones, store::with_stored_zoning};
-        let stone_width_mm = RenderContext::lock(render_ctx).stone_width_mm;
-        let guard = db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        // The zones of the material the dialog showed follow a save under a new name; an edited
-        // body colour goes into the stored BASE zone first, or the stored zone would silently
-        // override the edit (`with_stored_zoning` installs it as the absorption); and the
-        // "relative to stone" checkbox converts the geometry.
-        // What the dialog showed rides beside the form (`material_zones::stash_dialog_choice`,
-        // like the dispersion model): taken here, so a stale choice never reaches a later save.
-        let choice = material_zones::take_dialog_choice();
-        let zones = material_zones::SaveZones {
-            name: &trimmed,
-            source: choice.as_ref().map_or("", |c| c.source.as_str()),
-            bands: band_rows.as_deref(),
-            relative_to_stone: choice.as_ref().map(|c| c.relative_to_stone),
-            stone_width_mm,
-        };
-        if let Err(sentence) = material_zones::apply_on_save(&guard, zones) {
-            tracing::warn!("Rough colour: {sentence}");
-            zones_error = Some(sentence);
-        }
-        with_stored_zoning(&guard, new_mat, f64::from(stone_width_mm))
+    let name = form.name.trim().to_owned();
+    let guard = db.lock().unwrap_or_else(PoisonError::into_inner);
+    let capture = || {
+        DraftRevision::capture(&guard, &name)
+            .map_err(|error| save_failed_text(&name, &format!("{error:#}")))
     };
-    // Only an "apply" save selects the material just saved (see
-    // `ctx.material_name` below) -- a plain "Save" writes the database/
-    // in-memory list without touching whatever the live render currently
-    // shows, so the crystal-axis control's availability (which tracks the
-    // live render's selection) is only ever recomputed in that case. Read
-    // before `new_mat` moves into `custom_materials` below.
-    let c_axis_available = apply_to_live_render.then(|| is_c_axis_override_available(&new_mat));
+    let mut source = source_of(&name, Some(capture()?));
+    let destination = capture()?;
+    drop(guard);
+    save_with_draft(db, render_ctx, form, &mut source, destination)
+}
 
-    // Re-reads every custom material's SG straight from the
-    // database (rather than hand-patching the in-memory side channel) so it can
-    // never drift from what was actually just written -- the database, not this
-    // struct, is the single source of truth for it. Read before locking
-    // `render_ctx` below so the `db`/`render_ctx` locks are never held nested.
-    let sg_rows = db
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get_custom_materials()
-        .unwrap_or_default();
+/// The job and the publication of a save, one after the other.
+#[cfg(test)]
+pub(super) fn save_with_draft(
+    db: &Arc<Mutex<Database>>,
+    render_ctx: &Arc<Mutex<RenderContext>>,
+    form: CustomMaterialForm,
+    source: &mut EditorSource,
+    destination: DraftRevision,
+) -> Result<SavedCustomMaterial, String> {
+    let width = RenderContext::lock(render_ctx).stone_width_mm;
+    let guard = db.lock().unwrap_or_else(PoisonError::into_inner);
+    let committed = commit_material(&guard, form, source, Some(destination), width)?.stored();
+    super::super::color_variant_store::forget_last_read(&committed.name);
+    drop(guard);
+    Ok(committed.publish(render_ctx))
+}
 
-    let mut ctx = RenderContext::lock(render_ctx);
-    // `Arc::make_mut`: clones the underlying `Vec` only if some other snapshot
-    // (e.g. a render-thread `FrameInputs` snapshot mid-flight) still holds a
-    // reference to it; mutates in place otherwise. Keeps the common case (no
-    // outstanding snapshot) as cheap as the old bare `Vec`.
-    let materials = Arc::make_mut(&mut ctx.custom_materials);
-    // Whether this save overwrites an existing custom material of the same name, so the toast
-    // does not say "Saved" for both cases.
-    let overwrote_existing = materials
-        .iter()
-        .any(|m| m.name.eq_ignore_ascii_case(&trimmed));
-    // Cloned before the move below -- both the `apply_to_live_render` and the
-    // "refresh a matching active override" branches further down need a copy of the
-    // freshly saved material, and `new_mat` itself is moved into `materials` here.
-    let saved_mat = new_mat.clone();
-    if let Some(pos) = materials
-        .iter()
-        .position(|m| m.name.eq_ignore_ascii_case(&trimmed))
-    {
-        materials[pos] = new_mat;
+/// A save as a worker runs it: it needs nothing of the window thread. The drafts come back
+/// with the outcome.
+pub(super) fn commit_job(
+    db: &Database,
+    form: CustomMaterialForm,
+    mut taken: Drafts,
+    approved: Option<DraftRevision>,
+    width: f32,
+) -> (Drafts, Result<SaveStep, String>) {
+    let committed = commit_material(db, form, &mut taken.source, approved, width);
+    if let Ok(SaveStep::Stored(committed)) = &committed {
+        super::super::color_variant_store::forget_last_read(&committed.name);
+    }
+    (taken, committed)
+}
+
+/// A delete as a worker runs it, on the displayed draft. The answer says whether the material
+/// existed.
+pub(super) fn delete_job(
+    db: &Database,
+    name: &str,
+    mut taken: Drafts,
+) -> (Drafts, Result<bool, String>) {
+    let deleted = taken.source.saved_mut().map_or_else(
+        || Err(DELETE_NOT_SAVED.to_owned()),
+        |draft| delete_with_draft(db, name, draft),
+    );
+    (taken, deleted)
+}
+
+/// What a save did.
+pub(super) enum SaveStep {
+    /// The material was written.
+    Stored(Box<CommittedMaterial>),
+    /// The name is taken: nothing was written.
+    AsksOverwrite {
+        form: Box<CustomMaterialForm>,
+        destination: DraftRevision,
+    },
+}
+
+#[cfg(test)]
+impl SaveStep {
+    /// The written material of a save that did not ask.
+    pub(super) fn stored(self) -> CommittedMaterial {
+        match self {
+            Self::Stored(committed) => *committed,
+            Self::AsksOverwrite { .. } => panic!("the save asks about overwriting"),
+        }
+    }
+}
+
+pub(super) struct CommittedMaterial {
+    name: String,
+    optics: PersistedOptics,
+    overwrote_existing: bool,
+    apply: bool,
+}
+
+impl CommittedMaterial {
+    pub(super) fn publish(self, render_ctx: &Arc<Mutex<RenderContext>>) -> SavedCustomMaterial {
+        publish_saved_material(
+            render_ctx,
+            &self.name,
+            self.optics,
+            self.overwrote_existing,
+            self.apply,
+        )
+    }
+}
+
+/// Writes `form` over the material of its name, or says that the name is taken: `approved` is
+/// the destination the cutter allowed to be replaced.
+///
+/// # Errors
+///
+/// The sentence for the cutter when nothing was written.
+pub(super) fn commit_material(
+    db: &Database,
+    form: CustomMaterialForm,
+    source: &mut EditorSource,
+    approved: Option<DraftRevision>,
+    width: f32,
+) -> Result<SaveStep, String> {
+    if let Some(problem) = name_problem(&form.name, &form.taken_names) {
+        return Err(problem);
+    }
+    let trimmed = form.name.trim().to_owned();
+    let (destination, asks) = destination_of(db, &trimmed, approved)?;
+    if asks {
+        let form = Box::new(form);
+        return Ok(SaveStep::AsksOverwrite { form, destination });
+    }
+    let apply = form.apply_to_live_render;
+    let is_copy = is_copy(source, &trimmed);
+    let is_saved = source.saved().is_some();
+    let zone_source = source.material_name().to_owned();
+    let carried = match source {
+        EditorSource::Carried(carried) => Some(carried_rows(carried)),
+        EditorSource::Blank | EditorSource::BuiltIn(_) | EditorSource::Saved(_) => None,
+    };
+    // The check box was not drawn for the copy of a file's material.
+    let relative_to_stone = if carried.is_some() {
+        None
     } else {
-        materials.push(new_mat);
-    }
-    ctx.custom_material_specific_gravity =
-        Arc::new(custom_material_specific_gravity_from_rows(&sg_rows));
-    ctx.custom_material_gem_data = Arc::new(custom_material_gem_data_from_rows(&sg_rows));
-    ctx.set_custom_material_physics(&trimmed, is_physics);
-    ctx.set_custom_material_fluorescence(&trimmed, glow);
-    // Reads the just-saved SG back from the side channel, not the local `sg` above, so the toast
-    // confirms the whole round trip (dialog -> database -> side channel). This is the lookup
-    // [`crate::gui::editor::material_lookup::EditorMaterialLookup::specific_gravity`] uses.
-    let saved_specific_gravity = ctx.custom_specific_gravity(&trimmed);
-    let previous_trace = apply_to_live_render.then(|| PreviousTrace {
-        name: ctx.material_name.clone(),
-        // A same-named override is the design's sync copy of THIS material: capture the fresh
-        // definition just written to the list, not the stale one, so a refused apply restores
-        // a trace that matches the list.
-        material_override: ctx.material_override.clone().map(|m| {
-            if m.name.eq_ignore_ascii_case(&trimmed) {
-                saved_mat.clone()
-            } else {
-                m
-            }
-        }),
-        unresolved: ctx.material_unresolved.clone(),
+        form.relative_to_stone
+    };
+    let mut captured;
+    let draft = if let Some(draft) = source.saved_mut() {
+        draft
+    } else {
+        // Read as it is now: `verify_target` inside the write refuses a destination that
+        // changed since it was asked about, and says to check the name.
+        captured = DraftRevision::capture(db, &trimmed)
+            .map_err(|error| save_failed_text(&trimmed, &format!("{error:#}")))?;
+        &mut captured
+    };
+    let destination_identity = draft.identity();
+    let result = draft.write(db, |conn, expected| {
+        destination.verify_target(conn, &trimmed, &destination_identity)?;
+        let (stored, side) = match carried {
+            Some((row, side)) => (Some(row), side),
+            None if is_saved => (
+                db.get_custom_material(&zone_source)?,
+                expected.side.clone(),
+            ),
+            None => (None, SideRows::default()),
+        };
+        let overwrote = if is_copy {
+            db.get_custom_material(&trimmed)?.is_some()
+        } else {
+            expected.material.is_some()
+        };
+        if let Some(row) = &stored {
+            super::validate_stored_material(row).map_err(anyhow::Error::msg)?;
+        }
+        let resolved = resolve_dialog(form, &trimmed, stored.as_ref())?;
+        // Another material is replaced: what it has of its own stays.
+        let replaced = is_copy && overwrote;
+        let (side, kept_own) = kept_rows(replaced.then(|| destination.side()), &side);
+        let (variants, copies) = kept_colors(
+            conn,
+            replaced.then_some(trimmed.as_str()),
+            is_saved.then_some(zone_source.as_str()),
+            is_copy,
+        )?;
+        // The zones of a built-in and the check box belong to the material the dialog showed.
+        let request = SaveZones {
+            name: &trimmed,
+            source: if kept_own { "" } else { &zone_source },
+            bands: None,
+            relative_to_stone: if kept_own { None } else { relative_to_stone },
+            stone_width_mm: width,
+        };
+        let inputs = SaveMaterial {
+            side,
+            request,
+            variants,
+            is_copy: copies,
+            kept_own,
+        };
+        let material = persist_material(conn, resolved, inputs)?;
+        Ok((material, overwrote))
     });
-    if apply_to_live_render {
-        ctx.material_name.clone_from(&trimmed);
-        // Mirrors the clearing in `gui::render::material::setup_material_changed_callback`:
-        // `resolve_material_with_override` prefers `material_override` over the name just
-        // written, and "linked to design" may have left one in place from the last editor
-        // refresh. Without clearing it, the trace would keep the override. `material_unresolved`
-        // is cleared too: naming a real material by hand is the way out of a refusal.
-        ctx.material_override = None;
-        ctx.material_unresolved = None;
-        ctx.dirty = true;
-    } else if ctx
-        .material_override
-        .as_ref()
-        .is_some_and(|m| m.name.eq_ignore_ascii_case(&trimmed))
-    {
-        // A plain "Save" (not "Save & Apply") must still not leave the live render
-        // tracing STALE optics when the material it is CURRENTLY overridden to is the
-        // one just edited -- refresh the override in place rather than silently
-        // requiring a second, separate "Save & Apply" to see the new numbers reflected.
-        ctx.material_override = Some(saved_mat);
-        ctx.dirty = true;
-    }
-    // The saved material's zones come back framed to its own axis; while the design carries an
-    // axis of its own, a pattern that follows the Crystal Axis must take that one.
-    crate::gui::color_pattern::follow::follow_context(&mut ctx);
-
-    let custom_list = ctx.custom_materials.clone();
-    drop(ctx);
-
-    // The material and the render context are saved and in step; only its zones were not updated,
-    // which is reported beside the success (the pickers must still list the saved material).
-    let zones_warning = zones_error;
-
-    Ok(SavedCustomMaterial {
-        zones_warning,
-        trimmed_name: trimmed,
+    let (optics, overwrote_existing) =
+        result.map_err(|error| save_failed_text(&trimmed, &format!("{error:#}")))?;
+    Ok(SaveStep::Stored(Box::new(CommittedMaterial {
+        name: trimmed,
+        optics,
         overwrote_existing,
-        c_axis_available,
-        custom_list,
-        applied_to_live_render: apply_to_live_render,
-        previous_trace,
-        specific_gravity: saved_specific_gravity,
+        apply,
+    })))
+}
+
+/// The destination of a save under `name`, and whether the cutter has to be asked first: an
+/// approved one is taken as it is, else it is read now and asks when a material has the name.
+fn destination_of(
+    db: &Database,
+    name: &str,
+    approved: Option<DraftRevision>,
+) -> Result<(DraftRevision, bool), String> {
+    if let Some(destination) = approved {
+        return Ok((destination, false));
+    }
+    let destination = DraftRevision::capture(db, name)
+        .map_err(|error| save_failed_text(name, &format!("{error:#}")))?;
+    let asks = destination.has_material();
+    Ok((destination, asks))
+}
+
+/// Whether the save makes another material than the one the dialog was opened on.
+fn is_copy(source: &EditorSource, name: &str) -> bool {
+    source
+        .saved()
+        .is_none_or(|draft| !draft.name.eq_ignore_ascii_case(name))
+}
+
+/// The zones and the color pattern a save stores, which are one unit: those of the replaced
+/// material `own` when it has any, else those of the material the dialog showed. The flag says
+/// whether they are the replaced material's.
+fn kept_rows(own: Option<&SideRows>, shown: &SideRows) -> (SideRows, bool) {
+    let holds = |side: &SideRows| side.zoning.is_some() || side.pattern.is_some();
+    let is_own = own.is_some_and(holds);
+    let kept = kept_side(own, Some(shown), holds)
+        .cloned()
+        .unwrap_or_default();
+    (kept, is_own)
+}
+
+/// The saved colors a save checks, and whether it copies them to the saved name: those of the
+/// `replaced` material when it has some (they are checked and stay), else those of the material
+/// `shown` in the dialog.
+fn kept_colors(
+    conn: &Connection,
+    replaced: Option<&str>,
+    shown: Option<&str>,
+    is_copy: bool,
+) -> anyhow::Result<(Vec<MaterialColorVariantRow>, bool)> {
+    if let Some(name) = replaced {
+        let own = variant_rows(conn, name)?;
+        if !own.is_empty() {
+            return Ok((own, false));
+        }
+    }
+    let shown = shown
+        .map(|name| variant_rows(conn, name))
+        .transpose()?
+        .unwrap_or_default();
+    Ok((shown, is_copy))
+}
+
+/// The row, the zones and the pattern a copy of a file's material starts from.
+fn carried_rows(carried: &CarriedMaterial) -> (CustomMaterialRow, SideRows) {
+    let name = &carried.record.name;
+    let pattern = carried
+        .pattern
+        .as_ref()
+        .map(|(text, version)| MaterialPatternRow {
+            material_name: name.clone(),
+            version: *version,
+            pattern_json: text.clone(),
+        });
+    let zoning = carried
+        .zoning
+        .as_ref()
+        .map(|(text, relative, version)| MaterialZoningRow {
+            material_name: name.clone(),
+            relative_to_stone: *relative,
+            version: *version,
+            zoned_json: text.clone(),
+        });
+    (
+        row_of(carried.record.clone()),
+        SideRows { zoning, pattern },
+    )
+}
+
+/// Why a material cannot be saved under `name`, `None` when it can: the shared name rule of
+/// both dialogs, and the desktop's refusal of the names the open design uses for its own
+/// materials (`taken`). The name is trimmed first.
+pub(super) fn name_problem(name: &str, taken: &[String]) -> Option<String> {
+    let trimmed = name.trim();
+    custom_material_name_problem(trimmed).or_else(|| {
+        embedded_name_problem(trimmed, taken.iter().map(String::as_str)).map(str::to_owned)
     })
 }
 
-/// A successfully applied "Delete Custom Material": everything the callback
-/// needs to show the right toast and refresh the UI afterward.
-pub(super) struct DeletedCustomMaterial {
-    /// Whether a custom material of that name actually existed to delete.
-    pub(super) existed: bool,
-    /// The crystal-axis override availability for whatever `material_name`
-    /// ends up being (unchanged if a DIFFERENT material was deleted, or
-    /// "Diamond" if the just-deleted one was the selected one).
-    pub(super) c_axis_available: bool,
-    /// The refreshed custom-material list to push into the material combo.
-    pub(super) custom_list: Arc<Vec<GemMaterial>>,
+/// The record of a material that has no vault row (a design file's own), as the row the
+/// dialog is filled from.
+pub(super) fn row_of(record: LibraryMaterialRecord) -> CustomMaterialRow {
+    CustomMaterialRow {
+        name: record.name,
+        refractive_index: record.refractive_index,
+        dispersion: record.dispersion,
+        birefringence: record.birefringence,
+        absorption_rgb: record.absorption_rgb,
+        crystal_system: record.crystal_system,
+        optical_character: record.optical_character,
+        biaxial_delta_beta_alpha: record.biaxial_delta_beta_alpha,
+        per_axis_dispersion_json: record.per_axis_dispersion_json,
+        specific_gravity: record.specific_gravity,
+        color_recipe_json: record.color_recipe_json,
+        dispersion_model_json: record.dispersion_model_json,
+        absorption_bands_json: record.absorption_bands_json,
+        c_axis_tilt_deg: record.c_axis_tilt_deg,
+        c_axis_azimuth_deg: record.c_axis_azimuth_deg,
+        c_axis_second_azimuth_deg: record.c_axis_second_azimuth_deg,
+        inclusion_families_json: record.inclusion_families_json,
+        structure_json: record.structure_json,
+        gem_data_json: record.gem_data_json,
+    }
 }
 
-/// Deletes the (already-trimmed) `name` from the database and the render context's in-memory
-/// custom-material list. This is the delete callback's work minus the toast, for the same
-/// testability reason as [`apply_custom_material_save`]. `Err` carries the message to toast on
-/// a blank name or database failure.
+/// A vault row as the owned record the shared save and prefill read.
+pub(super) fn record_of(row: &CustomMaterialRow) -> LibraryMaterialRecord {
+    LibraryMaterialRecord {
+        name: row.name.clone(),
+        refractive_index: row.refractive_index,
+        dispersion: row.dispersion,
+        birefringence: row.birefringence,
+        absorption_rgb: row.absorption_rgb,
+        crystal_system: row.crystal_system.clone(),
+        optical_character: row.optical_character.clone(),
+        biaxial_delta_beta_alpha: row.biaxial_delta_beta_alpha,
+        per_axis_dispersion_json: row.per_axis_dispersion_json.clone(),
+        specific_gravity: row.specific_gravity,
+        color_recipe_json: row.color_recipe_json.clone(),
+        dispersion_model_json: row.dispersion_model_json.clone(),
+        absorption_bands_json: row.absorption_bands_json.clone(),
+        c_axis_tilt_deg: row.c_axis_tilt_deg,
+        c_axis_azimuth_deg: row.c_axis_azimuth_deg,
+        c_axis_second_azimuth_deg: row.c_axis_second_azimuth_deg,
+        inclusion_families_json: row.inclusion_families_json.clone(),
+        structure_json: row.structure_json.clone(),
+        gem_data_json: row.gem_data_json.clone(),
+    }
+}
+
+/// The dialog's values as the form both dialogs save through, under the already checked
+/// `name`. A section that was refused is [`Keep::Stored`].
+fn editor_form(
+    form: CustomMaterialForm,
+    name: &str,
+    sections: SectionTexts,
+    gem_data: Keep<Option<String>>,
+    stored_curves: Option<&str>,
+) -> MaterialForm {
+    let character = optical_character_from_index(form.optical_character_idx)
+        .unwrap_or(OpticalCharacter::Isotropic);
+    let curves = curves_keep(form.physics.curves, stored_curves, character);
+    let curves_filled = form.physics.curves_filled;
+    MaterialForm {
+        name: name.to_owned(),
+        refractive_index: form.ri,
+        dispersion: form.disp,
+        birefringence: form.biref,
+        color_index: form.color_idx,
+        crystal_system_index: form.crystal_system_idx,
+        optical_character_index: form.optical_character_idx,
+        biaxial_delta_beta_alpha: form.biaxial_delta_beta_alpha,
+        specific_gravity_text: if form.specific_gravity == 0.0 {
+            String::new()
+        } else {
+            form.specific_gravity.to_string()
+        },
+        color_recipe_json: form.color_recipe_json.into(),
+        dispersion_model_json: form.dispersion_model_json.into(),
+        body_bands: form.body_bands,
+        body_rays: form.body_rays,
+        default_axis: Keep::Set(form.default_axis),
+        curves,
+        curves_filled,
+        families: sections.families,
+        structure: sections.structure,
+        gem_data,
+    }
+}
+
+/// The dialog's values resolved by the shared save rules of both dialogs.
+///
+/// The desktop's own sections (families, structure and gem data) are turned into JSON text
+/// first. A refusal of theirs is returned only when the shared rules accept the rest, so both
+/// dialogs report the same first refusal.
+fn resolve_dialog(
+    form: CustomMaterialForm,
+    name: &str,
+    source: Option<&CustomMaterialRow>,
+) -> anyhow::Result<ResolvedSave> {
+    let sections = section_texts(&form.physics);
+    // Keys of the source row that this build does not read are kept.
+    let gem_data = form
+        .gem_data
+        .to_json(source.and_then(|row| row.gem_data_json.as_deref()));
+    let shared = editor_form(
+        form,
+        name,
+        sections.clone().unwrap_or_default(),
+        gem_data
+            .as_ref()
+            .map_or(Keep::Stored, |json| Keep::Set(Some(json.clone()))),
+        source.and_then(|row| row.per_axis_dispersion_json.as_deref()),
+    );
+    let record = source.map(record_of);
+    let resolved = resolve_material_save(&shared, record.as_ref()).map_err(anyhow::Error::msg)?;
+    sections.map_err(anyhow::Error::msg)?;
+    gem_data.map_err(anyhow::Error::msg)?;
+    Ok(resolved)
+}
+
+struct SaveMaterial<'a> {
+    side: SideRows,
+    request: SaveZones<'a>,
+    /// The colors the save checks ([`kept_colors`]), read in this transaction.
+    variants: Vec<MaterialColorVariantRow>,
+    /// Whether `variants` are copied to the saved name.
+    is_copy: bool,
+    /// Whether `side` is the replaced material's own, whose base zone takes the saved color.
+    kept_own: bool,
+}
+
+/// Writes the zones, the color pattern and the variants of a saved material: the side rows
+/// update against `material` (which they may change), the zones must suit its optical character,
+/// every one of `variants`, read in this transaction, must decode against it, and they are copied
+/// when `is_copy`. The finished material must be one the renderer can draw. Returns the zones as
+/// stored when they scale with the stone.
+fn write_side_rows(
+    conn: &Connection,
+    mut side: SideRows,
+    zones: &SaveZones<'_>,
+    material: &mut GemMaterial,
+    variants: &[MaterialColorVariantRow],
+    is_copy: bool,
+) -> anyhow::Result<Option<ZonedAbsorption>> {
+    let relative_zones = side.update(zones, material)?;
+    if let Some(row) = &side.zoning {
+        check_zoning_fits(&row.zoned_json, material.optical_character)
+            .map_err(anyhow::Error::msg)?;
+    }
+    side.write_zones(conn, zones.name)?;
+    side.write_pattern(conn, zones.name)?;
+    for variant in variants {
+        super::super::color_variant_store::decode_checked(variant, material)?;
+    }
+    if is_copy {
+        copy_variants(conn, variants, zones.name)?;
+    }
+    material
+        .validate()
+        .map_err(|problem| anyhow::anyhow!("The material cannot be drawn: {problem}."))?;
+    Ok(relative_zones)
+}
+
+fn persist_material(
+    conn: &Connection,
+    resolved: ResolvedSave,
+    inputs: SaveMaterial<'_>,
+) -> anyhow::Result<PersistedOptics> {
+    // Read before `resolved` is taken apart.
+    let base_rows = inputs.kept_own.then(|| resolved.base_rows()).flatten();
+    let ResolvedSave {
+        record,
+        mut material,
+        typed_coefficients,
+        axis_curve_changed,
+        is_physics,
+        zone_bands,
+        ..
+    } = resolved;
+    let SaveMaterial {
+        side,
+        request,
+        variants,
+        is_copy,
+        kept_own,
+    } = inputs;
+    let bands = if kept_own { base_rows } else { zone_bands };
+    if is_physics
+        && (side.zoning.is_some()
+            || side.pattern.is_some()
+            || material_zones::built_in_zoning(request.source).is_some())
+    {
+        anyhow::bail!(pleochroma_editor::material_editor::PHYSICS_WITH_PATTERN_SENTENCE);
+    }
+    // The record is already resolved: it holds the kept values too.
+    let fields = MaterialSaveFields {
+        ri: record.refractive_index,
+        dispersion: record.dispersion,
+        birefringence: record.birefringence,
+        absorption_rgb: record.absorption_rgb,
+        specific_gravity: record.specific_gravity,
+        color_recipe_json: record.color_recipe_json.as_deref(),
+        dispersion_model_json: record.dispersion_model_json.as_deref(),
+        absorption_bands_json: record.absorption_bands_json.as_deref(),
+        c_axis_tilt_deg: record.c_axis_tilt_deg,
+        c_axis_azimuth_deg: record.c_axis_azimuth_deg,
+        c_axis_second_azimuth_deg: record.c_axis_second_azimuth_deg,
+        per_axis_dispersion_json: record.per_axis_dispersion_json.as_deref(),
+        inclusion_families_json: record.inclusion_families_json.as_deref(),
+        structure_json: record.structure_json.as_deref(),
+        gem_data_json: record.gem_data_json.as_deref(),
+    };
+    let recorded_system = record
+        .crystal_system
+        .as_deref()
+        .and_then(crystal_system_from_name);
+    let params = material_params(&material, &fields, recorded_system);
+    write_material(conn, &params)?;
+    let specific_gravity = params.specific_gravity.map(f64::from);
+    let gem_data = custom_gem_data_from_columns(params.gem_data_json, params.crystal_system);
+    let glow = recipe_fluorescence(record.color_recipe_json.as_deref())
+        .unwrap_or_else(|| Fluorescence::new(Vec::new()));
+    let relative_zones = write_side_rows(
+        conn,
+        side,
+        &SaveZones {
+            bands: bands.as_deref(),
+            ..request
+        },
+        &mut material,
+        &variants,
+        is_copy,
+    )?;
+    Ok(PersistedOptics {
+        material,
+        relative_zones,
+        is_physics,
+        glow,
+        specific_gravity,
+        gem_data,
+        authored: AuthoredDispersion {
+            typed_coefficients,
+            axis_curve_changed,
+        },
+    })
+}
+
+/// Deletes `name` as the dialog does, for unit tests: captures the draft, runs the transaction
+/// and publishes. `Err` carries the message to toast on a blank name or database failure.
+#[cfg(test)]
 pub(super) fn apply_custom_material_delete(
     db: &Arc<Mutex<Database>>,
     render_ctx: &Arc<Mutex<RenderContext>>,
@@ -609,100 +695,45 @@ pub(super) fn apply_custom_material_delete(
     if name.is_empty() {
         return Err("No material name given to delete.".to_string());
     }
+    let guard = db.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut draft = DraftRevision::capture(&guard, name)
+        .map_err(|error| format!("Could not delete '{name}': {error:#}"))?;
+    let existed = delete_with_draft(&guard, name, &mut draft)?;
+    drop(guard);
+    Ok(publish_deleted_material(render_ctx, name, existed))
+}
 
-    // Bound to a `let` first -- see [`apply_custom_material_save`]'s matching
-    // comment for why a significant-`Drop` `MutexGuard` must never sit in an
-    // `if let` scrutinee.
-    let delete_result = db
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .delete_custom_material_with_zoning(name);
-    if let Err(e) = delete_result {
-        return Err(format!("Could not delete '{name}': {e}"));
+pub(super) fn delete_with_draft(
+    db: &Database,
+    name: &str,
+    draft: &mut DraftRevision,
+) -> Result<bool, String> {
+    if !draft.name.eq_ignore_ascii_case(name) {
+        return Err(DELETE_NEEDS_ITS_NAME.to_owned());
     }
-    // The material's zones went with it, in the same transaction (a later material of the same
-    // name must not inherit them).
-    {
-        // Its color pattern (and zones) go with it, for the same reason.
-        let pattern_removed = crate::gui::color_pattern::remove_pattern(
-            &db.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
-            name,
-        );
-        if let Err(e) = pattern_removed {
-            tracing::warn!("Color pattern: the pattern of '{name}' was not removed: {e:#}");
-        }
-        // Its saved color variants go with it, for the same reason.
-        let variants_removed = crate::gui::optics::color_variant_store::remove_color_variants(
-            &db.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
-            name,
-        );
-        if let Err(e) = variants_removed {
-            tracing::warn!("Color variants: the variants of '{name}' were not removed: {e:#}");
-        }
+    let existed = draft
+        .write(db, |conn, current| {
+            if current.material.is_none() {
+                return Ok(false);
+            }
+            ColorVariantRows::new(conn).delete_of_material(name)?;
+            conn.execute(
+                "DELETE FROM material_pattern WHERE material_name = ?1",
+                [name],
+            )?;
+            conn.execute(
+                "DELETE FROM material_zoning WHERE material_name = ?1",
+                [name],
+            )?;
+            conn.execute(
+                "DELETE FROM custom_gem_materials WHERE name = ?1 COLLATE NOCASE",
+                [name],
+            )?;
+            Ok(true)
+        })
+        .map_err(|error| format!("Could not delete '{name}': {error:#}"))?;
+    if existed {
+        super::super::color_variant_store::forget_last_read(name);
     }
-    // Re-reads every remaining custom material's SG straight
-    // from the database -- see `apply_custom_material_save`'s matching comment for
-    // why this re-derives rather than hand-patches the in-memory side channel.
-    // Read before locking `render_ctx` below so the `db`/`render_ctx` locks are
-    // never held nested.
-    let sg_rows = db
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get_custom_materials()
-        .unwrap_or_default();
-
-    let mut ctx = RenderContext::lock(render_ctx);
-    // See `apply_custom_material_save`'s matching comment for why `Arc::make_mut`
-    // rather than a bare in-place mutation. `delete_custom_material` itself
-    // reports no affected row count (a nonexistent name deletes zero rows
-    // without erroring, per its own doc comment) -- checked here instead,
-    // against the in-memory list this app already keeps in lock-step with the
-    // database, so the toast below can say whether anything was actually
-    // removed.
-    let materials = Arc::make_mut(&mut ctx.custom_materials);
-    let existed = materials.iter().any(|m| m.name.eq_ignore_ascii_case(name));
-    materials.retain(|m| !m.name.eq_ignore_ascii_case(name));
-    ctx.set_custom_material_physics(name, false);
-    ctx.set_custom_material_fluorescence(name, Fluorescence::new(Vec::new()));
-    ctx.custom_material_specific_gravity =
-        Arc::new(custom_material_specific_gravity_from_rows(&sg_rows));
-    ctx.custom_material_gem_data = Arc::new(custom_material_gem_data_from_rows(&sg_rows));
-    // The deleted material can be the live selection by `material_name`, or by
-    // `material_override` (which `resolve_material_with_override` prefers; see
-    // `gui::render::material::setup_material_changed_callback`). Both are checked
-    // case-insensitively, so no reader (viewport, HUD, tilt sweep, hover preview, export)
-    // keeps rendering a material the list no longer has.
-    let override_matches_deleted = ctx
-        .material_override
-        .as_ref()
-        .is_some_and(|m| m.name.eq_ignore_ascii_case(name));
-    if ctx.material_name.eq_ignore_ascii_case(name) || override_matches_deleted {
-        ctx.material_name = "Diamond".to_string();
-        ctx.material_override = None;
-        ctx.material_unresolved = None;
-    }
-    ctx.dirty = true;
-    // Deleting the currently selected custom material falls back to
-    // "Diamond" above -- re-derive availability for whatever `material_name` ends
-    // up being (unchanged if a DIFFERENT material was deleted). `resolve_material`
-    // is `Option` (no `materials[0]` fallback, see its own doc comment); `ctx.
-    // material_name` should always resolve here (either unchanged from a moment
-    // ago, or just reset to the real "Diamond" above), but `None` still falls back
-    // to `false` rather than panicking on a bare `.unwrap()`.
-    let c_axis_available = resolve_material(
-        &GemMaterial::all_materials(),
-        &ctx.custom_materials,
-        &ctx.material_name,
-    )
-    .as_ref()
-    .is_some_and(is_c_axis_override_available);
-
-    let custom_list = ctx.custom_materials.clone();
-    drop(ctx);
-
-    Ok(DeletedCustomMaterial {
-        existed,
-        c_axis_available,
-        custom_list,
-    })
+    Ok(existed)
 }

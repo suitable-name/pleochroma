@@ -5,19 +5,22 @@ use super::{super::*, fixtures::temp_db_path};
 use crate::{
     local::{
         self, ExtrasStated, ImportTarget, ImportedAsc, ImportedExtras, LOCAL_SOURCE_ID,
-        free_local_name, reconcile_import, supplied_fields,
+        SettleRules, free_local_name, reconcile_import_among, supplied_fields,
     },
     model::{
-        entry::FullDiagramRecord, field_set::FieldSet, frosting::StoredTierFrosting,
+        entry::FullDiagramRecord,
+        field_set::FieldSet,
+        frosting::StoredTierFrosting,
+        metadata_patch::{FieldEdit, MetadataPatch},
         metadata_update::MetadataUpdate,
     },
 };
 
-fn in_memory_db() -> Database {
+pub(super) fn in_memory_db() -> Database {
     Database::new(Some(":memory:")).expect("create in-memory db")
 }
 
-fn asc_text(title: &str, ri: &str, gear: &str) -> String {
+pub(super) fn asc_text(title: &str, ri: &str, gear: &str) -> String {
     format!(
         "GemCad 5.0\ng {gear} 0.0\ny 6 y\nI {ri}\nH {title}\n\
          a -41.000000 0.64991234 92 n 1 84 76 68 60\na 41.000000 0.5 92 n T\n"
@@ -28,7 +31,7 @@ fn asc_text(title: &str, ri: &str, gear: &str) -> String {
 /// taken before the merge, the stored row of the name settles the fresh parse, a file that is
 /// another design goes under a free numbered name, and the result is written in one transaction.
 /// `tweak` changes the parse before anything else (it stands for what a richer file states).
-fn import_into(
+pub(super) fn import_into(
     db: &Database,
     file_name: &str,
     text: &str,
@@ -36,27 +39,55 @@ fn import_into(
 ) -> (ImportTarget, i64) {
     let mut imported = local::import_asc(file_name, text, None).expect("a valid .asc");
     tweak(&mut imported);
+    store_as_import(db, file_name, imported)
+}
+
+/// [`import_into`] for a design file (`.psdd`).
+pub(super) fn import_design_into(db: &Database, file_name: &str, text: &str) -> (ImportTarget, i64) {
+    let imported =
+        local::import_native_design(file_name, text.as_bytes()).expect("a valid design file");
+    store_as_import(db, file_name, imported)
+}
+
+/// The settling and writing of [`import_into`] for one parsed file.
+fn store_as_import(
+    db: &Database,
+    file_name: &str,
+    mut imported: ImportedAsc,
+) -> (ImportTarget, i64) {
     let supplied = supplied_fields(&imported.entry, &imported.detail);
-    let existing = db
-        .local_entry_id_for_file_name(file_name)
+    let family: Vec<FullDiagramRecord> = db
+        .local_family_for_file_name(file_name)
         .unwrap()
-        .map(|id| db.get_diagram_full(id).unwrap().unwrap());
-    let target = reconcile_import(
-        &mut imported.entry,
-        &mut imported.detail,
-        existing.as_ref(),
-        true,
-    );
-    match target {
-        ImportTarget::Identical => return (target, existing.unwrap().entry_id),
-        ImportTarget::OtherDesign => {
+        .into_iter()
+        .map(|id| db.get_diagram_full(id).unwrap().unwrap())
+        .collect();
+    let (target, row) =
+        reconcile_import_among(
+            &mut imported.entry,
+            &mut imported.detail,
+            &family,
+            &SettleRules {
+                skip_identical: true,
+                by_id_only: &[],
+            },
+        );
+    match (target, row) {
+        (ImportTarget::Identical, Some(row)) => return (target, row.entry_id),
+        (ImportTarget::Replaced, Some(row)) => {
+            // The row found keeps its own name (and so its url), also a numbered one.
+            if let Some(name) = row.url.strip_prefix("local://") {
+                imported = imported.renamed(name);
+            }
+        }
+        (ImportTarget::OtherDesign, _) => {
             let free = free_local_name(file_name, |name| {
                 db.local_entry_id_for_file_name(name).unwrap().is_some()
             })
             .expect("a free name");
             imported = imported.renamed(&free);
         }
-        ImportTarget::Absent | ImportTarget::Replaced => {}
+        _ => {}
     }
     let id = db
         .save_design_with_extras(
@@ -70,7 +101,7 @@ fn import_into(
     (target, id)
 }
 
-fn count_entries(db: &Database) -> i64 {
+pub(super) fn count_entries(db: &Database) -> i64 {
     db.conn
         .query_row("SELECT COUNT(*) FROM diagram_entries", [], |r| r.get(0))
         .unwrap()
@@ -94,13 +125,13 @@ fn unchanged_update(full: &FullDiagramRecord) -> MetadataUpdate {
     }
 }
 
-fn read(db: &Database, id: i64) -> FullDiagramRecord {
+pub(super) fn read(db: &Database, id: i64) -> FullDiagramRecord {
     db.get_diagram_full(id).unwrap().unwrap()
 }
 
-// ---- VC-2: hand edits and the fields a file supplied ------------------------------------
+// ---- Hand edits and the fields a file supplied ------------------------------------
 
-/// The finding's case: import, rename, type the index by hand, import a changed file again.
+/// Import, rename, type the index by hand, import a changed file again.
 #[test]
 fn a_rename_and_a_typed_index_survive_a_re_import_of_a_changed_file() {
     let db = in_memory_db();
@@ -124,7 +155,13 @@ fn a_rename_and_a_typed_index_survive_a_re_import_of_a_changed_file() {
         "the rename and the typed index are marked, and nothing else"
     );
 
-    let (target, again) = import_into(&db, "round.asc", &asc_text("Round", "1.80", "120"), |_| {});
+    // Regearing changes the cut key, so carry the row's identity as an exported ASC does.
+    let revised = format!(
+        "{}F {}\n",
+        asc_text("Round", "1.80", "120"),
+        local::format_source_entry_footnote(id)
+    );
+    let (target, again) = import_into(&db, "round.asc", &revised, |_| {});
     assert_eq!(target, ImportTarget::Replaced);
     assert_eq!(again, id);
     assert_eq!(count_entries(&db), 1);
@@ -148,9 +185,17 @@ fn saving_the_metadata_unchanged_or_renaming_to_the_same_title_marks_nothing() {
     let db = in_memory_db();
     let (_, id) = import_into(&db, "a.asc", &asc_text("Same", "1.72", "96"), |_| {});
     let stored = read(&db, id);
+    let stamp = db.entry_updated_at(id).unwrap();
     db.update_diagram_metadata(id, &unchanged_update(&stored))
         .unwrap();
+    assert!(db.entry_updated_at(id).unwrap() > stamp);
+    let before = db.entry_updated_at(id).unwrap();
     db.rename_diagram_entry(id, "  Same ").unwrap();
+    assert_eq!(db.entry_updated_at(id).unwrap(), before);
+    assert_eq!(read(&db, id).hand_edits, FieldSet::EMPTY);
+    // The metadata half of the combined call moves the stamp by itself.
+    db.rename_and_update_metadata(id, "Same", &unchanged_update(&stored))
+        .unwrap();
     assert_eq!(read(&db, id).hand_edits, FieldSet::EMPTY);
 }
 
@@ -181,6 +226,39 @@ fn a_changed_designer_text_marks_the_split_it_clears() {
     );
 }
 
+/// A new designer line is kept by a later import, and the file's old designer stays away.
+#[test]
+fn a_patched_designer_marks_the_split_it_clears_and_survives_a_re_import() {
+    let old = |imported: &mut ImportedAsc| {
+        imported.detail.designer_info = Some("Ada; Journal".to_owned());
+        imported.detail.designer = Some("Ada".to_owned());
+        imported.detail.source_citation = Some("Journal".to_owned());
+    };
+    let db = in_memory_db();
+    let (_, id) = import_into(&db, "a.asc", &asc_text("A", "1.72", "96"), old);
+    let split = FieldSet::DESIGNER_INFO
+        .with(FieldSet::DESIGNER)
+        .with(FieldSet::SOURCE_CITATION);
+
+    let tx = db.conn.unchecked_transaction().unwrap();
+    let patch = MetadataPatch {
+        designer_info: FieldEdit::Set("Grace".into()),
+        ..MetadataPatch::default()
+    };
+    let changed = Database::apply_metadata_patch(&tx, id, &patch).unwrap();
+    tx.commit().unwrap();
+    assert_eq!(changed, split);
+    assert_eq!(read(&db, id).hand_edits, split);
+
+    import_into(&db, "a.asc", &asc_text("A", "1.73", "96"), old);
+    let after = read(&db, id);
+    assert_eq!(after.designer_info.as_deref(), Some("Grace"));
+    assert_eq!(after.designer, None);
+    assert_eq!(after.source_citation, None);
+    assert_eq!(after.refractive_index.as_deref(), Some("1.73"));
+}
+
+/// A value the new file no longer has is cleared, and a row without sets keeps it.
 #[test]
 fn a_value_the_new_file_no_longer_has_is_cleared_and_a_row_without_sets_keeps_it() {
     let db = in_memory_db();
@@ -231,7 +309,6 @@ fn the_sets_are_columns_added_once_with_nothing_set() {
         assert_eq!(stored.hand_edits, FieldSet::EMPTY);
         assert_eq!(stored.file_fields, FieldSet::EMPTY);
     }
-    let _ = std::fs::remove_file(path);
 }
 
 /// A read-only open of a file an older build wrote has no migration: the record reads with two
@@ -252,8 +329,10 @@ fn a_library_without_the_columns_reads_with_empty_sets() {
     assert_eq!(stored.file_fields, FieldSet::EMPTY);
 }
 
-// ---- VC-3: the key of a local design ----------------------------------------------------
+// ---- The key of a local design ----------------------------------------------------
 
+/// Two different schedules imported under one name are two rows, the second under a
+/// numbered name; an edited copy of the first replaces its own row.
 #[test]
 fn two_different_schedules_under_one_name_are_two_rows_and_an_edited_one_replaces() {
     let db = in_memory_db();
@@ -292,6 +371,81 @@ fn two_different_schedules_under_one_name_are_two_rows_and_an_edited_one_replace
     assert_eq!(read(&db, third).url, "local://round (3).asc");
 }
 
+/// A folder imported twice settles the second design against its own numbered row, not
+/// only against the first row of the name: no `round (3).asc` appears.
+#[test]
+fn importing_the_same_two_files_again_adds_no_row() {
+    let db = in_memory_db();
+    let first_text = asc_text("Round A", "1.72", "96");
+    let second_text = asc_text("Brilliant B", "1.72", "96");
+    let (_, first) = import_into(&db, "round.asc", &first_text, |_| {});
+    let (_, second) = import_into(&db, "round.asc", &second_text, |_| {});
+    assert_eq!(count_entries(&db), 2);
+
+    let (target, again_first) = import_into(&db, "round.asc", &first_text, |_| {});
+    assert_eq!(target, ImportTarget::Identical);
+    assert_eq!(again_first, first);
+    let (target, again_second) = import_into(&db, "round.asc", &second_text, |_| {});
+    assert_eq!(target, ImportTarget::Identical, "found in row 2, not row 1");
+    assert_eq!(again_second, second);
+    assert_eq!(count_entries(&db), 2, "no `round (3).asc`");
+}
+
+/// An edited copy of the design stored as `round (2).asc` replaces that row, which keeps
+/// its id and its url.
+#[test]
+fn an_edited_numbered_sibling_replaces_its_own_row() {
+    let db = in_memory_db();
+    import_into(&db, "round.asc", &asc_text("Round A", "1.72", "96"), |_| {});
+    let (_, second) = import_into(
+        &db,
+        "round.asc",
+        &asc_text("Brilliant B", "1.72", "96"),
+        |_| {},
+    );
+    let (target, edited) = import_into(
+        &db,
+        "round.asc",
+        &asc_text("Brilliant B", "1.80", "96"),
+        |_| {},
+    );
+    assert_eq!(target, ImportTarget::Replaced);
+    assert_eq!(edited, second);
+    assert_eq!(count_entries(&db), 2);
+    let row = read(&db, second);
+    assert_eq!(row.url, "local://round (2).asc");
+    assert_eq!(row.refractive_index.as_deref(), Some("1.8"));
+    assert_eq!(row.attached_files[0].name, "round (2).asc");
+}
+
+/// The family is every numbered row, gaps in the numbers included.
+#[test]
+fn a_gap_in_the_numbers_is_still_one_family() {
+    let db = in_memory_db();
+    let (_, one) = import_into(&db, "round.asc", &asc_text("Round A", "1.72", "96"), |_| {});
+    let (_, three) = import_into(
+        &db,
+        "round (3).asc",
+        &asc_text("Cushion C", "1.72", "96"),
+        |_| {},
+    );
+    import_into(&db, "other.asc", &asc_text("Other", "1.72", "96"), |_| {});
+    assert_eq!(
+        db.local_family_for_file_name("round.asc").unwrap(),
+        [one, three]
+    );
+    let (target, again) = import_into(
+        &db,
+        "round.asc",
+        &asc_text("Cushion C", "1.80", "96"),
+        |_| {},
+    );
+    assert_eq!(target, ImportTarget::Replaced);
+    assert_eq!(again, three);
+    assert_eq!(count_entries(&db), 3);
+}
+
+/// `Round.asc` and a decomposed accent find the row of the same file name.
 #[test]
 fn a_local_file_name_finds_its_row_in_another_case_or_unicode_form() {
     let db = in_memory_db();
@@ -349,7 +503,62 @@ fn a_local_file_name_finds_its_row_in_another_case_or_unicode_form() {
     );
 }
 
-// ---- VC-8: the import in one transaction ------------------------------------------------
+/// A design file finds the row of its schedule, and another design under its name is stored
+/// under its own name, ahead of the schedule's row in the family of that name.
+#[test]
+fn a_design_file_finds_the_row_of_its_schedule() {
+    let db = in_memory_db();
+    let ring = local::design_text(local::ID_ONE, "Ring");
+    let imported = local::import_asc(
+        "ring.asc",
+        &asc_text("Ring", "1.54", "96"),
+        Some(("ring.psdd", ring.as_bytes())),
+    )
+    .unwrap();
+    let (_, first) = store_as_import(&db, "ring.asc", imported);
+
+    let same = import_design_into(&db, "ring.psdd", &ring);
+    assert_eq!(same, (ImportTarget::Identical, first));
+
+    let newer = local::design_text(local::ID_ONE, "Ring, new");
+    let replaced = import_design_into(&db, "ring.psdd", &newer);
+    assert_eq!(replaced, (ImportTarget::Replaced, first));
+    assert_eq!(count_entries(&db), 1);
+    let row = read(&db, first);
+    assert_eq!(row.url, "local://ring.asc");
+    let names: Vec<&str> = row
+        .attached_files
+        .iter()
+        .map(|file| file.name.as_str())
+        .collect();
+    assert_eq!(names, ["ring.psdd"]);
+
+    let other = local::design_text(local::ID_TWO, "Ring");
+    let (target, second) = import_design_into(&db, "ring.psdd", &other);
+    assert_eq!(target, ImportTarget::OtherDesign);
+    assert_eq!(count_entries(&db), 2);
+    assert_eq!(read(&db, second).url, "local://ring.psdd");
+    assert_eq!(
+        db.local_family_for_file_name("ring.psdd").unwrap(),
+        [second, first],
+        "the own kind first, although its id is higher"
+    );
+}
+
+/// The mark of one design is read for that design alone.
+#[test]
+fn one_designs_planner_mark_is_its_own() {
+    let db = in_memory_db();
+    let (_, a) = import_into(&db, "a.asc", &asc_text("A", "1.72", "96"), |_| {});
+    let (_, b) = import_into(&db, "b.asc", &asc_text("B", "1.72", "96"), |_| {});
+    let before = db.family_row(a).unwrap();
+    db.set_planner_excluded(b, true).unwrap();
+    assert_eq!(db.family_row(a).unwrap().side_state, before.side_state);
+    db.set_planner_excluded(a, true).unwrap();
+    assert_ne!(db.family_row(a).unwrap().side_state, before.side_state);
+}
+
+// ---- The import in one transaction ------------------------------------------------
 
 fn extras(tag: &str, tier: u32, effects: &str) -> ImportedExtras {
     ImportedExtras {
@@ -363,6 +572,7 @@ fn extras(tag: &str, tier: u32, effects: &str) -> ImportedExtras {
     }
 }
 
+/// One call writes the entry, the detail and every extra.
 #[test]
 fn an_import_writes_the_entry_the_detail_and_every_extra_together() {
     let db = in_memory_db();
@@ -419,6 +629,83 @@ fn a_source_that_states_no_render_state_leaves_the_rows_alone() {
     assert_eq!(
         db.diagram_inclusion_effects(id).unwrap().as_deref(),
         Some("old effects")
+    );
+}
+
+/// The guarded write reads the family again inside its transaction. A row
+/// added, edited or removed after the decision stops it with nothing written; an unchanged
+/// family is written.
+///
+/// Fails when `store_import` writes or deletes caches without comparing the rows.
+#[test]
+fn a_guarded_import_writes_only_over_the_family_it_was_decided_about() {
+    let db = in_memory_db();
+    let (_, id) = import_into(&db, "m.asc", &asc_text("M", "1.72", "96"), |_| {});
+    let seen = db.local_family_revisions("m.asc").unwrap();
+    assert_eq!(seen.iter().map(|row| row.id).collect::<Vec<_>>(), [id]);
+    let new = local::import_asc("m.asc", &asc_text("New", "1.90", "96"), None).unwrap();
+    let extras = ImportedExtras::default();
+    let write = |rows: &[FamilyRow]| {
+        db.store_import(
+            Some(FamilyGuard {
+                file_name: "m.asc",
+                rows,
+            }),
+            &import_write(&new, &extras, ImportEffect::NewDesign),
+        )
+        .unwrap()
+    };
+    store_picture(&db, id);
+
+    db.rename_diagram_entry(id, "Renamed").unwrap();
+    assert_eq!(write(&seen), None, "edited");
+    assert_eq!(read(&db, id).title, "Renamed");
+
+    let edited = db.local_family_revisions("m.asc").unwrap();
+    import_into(&db, "m (2).asc", &asc_text("Two", "1.54", "96"), |_| {});
+    assert_eq!(write(&edited), None, "a sibling added");
+    assert_eq!(read(&db, id).title, "Renamed");
+
+    let both = db.local_family_revisions("m.asc").unwrap();
+    db.delete_diagram_entry(both[1].id).unwrap();
+    assert_eq!(write(&both), None, "a row removed");
+    assert_eq!(
+        db.get_preview_images(id).unwrap().generated_at,
+        Some(5),
+        "a refused write deletes nothing"
+    );
+
+    let now = db.local_family_revisions("m.asc").unwrap();
+    let stored = write(&now).expect("an unchanged family is written");
+    assert_eq!(stored.id, id);
+    assert_eq!(read(&db, id).title, "New");
+    assert_eq!(count_entries(&db), 1);
+}
+
+// ---- one import, one transaction ----------------------------------------------------------
+
+/// The write of `imported` with no file fields, from the local source.
+pub(super) fn import_write<'a>(
+    imported: &'a ImportedAsc,
+    extras: &'a ImportedExtras,
+    effect: ImportEffect<'a>,
+) -> ImportWrite<'a> {
+    ImportWrite {
+        entry: &imported.entry,
+        detail: &imported.detail,
+        extras,
+        file_fields: FieldSet::EMPTY,
+        source_id: LOCAL_SOURCE_ID,
+        effect,
+    }
+}
+
+/// Stores one preview picture of `id`, generated at 5.
+pub(super) fn store_picture(db: &Database, id: i64) {
+    let revision = db.entry_updated_at(id).unwrap();
+    assert!(
+        db.save_preview_images(id, Some(&[1]), None, 5, "fp", revision)
+            .unwrap()
     );
 }
 

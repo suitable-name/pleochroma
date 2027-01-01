@@ -7,7 +7,7 @@ use super::*;
 // ---------------------------------------------------------------------------------------------
 
 #[test]
-#[ignore = "slow colour-fit test (over 60 s); run with --ignored"]
+#[ignore = "slow color-fit test (over 60 s); run with --ignored"]
 fn the_result_is_bitwise_the_same_for_any_thread_count() {
     let model = SmoothBasisModel::new(1);
     let truth = log_linear(0.05, 0.1);
@@ -82,6 +82,7 @@ fn the_fitting_stage_reports_a_moving_fraction() {
     );
 }
 
+/// `iterations` is summed over the stages, not the count of the last L1 round.
 #[test]
 fn the_per_stage_iterations_add_up_to_the_total() {
     let fit = report_fit();
@@ -192,7 +193,7 @@ fn report_fit() -> super::super::ColourFit {
     .clone()
 }
 
-/// The predicted colours are computed over the face-up path the renderer gives a per-millimetre
+/// The predicted colors are computed over the face-up path the renderer gives a per-millimetre
 /// absorption at the same stone width (9.905 mm at 7 mm), not over twice that.
 #[test]
 fn the_predictions_use_the_face_up_path_of_their_stone_width() {
@@ -211,7 +212,7 @@ fn the_predictions_use_the_face_up_path_of_their_stone_width() {
     }
 }
 
-/// A report of version 1 holds colours over twice the face-up path of the width it names. Read
+/// A report of version 1 holds colors over twice the face-up path of the width it names. Read
 /// back, each prediction names the width its path belongs to, and nothing else changes.
 #[test]
 fn a_version_1_report_is_read_with_the_stone_widths_of_its_paths() {
@@ -232,7 +233,7 @@ fn a_version_1_report_is_read_with_the_stone_widths_of_its_paths() {
         .zip(&read.chosen_fit().predictions);
     for (before, after) in pairs {
         assert!(
-            (after.size_mm - 2.0 * before.size_mm).abs() < 1e-9,
+            2.0f64.mul_add(-before.size_mm, after.size_mm).abs() < 1e-9,
             "{} mm became {} mm",
             before.size_mm,
             after.size_mm
@@ -302,6 +303,8 @@ fn a_report_with_full_size_residual_maps_is_stored_and_read_back() {
     ));
 }
 
+/// The JSON round trip of a whole fit is `assert_eq!(fit, back)`, not a comparison of the
+/// version and two lengths.
 #[test]
 fn the_fit_round_trips_through_json() {
     let fit = report_fit();

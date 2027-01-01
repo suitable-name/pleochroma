@@ -6,21 +6,23 @@
 //! `[meta].id` ([`super::DesignFileExtras`]), which Save and autosave write into the file,
 //! so there is no second copy that could drift.
 //!
-//! - A `.psdd` file that has an id keeps it.
+//! - A `.psdd` file that has an id keeps it, a recovery snapshot included, so a recovered
+//!   design finds its variants, progress and lighting again.
 //! - A file without one, and an `.asc`/`.gem`/`.gcs` opened from disk, get a deterministic
 //!   UUID made from the file's location ([`file_design_url`]). Opening the same file again
-//!   finds its side data before the first Save writes the id into it. A recovered autosave
-//!   snapshot, a remote design and a new design get a fresh random one: none of them names
-//!   a file that stays where it is.
+//!   finds its side data before the first Save writes the id into it.
+//! - A remote design and a new design get a fresh random one, and so does a snapshot
+//!   without an id: none of them names a file that stays where it is.
 //! - A design loaded from the local catalogue with no id of its own gets the catalogue
 //!   entry's deterministic UUID, so reopening the entry finds its side data again. A
 //!   catalogue design whose attached file has an id keeps that id.
 //! - Save As keeps the UUID: the copy is the same design and shares its side data.
 //!
-//! The decision is a pure function ([`resolve_design_uuid`]), so it is tested without a
-//! window.
+//! The decision is the vault's pure function ([`resolve_design_uuid`]), so it is tested
+//! without a window.
 
-use pleochroma_vault::model::design_key::{catalogue_design_uuid, normalize_design_uuid};
+use pleochroma_vault::model::design_key::normalize_design_uuid;
+pub(in crate::gui::editor) use pleochroma_vault::model::design_key::resolve_design_uuid;
 use std::{
     path::Path,
     sync::atomic::{AtomicU64, Ordering},
@@ -66,29 +68,6 @@ pub(in crate::gui) fn fresh_design_uuid() -> String {
         &hex[16..20],
         &hex[20..32]
     )
-}
-
-/// The UUID a design opens with.
-///
-/// `stored_id` is the `[meta].id` the design arrived with (empty when it has none). A
-/// valid one is returned exactly as written, so opening and saving a file never rewrites
-/// its id (not even its letter case). Otherwise a design loaded from the local catalogue
-/// (`catalogue_url` is the entry's `url`) gets the entry's deterministic UUID, and
-/// anything else gets `fresh()`, which runs only then.
-///
-/// A non-empty `stored_id` that is not a UUID cannot come from a parsed design file (the
-/// file reader refuses it); it is treated as absent rather than trusted as a key.
-pub(in crate::gui::editor) fn resolve_design_uuid(
-    stored_id: &str,
-    catalogue_url: Option<&str>,
-    fresh: impl FnOnce() -> String,
-) -> String {
-    if normalize_design_uuid(stored_id).is_some() {
-        return stored_id.to_string();
-    }
-    catalogue_url
-        .filter(|url| !url.trim().is_empty())
-        .map_or_else(fresh, catalogue_design_uuid)
 }
 
 /// The UUID a design opened from the file at `path` gets: the file's own `[meta].id`
@@ -160,6 +139,7 @@ fn file_url_from_path_text(text: &str) -> String {
 mod tests {
     use super::*;
     use pleochroma_formats::native::design::is_uuid;
+    use pleochroma_vault::model::design_key::catalogue_design_uuid;
 
     const FILE_ID: &str = "0b9e6a4e-5f1d-4c7a-9a52-1e3f7d8c2b10";
 
@@ -168,63 +148,16 @@ mod tests {
     }
 
     #[test]
-    fn a_file_id_is_kept_exactly_as_written() {
-        assert_eq!(resolve_design_uuid(FILE_ID, None, never), FILE_ID);
-        let upper = FILE_ID.to_ascii_uppercase();
-        assert_eq!(
-            resolve_design_uuid(&upper, None, never),
-            upper,
-            "opening and saving must not rewrite the file's id"
-        );
-    }
-
-    #[test]
-    fn a_file_id_beats_the_catalogue_entry_it_was_loaded_through() {
-        assert_eq!(
-            resolve_design_uuid(FILE_ID, Some("local://capps.psdd"), never),
-            FILE_ID
-        );
-    }
-
-    #[test]
-    fn a_design_without_an_id_gets_a_fresh_one() {
-        let made = resolve_design_uuid("", None, || "made-here".to_string());
-        assert_eq!(made, "made-here");
-        let real = resolve_design_uuid("", None, fresh_design_uuid);
-        assert!(is_uuid(&real), "{real}");
-    }
-
-    #[test]
-    fn a_stored_id_that_is_not_a_uuid_is_replaced_not_trusted() {
-        assert_eq!(
-            resolve_design_uuid("not-a-uuid", None, || "fresh".to_string()),
-            "fresh"
-        );
-        assert_eq!(
-            resolve_design_uuid("   ", None, || "fresh".to_string()),
-            "fresh"
-        );
-    }
-
-    #[test]
-    fn a_catalogue_design_without_an_id_gets_the_entrys_deterministic_uuid() {
-        let url = "local://capps-brilliant.asc";
-        let first = resolve_design_uuid("", Some(url), never);
-        let again = resolve_design_uuid("", Some(url), never);
-        assert_eq!(first, again, "reopening the same entry must find its data");
-        assert_eq!(first, catalogue_design_uuid(url));
-        assert!(is_uuid(&first), "{first}");
-        assert_ne!(
-            first,
-            resolve_design_uuid("", Some("local://other.asc"), never)
-        );
-    }
-
-    #[test]
-    fn a_blank_catalogue_url_counts_as_no_catalogue_entry() {
-        assert_eq!(
-            resolve_design_uuid("", Some("  "), || "fresh".to_string()),
-            "fresh"
+    fn the_module_doc_says_which_designs_get_a_new_id() {
+        let doc = pleochroma_rules::module_doc(include_str!("design_identity.rs"))
+            .expect("a module doc");
+        assert!(doc.contains("a recovery snapshot included"), "{doc}");
+        assert!(
+            !doc.contains(
+                "A recovered autosave snapshot, a remote design and a new design get a fresh \
+                 random one"
+            ),
+            "{doc}"
         );
     }
 

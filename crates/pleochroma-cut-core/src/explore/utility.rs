@@ -1,9 +1,9 @@
-//! The path utility (blueprint 4.3): what a path gains on the weakness it addresses, minus what it
+//! The path utility: what a path gains on the weakness it addresses, minus what it
 //! costs on the figures it is guarded by.
 //!
 //! ```text
 //! utility = gain(target weakness) - sum of cost_i
-//! gain    = severity_base(target) - severity_candidate(target)         // from the detector's own measure
+//! gain    = (excess_base - excess_candidate) / max(1, excess_base)    // the detector's own measure
 //! cost_i  = max(0, worsening of guarded figure i - free band_i) / scale_i
 //! ```
 //!
@@ -30,7 +30,10 @@
 //! whether it needs its own pair.
 
 use super::{
-    sense::{S1_SEVERITY_SCALE_PCT, weakness_severity, weakness_severity_second_grid},
+    sense::{
+        S1_SEVERITY_SCALE_PCT, reflection_fills_center, weakness_excess,
+        weakness_excess_second_grid, weakness_severity, weakness_severity_second_grid,
+    },
     types::{Cost, GuardedFigure, PathFigures, SenseInputs, ShapeFigures, WeaknessKind},
 };
 use crate::manufacturability::DEFAULT_MIN_FACET_AREA_FRACTION_OF_W2;
@@ -98,7 +101,7 @@ pub const FACET_COUNT_SCALE: f32 = 40.0;
 /// Start value until the calibration.
 pub const OBSERVER_ELSEWHERE_FREE_BAND_PCT: f32 = 2.0;
 /// A candidate with more tiers than the base keeps its smallest facet above this many times the
-/// undersize floor (blueprint 5.4, guard 8). A hard rule, not a cost.
+/// undersize floor. A hard rule, not a cost.
 ///
 /// Start value until the calibration.
 pub const NEW_FACET_MIN_FACTOR: f64 = 3.0;
@@ -168,20 +171,29 @@ fn observer_rise_elsewhere(base: &PatternFigures, candidate: &PatternFigures) ->
 /// The gain on `target` going from `base` to `candidate`: the smaller of the two grids' gains.
 ///
 /// A gain on a pattern figure counts only when it is present on the grid and on the grid shifted by
-/// half a cell (blueprint 5.4, guard 3). The detectors that read no pattern figure give the same
+/// half a cell. The detectors that read no pattern figure give the same
 /// number on both.
 ///
-/// For the viewer's reflection (S1) the gain is also cut by what the reflection gains elsewhere
-/// (guard 6): a reflection moved to the rim or spread over the face is not gone. The rise outside the
+/// A gain past full severity counts: the gain is measured on the detector's excess, not on the
+/// severity limited to 1.
+///
+/// For a viewer's reflection that fills the center (S1) the gain is also cut by what the
+/// reflection gains elsewhere (guard 6): a reflection moved to the rim or spread over the face is not gone. The rise outside the
 /// center, past [`OBSERVER_ELSEWHERE_FREE_BAND_PCT`], counts against the gain in units of S1's own
 /// severity scale; the rise on either grid counts.
 #[must_use]
 pub fn target_gain(target: WeaknessKind, base: &SenseInputs, candidate: &SenseInputs) -> f32 {
-    let first = weakness_severity(target, base) - weakness_severity(target, candidate);
-    let second = weakness_severity_second_grid(target, base)
-        - weakness_severity_second_grid(target, candidate);
+    let first = excess_gain(
+        weakness_excess(target, base),
+        weakness_excess(target, candidate),
+    );
+    let second = excess_gain(
+        weakness_excess_second_grid(target, base),
+        weakness_excess_second_grid(target, candidate),
+    );
     let gain = first.min(second);
-    if target != WeaknessKind::ViewerReflection {
+    // A reflection over most of the face has nowhere to move to; its share is the severity.
+    if target != WeaknessKind::ViewerReflection || !reflection_fills_center(base) {
         return gain;
     }
     let (before, after) = (&base.figures, &candidate.figures);
@@ -189,6 +201,18 @@ pub fn target_gain(target: WeaknessKind, base: &SenseInputs, candidate: &SenseIn
         observer_rise_elsewhere(&before.pattern_second_grid, &after.pattern_second_grid),
     );
     gain - (rise - OBSERVER_ELSEWHERE_FREE_BAND_PCT).max(0.0) / S1_SEVERITY_SCALE_PCT
+}
+
+/// The gain from the excess `before` to the excess `after`.
+///
+/// An improvement is their difference, as a share of `before` where that is past full severity,
+/// so it counts while the severity is still 1. A loss is the rise in severity.
+fn excess_gain(before: f32, after: f32) -> f32 {
+    if after < before {
+        (before - after) / before.max(1.0)
+    } else {
+        before.min(1.0) - after.min(1.0)
+    }
 }
 
 /// How much the severity of `kind` rose going from `base` to `candidate`: the larger of the two
@@ -202,14 +226,12 @@ pub fn other_worsening(kind: WeaknessKind, base: &SenseInputs, candidate: &Sense
 }
 
 /// The yield the candidate loses against the base, in relative percent, when both have one.
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "a relative percentage fits f32 easily; the figures are stored as f32"
-)]
 fn yield_drop_pct(base: &PathFigures, candidate: &PathFigures) -> Option<f32> {
     let before = base.shape.volumetric_yield.filter(|share| *share > 0.0)?;
     let after = candidate.shape.volumetric_yield?;
-    Some((100.0 * (before - after) / before) as f32)
+    Some(pleochroma::cast::f64_to_f32(
+        100.0 * (before - after) / before,
+    ))
 }
 
 /// The signed worsening of every guarded figure from `base` to `candidate`, in a fixed order.
@@ -224,22 +246,25 @@ pub fn guarded_worsenings(
     others: &[WeaknessKind],
 ) -> Vec<(GuardedFigure, f32)> {
     let (before, after) = (&base.figures, &candidate.figures);
+    // Placeholder figures of a stone with no geometry are not compared: no worsening.
+    let comparable = before.table_up.measured && after.table_up.measured;
+    let table_up_worsening = |worse: f32| if comparable { worse } else { 0.0 };
     let mut guards = vec![
         (
             GuardedFigure::TableUpBrilliance,
-            before.table_up.brilliance_pct - after.table_up.brilliance_pct,
+            table_up_worsening(before.table_up.brilliance_pct - after.table_up.brilliance_pct),
         ),
         (
             GuardedFigure::TableUpWindowing,
-            after.table_up.windowing_pct - before.table_up.windowing_pct,
+            table_up_worsening(after.table_up.windowing_pct - before.table_up.windowing_pct),
         ),
         (
             GuardedFigure::RatedTiltBrilliance,
-            before.tilt_means.brilliance - after.tilt_means.brilliance,
+            table_up_worsening(before.tilt_means.brilliance - after.tilt_means.brilliance),
         ),
         (
             GuardedFigure::RatedTiltWindowing,
-            after.tilt_means.windowing - before.tilt_means.windowing,
+            table_up_worsening(after.tilt_means.windowing - before.tilt_means.windowing),
         ),
     ];
     if let Some(drop) = yield_drop_pct(before, after) {
@@ -291,7 +316,7 @@ pub fn path_utility(
 }
 
 /// Whether a candidate with more tiers than the base has a facet below the floor for new tiers
-/// (blueprint 5.4, guard 8): [`NEW_FACET_MIN_FACTOR`] times the undersize floor.
+///: [`NEW_FACET_MIN_FACTOR`] times the undersize floor.
 ///
 /// A candidate with no more tiers than the base, or one whose smallest facet is unknown, is not
 /// held to it; the gate already refuses any new undersized facet.

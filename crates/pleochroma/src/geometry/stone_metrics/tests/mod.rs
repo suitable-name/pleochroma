@@ -21,6 +21,61 @@ mod measure;
 mod mesh;
 mod proportions;
 
+fn unregistered_test_modules<'a>(
+    sources: impl IntoIterator<Item = &'a str>,
+    modules: &[&str],
+) -> Vec<&'a str> {
+    let mut missing: Vec<_> = sources
+        .into_iter()
+        .filter(|&file| file != "mod" && !modules.contains(&file))
+        .collect();
+    missing.sort_unstable();
+    missing
+}
+
+#[test]
+fn flat_mesh_tests_are_reachable_and_orphans_are_detected() {
+    let root =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/geometry/stone_metrics/tests");
+    let inventory: Vec<_> = std::fs::read_dir(root)
+        .expect("read test source inventory")
+        .map(|entry| entry.expect("read inventory entry").file_name())
+        .filter_map(|name| name.to_str()?.strip_suffix(".rs").map(str::to_owned))
+        .collect();
+    assert!(inventory.iter().any(|name| name == "mesh"));
+    let sources: Vec<_> = inventory.iter().map(String::as_str).collect();
+    let modules = [
+        concave::SOURCE,
+        dedup::SOURCE,
+        measure::SOURCE,
+        mesh::SOURCE,
+        proportions::SOURCE,
+    ]
+    .map(|path| {
+        std::path::Path::new(path)
+            .file_stem()
+            .and_then(std::ffi::OsStr::to_str)
+            .expect("compiled module has a source stem")
+    });
+    assert_eq!(
+        unregistered_test_modules(sources.iter().copied(), &modules),
+        [] as [&str; 0]
+    );
+    assert!(modules.iter().all(|stem| sources.contains(stem)));
+    let with_orphan = sources.iter().copied().chain(["synthetic_orphan"]);
+    assert_eq!(
+        unregistered_test_modules(with_orphan, &modules),
+        ["synthetic_orphan"]
+    );
+
+    // Direct references also require the three intended mesh fixtures to compile.
+    let _: [fn(); 3] = [
+        mesh::build_solid_mesh_matches_measure_solid_on_a_plain_box,
+        mesh::build_solid_mesh_matches_measure_solid_on_a_hip_roofed_block,
+        mesh::build_solid_mesh_matches_measure_solid_on_a_real_schedule,
+    ];
+}
+
 // -----------------------------------------------------------------------
 // The `VertexAccumulator` x-sorted index in `insert_if_new` must make the
 // same accept/reject decision, in the same insertion order, as a linear scan
@@ -136,7 +191,7 @@ fn assert_dedup_matches_reference(planes: &[(DVec3, f64)], label: &str) {
 }
 
 /// Builds real cutting instructions' plane arrangement (tier normals via
-/// `meet_solver::tier_instance_normals`, offsets from `solve_meet_points`'s
+/// `meet_solver::try_tier_instance_normals`, offsets from `solve_meet_points`'s
 /// solved masts) the same way `SolveContext::config_score` does when the
 /// solver scores a candidate configuration against a design's printed
 /// proportions -- this is the actual production caller of `measure_solid`
@@ -152,7 +207,8 @@ fn planes_from_asc_schedule(text: &str) -> Vec<(DVec3, f64)> {
         }
     }
     let normals =
-        crate::geometry::meet_solver::tier_instance_normals(schedule.gear_teeth_abs(), &tiers);
+        crate::geometry::meet_solver::try_tier_instance_normals(schedule.gear_teeth_abs(), &tiers)
+            .expect("valid tier inputs");
     let solved = crate::geometry::meet_solver::solve_meet_points(schedule.gear_teeth_abs(), &tiers);
     normals
         .iter()

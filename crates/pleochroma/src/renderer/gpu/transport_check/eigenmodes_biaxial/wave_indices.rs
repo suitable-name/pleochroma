@@ -3,14 +3,18 @@
 use glam::Vec3;
 
 use crate::{
-    optics::birefringence::{BiaxialIndicatrix, alpha_axis_from_turn},
+    optics::birefringence::BiaxialIndicatrix,
     renderer::gpu::{
         compute,
+        self_check_error::{InCheck, SelfCheck},
         transport_check::{SHADER_SRC, UlpAccumulator, UlpCheckResult},
     },
 };
 
-use super::{biaxial_test_directions_index_stable, biaxial_test_indicatrices};
+use super::{
+    alpha_axis_flag, biaxial_test_directions_in_frame, biaxial_test_frames,
+    biaxial_test_indicatrices,
+};
 
 /// One input case for the biaxial wave indices check.
 #[repr(C)]
@@ -36,15 +40,13 @@ pub struct BiaxialWaveIndicesCase {
 /// prototype of the solve stays within 2.5e-7 of the exact index, so the CPU-GPU difference is
 /// expected within a few ULP and the 64 ULP budget carries the check; the floor only covers values
 /// near zero. The 1e-6 floor is derived from that prototype, not measured on a GPU: the next
-/// hardware run measures it. The direction filter ([`biaxial_test_directions_index_stable`])
-/// is unchanged. The floor stays far below the index error of a wrong axis or coefficient (the
+/// hardware run measures it. The sweep includes repeated wave indices. The floor
+/// stays far below the index error of a wrong axis or coefficient (the
 /// synthetic indicatrix's principal indices differ by 0.05 and 0.1).
 const BIAXIAL_WAVE_INDICES_ULP_BUDGET: u32 = 64;
 const BIAXIAL_WAVE_INDICES_ABS_FLOOR: f32 = 1e-6;
 
-/// The fewest cases every indicatrix (each real material and the synthetic one) contributes, so
-/// that a direction filter that removes everything for a material fails loudly instead of
-/// leaving it unchecked.
+/// The minimum number of cases each indicatrix contributes.
 const MIN_CASES_PER_INDICATRIX: usize = 3;
 
 fn build_biaxial_wave_indices_cases() -> Vec<BiaxialWaveIndicesCase> {
@@ -75,19 +77,13 @@ fn build_biaxial_wave_indices_cases() -> Vec<BiaxialWaveIndicesCase> {
         // The gamma-only completion (flag 0), then the same indicatrix with its alpha
         // direction turned about gamma (the full crystal frame, `GemMaterial::alpha_axis`):
         // the GPU `biaxial_axes` with the flag set, against
-        // `BiaxialIndicatrix::from_oriented_frame`. Each frame filters the directions on its
-        // own indicatrix, because turning alpha moves the optic axes. A direction clear of
-        // them in the completion can sit next to one in a turned frame.
-        let frames = [
-            None,
-            Some(alpha_axis_from_turn(gamma_axis, 90.0)),
-            Some(alpha_axis_from_turn(gamma_axis, 37.0)),
-        ];
-        for alpha_axis in frames {
-            let a_axis_and_flag = alpha_axis.map_or([0.0; 4], |a| [a.x, a.y, a.z, 1.0]);
-            for wave_normal in biaxial_test_directions_index_stable(
-                n_alpha, n_beta, n_gamma, gamma_axis, alpha_axis,
-            ) {
+        // `BiaxialIndicatrix::from_oriented_frame`. Turning alpha moves the optic axes,
+        // so each frame has its own repeated-root probes.
+        for alpha_axis in biaxial_test_frames(gamma_axis) {
+            let a_axis_and_flag = alpha_axis_flag(alpha_axis);
+            for wave_normal in
+                biaxial_test_directions_in_frame((n_alpha, n_beta, n_gamma), gamma_axis, alpha_axis)
+            {
                 cases.push(BiaxialWaveIndicesCase {
                     n_alpha,
                     n_beta,
@@ -112,13 +108,17 @@ fn build_biaxial_wave_indices_cases() -> Vec<BiaxialWaveIndicesCase> {
 
 /// Runs the biaxial wave indices check against the CPU reference.
 ///
+/// # Errors
+///
+/// A [`SelfCheckError`](crate::renderer::gpu::self_check_error::SelfCheckError) naming the check
+/// when the dispatch or the readback fails or the context recorded a GPU failure.
+///
 /// # Panics
 ///
-/// Panics if the number of cases does not fit in `u32`, which the fixed case table never reaches.
-#[must_use]
+/// If the number of cases does not fit in `u32`, which the fixed case table never reaches.
 pub fn run_biaxial_wave_indices(
     ctx: &crate::renderer::gpu::GpuContext,
-) -> UlpCheckResult<BiaxialWaveIndicesCase> {
+) -> SelfCheck<UlpCheckResult<BiaxialWaveIndicesCase>> {
     let cases = build_biaxial_wave_indices_cases();
     let total = cases.len();
     let in_buf = compute::upload(
@@ -154,8 +154,10 @@ pub fn run_biaxial_wave_indices(
         &pipeline,
         &bind_group,
         (workgroups, 1, 1),
-    );
-    let gpu_out: Vec<f32> = compute::readback(&ctx.device, &ctx.queue, &out_buf, total * 2);
+    )
+    .in_check("eigenmodes_biaxial::wave_indices")?;
+    let gpu_out: Vec<f32> =
+        ctx.checked_readback(&out_buf, total * 2, "eigenmodes_biaxial::wave_indices")?;
 
     let mut acc = UlpAccumulator::new(
         "BiaxialIndicatrix::wave_indices",
@@ -202,10 +204,90 @@ pub fn run_biaxial_wave_indices(
         acc.record(case, "n_slow", n_slow, gpu_slow);
         acc.record(case, "n_fast", n_fast, gpu_fast);
     }
-    acc.finish()
+    Ok(acc.finish())
 }
 
 /// True for a wave normal that is the zero vector or has a non-finite component.
 fn is_degenerate_normal(wave_normal: [f32; 3]) -> bool {
     wave_normal == [0.0; 3] || wave_normal.iter().any(|c| !c.is_finite())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every real biaxial material (not only the synthetic indicatrix) keeps at
+    /// least `MIN_CASES_PER_INDICATRIX` directions in every frame the bank evaluates, so the
+    /// direction filter cannot leave Alexandrite, Topaz or Tanzanite uncompared. A fixed 2 %
+    /// relative separation filter keeps none of them (their whole separation is below 1 %).
+    #[test]
+    fn every_real_biaxial_material_keeps_directions_in_every_frame() {
+        for (name, n_alpha, n_beta, n_gamma, gamma_axis) in biaxial_test_indicatrices() {
+            for alpha_axis in biaxial_test_frames(gamma_axis) {
+                let kept = biaxial_test_directions_in_frame(
+                    (n_alpha, n_beta, n_gamma),
+                    gamma_axis,
+                    alpha_axis,
+                )
+                .len();
+                assert!(
+                    kept >= MIN_CASES_PER_INDICATRIX,
+                    "{name}: {kept} directions kept in frame {alpha_axis:?}"
+                );
+            }
+        }
+    }
+
+    /// The cases of every indicatrix that are not degenerate
+    /// normals carry exactly the crystal frames of `biaxial_test_frames`, in its order, so a frame
+    /// added there reaches this bank.
+    #[test]
+    fn the_wave_index_bank_evaluates_exactly_the_shared_crystal_frames() {
+        let cases = build_biaxial_wave_indices_cases();
+        for (name, n_alpha, n_beta, n_gamma, gamma_axis) in biaxial_test_indicatrices() {
+            let mut seen: Vec<[u32; 4]> = Vec::new();
+            for case in cases.iter().filter(|c| {
+                c.n_alpha.to_bits() == n_alpha.to_bits()
+                    && c.n_beta.to_bits() == n_beta.to_bits()
+                    && c.n_gamma.to_bits() == n_gamma.to_bits()
+                    && c.gamma_axis.map(f32::to_bits) == gamma_axis.to_array().map(f32::to_bits)
+                    && !is_degenerate_normal(c.wave_normal)
+            }) {
+                let bits = case.a_axis_and_flag.map(f32::to_bits);
+                if !seen.contains(&bits) {
+                    seen.push(bits);
+                }
+            }
+            let expected: Vec<[u32; 4]> = biaxial_test_frames(gamma_axis)
+                .into_iter()
+                .map(|frame| alpha_axis_flag(frame).map(f32::to_bits))
+                .collect();
+            assert_eq!(seen, expected, "{name}");
+        }
+    }
+
+    /// The bank and its test take their frames from the shared function, and the
+    /// file builds no frame by hand (the needles are split so this test does not match itself).
+    #[test]
+    fn the_wave_index_bank_takes_its_frames_from_the_shared_function() {
+        let source = include_str!("wave_indices.rs");
+        let shared = concat!("biaxial_test_frames", "(gamma_axis)");
+        assert!(source.matches(shared).count() >= 2);
+        assert!(source.contains(concat!("alpha_axis_flag", "(")));
+        assert!(!source.contains(concat!("alpha_axis_from", "_turn(")));
+    }
+
+    /// The bank builds (its own per-material minimum assert holds) and every
+    /// material contributes regular cases beyond the three degenerate normals.
+    #[test]
+    fn the_wave_indices_bank_holds_regular_cases_for_every_material() {
+        let cases = build_biaxial_wave_indices_cases();
+        for (name, n_alpha, ..) in biaxial_test_indicatrices() {
+            let regular = cases
+                .iter()
+                .filter(|c| c.n_alpha == n_alpha && !is_degenerate_normal(c.wave_normal))
+                .count();
+            assert!(regular >= MIN_CASES_PER_INDICATRIX, "{name}: {regular}");
+        }
+    }
 }

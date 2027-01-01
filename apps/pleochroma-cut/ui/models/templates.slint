@@ -10,8 +10,6 @@ export struct TemplateCardData {
     shape: string,
     /// One sentence describing the design (the card's tooltip).
     description: string,
-    /// Whether the card can be selected.
-    ready: bool,
     /// The index `EditorModel.new_template_index` takes when this card is picked:
     /// 0 is "Empty", n >= 1 is `TEMPLATES[n - 1]`. It is NOT the card's position in
     /// its section: the sections regroup the templates, the numbers never change.
@@ -39,6 +37,7 @@ export global TemplateGalleryModel {
     in-out property <int> gear_index: 0;
     /// The materials to cut from: built-in, then custom ones.
     in property <[string]> material_options: [];
+    /// -1 while the chosen material was removed: Create is off.
     in-out property <int> material_index: 0;
     /// The girdle width in millimetres, as typed. Empty means "not set yet".
     in-out property <string> width_text: "6.5";
@@ -60,4 +59,6 @@ export global TemplateGalleryModel {
     /// Create: template index, gear combo index, material combo index, width text.
     /// Rust validates, then builds the design (or asks about unsaved changes first).
     callback create(int, int, int, string);
+    /// The sentence why the typed girdle width cannot be used, "" when it can.
+    pure callback width_problem(string) -> string;
 }

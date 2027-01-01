@@ -3,6 +3,22 @@ use crate::library_record::{ImportPlan, LocalNames, plan_import};
 use pleochroma_cut_core::ConstraintTier;
 use pleochroma_vault::local::{ImportKind, import_bytes};
 
+mod attachment_metadata;
+
+#[test]
+fn the_selected_row_is_found_among_the_rows_shown() {
+    let shown = ["a", "b", "c"];
+    for (rows, selected, at) in [
+        (&shown[..], Some("a"), 0),
+        (&shown[..], Some("c"), 2),
+        (&shown[..], Some("x"), -1),
+        (&shown[..], None, -1),
+        (&[][..], Some("a"), -1),
+    ] {
+        assert_eq!(selected_row(rows, selected), at, "{selected:?}");
+    }
+}
+
 const SAMPLE_ASC: &str = "GemCad 5.0\n\
 g 96 0.0\n\
 y 6 y\n\
@@ -248,14 +264,23 @@ fn the_filter_options_are_distinct_and_sorted() {
     assert_eq!(options.shapes, ["Cushion", "Heart", "Oval", "Round"]);
     assert_eq!(options.gears, ["64", "96"]);
     assert_eq!(options.tags, ["gift", "Step"]);
-    let items = combo_items(&options.gears);
-    assert_eq!(items, ["All", "64", "96"]);
+    let items = combo_items(&options.gears, "All Gears");
+    assert_eq!(items, ["All Gears", "64", "96"]);
     assert_eq!(combo_index(&options.gears, "96"), 2);
     assert_eq!(combo_index(&options.gears, "12"), 0);
     assert_eq!(combo_value(&options.gears, 0), "");
     assert_eq!(combo_value(&options.gears, 2), "96");
     assert_eq!(combo_value(&options.gears, 9), "");
     assert_eq!(combo_value(&options.gears, -1), "");
+}
+
+#[test]
+fn each_filter_list_names_itself_in_its_first_entry() {
+    let values = ["Round".to_owned()];
+    assert_eq!(combo_items(&values, "All Shapes"), ["All Shapes", "Round"]);
+    assert_eq!(combo_index(&values, "Round"), 1);
+    assert_eq!(combo_index(&values, "gone"), 0);
+    assert_eq!(combo_value(&values, 0), "");
 }
 
 #[test]
@@ -308,6 +333,47 @@ fn editing_the_detail_changes_the_listing_and_keeps_the_id() {
     assert!(entry.item.ignored);
     assert_eq!(entry.item.id, 7);
     assert_eq!(entry.item.url, "local://round.asc");
+}
+
+/// The three figures of the pane take a decimal comma and a calculation, and what is stored
+/// can be read with a point.
+#[test]
+fn the_detail_pane_reads_a_decimal_comma_and_stores_a_point() {
+    let (mut entry, _) = stored("round.asc", "Round Brilliant", 7, "Round", 96);
+    let fields = detail_fields(&entry);
+    let with = |change: &dyn Fn(&mut DetailFields)| {
+        let mut next = fields.clone();
+        change(&mut next);
+        next
+    };
+    for (ri, held) in [
+        ("1,76", Some("1.76")),
+        ("1.760", Some("1.760")),
+        ("1,5 + 0,04", Some("1.54")),
+        ("", None),
+    ] {
+        apply_detail_edit(&mut entry, &with(&|f| f.ri = ri.to_owned())).unwrap();
+        assert_eq!(entry.detail.refractive_index.as_deref(), held, "{ri}");
+    }
+    apply_detail_edit(&mut entry, &with(&|f| f.lw = "3/2".to_owned())).unwrap();
+    assert_eq!(entry.detail.lw_ratio.as_deref(), Some("1.5"));
+    apply_detail_edit(&mut entry, &with(&|f| f.volume = "0,7".to_owned())).unwrap();
+    assert_eq!(entry.detail.volume.as_deref(), Some("0.7"));
+
+    for ri in ["9", "0,9", "abc", "inf", "1,5 + 0.04"] {
+        let mut copy = entry.clone();
+        let said = apply_detail_edit(&mut copy, &with(&|f| f.ri = ri.to_owned()));
+        assert_eq!(
+            said,
+            Err("Refractive index must be a number from 1 to 5.".to_owned()),
+            "{ri}"
+        );
+        assert_eq!(
+            copy.detail.refractive_index, entry.detail.refractive_index,
+            "{ri}"
+        );
+        assert_eq!(copy.detail.volume, entry.detail.volume, "{ri}");
+    }
 }
 
 /// What the owner changes in the pane is kept by a re-import; what the pane showed and was saved
@@ -424,206 +490,4 @@ fn the_info_lines_leave_out_what_the_file_does_not_state() {
     assert!(!info.contains("Concave"), "{info}");
 }
 
-#[test]
-fn an_entry_opens_from_a_design_file_then_a_gcs_then_an_asc() {
-    let a = file("a.asc", b"x");
-    let gcs = file("a.gcs", b"x");
-    let gem = file("a.gem", b"x");
-    let native = file("b.psdd", b"x");
-    let pdf = file("notes.pdf", b"x");
-    let pick = |files: &[AttachedFile]| open_candidate(files).map(|f| f.name.clone());
-    assert_eq!(
-        pick(&[a.clone(), gcs.clone(), native]).as_deref(),
-        Some("b.psdd")
-    );
-    assert_eq!(
-        pick(&[a.clone(), gcs, pdf.clone()]).as_deref(),
-        Some("a.gcs")
-    );
-    assert_eq!(pick(&[gem.clone(), a]).as_deref(), Some("a.asc"));
-    assert_eq!(pick(&[gem]).as_deref(), Some("a.gem"));
-    assert_eq!(pick(&[pdf]), None);
-    assert_eq!(pick(&[]), None);
-}
-
-#[test]
-fn an_asc_entry_exports_as_an_psdd_carrying_the_library_metadata() {
-    let (mut entry, files) = stored("trichecker.asc", "Round Brilliant", 1, "Round", 96);
-    entry.tags = vec!["gift".to_owned()];
-    entry.detail.designer = Some("Capps, Jerry".to_owned());
-    entry.item.ignored = true;
-    let exported = export_psdd(&entry, &files, NOW).unwrap();
-    assert_eq!(exported.file_name, "trichecker.psdd");
-    let loaded = design_from_str(&exported.text).unwrap();
-    assert_ne!(loaded.design.tiers, [] as [ConstraintTier; 0]);
-    assert_eq!(loaded.metadata.id, entry.design_id);
-    assert_eq!(loaded.metadata.title, "Round Brilliant");
-    assert_eq!(loaded.metadata.designer, "Capps, Jerry");
-    assert_eq!(loaded.metadata.tags, ["gift"]);
-    assert!(loaded.metadata.ignored);
-    assert_eq!(loaded.metadata.modified_at, NOW);
-    assert_ne!(loaded.metadata.created_at, "");
-}
-
-#[test]
-fn an_psdd_entry_exports_with_its_file_kept_and_its_edits_written() {
-    let (mut entry, files) = stored("trichecker.asc", "Round Brilliant", 1, "Round", 96);
-    entry.tags = vec!["gift".to_owned()];
-    let first = export_psdd(&entry, &files, NOW).unwrap();
-
-    // Import the exported file as a design file, edit it in the library, export again.
-    let imported = import_bytes(
-        &first.file_name,
-        ImportKind::Design,
-        first.text.as_bytes(),
-        None,
-        |_| {},
-        |_| {},
-    )
-    .unwrap_or_else(|failure| panic!("{failure}"));
-    let meta_id = design_from_str(&first.text).unwrap().metadata.id;
-    let planned = plan_import(
-        imported.parsed,
-        Some(meta_id.as_str()),
-        None,
-        &LocalNames::default(),
-        5.0e12,
-        true,
-    );
-    let ImportPlan::Store(store) = planned else {
-        panic!("a new import is stored");
-    };
-    let mut second = store.entry;
-    assert_eq!(second.design_id, entry.design_id);
-    assert_eq!(second.tags, ["gift"], "tags travel inside the file");
-    second.item.title = "Edited In The Library".to_owned();
-    let later = "2026-10-27T08:00:00Z";
-    let again = export_psdd(&second, &store.attachments, later).unwrap();
-    assert_eq!(again.file_name, "trichecker.psdd");
-    let loaded = design_from_str(&again.text).unwrap();
-    assert_eq!(loaded.metadata.title, "Edited In The Library");
-    assert_eq!(loaded.metadata.tags, ["gift"]);
-    assert_eq!(loaded.metadata.modified_at, later);
-    let first_meta = design_from_str(&first.text).unwrap().metadata;
-    assert_eq!(
-        loaded.metadata.created_at, first_meta.created_at,
-        "the creation time is kept"
-    );
-}
-
-#[test]
-fn an_entry_without_a_design_file_cannot_be_exported() {
-    let (entry, _) = stored("trichecker.asc", "Round Brilliant", 1, "Round", 96);
-    let error = export_psdd(&entry, &[file("notes.pdf", b"%PDF")], NOW).unwrap_err();
-    assert!(error.contains("no design file"), "{error}");
-}
-
-#[test]
-fn the_meta_id_of_a_design_file_keys_its_entry() {
-    let (entry, files) = stored("trichecker.asc", "Round Brilliant", 1, "Round", 96);
-    let exported = export_psdd(&entry, &files, NOW).unwrap();
-    assert_eq!(
-        meta_id_of(&exported.file_name, exported.text.as_bytes()).as_deref(),
-        Some(entry.design_id.as_str())
-    );
-    assert_eq!(meta_id_of("trichecker.asc", exported.text.as_bytes()), None);
-    assert_eq!(meta_id_of("broken.psdd", b"not a design"), None);
-    assert_eq!(meta_id_of("broken.psdd", &[0xff, 0xfe]), None);
-}
-
-#[test]
-fn a_thumbnail_stamp_follows_the_file_bytes() {
-    assert_eq!(thumbnail_stamp(b"abc"), thumbnail_stamp(b"abc"));
-    assert_ne!(thumbnail_stamp(b"abc"), thumbnail_stamp(b"abd"));
-    assert!(thumbnail_stamp(b"abc").starts_with("t1:"));
-}
-
-#[test]
-fn the_import_notice_counts_what_happened() {
-    let mut report = ImportReport::default();
-    assert!(report.is_empty());
-    assert_eq!(report.summary(), "Nothing to import.");
-    report.added = 2;
-    report.updated = 1;
-    report.identical = 1;
-    assert_eq!(
-        report.summary(),
-        "Imported 3 designs (1 replaced an earlier copy). 1 file already in the library."
-    );
-    assert_eq!(report.severity(), Severity::Success);
-    report.unmeasured = 2;
-    assert_eq!(report.severity(), Severity::Warning);
-    assert!(
-        report
-            .summary()
-            .contains("2 designs are too large to measure")
-    );
-}
-
-#[test]
-fn the_import_notice_says_which_files_were_kept_under_a_numbered_name() {
-    let mut report = ImportReport {
-        added: 1,
-        ..ImportReport::default()
-    };
-    assert!(!report.summary().contains("numbered"));
-    report
-        .renamed
-        .push(("round.asc".to_owned(), "round (2).asc".to_owned()));
-    let text = report.summary();
-    assert!(text.contains("1 file kept under a numbered name"), "{text}");
-    assert!(text.contains("round.asc as round (2).asc"), "{text}");
-    assert_eq!(report.severity(), Severity::Success);
-}
-
-#[test]
-fn the_import_notice_names_a_few_failures_and_counts_the_rest() {
-    let mut report = ImportReport::default();
-    for n in 1..=5 {
-        report
-            .failed
-            .push((format!("bad{n}.asc"), "cannot be read".to_owned()));
-    }
-    assert_eq!(report.severity(), Severity::Error);
-    let text = report.summary();
-    assert!(text.starts_with("5 files could not be imported: bad1.asc (cannot be read)"));
-    assert!(text.contains("and 2 more."), "{text}");
-    assert!(!text.contains("bad4.asc"), "{text}");
-    report.added = 1;
-    assert_eq!(report.severity(), Severity::Warning);
-    report.failed.clear();
-    report.out_of_space = true;
-    assert_eq!(report.severity(), Severity::Warning);
-    assert!(report.summary().contains("storage for this site is full"));
-    report.added = 0;
-    assert_eq!(report.severity(), Severity::Error);
-}
-
-#[test]
-fn the_storage_line_says_how_much_of_the_quota_is_used() {
-    assert_eq!(human_bytes(512.0), "512 B");
-    assert_eq!(human_bytes(2048.0), "2 KB");
-    assert_eq!(human_bytes(3.5 * 1024.0 * 1024.0), "3.5 MB");
-    assert_eq!(human_bytes(2.0 * 1024.0 * 1024.0 * 1024.0), "2.0 GB");
-    assert_eq!(human_bytes(f64::NAN), "0 B");
-    assert_eq!(storage_line(1, 0, None), "1 design");
-    let estimate = StorageEstimate {
-        usage_bytes: 1024.0 * 1024.0,
-        quota_bytes: 10.0 * 1024.0 * 1024.0,
-    };
-    assert_eq!(
-        storage_line(12, 0, Some(estimate)),
-        "12 designs \u{b7} 1.0 MB of 10.0 MB used"
-    );
-    let full = StorageEstimate {
-        usage_bytes: 95.0,
-        quota_bytes: 100.0,
-    };
-    assert!(storage_line(2, 1, Some(full)).contains("nearly full"));
-    assert!(storage_line(2, 1, Some(full)).contains("1 stored in a newer format"));
-    let unknown = StorageEstimate {
-        usage_bytes: 5.0,
-        quota_bytes: 0.0,
-    };
-    assert_eq!(storage_line(2, 0, Some(unknown)), "2 designs");
-}
+mod export;

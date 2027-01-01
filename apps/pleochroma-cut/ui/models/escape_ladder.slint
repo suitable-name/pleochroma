@@ -1,0 +1,41 @@
+// What Escape goes back from on the Design place, once no dialog, menu, field or running drag took
+// the key. The picture, the tier table and the window's own shortcuts all ask here, so the order
+// is the same wherever the keyboard is. Each function says whether it ended something.
+import { EditorModel } from "editor.slint";
+import { ManipulateModel } from "manipulate.slint";
+import { SolidPreviewModel } from "solid_preview.slint";
+import { ViewportModel } from "viewport.slint";
+
+export global EscapeLadder {
+    // What lies over the picture: an enlarged Diagram panel, then the figures' explanation.
+    public function close_overlay() -> bool {
+        if SolidPreviewModel.view_mode == 3 && SolidPreviewModel.diagram_enlarged_panel >= 0 {
+            SolidPreviewModel.diagram_enlarged_panel = -1;
+            return true;
+        }
+        if ViewportModel.figures_help_open {
+            ViewportModel.figures_help_open = false;
+            return true;
+        }
+        return false;
+    }
+
+    // The tier selection.
+    public function clear_selection() -> bool {
+        // The picture shows another design: the selection belongs to the design in the editor,
+        // which is not on screen.
+        if ViewportModel.view_only {
+            return false;
+        }
+        // Another selection would drop the facet that is not kept yet, and it is not in the
+        // history.
+        if ManipulateModel.provisional_active {
+            return false;
+        }
+        if EditorModel.selected_tier_index < 0 {
+            return false;
+        }
+        EditorModel.selected_tier_index = -1;
+        return true;
+    }
+}

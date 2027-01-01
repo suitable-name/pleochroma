@@ -1,18 +1,22 @@
-//! Tests of the Design Paths view data: fixtures built by hand, no run.
+//! Tests of the Design Paths view data: fixtures built by hand, plus one single-lane engine run
+//! on them for the session's run call.
 
 mod apply;
 mod cards;
 mod figures;
 mod form;
+mod session;
 mod text;
 
-use pleochroma::color::metrics::{PatternFigures, TiltMeans, TiltWindow};
+use pleochroma::color::metrics::{
+    AsetAreaShares, AxisProfile, PatternFigures, RegionFigures, TiltMeans, TiltWindow,
+};
 use pleochroma_cut_core::{
     ConstraintTier, CutMeets, Design, PreformSpec, ScheduleMeta,
     explore::{
-        BaseSummary, ExploreResult, FamilyTried, Gated, GirdleState, MoveFamily, MoveParams, Path,
-        PathFigures, PathId, PathStep, ScoredOn, ShapeFigures, TableUpFigures, TriedSummary,
-        WeaknessKind,
+        BaseSummary, EXPLORE_MODEL_VERSION, ExploreResult, FamilyTried, Gated, GirdleState,
+        MoveFamily, MoveParams, Path, PathFigures, PathId, PathStep, ScoredOn, ShapeFigures,
+        TableUpFigures, TriedSummary, WeaknessKind,
     },
 };
 
@@ -26,7 +30,7 @@ pub(super) fn brilliant() -> Design {
 }
 
 /// Figures with round numbers and no tilt entries.
-pub(super) fn figures() -> PathFigures {
+pub fn figures() -> PathFigures {
     PathFigures {
         table_up: TableUpFigures {
             brilliance_pct: 85.0,
@@ -37,6 +41,7 @@ pub(super) fn figures() -> PathFigures {
             doubling_arcmin: 0.0,
             aset: None,
             fire_and_scintillation_measured: true,
+            measured: true,
         },
         pattern: PatternFigures::default(),
         pattern_second_grid: PatternFigures::default(),
@@ -66,6 +71,50 @@ pub(super) fn figures() -> PathFigures {
             smallest_facet_mm: None,
         },
     }
+}
+
+/// Figures of a complete measured full observation: [`figures`] with the ASET shares, the
+/// pattern figures and the four measured tilt axes a path of a real run carries.
+pub(super) fn measured_figures() -> PathFigures {
+    let mut figures = figures();
+    figures.table_up.aset = Some(AsetAreaShares {
+        red_pct: 80.0,
+        green_pct: 10.0,
+        blue_pct: 5.0,
+        leak_pct: 5.0,
+        lost_pct: 0.0,
+        contrast: 3.0,
+    });
+    let region = RegionFigures {
+        lit_pct: 60.0,
+        observer_pct: 25.0,
+        dark_pct: 15.0,
+        zone_pct: [50.0, 30.0, 20.0],
+        zone_evenness: 0.5,
+        static_pct: 50.0,
+        flip_pct: 10.0,
+        grain_pct: 5.0,
+        edge_pct: 30.0,
+        direction_spread_deg: 10.0,
+        virtual_facets: 4,
+        overhead_contrast: 10.0,
+    };
+    figures.pattern = PatternFigures {
+        center: region,
+        mid: region,
+        rim: region,
+        face: region,
+    };
+    figures.pattern_second_grid = figures.pattern;
+    let axis = AxisProfile {
+        brilliance: [70.0; 181],
+        extinction: [5.0; 181],
+        windowing: [10.0; 181],
+        measured: true,
+        extras: None,
+    };
+    figures.tilt.axes = vec![axis; 4];
+    figures
 }
 
 /// A gated path with no floating tier and a level girdle.
@@ -179,6 +228,10 @@ pub(super) fn steps_path() -> Path {
 /// A result of `paths` whose tried summary lists `families`.
 pub(super) fn result_of(paths: Vec<Path>, families: Vec<FamilyTried>) -> ExploreResult {
     ExploreResult {
+        observations: pleochroma_cut_core::explore::ExploreObservations {
+            base: pleochroma::observation::ObservationStatus::Measured,
+            finalist_batches: Vec::new(),
+        },
         base: BaseSummary {
             figures: figures(),
             floating: Vec::new(),
@@ -190,7 +243,7 @@ pub(super) fn result_of(paths: Vec<Path>, families: Vec<FamilyTried>) -> Explore
         paths,
         tried: TriedSummary { families },
         stopped_early: false,
-        model_version: 1,
+        model_version: EXPLORE_MODEL_VERSION,
         tilt_rating_range_deg: 30,
         scored_on: ScoredOn::ThisComputer,
     }

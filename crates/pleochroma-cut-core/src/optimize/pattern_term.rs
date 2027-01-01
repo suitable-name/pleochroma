@@ -6,17 +6,14 @@
 //! `Full` score of every result and to both scores of the starting design, so scores stay
 //! comparable. A run without a term never calls it.
 
-use super::{
-    objective::{CANONICAL_LIGHT_PITCH, CANONICAL_LIGHT_YAW},
-    options::{PatternGoal, PatternTerm},
-};
+use super::options::{PatternGoal, PatternTerm};
 use crate::explore::sense::goal_severity;
 use pleochroma::{
     color::metrics::{
-        FinishedStone, evaluate_pattern_stack_finished, evaluate_tilt_window_finished_threaded,
-        pattern_figures, small_tilt_windowing,
+        FinishedStone, REGION_OFF_STONE, StoneOutline, evaluate_pattern_stack_finished,
+        evaluate_tilt_window_finished_threaded, pattern_figures, small_tilt_windowing,
     },
-    optics::{materials::GemMaterial, raytracer::LightingPreset},
+    optics::materials::GemMaterial,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -24,40 +21,70 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// and 20 degrees is what its severity reads.
 const SMALL_TILT_TRACE_DEG: u16 = 20;
 
+/// One of the traces a pattern term runs, announced as it starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PatternWork {
+    /// The screening stack.
+    Stack,
+    /// The small-tilt window of the `SmallTiltWindow` goal.
+    TiltWindow,
+}
+
 /// The score points `term` adds to a stone, `Some(0.0)` without a term.
 ///
-/// The stack is traced under `lighting` at the canonical light pose, as every other term of the
-/// objective is. `None` only when `cancel` stopped the trace, which the caller reads as a
-/// cancelled scoring: the partial work is dropped, never scored. A severity that is not finite
-/// reads as the worst one, so the penalty is never `NaN` for a stone that traced.
+/// The stack and the small-tilt window are rated under the standard. `None` only when `cancel` stopped a trace, which the caller reads as a
+/// cancelled scoring: the partial work is dropped, never scored. A reading that could not be
+/// taken (no ray meets the stone, or the small-tilt window is incomplete) and a severity that
+/// is not finite read as the worst one, so the penalty is never `NaN` for a stone that traced.
 #[must_use]
 pub(super) fn pattern_penalty(
     term: Option<PatternTerm>,
     stone: FinishedStone<'_>,
     material: &GemMaterial,
-    lighting: LightingPreset,
     cancel: Option<&AtomicBool>,
+) -> Option<f32> {
+    observed_penalty(term, stone, material, cancel, &|_| {})
+}
+
+/// `weight` times the severity clamped to `0.0..=1.0`; the whole weight when there is no
+/// finite severity.
+fn severity_points(weight: f32, severity: Option<f32>) -> f32 {
+    weight
+        * severity
+            .filter(|severity| severity.is_finite())
+            .map_or(1.0, |severity| severity.clamp(0.0, 1.0))
+}
+
+/// [`pattern_penalty`] that calls `starting` before each trace.
+fn observed_penalty(
+    term: Option<PatternTerm>,
+    stone: FinishedStone<'_>,
+    material: &GemMaterial,
+    cancel: Option<&AtomicBool>,
+    starting: &dyn Fn(PatternWork),
 ) -> Option<f32> {
     let Some(term) = term else {
         return Some(0.0);
     };
-    let environment = lighting.studio(1.0, CANONICAL_LIGHT_YAW, CANONICAL_LIGHT_PITCH);
+    // The pattern stack and the small-tilt window score one stone: its outline is measured
+    // once.
+    let own = stone
+        .outline()
+        .is_none()
+        .then(|| StoneOutline::measure(stone.geometry().planes));
+    let stone = own
+        .as_ref()
+        .map_or(stone, |outline| stone.with_outline(outline));
     let stopped = || cancel.is_some_and(|flag| flag.load(Ordering::Relaxed));
-    let stack = evaluate_pattern_stack_finished(
-        stone,
-        material,
-        environment,
-        &term.request,
-        None,
-        &stopped,
-    )?;
+    starting(PatternWork::Stack);
+    let stack = evaluate_pattern_stack_finished(stone, material, &term.request, None, &stopped)?;
     let figures = pattern_figures(&stack);
     let small_tilt = if term.goal == PatternGoal::SmallTiltWindow {
+        starting(PatternWork::TiltWindow);
         let never = AtomicBool::new(false);
         let window = evaluate_tilt_window_finished_threaded(
             stone,
             material,
-            environment,
             None,
             SMALL_TILT_TRACE_DEG,
             cancel.unwrap_or(&never),
@@ -66,14 +93,19 @@ pub(super) fn pattern_penalty(
     } else {
         None
     };
-    let severity = goal_severity(term.goal, &stack, &figures, small_tilt);
-    let severity = if severity.is_finite() {
-        severity.clamp(0.0, 1.0)
-    } else {
-        1.0
-    };
-    Some(term.weight * severity)
+    // `goal_severity` reads a missing figure as "does not fire", which would score a reading
+    // that was never taken as the best one.
+    let off_stone = stack
+        .region
+        .iter()
+        .all(|&region| region == REGION_OFF_STONE);
+    let unread = off_stone || (term.goal == PatternGoal::SmallTiltWindow && small_tilt.is_none());
+    let severity = (!unread).then(|| goal_severity(term.goal, &stack, &figures, small_tilt));
+    Some(severity_points(term.weight, severity))
 }
+
+#[cfg(test)]
+mod work_tests;
 
 #[cfg(test)]
 mod tests {
@@ -133,7 +165,7 @@ mod tests {
         .expect("the design solves")
     }
 
-    /// The penalty of `term` on the brilliant's finished stone, under the run's lighting.
+    /// The penalty of `term` on the brilliant's finished stone.
     fn penalty_on_brilliant(
         pattern_term: Option<PatternTerm>,
         cancel: Option<&AtomicBool>,
@@ -146,7 +178,6 @@ mod tests {
             pattern_term,
             stone.finished(),
             &GemMaterial::diamond(),
-            config(1).lighting,
             cancel,
         )
     }

@@ -29,91 +29,107 @@
 //! progressive passes), ahead of the staged megakernel. The optics tables, the stone shadow, the
 //! legacy wavefront, a device short of buffer bindings or of indirect dispatch, and the adaptive
 //! passes keep their engines, with one warning per reason and renderer. The path cache's passes
-//! and the browser build never use it.
+//! and the browser build never use it: the browser build carries only the switch's setter and
+//! the decline flag, everything else is native.
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::collections::HashMap;
 
+#[cfg(not(target_arch = "wasm32"))]
 use wgpu::BufferUsages;
 
-use crate::{
-    geometry::GpuFacetPlane,
-    renderer::{
-        buffers::{EwHit, EwRayChan, EwRayCore},
-        gpu::{
-            compute,
-            timing::{self, Slot},
-        },
+#[cfg(not(target_arch = "wasm32"))]
+use crate::renderer::{
+    buffers::{EwHit, EwRayChan, EwRayCore},
+    gpu::{
+        cie_tables::CIE_TABLES_BINDING,
+        compute,
+        timing::{self, Slot},
     },
 };
 
+#[cfg(not(target_arch = "wasm32"))]
 use super::{
     ChunkFrameState, GpuPipelineKind,
     dispatch::count_u32,
     failure::GrowingEngine,
     material_class,
-    renderer::GpuFrameRenderer,
     scene_buffers::{FrameSceneBuffers, TransportOutputs},
     sorted_plan::{
-        MAX_POOL_SLOTS, MAX_ROUNDS, SW_COUNTERS, SW_FLAG_CHECK, SW_I_ARM, SW_I_DRAIN, SW_I_FRONT,
-        SW_INDIRECTS, SW_QUEUES, SWITCH, SortedArm, SortedDecline, SortedPlan, SortedSettings,
-        SortedSwitch, pool_slots_for, process_sorted, rounds_for, slots_under_settings,
-        sorted_arms, sorted_decline,
+        MAX_POOL_SLOTS, MAX_ROUNDS, PoolGrowth, SW_COUNTERS, SW_FLAG_CHECK, SW_INDIRECTS,
+        SW_QUEUES, SWITCH, SortedArm, SortedDecline, SortedPlan, SortedSettings, pool_slots_for,
+        process_sorted, rounds_for, slots_under_settings, sorted_arms, sorted_decline,
     },
 };
+use super::{renderer::GpuFrameRenderer, sorted_plan::SortedSwitch};
+
+#[cfg(not(target_arch = "wasm32"))]
+mod encode;
+#[cfg(not(target_arch = "wasm32"))]
+use encode::{encode_sorted, sorted_groups, transport_entries};
 
 /// `shaders/sorted_wavefront.wgsl` behind the megakernel's prelude and bounce text, the event
 /// wavefront's ray records and surface phase, and the queue layout, concatenated by `build.rs`.
+///
+/// Native only: the browser build does not carry the unit.
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) const SORTED_SHADER_SRC: &str =
     include_str!(concat!(env!("OUT_DIR"), "/sorted_wavefront.generated.wgsl"));
 
-/// The browser build never runs the sorted wavefront (it has no process variable, and the
-/// renderer's settings stay off there whatever [`SortedSwitch`] says), so it does not carry the
-/// unit.
-#[cfg(target_arch = "wasm32")]
-pub(super) const SORTED_SHADER_SRC: &str = "";
-
 /// `shaders/sorted_prepare.wgsl` behind the queue layout: the two one-thread kernels.
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) const PREPARE_SHADER_SRC: &str =
     include_str!(concat!(env!("OUT_DIR"), "/sorted_prepare.generated.wgsl"));
 
 /// The front kernel's entry point.
+#[cfg(not(target_arch = "wasm32"))]
 const FRONT_ENTRY: &str = "sw_front_main";
 
 /// The drain kernel's entry point.
+#[cfg(not(target_arch = "wasm32"))]
 const DRAIN_ENTRY: &str = "sw_drain_main";
 
 /// The entry point of the kernel that opens a round.
+#[cfg(not(target_arch = "wasm32"))]
 const PREPARE_ENTRY: &str = "sw_prepare";
 
 /// The entry point of the kernel that lays out the drain.
+#[cfg(not(target_arch = "wasm32"))]
 const PREPARE_DRAIN_ENTRY: &str = "sw_prepare_drain";
 
 /// Binding of the ray cores (`EwRayCore`, `shaders/event_wavefront/00_common.wgsl`).
+#[cfg(not(target_arch = "wasm32"))]
 const RAY_CORE_BINDING: u32 = 41;
 
 /// Binding of the ray channels (`EwRayChan`).
+#[cfg(not(target_arch = "wasm32"))]
 const RAY_CHAN_BINDING: u32 = 42;
 
 /// Binding of the hit records (`EwHit`).
+#[cfg(not(target_arch = "wasm32"))]
 const RAY_HIT_BINDING: u32 = 43;
 
 /// Binding of the chunk's `SwParams` uniform.
+#[cfg(not(target_arch = "wasm32"))]
 const SW_PARAMS_BINDING: u32 = 160;
 
 /// Binding of the queue regions.
+#[cfg(not(target_arch = "wasm32"))]
 const SW_QUEUES_BINDING: u32 = 161;
 
 /// Binding of the queue lengths and control words.
+#[cfg(not(target_arch = "wasm32"))]
 const SW_COUNTS_BINDING: u32 = 162;
 
 /// Binding of the indirect arguments (the one-thread kernels only).
+#[cfg(not(target_arch = "wasm32"))]
 const SW_INDIRECT_BINDING: u32 = 163;
 
 /// The bindings every transport kernel reaches, in this order (`sw_reach` makes them the same
-/// for all): the megakernel's fifteen, the three ray records, the parameters, the queues and the
-/// counters.
-pub(super) const TRANSPORT_SLOTS: [u32; 21] = [
+/// for all): the megakernel's fifteen, the three ray records, the parameters, the queues, the
+/// counters and the CIE tables.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) const TRANSPORT_SLOTS: [u32; 22] = [
     0,
     1,
     2,
@@ -135,22 +151,24 @@ pub(super) const TRANSPORT_SLOTS: [u32; 21] = [
     SW_PARAMS_BINDING,
     SW_QUEUES_BINDING,
     SW_COUNTS_BINDING,
+    CIE_TABLES_BINDING,
 ];
 
 /// The bindings of the two one-thread kernels, in this order.
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) const PREPARE_SLOTS: [u32; 3] =
     [SW_PARAMS_BINDING, SW_COUNTS_BINDING, SW_INDIRECT_BINDING];
 
 /// The pool grows in steps of this many slots (44.5 MiB) and never shrinks.
+#[cfg(not(target_arch = "wasm32"))]
 const POOL_GROWTH_SLOTS: usize = 65_536;
 
-/// What a missing resource means in [`GpuFrameRenderer::dispatch_sorted`].
+/// What a missing resource means in `GpuFrameRenderer::dispatch_sorted`.
+#[cfg(not(target_arch = "wasm32"))]
 const PREPARED: &str = "sorted_plan_for checked the sorted wavefront's resources";
 
-/// One `(binding, buffer, size)` entry of a bind group.
-type Entry<'a> = (u32, &'a wgpu::Buffer, Option<wgpu::BufferAddress>);
-
 /// `SwParams` of the sorted wavefront's two units, written once per chunk.
+#[cfg(not(target_arch = "wasm32"))]
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
 pub(super) struct GpuSortedParams {
@@ -165,6 +183,7 @@ pub(super) struct GpuSortedParams {
 }
 
 /// The sorted kernels of one class.
+#[cfg(not(target_arch = "wasm32"))]
 struct ClassPipelines {
     /// `sw_front_main`.
     front: wgpu::ComputePipeline,
@@ -175,6 +194,7 @@ struct ClassPipelines {
 }
 
 /// The two one-thread kernels (one unit for every class).
+#[cfg(not(target_arch = "wasm32"))]
 struct PreparePipelines {
     /// `sw_prepare`.
     round: wgpu::ComputePipeline,
@@ -184,6 +204,7 @@ struct PreparePipelines {
 
 /// The ray pool, its queues and the chunk's small buffers. All are replaced together when the
 /// pool grows; a chunk in flight keeps the old ones alive through its bind groups.
+#[cfg(not(target_arch = "wasm32"))]
 struct SortedBuffers {
     /// `EwRayCore` per slot.
     ray_core: wgpu::Buffer,
@@ -203,6 +224,7 @@ struct SortedBuffers {
     slots: usize,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl SortedBuffers {
     /// A pool of `slots` slots and the small buffers.
     fn new(device: &wgpu::Device, slots: usize) -> Self {
@@ -257,6 +279,7 @@ impl SortedBuffers {
 
 /// One chunk's bind groups, one per pipeline (a pipeline with an implicit layout takes only
 /// bind groups made from its own layout).
+#[cfg(not(target_arch = "wasm32"))]
 struct SortedGroups {
     /// `sw_prepare`'s.
     prepare_round: wgpu::BindGroup,
@@ -275,15 +298,34 @@ struct SortedGroups {
 #[derive(Default)]
 pub(super) struct SortedState {
     /// This renderer's switch.
-    switch: SortedSwitch,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) switch: SortedSwitch,
     /// The front, arm and drain kernels per class value.
+    #[cfg(not(target_arch = "wasm32"))]
     pipelines: HashMap<u32, ClassPipelines>,
     /// The two one-thread kernels.
+    #[cfg(not(target_arch = "wasm32"))]
     prepare: Option<PreparePipelines>,
     /// The pool and the chunk's small buffers.
+    #[cfg(not(target_arch = "wasm32"))]
     buffers: Option<SortedBuffers>,
-    /// The declines already logged ([`SortedDecline::bit`]).
+    /// The declines already logged (`SortedDecline::bit`); the browser build never declines.
     declined: u32,
+}
+
+impl SortedState {
+    /// Drops the compiled pipelines; the buffers stay.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn forget_pipelines(&mut self) {
+        self.pipelines.clear();
+        self.prepare = None;
+    }
+
+    /// The sorted pipelines held (the tests count them).
+    #[cfg(test)]
+    pub(super) fn pipeline_count(&self) -> usize {
+        self.pipelines.len() + usize::from(self.prepare.is_some())
+    }
 }
 
 impl GpuFrameRenderer {
@@ -291,10 +333,19 @@ impl GpuFrameRenderer {
     /// settings of its own, or following `PLEOCHROMA_SORTED` (the default). The chunk timing
     /// starts over, because the cost per tuple changes. The browser build stays off whatever
     /// the switch says: it carries no sorted unit.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn set_sorted(&mut self, switch: SortedSwitch) {
         self.sorted.switch = switch;
         self.last_scene_key = None;
         self.timing_memory.clear();
+    }
+
+    /// Switches the sorted wavefront for every LATER frame of this renderer. The browser build
+    /// stays off whatever the switch says: it carries no sorted unit, so only the scene key
+    /// starts over.
+    #[cfg(target_arch = "wasm32")]
+    pub const fn set_sorted(&mut self, _switch: SortedSwitch) {
+        self.last_scene_key = None;
     }
 
     /// Whether this renderer has declined the sorted wavefront for any chunk so far.
@@ -306,20 +357,16 @@ impl GpuFrameRenderer {
     pub const fn has_declined_sorted(&self) -> bool {
         self.sorted.declined != 0
     }
+}
 
-    /// The settings in force; `None` while the sorted wavefront is off, and always in the browser
-    /// build.
-    fn sorted_settings(&self) -> Option<SortedSettings> {
-        let requested = match self.sorted.switch {
-            SortedSwitch::Process => process_sorted().map(SortedSettings::with_pool),
+#[cfg(not(target_arch = "wasm32"))]
+impl GpuFrameRenderer {
+    /// The settings in force; `None` while the sorted wavefront is off.
+    pub(super) fn sorted_settings(&self) -> Option<SortedSettings> {
+        match self.sorted.switch {
+            SortedSwitch::Process => process_sorted().map(SortedSettings::with_budget),
             SortedSwitch::Off => None,
             SortedSwitch::On(settings) => Some(settings),
-        };
-        // The browser build carries no sorted unit (`SORTED_SHADER_SRC` is empty there).
-        if cfg!(target_arch = "wasm32") {
-            None
-        } else {
-            requested
         }
     }
 
@@ -361,14 +408,11 @@ impl GpuFrameRenderer {
     }
 
     /// The largest storage binding (and buffer) of this device, in bytes.
-    fn storage_binding_bytes(&self) -> usize {
+    fn storage_binding_bytes(&self) -> u64 {
         let limits = self.ctx.device.limits();
-        usize::try_from(
-            limits
-                .max_storage_buffer_binding_size
-                .min(limits.max_buffer_size),
-        )
-        .unwrap_or(usize::MAX)
+        limits
+            .max_storage_buffer_binding_size
+            .min(limits.max_buffer_size)
     }
 
     /// The slots a chunk of `tuples` tuples gets under `settings` on this device.
@@ -381,7 +425,12 @@ impl GpuFrameRenderer {
     /// compiles the class's kernels on first use and grows the pool to the chunk. False when the
     /// chunk does not run sorted: the switch is off, a decline (logged once per reason), or no
     /// slot (an empty chunk, or a budget or device binding smaller than one slot).
-    pub(super) fn ensure_sorted(&mut self, state: &ChunkFrameState<'_>, pixels: usize) -> bool {
+    pub(super) fn ensure_sorted(
+        &mut self,
+        state: &ChunkFrameState<'_>,
+        pixels: usize,
+        growth: PoolGrowth,
+    ) -> bool {
         if !self.engine_memory.allows(GrowingEngine::Sorted) {
             return false;
         }
@@ -402,7 +451,7 @@ impl GpuFrameRenderer {
             settings.pool_bytes,
             self.storage_binding_bytes(),
         );
-        self.ensure_sorted_buffers(slots, cap);
+        self.ensure_sorted_buffers(slots, cap, growth);
         true
     }
 
@@ -415,9 +464,20 @@ impl GpuFrameRenderer {
     /// of this renderer's life (`super::failure::EngineMemory`), so its chunks take the next
     /// engine.
     pub(super) fn ensure_chunk_engine(&mut self, state: &ChunkFrameState<'_>, pixels: usize) {
+        self.ensure_chunk_engine_with(state, pixels, PoolGrowth::Stepped);
+    }
+
+    /// [`Self::ensure_chunk_engine`] with the growth of the engine's buffer chosen: a warm-up
+    /// asks for [`PoolGrowth::Exact`], so it does not allocate a production-sized pool.
+    pub(super) fn ensure_chunk_engine_with(
+        &mut self,
+        state: &ChunkFrameState<'_>,
+        pixels: usize,
+        growth: PoolGrowth,
+    ) {
         self.engine_memory.begin_chunk();
-        if !self.ensure_sorted(state, pixels) {
-            self.ensure_staged(state, pixels);
+        if !self.ensure_sorted(state, pixels, growth) {
+            self.ensure_staged(state, pixels, growth);
         }
         let tuples = pixels * state.spp as usize;
         if self.pipeline_kind == GpuPipelineKind::Megakernel
@@ -470,7 +530,7 @@ impl GpuFrameRenderer {
                 &self.ctx.device,
                 &info,
                 &format!("{entry} (MATERIAL_CLASS={kind}, features {features:#x})"),
-                SORTED_SHADER_SRC,
+                &self.kernel_patch.apply(SORTED_SHADER_SRC),
                 entry,
                 &constants,
             )
@@ -491,9 +551,9 @@ impl GpuFrameRenderer {
         pipelines
     }
 
-    /// Grows the pool to at least `slots` slots, in steps of [`POOL_GROWTH_SLOTS`] up to `cap`,
-    /// and makes the small buffers with it.
-    fn ensure_sorted_buffers(&mut self, slots: usize, cap: usize) {
+    /// Grows the pool to at least `slots` slots, in steps of [`POOL_GROWTH_SLOTS`] up to `cap`
+    /// (to exactly `slots` for [`PoolGrowth::Exact`]), and makes the small buffers with it.
+    fn ensure_sorted_buffers(&mut self, slots: usize, cap: usize, growth: PoolGrowth) {
         debug_assert!(
             slots <= cap,
             "the chunk's slots come from the same limits as the cap, with fewer tuples"
@@ -506,10 +566,13 @@ impl GpuFrameRenderer {
         {
             return;
         }
-        let grown = slots
-            .next_multiple_of(POOL_GROWTH_SLOTS)
-            .min(cap)
-            .max(slots);
+        let grown = match growth {
+            PoolGrowth::Stepped => slots
+                .next_multiple_of(POOL_GROWTH_SLOTS)
+                .min(cap)
+                .max(slots),
+            PoolGrowth::Exact => slots,
+        };
         self.engine_memory.note_growth(GrowingEngine::Sorted);
         self.sorted.buffers = Some(SortedBuffers::new(&self.ctx.device, grown));
     }
@@ -517,6 +580,12 @@ impl GpuFrameRenderer {
     /// Frees the pool after an out-of-memory error while it grew; the engine is not used again.
     pub(super) fn release_sorted_buffers(&mut self) {
         self.sorted.buffers = None;
+    }
+
+    /// The slots of the sorted pool that exists, `None` before it was made.
+    #[cfg(test)]
+    pub(super) fn sorted_pool_slots(&self) -> Option<usize> {
+        self.sorted.buffers.as_ref().map(|buffers| buffers.slots)
     }
 
     /// The schedule of a chunk of `tuples` tuples, or `None` when it does not run sorted: the
@@ -542,7 +611,11 @@ impl GpuFrameRenderer {
         if slots == 0 {
             return None;
         }
-        let rounds = rounds_for(tuples, slots, state.scene.max_bounces);
+        let rounds = rounds_for(
+            tuples,
+            slots,
+            crate::renderer::scene_admission::effective_bounces(state.scene.max_bounces),
+        );
         #[cfg(any(test, feature = "gpu-self-test"))]
         let rounds = settings.rounds.unwrap_or(rounds);
         let rounds = rounds.min(MAX_ROUNDS);
@@ -565,6 +638,10 @@ impl GpuFrameRenderer {
     /// commands run to their end before the next chunk's begin (queue order), and the clear and
     /// the uniform write are ordered with them.
     ///
+    /// # Errors
+    ///
+    /// [`super::GpuFrameError::DeviceLost`] if the queue did not start the submission.
+    ///
     /// # Panics
     ///
     /// Panics if `plan` did not come from [`Self::sorted_plan_for`] of this renderer.
@@ -575,7 +652,7 @@ impl GpuFrameRenderer {
         params_buf: &wgpu::Buffer,
         outputs: &TransportOutputs,
         plan: &SortedPlan,
-    ) {
+    ) -> Result<(), super::GpuFrameError> {
         let pipelines = self
             .sorted
             .pipelines
@@ -613,7 +690,8 @@ impl GpuFrameRenderer {
         );
         let commands = encoder.finish();
         mark.lap(Slot::TransportEncode);
-        self.ctx.queue.submit(Some(commands));
+        compute::submit_detached(&self.ctx.queue, Some(commands))
+            .map_err(|e| self.operation_failed(&e))?;
         mark.lap(Slot::TransportSubmit);
         if timing::enabled() {
             tracing::info!(
@@ -626,6 +704,7 @@ impl GpuFrameRenderer {
                 params.flags & SW_FLAG_CHECK != 0
             );
         }
+        Ok(())
     }
 
     /// The counters of the last sorted chunk ([`SW_COUNTERS`] words), read back once every
@@ -633,12 +712,11 @@ impl GpuFrameRenderer {
     #[cfg(test)]
     pub(super) fn sorted_counters(&self) -> Option<Vec<u32>> {
         let buffers = self.sorted.buffers.as_ref()?;
-        Some(compute::readback(
-            &self.ctx.device,
-            &self.ctx.queue,
-            &buffers.counts,
-            SW_COUNTERS,
-        ))
+        Some(
+            self.ctx
+                .checked_readback(&buffers.counts, SW_COUNTERS, "sorted_counters")
+                .expect("the sorted counters read back"),
+        )
     }
 
     /// Whether the sorted wavefront holds kernels for `class`.
@@ -652,130 +730,4 @@ impl GpuFrameRenderer {
     pub(super) const fn sorted_declined(&self) -> u32 {
         self.sorted.declined
     }
-}
-
-/// The transport kernels' bindings ([`TRANSPORT_SLOTS`], in that order): the megakernel's
-/// fifteen as `build_chunk_bind_group` binds them, the ray records, the parameters and the
-/// queues.
-fn transport_entries<'a>(
-    state: &ChunkFrameState<'_>,
-    frame_buffers: &'a FrameSceneBuffers,
-    params_buf: &'a wgpu::Buffer,
-    outputs: &'a TransportOutputs,
-    buffers: &'a SortedBuffers,
-) -> [Entry<'a>; 21] {
-    let planes_bytes = (state.packed_len * size_of::<GpuFacetPlane>()) as wgpu::BufferAddress;
-    let finishes_bytes = (state.packed_len * size_of::<u32>()) as wgpu::BufferAddress;
-    let entries: [Entry<'a>; 21] = [
-        (0, &frame_buffers.camera, None),
-        (1, params_buf, None),
-        (2, &frame_buffers.material, None),
-        (3, &frame_buffers.planes, Some(planes_bytes)),
-        (4, outputs.xyz(), None),
-        (5, outputs.radiance(), None),
-        (6, outputs.lambdas(), None),
-        (7, outputs.path_pdf(), None),
-        (8, &frame_buffers.facet_finishes, Some(finishes_bytes)),
-        (9, outputs.compat(), None),
-        (10, &frame_buffers.hdr_env.texels, None),
-        (11, &frame_buffers.hdr_env.dims, None),
-        (12, &frame_buffers.hdr_env.dist_func, None),
-        (13, &frame_buffers.hdr_env.dist_cdf, None),
-        (14, &frame_buffers.hdr_env.dist_dims, None),
-        (RAY_CORE_BINDING, &buffers.ray_core, None),
-        (RAY_CHAN_BINDING, &buffers.ray_chan, None),
-        (RAY_HIT_BINDING, &buffers.ray_hit, None),
-        (SW_PARAMS_BINDING, &buffers.params, None),
-        (SW_QUEUES_BINDING, &buffers.queues, None),
-        (SW_COUNTS_BINDING, &buffers.counts, None),
-    ];
-    debug_assert!(entries.iter().map(|entry| entry.0).eq(TRANSPORT_SLOTS));
-    entries
-}
-
-/// One chunk's bind groups: the transport table for the front, every arm and the drain kernel,
-/// the prepare table for the two one-thread kernels.
-fn sorted_groups(
-    device: &wgpu::Device,
-    pipelines: &ClassPipelines,
-    prepare: &PreparePipelines,
-    transport: &[Entry<'_>],
-    buffers: &SortedBuffers,
-) -> SortedGroups {
-    let prepare_entries: [Entry<'_>; 3] = [
-        (SW_PARAMS_BINDING, &buffers.params, None),
-        (SW_COUNTS_BINDING, &buffers.counts, None),
-        (SW_INDIRECT_BINDING, &buffers.indirect, None),
-    ];
-    debug_assert!(
-        prepare_entries
-            .iter()
-            .map(|entry| entry.0)
-            .eq(PREPARE_SLOTS)
-    );
-    SortedGroups {
-        prepare_round: compute::bind_buffers_sized(
-            device,
-            PREPARE_ENTRY,
-            &prepare.round,
-            &prepare_entries,
-        ),
-        prepare_drain: compute::bind_buffers_sized(
-            device,
-            PREPARE_DRAIN_ENTRY,
-            &prepare.drain,
-            &prepare_entries,
-        ),
-        front: compute::bind_buffers_sized(device, FRONT_ENTRY, &pipelines.front, transport),
-        arms: pipelines
-            .arms
-            .iter()
-            .map(|(arm, pipeline)| {
-                compute::bind_buffers_sized(device, arm.entry_point(), pipeline, transport)
-            })
-            .collect(),
-        drain: compute::bind_buffers_sized(device, DRAIN_ENTRY, &pipelines.drain, transport),
-    }
-}
-
-/// Records the rounds and the drain of one chunk into one compute pass: per round the kernel
-/// that opens it, the front kernel and every arm kernel, each over the indirect arguments the
-/// opening kernel just wrote; then the drain's layout and the drain. wgpu makes each dispatch of
-/// a compute pass its own usage scope, so every dispatch sees the writes of the ones before.
-fn encode_sorted(
-    encoder: &mut wgpu::CommandEncoder,
-    pipelines: &ClassPipelines,
-    prepare: &PreparePipelines,
-    groups: &SortedGroups,
-    indirect: &wgpu::Buffer,
-    rounds: u32,
-) {
-    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-        label: Some("pleochroma gpu sorted wavefront pass"),
-        timestamp_writes: None,
-    });
-    for _ in 0..rounds {
-        pass.set_pipeline(&prepare.round);
-        pass.set_bind_group(0, &groups.prepare_round, &[]);
-        pass.dispatch_workgroups(1, 1, 1);
-        pass.set_pipeline(&pipelines.front);
-        pass.set_bind_group(0, &groups.front, &[]);
-        pass.dispatch_workgroups_indirect(indirect, indirect_offset(SW_I_FRONT));
-        for ((arm, pipeline), group) in pipelines.arms.iter().zip(&groups.arms) {
-            pass.set_pipeline(pipeline);
-            pass.set_bind_group(0, group, &[]);
-            pass.dispatch_workgroups_indirect(indirect, indirect_offset(SW_I_ARM + arm.index()));
-        }
-    }
-    pass.set_pipeline(&prepare.drain);
-    pass.set_bind_group(0, &groups.prepare_drain, &[]);
-    pass.dispatch_workgroups(1, 1, 1);
-    pass.set_pipeline(&pipelines.drain);
-    pass.set_bind_group(0, &groups.drain, &[]);
-    pass.dispatch_workgroups_indirect(indirect, indirect_offset(SW_I_DRAIN));
-}
-
-/// The byte offset of the indirect arguments at `index` (three words each).
-const fn indirect_offset(index: usize) -> wgpu::BufferAddress {
-    (index * 3 * size_of::<u32>()) as wgpu::BufferAddress
 }

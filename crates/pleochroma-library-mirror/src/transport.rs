@@ -2,6 +2,17 @@
 
 use pleochroma_net::library::{LibraryRequest, LibraryResponse};
 
+/// What a failed request says about the requests after it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Failure {
+    /// Only this request failed; the connection is fine or can be made again.
+    Request,
+    /// The connection was lost during this request, also after it was made again.
+    Dropped,
+    /// There is no connection and none can be made.
+    Unreachable,
+}
+
 /// A source of [`LibraryResponse`]s for exactly one [`LibraryRequest`] at a time.
 ///
 /// Lets the sync run against a scripted in-memory fake (`testing::FakeTransport`) with no socket
@@ -20,4 +31,7 @@ pub trait LibraryTransport {
     /// Whatever the underlying transport failed with: a connection, handshake or framing
     /// error, or the worker's own refusal.
     fn request(&self, req: &LibraryRequest) -> Result<LibraryResponse, Self::Error>;
+
+    /// What `error` says about the requests after it.
+    fn failure(error: &Self::Error) -> Failure;
 }

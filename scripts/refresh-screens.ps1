@@ -4,7 +4,7 @@
 .SYNOPSIS
   Refreshes the desktop UI screenshots (assets/) and the mobile screenshots (assets/mobile/),
   and with -Videos the tutorial videos (videos/). The desktop shots and the videos use the
-  remote worker configured in this machine's pleochroma-cut settings when it is reachable, and
+  coordinator configured in this machine's pleochroma-cut settings when it is reachable, and
   stay on this computer when it is not.
 
 .DESCRIPTION
@@ -13,7 +13,7 @@
   its address (3 s). When it answers:
     - `cargo ui-screens` runs with PLEOCHROMA_SCREENS_REMOTE set to the settings file. Every
       desktop shot that renders adds the remote's samples, except the shots that show the
-      remote choices themselves (parameters_render, emerald_export_settings_4k,
+      remote choices themselves (parameters_render, design_render, emerald_export_settings_4k,
       tilt_performance_export, remote_coordinator).
     - `cargo tutorial-videos` runs with PLEOCHROMA_VIDEOS_REMOTE set to the settings file.
       Every tutorial's live renders add the remote's samples, except the two Render Jobs
@@ -22,11 +22,13 @@
   neutral label "Render Server". When no remote is configured or it does not answer, both runs
   render on this computer and the script says so. The harnesses check the remote again
   themselves and stay local when it stops answering.
+  Both runs are built with the `gpu` feature.
 
   The mobile run (`cargo ui-screens-mobile`) always renders on this computer.
 
-  Each harness keeps going when a shot or video fails and leaves its old file in place. The
-  script writes:
+  Each harness keeps going when a shot or video fails and leaves its old file in place;
+  a shot whose state is not reached, an unfinished render included, leaves its old file in
+  place and makes the run fail. The script writes:
     <Logs>\<timestamp>\01-ui-screens.log          full output of the desktop run
     <Logs>\<timestamp>\02-ui-screens-mobile.log   full output of the mobile run
     <Logs>\<timestamp>\03-tutorial-videos.log     full output of the video run
@@ -56,13 +58,9 @@
   Id substrings that select tutorials, e.g. welcome, render-jobs (default: every tutorial).
   Implies -Videos.
 
-.PARAMETER Gpu
-  Builds the desktop and video harnesses with --features gpu, so this computer's share renders
-  on its GPU.
-
 .PARAMETER VideoDebug
   Runs the videos in debug mode (PLEOCHROMA_VIDEOS_DEBUG): no video is kept, each tutorial
-  leaves step screenshots and a step log in videos/debug/<id>/. Implies -Videos.
+  leaves step screenshots and a step log in videos/debug/<id>-<run>/. Implies -Videos.
 
 .PARAMETER Videos
   Adds the tutorial video run after the screenshot runs (off by default: a full run takes
@@ -82,10 +80,10 @@
   ~/owner_runs/screens elsewhere).
 
 .EXAMPLE
-  .\scripts\refresh-screens.ps1 -Gpu
+  .\scripts\refresh-screens.ps1
 
 .EXAMPLE
-  .\scripts\refresh-screens.ps1 -Gpu -Videos
+  .\scripts\refresh-screens.ps1 -Videos
 
 .EXAMPLE
   .\scripts\refresh-screens.ps1 -SkipDesktop -SkipMobile -Tutorials welcome -VideoDebug
@@ -99,7 +97,6 @@ param(
     [string[]]$Shots = @(),
     [string[]]$MobileShots = @(),
     [string[]]$Tutorials = @(),
-    [switch]$Gpu,
     [switch]$VideoDebug,
     [switch]$SkipDesktop,
     [switch]$SkipMobile,
@@ -214,12 +211,10 @@ Set-Content -Path $summary -Value @(
 
 # The harness arguments: cargo's own flags first, then the filters after `--`.
 $desktopArgs = @('ui-screens')
-if ($Gpu) { $desktopArgs += @('--features', 'gpu') }
 if ($Shots.Count -gt 0) { $desktopArgs += @('--') + $Shots }
 $mobileArgs = @('ui-screens-mobile')
 if ($MobileShots.Count -gt 0) { $mobileArgs += @('--') + $MobileShots }
 $videoArgs = @('tutorial-videos')
-if ($Gpu) { $videoArgs += @('--features', 'gpu') }
 if ($Tutorials.Count -gt 0) { $videoArgs += @('--') + $Tutorials }
 
 $remoteRenders = if ($useRemote) { 'remote + this computer' } else { 'this computer' }

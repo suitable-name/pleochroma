@@ -17,7 +17,7 @@ use crate::{
 };
 use glam::Vec3;
 
-use super::{SHADER_SRC, STOKES_SAMPLES, UlpAccumulator, UlpCheckResult};
+use super::{InCheck, SHADER_SRC, STOKES_SAMPLES, SelfCheck, UlpAccumulator, UlpCheckResult};
 
 // ---------------------------------------------------------------------------------
 // spectral_absorption
@@ -142,13 +142,117 @@ fn build_absorption_cases() -> Vec<(
 
 /// Runs the absorption check against the CPU reference.
 ///
+/// # Errors
+///
+/// A [`SelfCheckError`](crate::renderer::gpu::self_check_error::SelfCheckError) naming the check
+/// when the dispatch or the readback fails or the context recorded a GPU failure.
+///
 /// # Panics
 ///
-/// Panics if the number of cases does not fit in `u32`, which the fixed case table never reaches,
-/// or if a built-in material the bank is built from no longer exists.
-#[must_use]
-pub fn run_absorption(ctx: &crate::renderer::gpu::GpuContext) -> UlpCheckResult<AbsorptionCase> {
-    let with_bands = build_absorption_cases();
+/// If the number of cases does not fit in `u32`, which the fixed case table never reaches, or if
+/// a built-in material the bank is built from no longer exists.
+pub fn run_absorption(
+    ctx: &crate::renderer::gpu::GpuContext,
+) -> SelfCheck<UlpCheckResult<AbsorptionCase>> {
+    run_absorption_bank(ctx, "spectral_absorption", &build_absorption_cases())
+}
+
+/// The eight-band record of a stone whose bands all carry a peak, so an eighth band counted twice
+/// (or a ninth read past the record) changes the sum.
+fn full_band_set() -> Vec<crate::optics::absorption::AbsorptionBand> {
+    use crate::optics::absorption::AbsorptionBand;
+
+    (0..8u8)
+        .map(|i| {
+            let center = f32::from(i).mul_add(40.0, 420.0);
+            let peak = f32::from(i).mul_add(0.1, 0.5);
+            if i % 2 == 0 {
+                AbsorptionBand::new(center, 30.0, peak)
+            } else {
+                AbsorptionBand::energy(center, 200.0, peak)
+            }
+        })
+        .collect()
+}
+
+/// Builds the case bank of a band count above the record's eight bands.
+///
+/// The host cuts a material's bands to eight (`renderer::buffers::material`), so the kernel is
+/// handed `band_count` above eight only by a wrong upload. The value it must still return is the
+/// sum of the eight bands of the record: `spectral_absorption` takes `min(band_count, 8u)`.
+/// Without the guard the loop indexes past the record and the sum differs.
+fn build_over_count_cases() -> Vec<(
+    AbsorptionCase,
+    Vec<crate::optics::absorption::AbsorptionBand>,
+)> {
+    use crate::optics::absorption::BandShape;
+
+    let bands = full_band_set();
+    let mut gpu_bands = [AbsorptionBandGpu {
+        center_nm: 0.0,
+        width_nm: 1.0,
+        peak: 0.0,
+        shape: 0,
+    }; 8];
+    for (slot, band) in gpu_bands.iter_mut().zip(bands.iter()) {
+        *slot = AbsorptionBandGpu {
+            center_nm: band.center_nm,
+            width_nm: band.width_nm,
+            peak: band.peak,
+            shape: match band.shape {
+                BandShape::GaussianWavelength => 0,
+                BandShape::GaussianEnergy => 1,
+            },
+        };
+    }
+    let mut out = Vec::new();
+    for band_count in [8u32, 9, 12, 64] {
+        for lambda_nm in [400.0_f32, 460.0, 540.0, 620.0, 700.0] {
+            out.push((
+                AbsorptionCase {
+                    band_count,
+                    _pad0: 0,
+                    _pad1: 0,
+                    _pad2: 0,
+                    bands: gpu_bands,
+                    lambda_nm,
+                    _pad3: 0.0,
+                    _pad4: 0.0,
+                    _pad5: 0.0,
+                },
+                bands.clone(),
+            ));
+        }
+    }
+    out
+}
+
+/// Runs `spectral_absorption` with a band count above the record's eight bands against the CPU
+/// sum of the eight bands.
+///
+/// # Errors
+///
+/// As [`run_absorption`].
+pub fn run_absorption_over_count(
+    ctx: &crate::renderer::gpu::GpuContext,
+) -> SelfCheck<UlpCheckResult<AbsorptionCase>> {
+    run_absorption_bank(
+        ctx,
+        "spectral_absorption (band count above eight)",
+        &build_over_count_cases(),
+    )
+}
+
+/// Dispatches `absorption_main` over the cases and compares each value with the CPU sum of its
+/// bands.
+fn run_absorption_bank(
+    ctx: &crate::renderer::gpu::GpuContext,
+    label: &'static str,
+    with_bands: &[(
+        AbsorptionCase,
+        Vec<crate::optics::absorption::AbsorptionBand>,
+    )],
+) -> SelfCheck<UlpCheckResult<AbsorptionCase>> {
     let cases: Vec<AbsorptionCase> = with_bands.iter().map(|(c, _)| *c).collect();
     let total = cases.len();
     let in_buf = compute::upload(
@@ -184,19 +288,17 @@ pub fn run_absorption(ctx: &crate::renderer::gpu::GpuContext) -> UlpCheckResult<
         &pipeline,
         &bind_group,
         (workgroups, 1, 1),
-    );
-    let gpu_out: Vec<f32> = compute::readback(&ctx.device, &ctx.queue, &out_buf, total);
+    )
+    .in_check("absorption_pleochroism::run_absorption")?;
+    let gpu_out: Vec<f32> =
+        ctx.checked_readback(&out_buf, total, "absorption_pleochroism::run_absorption")?;
 
-    let mut acc = UlpAccumulator::new(
-        "spectral_absorption",
-        ABSORPTION_ULP_BUDGET,
-        ABSORPTION_ABS_FLOOR,
-    );
+    let mut acc = UlpAccumulator::new(label, ABSORPTION_ULP_BUDGET, ABSORPTION_ABS_FLOOR);
     for (idx, (case, bands)) in with_bands.iter().enumerate() {
         let cpu = spectral_absorption(bands, case.lambda_nm);
         acc.record(case, "alpha", cpu, gpu_out[idx]);
     }
-    acc.finish()
+    Ok(acc.finish())
 }
 
 // ---------------------------------------------------------------------------------
@@ -271,7 +373,7 @@ fn dispatch_pleochroic(
     ctx: &crate::renderer::gpu::GpuContext,
     entry_point: &str,
     cases: &[PleochroicCase],
-) -> Vec<f32> {
+) -> SelfCheck<Vec<f32>> {
     let total = cases.len();
     let in_buf = compute::upload(
         &ctx.device,
@@ -302,20 +404,24 @@ fn dispatch_pleochroic(
         &pipeline,
         &bind_group,
         (workgroups, 1, 1),
-    );
-    compute::readback(&ctx.device, &ctx.queue, &out_buf, total)
+    )
+    .in_check("absorption_pleochroism::readback")?;
+    ctx.checked_readback(&out_buf, total, "absorption_pleochroism::readback")
 }
 
 /// Checks the isotropic channel-alpha kernel against its CPU twin.
 ///
 /// Covers the isotropic eigenmode midpoint (`isotropic_channel_alpha`, Stokes-independent). The
 /// bank includes `alpha_o != alpha_e` tensors.
-#[must_use]
+///
+/// # Errors
+///
+/// As [`run_absorption`].
 pub fn run_isotropic_alpha(
     ctx: &crate::renderer::gpu::GpuContext,
-) -> UlpCheckResult<PleochroicCase> {
+) -> SelfCheck<UlpCheckResult<PleochroicCase>> {
     let cases = build_pleochroic_cases();
-    let gpu_isotropic = dispatch_pleochroic(ctx, "isotropic_alpha_main", &cases);
+    let gpu_isotropic = dispatch_pleochroic(ctx, "isotropic_alpha_main", &cases)?;
 
     let mut acc = UlpAccumulator::new(
         "isotropic_channel_alpha",
@@ -331,7 +437,7 @@ pub fn run_isotropic_alpha(
         );
         acc.record(case, "isotropic alpha", cpu_isotropic, gpu_isotropic[idx]);
     }
-    acc.finish()
+    Ok(acc.finish())
 }
 
 // ---------------------------------------------------------------------------------
@@ -436,13 +542,16 @@ fn build_assigned_mode_alpha_uniaxial_cases() -> Vec<AssignedModeAlphaUniaxialCa
 
 /// Runs the assigned mode alpha uniaxial check against the CPU reference.
 ///
+/// # Errors
+///
+/// As [`run_absorption`].
+///
 /// # Panics
 ///
-/// Panics if the number of cases does not fit in `u32`, which the fixed case table never reaches.
-#[must_use]
+/// If the number of cases does not fit in `u32`, which the fixed case table never reaches.
 pub fn run_assigned_mode_alpha_uniaxial(
     ctx: &crate::renderer::gpu::GpuContext,
-) -> UlpCheckResult<AssignedModeAlphaUniaxialCase> {
+) -> SelfCheck<UlpCheckResult<AssignedModeAlphaUniaxialCase>> {
     let cases = build_assigned_mode_alpha_uniaxial_cases();
     let total = cases.len();
     let in_buf = compute::upload(
@@ -478,8 +587,13 @@ pub fn run_assigned_mode_alpha_uniaxial(
         &pipeline,
         &bind_group,
         (workgroups, 1, 1),
-    );
-    let gpu_out: Vec<f32> = compute::readback(&ctx.device, &ctx.queue, &out_buf, total);
+    )
+    .in_check("absorption_pleochroism::run_assigned_mode_alpha_uniaxial")?;
+    let gpu_out: Vec<f32> = ctx.checked_readback(
+        &out_buf,
+        total,
+        "absorption_pleochroism::run_assigned_mode_alpha_uniaxial",
+    )?;
 
     let mut acc = UlpAccumulator::new(
         "assigned_mode_alpha_uniaxial",
@@ -499,5 +613,5 @@ pub fn run_assigned_mode_alpha_uniaxial(
         let cpu = assigned_mode_alpha(&tensor, e_hat);
         acc.record(case, "alpha", cpu, gpu_out[idx]);
     }
-    acc.finish()
+    Ok(acc.finish())
 }

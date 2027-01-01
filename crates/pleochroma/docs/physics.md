@@ -5,7 +5,8 @@ deliberate deviations from physical truth, the known simplifications, and the
 bit-exact golden tests that guard against unintended drift. Every statement cites the
 function that implements it (paths are relative to `src/`). For the public API and the
 feature-flag summary see [the README](../README.md); for the GPU port and its
-equivalence harness see [gpu.md](gpu.md).
+equivalence harness see [gpu.md](gpu.md). The [numerical contracts](numerical-contracts.md)
+record operation domains, backend consumers and independent checks.
 
 When a change alters one of the behaviours below, update this file in the same commit:
 a sentence here that the code no longer satisfies is worse than no sentence.
@@ -35,9 +36,9 @@ a sentence here that the code no longer satisfies is worse than no sentence.
   on at the public entry points, `transport/mod.rs::trace_spectral_ray`) the sum runs
   over each channel's own compatibility family instead
   (`color.rs::integrate_channels_to_xyz_families`, `refraction/context.rs::narrow_compat`).
-  If the sum underflows (`<= 1e-12`) both functions fall back to weight 1.0 instead of
-  dividing by zero; a path of clamped `1e-4` factors can reach it, and the effect has
-  not been measured.
+  The densities are rescaled once per bounce so the hero's is 1
+  (`color.rs::normalise_path_densities`); the `<= 1e-12` fallback is then reachable only for
+  a family that carries no light.
 - **Termination.** Russian roulette after bounce 4 with survival probability
   `q = max_intensity.clamp(0.05, 1.0)` and a `1/q` rescale of every Stokes vector and of
   the staged split radiance (`transport/bounce.rs::apply_russian_roulette`); the loop is
@@ -53,7 +54,7 @@ a sentence here that the code no longer satisfies is worse than no sentence.
   and the command line run exit collection, set at start-up (`Estimator::APP_DEFAULT`, applied
   with `set_default_estimator`); the command line has no estimator flag. The branching
   transport is the per-frame fallback where collection does not apply, and the command line's
-  `--path-cache`, `--persist-cache` and `--beam*` runs render with it.
+  `--path-cache` and `--persist-cache` runs render with it.
   A scene can name its estimator
   (`GpuSceneRef::estimator`, `Some(..)` wins over a renderer's choice and over the process
   default). Where collection does not apply (light sampling by an HDR map or the
@@ -64,103 +65,61 @@ a sentence here that the code no longer satisfies is worse than no sentence.
   declined (`GpuFrameError::LegacyWavefrontCollect`) and traced on the CPU.
 ## 2. Interfaces
 
-### 2.1 Which code path handles which material
+### 2.1 Polished and ground facets
 
-| Situation | Path | Where |
-|---|---|---|
-| Uniaxial air -> crystal entry, wave normal not parallel to the optic axis | closed-form uniaxial Fresnel (Lekner 1991), both modes at once | `refraction/uniaxial_entry.rs::apply_uniaxial_entry_bounce`, `uniaxial_fresnel/` |
-| Uniaxial hero-forced total internal reflection | closed-form `internal_solve` per channel | `refraction/tir.rs::apply_tir_bounce` |
-| Any other uniaxial internal event (sub-critical partial reflection, exit into air) | closed-form `internal_solve` per channel | `refraction/uniaxial_internal.rs::apply_uniaxial_internal_bounce` |
-| Isotropic material | scalar Fresnel, per-channel index | `refraction/reflect_refract.rs` |
-| Biaxial material (entry and all internal events) | scalar Fresnel with a per-mode index | `refraction/reflect_refract.rs`, `refraction/dispatch.rs::apply_partial_fresnel_bounce` |
-| Uniaxial wave normal within `1e-6` (squared cross product) of the optic axis | falls through to the scalar path at `n_o`, where both eigenmodes coincide | `refraction/dispatch.rs::try_dispatch_uniaxial_bounce` |
-| Frosted facet | GGX rough-dielectric BSDF (section 3) instead of any of the above | `surface/ground.rs::apply_ground_bounce`, called from `transport/bounce.rs` |
+A polished isotropic interface uses scalar Fresnel amplitudes and the usual critical-angle
+test at each wavelength. A polished uniaxial or biaxial interface uses the coupled crystal
+response in `refraction/boundary.rs` and the WGSL crystal boundary modules. Its geometry applies
+to entry, partial internal reflection, exit and total internal reflection. Ground facets use
+the rough-dielectric BSDF described in section 3.
 
-The CPU frosted path is `surface/ground.rs::apply_ground_bounce`.
-`scattering/frosted.rs::apply_frosted_bounce` (the Lambertian bounce) is kept only as the
-reference the GPU checks compare against.
+### 2.2 Crystal boundary fields
 
-### 2.2 Reflect versus transmit selection
+The two tangential components of the wavevector are continuous across a plane interface. In
+units of the vacuum wavenumber, the electric field satisfies
 
-The branch is drawn once, from the hero, with probability `r_unpol` (the unpolarised
-reflectance), and every channel's contribution is divided by the probability that was
-actually used (`1/r_unpol` for reflect, `1/(1 - r_unpol)` for transmit):
+```text
+(ε − |q|² I + q qᵀ) E = 0
+H = q × E
+```
 
-- **Selection clamp `[0.02, 0.98]`.** The drawn probability is clamped to this range
-  (`refraction/dispatch.rs::apply_partial_fresnel_bounce`, `R_UNPOL_SELECT_MIN/MAX`; the
-  same constants in `uniaxial_entry.rs::apply_uniaxial_entry_bounce` and
-  `uniaxial_internal.rs::apply_uniaxial_internal_bounce`). The weights use the clamped
-  value too, so the estimator stays unbiased while the `1/p` factor is capped at 50.
-- **Path-density clamp `[1e-4, 1 - 1e-4]`.** The per-channel factors folded into
-  `path_pdf[k]` are clamped to this range (`reflect_refract.rs::apply_partial_reflect_bounce`,
-  `apply_channel_transmission_match`; `exit_split.rs::compute_channel_transmission`;
-  `tir.rs::apply_tir_bounce`; `uniaxial_entry.rs`; `uniaxial_internal.rs`). They only
-  feed the MIS weights, and the clamp keeps every density positive.
-- **Hero-forced TIR** (`tir.rs::apply_tir_bounce`) is a probability-1 reflect with no
-  division; a channel that is itself past its own critical angle receives the exact TIR
-  phase retardation at its own index (`tir.rs::tir_phase_delta`), one that is not
-  receives its partial-reflection matrix.
+Here `q·q` is used in the dispersion equation for complex wavevectors. Fixing both tangential
+components leaves a quartic in the normal component in a biaxial crystal. Isotropic media and
+uniaxial crystals have analytic normal roots. A propagating mode must carry energy away from
+the interface. An evanescent mode must decay away from it. Both enter the four complex
+tangential E and H continuity equations. The normals of the wave and of the energy flow can
+point to different sides of the plane.
 
-### 2.3 Entry mode selection (air -> birefringent crystal)
+The amplitude ratios are converted to unit-normal-flux Jones amplitudes using
+`Re(E × conj(H))·n`. Evanescent solutions carry zero outgoing normal power. Repeated
+propagating roots retain independent eigenfields orthogonal in the normal-power form. A
+wave parallel to a uniaxial optic axis can have two incident polarizations. The boundary
+response still depends on the facet orientation and on the two media.
 
-One geometric ray stands for two physical rays (ordinary / extraordinary, or mode A /
-mode B), so a path is assigned one mode at entry. The selection is polarisation
-weighted, and nothing is divided by 0.5:
+For an air channel the complex s and p amplitudes are combined coherently before the
+Stokes update. Separate crystal rays carry their own wave normal, Poynting direction and
+eigenmode power. Total internal reflection can convert energy between these crystal rays.
 
-- **Uniaxial, closed form.** The hero's Poynting-flux-weighted ordinary power fraction
-  `p_o` (clamped to `[0.02, 0.98]`) comes from `uniaxial_fresnel::mode_power` fed the
-  hero's actual Stokes state; every channel deposits `P_mode(stokes[k]) / p_mode_hero`,
-  ordinary importance sampling with the true selection probability
-  (`uniaxial_entry.rs::apply_uniaxial_entry_bounce`, `apply_uniaxial_entry_transmit_channels`,
-  the `deposit_i` line).
-- **Scalar path (biaxial, and the degenerate uniaxial limit).**
-  `p_o = 0.5 * (1 + DoP_linear * cos(2 (psi - psi_o)))` from the hero's Stokes state
-  (`uniaxial_entry.rs::entry_eigenmode_selection`, Malus's law); it falls back to 0.5
-  when there is no linear polarisation to weight with. The selected mode's transmitted
-  intensity is **not** divided by the selection probability, because that probability is
-  the mode's energy share and the two cancel
-  (`reflect_refract.rs::apply_channel_transmission_match`, the `incident_k` block and the
-  comment above `scale(1.0 / (1.0 - r_unpol))`;
-  `refraction/dispatch.rs::resolve_entry_mode_selection`). A biaxial entry always uses
-  `p_o = 0.5` (no uniaxial ordinary eigenmode to weight against) and passes the Stokes
-  vector through unprojected.
-- **Frosted entry** is a flat 50/50 draw with no polarisation weighting and no division
-  (`surface/ground.rs::apply_ground_bounce`, the `< 0.5` draw on `BIREFRINGENT_SPLIT_STREAM`);
-  the Stokes state is already depolarised there.
+The dispersion and boundary conditions follow Sluijter et al., JOSA A 26 (2009), section 6,
+equations 41–44. [Open-access paper](https://repository.tudelft.nl/file/File_7083f1ab-a7b3-45c0-8a33-dbbfd0ee7949?preview=1#page=8)
 
-### 2.4 Internal o <-> e (A <-> B) mode coupling
+### 2.3 Sampling and companion wavelengths
 
-Coupling is always on at the public entry points (`transport/mod.rs::trace_spectral_ray`
-passes `enable_internal_mode_coupling = true`; only the transport tests turn it off) and
-acts at every internal reflection inside an anisotropic crystal
-(`transport/bounce.rs::maybe_apply_internal_mode_coupling`). It is a **relabelling**, not
-a split: after each internal reflection the path's single mode label is redrawn
-(`bounce.rs::apply_internal_mode_coupling`), which changes which index the next bounce
-uses and touches neither `stokes` nor `path_pdf`.
+The branching estimator draws one of the propagating directions using the hero wavelength.
+Its proposal mixes flux-based weights with a uniform share over those directions. Each
+represented wavelength applies its own physical Stokes response and divides by the hero's
+selection probability. Its spectral path density accumulates the probability that wavelength
+would assign to the same event. A closed direction has zero proposal density. Crystal
+mode conversion can change both wavelength-dependent directions used by the shared path.
 
-- Uniaxial, closed-form reflections draw ordinary with the hero's exact Poynting-weighted
-  share `R_o / (R_o + R_e)` (`tir.rs::apply_tir_bounce` and
-  `uniaxial_internal.rs::apply_uniaxial_internal_bounce` return it as `exact_p_o`).
-- **Known simplification:** there is one mode label per path, so the seven companion
-  channels use the hero's share even though their own `R_o / (R_o + R_e)` differ slightly
-  at other wavelengths.
-- Biaxial materials relabel 50/50; uniaxial reflections without a closed-form share
-  (degenerate axis, frosted internal reflection) use the polarisation-weighted
-  `entry_eigenmode_selection` heuristic (`bounce.rs::apply_internal_mode_coupling`).
+### 2.4 Exit collection
 
-### 2.5 Biaxial entry: reflect probability versus transmission
-
-At a biaxial entry the reflect/transmit branch is decided with mode **B**'s index
-(`refraction/dispatch.rs::compute_entry_reflect_probability` keeps `geo.n2` unless the
-material is uniaxial with the ordinary mode selected), and reflection uses the same
-index (`reflect_refract.rs::apply_partial_reflect_bounce`), while the transmitted branch
-uses the **selected** mode's index. The expected energy is therefore
-`R_B + 0.5 (T_A + T_B) = 1 + 0.5 (R_B - R_A)`, not 1: an excess (or deficit) of
-`0.5 (R_B - R_A)`, about 4e-4 of the incident energy for Alexandrite (an estimate from
-the `n_A` / `n_B` gap, not a pinned value). The doc comment on
-`apply_partial_fresnel_bounce` that says `R + T == 1` per mode holds for the uniaxial
-path only. Uniaxial entries are exact (`compute_entry_reflect_probability` switches to
-`n_o_hero` when the ordinary mode is drawn).
+Collection evaluates the same channels. It adds the reflected air leaf at entry and the
+transmitted air leaf at an interior event. It then samples the crystal continuation using the
+proposal conditional on the crystal channels. The sampled continuation uses that
+probability in its throughput and its spectral density. A totally reflected hero can
+still evaluate the air leaves of transmissive companions using the spectral prefix
+densities. At the final allowed bounce the usual leaf truncation applies.
 
 ### 2.6 Dispersion, direction mismatch and exit-event splitting
 
@@ -208,12 +167,12 @@ facet, whose Lambertian bounce was replaced (section 11).
 
 - **Absorption** is Beer-Lambert with an absorption tensor, evaluated along the path's
   *assigned* eigenmode: `alpha = e_mode . A . e_mode`
-  (`raytracer/absorption.rs::channel_absorption_alphas_assigned`, `apply_absorption`).
+  (`raytracer/absorption.rs::channel_absorption_alphas_solved`, `apply_absorption_solved`).
   For an optically isotropic material the coefficient is the midpoint of the two
   eigen-directions' quadratic forms, which equals `alpha_o` for every built-in because
   `alpha_o == alpha_e` there. Path lengths are multiplied by
-  `GemMaterial::absorption_path_scale` (1.0 for every built-in). Nothing is re-emitted at
-  another wavelength.
+  `GemMaterial::absorption_path_scale` (1.0 for every built-in). Absorption only attenuates the
+  light at the wavelength it travels at; it adds nothing at another wavelength.
 - **Unpolarised body color** (`color/body_color.rs`). The color of an anisotropic stone in
   unpolarised light is mixed per wavelength from the eigenmode transmittances, before the
   colorimetric integration (it is not a mix of colors): `(2 T_o + T_e) / 3` for a uniaxial
@@ -223,7 +182,7 @@ facet, whose Lambertian bounce was replaced (section 11).
   gem recipe (`ColorRecipe`) combining a host crystal (every host in `data/chromophores.toml`) with real mineralogical
   chromophores (transition metals, intervalence charge-transfer pairs, radiation centres). The CPU
   forward model resolves the recipe into $\le 8$ energy-domain Gaussian bands
-  (`BandShape::GaussianEnergy`) per eigenmode (ordinary, extraordinary, and optional beta ray for
+  (`BandShape::GaussianEnergy`) per eigenmode (ordinary, extraordinary, and optional β ray for
   biaxial hosts), converting catalogue coefficients ($\text{cm}^{-1}$) to model units ($\text{mm}^{-1}$).
   Colorimetry (`color::body_color`) integrates transmittance at 1 nm resolution (380–780 nm) against
   CIE 1931 2° observer functions under CIE Standard Illuminant D65 and Incandescent (Planckian 3200 K),
@@ -257,8 +216,8 @@ facet, whose Lambertian bounce was replaced (section 11).
   grades **Ground (Fine)** and **Ground (Coarse)** are 0.30 and 0.50. NEE evaluates the same
   lobe (`ground.rs`, `nee_contribution_ground` in WGSL) with the balance heuristic over the
   density of the direction given the branch, as the Lambertian version did over `cos / pi`.
-  The metrics' frosted fan event shares `GroundCtx`, so render and metrics draw the same
-  direction bit for bit.
+  The frosted event of the figures (`color/metrics/frosted.rs`) shares `GroundCtx`, so with the
+  same draws render and figures take the same direction bit for bit.
 - **Polished facets with roughness (opt-in, `FacetSurface` kind 2).** A real polish of RMS
   roughness `Rq` far below the wavelength keeps its sharp specular event and sends a fraction
   into a halo. The fraction is the total integrated scatter in its saturating form
@@ -269,8 +228,8 @@ facet, whose Lambertian bounce was replaced (section 11).
   (`surface/dispatch.rs`): with the hero's halo probability
   `P = clamp(max(TIS_r, TIS_t), 1e-4, 1 - 1e-4)` (`halo_probability`) a micro-normal is drawn
   from the anisotropic GGX visible-normal distribution about the macro normal, and the
-  **unchanged** polished dispatch runs at that normal (Lekner uniaxial entry, biaxial modes,
-  TIR, exit splitting and the Mueller rotation all take any normal). Afterwards
+  polished dispatch evaluates the interface at that micro-normal, including crystal mode
+  conversion and spectral splitting. Afterwards
   (`finish_facet_surface`) the throughput of every channel `c` is scaled by the true scatter
   fraction of what happened over the probability used: `TIS(c) / P` for the halo branch and
   `(1 - TIS(c)) / (1 - P)` for the specular branch, where `TIS` is `TIS_r` of the channel's
@@ -321,7 +280,7 @@ facet, whose Lambertian bounce was replaced (section 11).
   `sigma_c(hero)/sigma_s(hero)` and samples its phase function; the direction is shared by
   all channels, and each channel owes the ratio of its own mixture phase to the hero's. A
   needle scatters onto the cone that keeps `w . t`: `s = w_o . t` from a truncated logistic
-  of scale `beta` about `w_i . t` (closed-form CDF) and the azimuth from a wrapped Cauchy of
+  of scale β (the code's fit parameter) about `w_i . t` (closed-form CDF) and the azimuth from a wrapped Cauchy of
   forwardness `rho`; the pdf is the product, so NEE and MIS evaluate it. A plate is a
   microflake mirror (GGX flake normals of width `alpha_f` about `+-m`, weight
   `|w_i . m'|/|w_i . m|`, exact as `alpha_f -> 0`). Random needles are a fixed discrete
@@ -368,48 +327,43 @@ the sun cone of the `DaylightSun` rig (a uniform direction in the sun disc, pdf
 returns `None` for every other analytic rig, which has no importance distribution. It fires
 at two kinds of event:
 
-- **Henyey-Greenstein scatter points** (`scattering/hg_nee.rs::nee_contribution_hg_scatter`;
-  HDR maps only, because the sun's light sample is an exterior direction that the
-  scatter-point probe cannot reach, so a scattering medium under `DaylightSun` gets no NEE
-  here): a shadow ray to the exit facet, the exit Fresnel transmittance, refraction of the
-  sampled direction through that facet, the medium transmittance, then a balance-heuristic
-  weight against the phase-function density. The medium transmittance is exactly what a
-  phase-sampled continuation in the same direction would pay: for an anisotropic material
-  the per-channel coefficients are re-evaluated at the **shadow direction**
-  (`ShadowAlphas::AssignedMode`; the segment's own alphas belong to the direction the ray
-  arrived along, and charging the shadow ray with those made NEE-on read darker than
-  NEE-off on the strongly pleochroic ruby), over the full distance from the scattering
-  point (the probe starts `1e-4` inside the material and that offset is added back).
-  Frosted exit facets are skipped here (they
-  are handled by the frosted NEE). The exit transmittance is **one scalar computed at the
-  hero's index** and shared by every channel, not a per-channel value. On a **concave**
-  stone (tools present) the probe walks up to four boundary crossings: every exit
-  multiplies in its own Fresnel transmittance, an entry into a cavity's far wall carries
-  no factor, and the sample is dropped above the cap, on total internal reflection or a
-  frosted exit at any crossing. The walk keeps the interior direction through the air
-  gaps and bends it once, at the last exit, where the environment is looked up: an
-  approximation, exact only when no cavity is in the way.
+- **Volume scattering events** use the HDR map's importance distribution to draw an initial
+  interior direction for Henyey–Greenstein scattering and oriented inclusions. The shadow
+  follows Snell transmission at every crossing and looks up the environment along the final
+  exterior direction. It applies extinction over the material segments and carries the two
+  Fresnel polarization components separately. The shadow supports an ideal polished scalar
+  exit, including a spectral split whose hero and split rays reach the environment. It also
+  supports up to four parallel crossings, including cavity exit and re-entry. A dispersive
+  chain with multiple crossings shares geometry at normal incidence, where each channel
+  pays its own Fresnel transmittance over the common path. The path must fit in the
+  remaining bounce budget, including the final environment lookup. Total internal
+  reflection, crystal mode changes, rough or abraded interfaces, and other paths outside
+  this domain use the full continuation weight.
 - **Frosted exterior events** (`surface/ground.rs::nee_contribution_ground`): only for the two
   outcomes that leave the surface into the outward half-space (a reflection while outside, a
   transmission while inside). The light direction is drawn from the environment, the facet's
   GGX lobe is evaluated at it (`GroundCtx::eval`), and the deposit carries the balance
   heuristic of the light density against the lobe's density. The Lambertian
-  `scattering/frosted.rs::nee_contribution_frosted_exterior` is kept only as the reference for
-  the GPU checks. No shadow ray is needed for a convex stone: a surface
+  `scattering/frosted.rs::nee_contribution_frosted_exterior` is kept only as a reference for
+  the CPU unit tests. No shadow ray is needed for a convex stone: a surface
   point moving outward along its own outward normal cannot re-enter a convex solid. That
   argument fails for a concave stone, whose groove walls face a cavity, so with tools a
   real shadow probe is cast against the whole stone and the sample is deposited only on a
   miss. A frosted
   *entry* transmit (into the crystal) is deliberately not NEE-sampled.
 
-The competing (phase / BSDF-sampled) continuation carries its density in
-`pending_light_mis` until the path escapes, including through a polished exit refraction
-(`transport/bounce.rs::dispatch_bounce`, `ExitSplitCtx::split_mis_weight`), and the
-escape is weighted by `scattering/mod.rs::balance_heuristic` against
-`environment_nee_pdf` at the carried interior direction
-(`transport/inner.rs::trace_spectral_ray_inner`). Samples that land in the wrong
-hemisphere, or are totally internally reflected at the exit facet, contribute zero by
-design (the continuation keeps full weight there).
+Both volume proposals express their directional density in the initial interior solid
+angle. Refraction moves the radiance lookup while the two balance weights stay in that
+initial measure and sum to one on a shared path. The direct deposit evaluates the
+transmission and no-scatter path deterministically. The continuation samples that same
+path, with Fresnel branch and free-flight survival probabilities compensated in its
+throughput. The direct calculation includes those factors in the terminal spectral
+technique densities used for color integration.
+
+A validated volume carry follows polished transmissions in either direction across an
+interface and supplies the complementary weight at escape or when resolving an eligible
+split channel. Reflection, a new scatter or an unsupported boundary ends that carry. A
+frosted-surface carry applies to a direct escape from that surface.
 
 ## 5. Lighting
 
@@ -451,8 +405,20 @@ rotation sense.
   spot_mult`, a fill softbox `fill_dot^18 * 4.5`, and the sixteen ring pinpoints
   (`((dot - 0.96) / 0.04)^6 * 22 * spot_mult` inside `dot > 0.96`), all times exposure.
   It ignores the observer.
-- **IsoHemisphere** (`rig.rs::iso_hemisphere_lighting`): radiance 1 above the girdle plane
-  (smoothstep over `y = -0.05..0.05`), zero below, times the observer head-shadow term.
+- **Sky axis.** The Grading tray and the Contrast view measure the elevation `e` of a
+  direction from the plane normal to a unit vector, the sky axis
+  (`EnvironmentSource::Studio::sky_axis`): `sin e = dot(direction, sky axis)`. At `e = 0` a
+  direction is on their horizon, at `e = 90` degrees on their zenith. These two read the axis;
+  every other lighting is fixed to the stone. The default axis is `+Y`, table up. The code
+  that builds the lighting of a frame points the axis from the stone to the camera
+  (`EnvironmentSource::for_viewer`, `-forward`). The engines draw the description they are
+  given.
+- **IsoHemisphere** (`rig.rs::iso_hemisphere_lighting`), the Grading tray: an evenly lit half
+  sky about the sky axis. The radiance is 1 above its horizon and zero below (smoothstep over
+  `dot(direction, sky axis) = -0.05..0.05`), times the observer head-shadow term. At
+  0 degrees of elevation the radiance is 0.5; at 90 degrees, along the sky axis, it is 1
+  (without the head). It stays with the viewer: turning the view turns the stone in front of
+  the light.
 - **LightTent** (`rig.rs::light_tent_lighting`): tent walls `0.14 + 0.08 max(y, 0)` cut to
   a tenth by three black cards at ring slots 4, 8 and 12 (`CARD_RING_SLOTS`, the ring
   positions a quarter, half and three quarters of a turn round from the key), an overhead
@@ -470,16 +436,20 @@ rotation sense.
   GPU alike. NEE acts at frosted exteriors; a polished facet is a delta interface, so it
   finds the sun by its exit direction and flashes whole, with dispersion fringes. The sun
   follows the horizon blend but is not shadowed by the observer's head.
-- **Aset** (`rig.rs::aset_radiance`, `DirectionLighting::Banded`): zones by elevation
-  (smoothed 2 percent in sin e): green 0-45 degrees, red 45-75, blue 75-90 overhead, black
-  below the horizon, each a 20 nm FWHM Gaussian band at 540, 610 and 460 nm. The
-  wavelength is passed in place of the spectral power. Identity white balance, no head
-  shadow; metrics score it as the Grading tray (`color/metrics/lighting.rs::scoring_preset`).
+- **Aset** (`rig/aset.rs::aset_radiance`, `DirectionLighting::Banded`), the Contrast view:
+  zones by elevation `e` about the sky axis (smoothed 2 percent in `sin e`): green
+  0-45 degrees, red 45-75, blue 75-90, black below the horizon with As Lit (a lit backdrop
+  takes the place of the black), each a 20 nm FWHM Gaussian band at 540, 610 and 460 nm. At
+  0 degrees of elevation it is half green and half black; at 90 degrees, along the sky axis,
+  it is blue alone. The zones stay with the viewer. The wavelength is passed in place of the
+  spectral power. Identity white balance, no head shadow in the picture; the figures score it
+  as the Grading tray, with the scene's head angle (`color/metrics/ledger/sky.rs::metric_sky`).
 - **Light-tent variants** use `TentParams { walls, cards, spark, ground, flat }`:
   ShopLights walls x3, no cards, ground 0.05; WindowDaylight walls x0.4, no cards or
   spark, ground 0.03, one broad key; WhiteTray walls x5 with `flat = 1` (uniform
   `0.9`), ground 0.8, `spot_mult` 0 (key and spark off). LightTent keeps the defaults.
-- **Head shadow.** The three lit models darken every exit direction inside the observer
+- **Head shadow.** The lit models (every model but Studio and Aset) darken every exit
+  direction inside the observer
   cone (dark within 14 degrees of the eye direction, gone by 18;
   `rig.rs::observer_visibility`, `HEAD_SHADOW_*_COS`). The observer is the reverse of the
   pixel's primary ray (`transport/inner.rs::trace_spectral_ray_inner`, `observer`).
@@ -489,11 +459,17 @@ rotation sense.
   `render_setup::Backdrop::resolve` and carried as one `f32` at exposure 1; the model
   arms apply the exposure and the spectrum). There is one lookup for every escape: a
   camera ray that misses the stone and a ray that leaves it through the pavilion at any
-  bounce see the same tray in the same direction. White is albedo 0.90 (the default),
-  Grey 0.18, Black 0.02; `backdrop = 0` is **As Lit**, the preset's own ground (nothing
-  below the girdle for the grading dome, the ISO convention), bit for bit as before. An
-  HDR map ignores the backdrop. The metrics, tilt curves and the optical overlay do not
-  read it.
+  bounce see the same tray in the same direction. The horizon is `y = 0` under a lighting
+  fixed to the stone. Under the Grading tray and the Contrast view it is the horizon of the
+  sky axis, so the tray stays behind the stone in every view. White is albedo 0.90 (the
+  default), Grey 0.18, Black 0.02; `backdrop = 0` is **As Lit**: the preset's own ground is
+  used unchanged (nothing below the horizon of the sky axis for the grading dome, the ISO
+  convention, and for the Contrast view). The Contrast view's Ray-Traced table
+  (`renderer/whitted/env.rs`) holds the tray too and is read at the height about the sky
+  axis. An HDR map ignores the backdrop. The metrics, tilt curves and the optical overlay do
+  not read it. The figures close the back of the stone: light that leaves through a
+  down-facing facet reads nothing, whatever its direction. The picture lights such a ray by
+  its direction, from the backdrop or from the preset's own ground.
 - **Stone shadow.** The optional "Stone Shadow" uses a horizontal plane touching the
   culet, at `y_p = y_min − 1e-5 R_b` (`y_min` the lowest vertex, `R_b` the bounding-sphere
   radius). Its spectral irradiance ratio is `T(p, λ) = E_with(p, λ) / E_open(λ)`,
@@ -514,25 +490,22 @@ rotation sense.
     Cranley–Patterson offset and `blocked` is 1 when the ray hits the bounding sphere and
     then the stone (tools included), else 0.
   - **Redirected fraction (photons).** A photon starts on the bounding-sphere disc of
-    radius `R_b` perpendicular to its emission direction and carries
-    `w = Λ π R_b² / N_emit` with `Λ = Σ e`. A photon that misses the stone is dropped (its
-    landing already counts as unblocked in `1 − B`). Each band `b` that leaves heading
-    down lands on the plane and deposits `w τ_b` by a bilinear splat over the four
-    nearest texel centers, so `C(texel, b) = Σ w τ_b / (A_texel E_open)` with
-    `A_texel = (2H / N)²`. Only `C` is filtered (see section 10); `B` never is.
-  - **Transport.** The 20 bands are centered at `λ_b = 390 + 20 b` nm. A segment of
-    length `L` in direction `d` transmits
-    `t_b = 1/(2 m) Σ_modes Σ_{j ∈ {2b, 2b+1}} exp(−(p_j L + q_j (d·axis)² L))`: each band
-    averages two of Ray-Traced's 10 nm absorption bins over the `m` absorption modes,
-    retaining directional pleochroism. The interior path follows a hero band
-    `h = j mod 20` (the index `n_h`), and each band's own direction is resolved only at
-    the final refraction out of the stone. At every surface the reflectances `R_b` of all
-    20 bands are computed and the branch probability is
-    `p_r = clamp(mean_b R_b, 0.02, 0.98)`, or exactly 1 or 0 when every `R_b` is 1 or 0.
-    A reflected path takes `τ_b ← τ_b R_b / p_r`, a transmitted one
-    `τ_b ← τ_b (1 − R_b) / (1 − p_r)`, so every band stays unbiased. From the eighth
-    bounce on, Russian roulette keeps a path with probability `q = min(1, max_b τ_b)` and
-    divides by `q`.
+    radius `R_b` perpendicular to its emission direction and carries incident flux
+    `w = Λ π R_b² / N_emit` with `Λ = Σ e`. A photon that hits the stone selects one of 20
+    spectral bands. Each group of 20 emissions within a photon chunk rotates the band
+    order independently, including a partial group at the end of a chunk. The selected band has probability `1/20` and a photon landing on the
+    tray deposits `20 w τ_b` into that band by a bilinear splat over four texel centers.
+    The band contribution to `C` is the deposited flux divided by `A_texel E_open`,
+    where `A_texel = (2H / N)²`. A separable Gaussian filters `C` using five rows of
+    scratch storage. The blocked fraction retains its original texel values.
+  - **Transport.** The 20 bands are centered at `λ_b = 390 + 20 b` nm. The selected band's
+    index determines refraction and its unpolarized Fresnel reflectance sets the reflection
+    probability at every interface. The band stays fixed during internal reflection and
+    re-entry from air gaps. An interior segment of length `L` in direction `d` transmits
+    `t_b = 1/(2 m) Σ_modes Σ_{j ∈ {2b, 2b+1}} exp(−(p_j L + q_j (d·axis)² L))`.
+    Each band averages two of Ray-Traced's 10 nm absorption bins over the `m` absorption modes,
+    retaining directional pleochroism. From the eighth bounce on, Russian roulette keeps an
+    interior path with probability `q = min(1, τ_b)` and divides the retained weight by `q`.
   - **Map geometry.** The map is centered on the midpoint `(c_x, c_z)` of the vertex
     ranges with half extent `H = 3 R_xz`, where `R_xz` is the largest horizontal distance
     of a vertex from the center. It has `N × N` texels (256 for Preview, 512 for Final)
@@ -547,8 +520,9 @@ rotation sense.
   - **Applying the factor.** An escaping downward ray intersects the plane and scales
     only its tray term: `tray = max(backdrop · T, f32::MIN_POSITIVE)`. The positive
     floor preserves the distinction between a fully dark tray and As Lit.
-  - **Where it applies.** Analytic studio lights with a backdrop, excluding "Contrast
-    view (ASET-style)" and HDR panoramas. Tilt views, metrics, thumbnails and optical
+  - **Where it applies.** Analytic studio lights with a backdrop, excluding the Grading
+    tray, "Contrast View (ASET-Style)" and HDR panoramas. Under the two lightings that stay
+    with the viewer the request is kept and applies under a studio light. Tilt views, metrics, thumbnails and optical
     overlays omit it. Preview maps serve the live viewport (an interactive render
     request); every other render (exports, jobs, final images, batches and the passes
     of an adaptive export) uses a Final map.
@@ -594,7 +568,7 @@ rotation sense.
     the reflected direction, without searching the stone, on CPU and GPU. Frosted facets
     keep their per-facet mean and do not see the floor.
   - **Where it applies.** As the shadow: analytic studio lights with a backdrop, excluding
-    "Contrast view (ASET-style)" and HDR panoramas. Otherwise the request is declined with
+    the Grading tray, "Contrast View (ASET-Style)" and HDR panoramas. Otherwise the request is declined with
     "Tray reflection needs a studio light with a backdrop." (or, for a stone that is not
     closed, "Tray reflection needs a closed, nondegenerate stone."), decided by
     `render_setup/tray_mirror.rs::tray_mirror_for`. Tilt views, metrics,
@@ -606,15 +580,18 @@ rotation sense.
   `exposure * METERED_PAPER_RADIANCE / (0.90 * E_rig / pi)`, an incident-light meter:
   white paper under any preset at any light pose gets the radiance the grading dome gives
   it (0.90, an off-white sheet after the ACES curve), and the user's exposure is a
-  compensation on top. The dome's own reading is 1, so the grading tray looks as before.
+  compensation on top. The dome's own reading is 1, so under the grading tray the exposure factor is the
+  user's exposure alone.
   HDR maps are not metered. Render jobs and the wire scene carry the
   metered value, so a worker or the CLI reproduces the picture without knowing about the
-  meter. Scores never read it (the metrics classify light against the rig's own ambient).
+  meter. Scores never read it: the figures read a dome, or under another lighting the light
+  against white paper in that same light, both at exposure 1
+  (`color/metrics/ledger/sky.rs::metric_sky`).
 
 ### 5.3 HDR panoramas
 
 `EnvironmentSource::HdrMap` looks up RGB and lifts it to a spectrum per channel with
-`renderer/env_map_spectrum.rs::rgb_to_spectral_radiance`. The triple is split into a
+`renderer/env_map/env_map_spectrum.rs::rgb_to_spectral_radiance`. The triple is split into a
 neutral part `w = min(r, g, b)` and a non-negative chroma remainder `(r - w, g - w, b - w)`.
 The neutral part is lifted with three wide asymmetric Gaussian bumps centred at 615, 545
 and 465 nm, whose coefficients come through a fixed 3x3 matrix (`NEUTRAL_TO_BUMP`) chosen
@@ -623,7 +600,8 @@ keeps its smooth wide-bump spectrum unchanged. The chroma is lifted with three n
 bumps centred at 635, 540 and 450 nm through an entrywise-positive matrix
 (`CHROMA_TO_BUMP`), so its coefficients are never negative and the final `max(0, ..)` never
 acts. XYZ is linear in the spectrum, so the sum reproduces the XYZ of the input triple
-exactly (to `f32` rounding) for every non-negative RGB, saturated primaries included.
+for every non-negative RGB, saturated primaries included, to within 2e-3 per linear-sRGB
+channel when the spectrum is integrated at 1 nm (`tests/env_map_tests.rs`).
 There is no metamerism, and values above 1.0 scale the bump height instead of acting
 narrow-band. No white balance is applied to an HDR frame (section 5.4). The CPU constants
 and the `mul_add` order are mirrored by the WGSL twins
@@ -642,7 +620,8 @@ world direction into the map's frame, and every direction drawn from the map is 
 into the world; the texel colors, the pdfs and the importance tables are unchanged. The scene
 carries the turn as `HdrOrientation`: a yaw, and a switch that adds the camera's yaw so the map
 turns with the camera. A map that is not turned (a yaw of exactly zero) returns each direction
-untouched, so it renders bit for bit as before.
+untouched: no rotation arithmetic is applied, so the lookup is bit-identical to an unrotated
+map.
 
 ### 5.4 White balance
 
@@ -677,144 +656,197 @@ chroma on a bright sapphire than Whiten.
 
 ## 7. The metrics model
 
-`color/metrics/evaluate.rs::evaluate_gem_optical_metrics` does **not** run the path
-tracer. It is an analytic fan:
+The figures describe what one eye sees of the stone from one direction. They do **not** run the
+spectral path tracer. A ray leaves the eye, meets the stone and is followed until its light has
+left the stone again. What is recorded is the **ledger** (`color/metrics/ledger/record.rs`): for
+every cell of the face the directions in which its light leaves (the leaves), and the share of the
+cell's incident light that each leaf carries. The ledger depends on the stone (planes, concave
+tools, finishes, material) and on the eye direction, not on the lighting. Every figure is a sum
+over it under a named sky and head, so one trace gives the figures under every light
+(`color/metrics/pose_figures.rs::trace_pose_set` and `sum_pose_figures`;
+`color/metrics/evaluate.rs::evaluate_gem_optical_metrics` is the two in a row).
 
-- **One scalar index per line.** Classification uses the d-line index, the fire replay
-  uses the F- and C-line indices (`evaluate.rs::build_grid_eval_setup`); each ray is
-  refracted in and followed for at most 10 internal bounces with unpolarised scalar
-  Fresnel transmittance (`color/metrics/ray_trace.rs::trace_wavelength`). Scattering inside
-  the stone is ignored; frosted facets are not (next bullet).
-- **Frosted facets.** Every face-up entry point has a `_finished` twin that takes
-  a `FinishedStone` (planes, tools and a per-facet `FacetFinish` list): the pose metrics, the
-  19-point profile, the metrics cache and the tilt sweeps; `OpticalImageRequest::finishes`
-  does the same for the diagnostic image. A frosted facet scatters through the shared
-  `GroundCtx` (`color/metrics/frosted.rs`) the way the render tracer's frosted bounce does.
-  The plain entry points are the twins with `FinishedStone::polished`, and an empty or
-  all-polished list is the polished stone, bit for bit; the cache key carries a `finishes_hash`
-  that is `0` for such a stone. A frosted figure is a Monte Carlo estimate: reproducible (each
-  draw is seeded from its ray bits, independent of the thread count) but not smooth, because a
-  small change of a facet angle re-rolls the draws, and Fire and Scintillation draw
-  independently in each temporal sub-pose. Only the Frosted finish is traced; Ground Fine and
-  Ground Coarse surface grades stay polished here (the metrics tracer has the single roughness
-  0.45).
-- **What the metrics ignore.** Oriented inclusions, Bragg domains (play-of-color,
-  schiller), the polish halo (TIS and scratches) and abraded edges are not in the fan. The
-  Checks tooltip, the Verdict and the Compare header say "Figures ignore Inclusions / Surface
-  Finish / Play-of-Color" when one is on.
-  Birefringence curves do reach the metrics: `Modes::for_material` uses
-  `extraordinary_index_at` and the principal-curve indicatrix per line.
-- **Lighting is the environment's** (`color/metrics/lighting.rs::ExitLighting`). The metrics
-  take the scene's `EnvironmentSource`, so a preset change moves the numbers the way it moves
-  the picture. A direction is lit when its radiance exceeds a threshold relative to the
-  ambient level, the median radiance over 96 golden-spiral directions spread evenly over the
-  upper hemisphere (the mean when that median is zero, as for a map that is black over half
-  the hemisphere). The radiance is the tracer's own rig radiance at 550 nm, or an HDR texel's
-  Rec. 709 luminance. The threshold is `SOURCE_OVER_AMBIENT` = 4 times the ambient level for
-  the Studio rigs and for an HDR map whose brightest reference direction exceeds 4 times the
-  ambient level (a pinpoint source on a dim surround), and `UNIFORM_FRACTION_OF_AMBIENT` =
-  0.5 times for every other model (tent, dome, ISO hemisphere) and for an HDR map without
-  such a peak. Aset is scored as IsoHemisphere (`scoring_preset`); exposure and backdrop are
-  ignored. A ray is "returned to the observer" when it leaves outside the head-shadow cone
-  and along a lit direction (`color/metrics/visibility.rs::ray_is_visibly_returned`). The
-  cone is the fixed cosine 0.96 (about 16 degrees) for the Studio rigs and HDR maps and
-  follows the scene's `head_shadow_deg` for the lit models
-  (`visibility.rs::head_shadow_cone_cos`).
-- **Sampling disc.** An 18 x 18 grid is kept where `u^2 + v^2 <= 0.70`
-  (`evaluate.rs::evaluate_gem_optical_metrics`, `classify.rs::classify_aperture_sample`).
-  A cell's ray origin lies `0.95 * half_width / sqrt(0.70)` per unit of `u` or `v` from the
-  view axis, where `half_width` is the stone's measured girdle half-width (the short axis of
-  an elongated outline, 1 for a design that does not measure), so the edge of the disc
-  reaches 95 % of the half-width at any size of design (`color/metrics/fan.rs`); the crown
-  rim beyond it is never sampled. The origins start 2.5 half-widths in front of the stone,
-  or 1.01 times the radius of the sphere around the model origin that holds every vertex when
-  that is larger, so they lie outside the stone at every tilt. Each cell uses five
-  sub-aperture directions.
-- **Fire** is the transmittance- and exit-cosine-weighted F/C exit-direction separation,
-  normalised by all incident rays and scaled by `FIRE_DEGREES_TO_DISPLAY_SCALE = 275`
-  (a display scale, not a fit); a pair contributes only when both traces leave by the same
-  facet after the same bounce count (`classify.rs`, the bifurcation gate).
+**Cells and rays.** A pose has one eye direction and parallel rays. The cells are a square grid
+in the view plane through the stone's origin: `FACE_GRID` = 48 cells across for every shown or
+stored pose figure, `SCREEN_GRID` = 24 inside search loops (`color/metrics/model.rs`). Half the
+side of the square is the widest vertex of the stone along the picture's right or down axis times
+`GRID_MARGIN` = 1.01, so the square holds the whole silhouette, the ends of an elongated outline
+included (`color/metrics/ledger/frame.rs::silhouette_half_extent`). Each cell's ray starts twice
+the bounding radius before its point (`anchored_cell_ray`). A cell whose ray misses the stone is
+not part of the face. Every energy and area figure reads the refractive indices at
+`FIGURE_WAVELENGTH_NM` = 589.3 nm, and the stone counts as clear: body color absorbs nothing in
+these figures. An index override moves the material's curves by one difference; a Cauchy curve
+moves exactly, any other curve becomes the Cauchy curve that is exact at 420, 589.3 and 620 nm and
+approximates it between them, and a flat curve stays flat
+(`pleochroma-cut-core`, `material/selection.rs::apply_overrides`).
+
+**The chain.** `color/metrics/ledger/chain.rs::trace_cell` follows the light of one cell from
+facet to facet. At a polished surface the light is split by the crate's own Fresnel amplitudes,
+with one Stokes vector carried along and the phase shift of total reflection
+(`color/metrics/ledger/interface.rs`); the light that leaves is a leaf, the reflection off the
+outside of the stone as glare, and the reflected light inside goes on. A birefringent stone is
+followed as up to two rays, one per crystal mode, with every polished surface solved by the
+crystal boundary solver of the path tracer (`color/metrics/ledger/crystal.rs`,
+`color/metrics/ledger/chain/walk.rs`). A frosted facet does not split the light: one seeded
+draw of the render tracer's ground lobe (`GroundCtx`, `alpha` 0.45) takes all of it, unpolarized
+(`color/metrics/frosted.rs`), so a frosted figure is a Monte Carlo estimate, reproducible but not
+smooth in the facet angles. Each segment starts `RESTART_SHARE` = 0.0001 girdle half-widths past
+the surface it left. The light of a ray stops being followed, and counts as **unresolved**, when
+it is below `CHAIN_CUTOFF` = 0.001 of the cell's incident light, after `CHAIN_MAX_SEGMENTS` = 128
+internal segments, when the cell has met `CHAIN_MAX_SURFACE_EVENTS` = 4096 surfaces, when it
+meets no facet, or when the crystal solver has no answer. On a stone with concave tools, light that leaves and meets the stone again is
+followed as a branch; at most `WORKLIST_CAPACITY` = 4 branches wait at one time, and a branch the
+list cannot take is unresolved (`color/metrics/ledger/chain/reentry.rs`). A leaf that leaves
+through a facet whose outward normal has `y` below `DOWN_FACING_Y` = -0.05 leaves through the back.
+
+**What the figures ignore.** Oriented inclusions, Bragg domains (play-of-color, schiller), the
+polish halo (TIS and scratches) and abraded edges are not in the ledger; the Checks tooltip, the
+Verdict and the Compare header say "Figures ignore Inclusions / Surface Finish / Play-of-Color"
+when one is on. Of the surface finishes only Frosted is traced; Ground Fine and Ground Coarse
+stay polished here. Every face-up entry point has a `_finished` twin that takes a
+`FinishedStone` (planes, tools and one `FacetFinish` per facet).
+
+**Skies and head.** A sky gives a leaf its light `L`, 1 being the white of the model, and the
+viewer's head a visibility `V` of its direction; a figure reads `L` (the head removed) and `L V`
+(`color/metrics/ledger/sky.rs::Sky::light_toward`). Every sky has a **closed back**: a leaf
+through the back reads 0, whatever its direction. The rated standard (`Sky::standard`) is an even
+dome about the line of sight: `L = smoothstep(-0.05, 0.05, c)` with `c` the dot product of the
+leaf and the axis, and the picture's soft head of `STANDARD_HEAD_DEG` = 16 degrees (dark within
+14, gone by 18). Every rating uses it (`color/metrics/canonical.rs::canonical_environment`). The
+comparison skies are an even dome, a dome that fades with `max(c, 0)` and a dome
+`2 c sqrt(1 - c^2)`, read with a hard head of 10 degrees. The figures of a view are scored under
+`color/metrics/ledger/sky.rs::metric_sky`: under the Grading tray and the Contrast view the
+standard dome with the scene's head angle, under every other studio preset and every HDR map the
+`RigSky` (`color/metrics/ledger/rig_sky.rs`). Its `L` is the picture's own light at 550 nm, at
+exposure 1 and without the tray, divided by the light of white paper lying flat where the tray is;
+it has a head only where the picture of the preset has one. The disc of the direct sun is read
+through a cone of `RIG_ACCEPTANCE_DEG` = 3 degrees, and an HDR map through a copy blurred over
+that cone. A light that gives white paper none has no reference: nothing is traced, and the
+observation is unavailable with `ObservationReason::MissingReference`.
+
+**Energy.** Each figure is a mean over the cells on the stone whose numbers are all finite
+(`color/metrics/ledger/budget.rs::BudgetSink`), in percent of the light on a cell; `w` is the
+weight of a leaf. **Brilliance** is `w L V` summed over the leaves that were inside the stone,
+**Glare** the same over the reflections off the surface, **Brightness** their sum, **head
+shadow** `w L (1 - V)` and **unresolved** the share that was not followed. These are the
+**active energy record** (`ActiveEnergy`, `color/metrics/types.rs`), which every sky has; a rig
+can light a direction above white, so Brilliance can pass 100 there. The **light budget**
+(`LightBudget`) exists under an even dome only: it adds **leak** (the weight of the leaves that
+went through the stone and out of its back) and **dark sky** (`w (1 - L)` of every other leaf),
+and Brilliance + Glare + Head shadow + Leak + Dark sky + Unresolved = 100. Only under a dome does
+the unresolved share bound the error that the cutoff leaves in an energy figure
+(`ActiveEnergy::unresolved_bounds_error`); under a rig or a map the missing light could count
+many times over. The **head ladder** (`HeadLadder`) holds Brilliance and Glare at head angles of
+0, 10, 16, 23 and 30 degrees and Brightness under the three comparison skies; a rig whose picture
+has no head has none.
+
+**Classes.** Each cell is sorted by its own shares, every light clamped to the white of the model
+(`color/metrics/ledger/appearance.rs`), the rules in this order. **Window**: at least
+`WINDOW_LEAK_SHARE` = 0.5 of its light goes out of the back. **Lit**: the light through the stone,
+glare left out, is at least `DARK_LUMINANCE_FACTOR` = 0.18 of white. **Extinct**: every other
+cell; it is extinct by the head when the head blocks at least as much as the back, the dark sky
+and the unresolved share together. Windowing and Extinction are the shares of the face in percent,
+and lit, window and extinct cells add up to 100.
 
 ### 7.1 Zones (ASET-style) and Contrast
 
-Two face-up figures come out of the same grid pass as the other metrics
-(`color/metrics/aset.rs`, filled by `accumulate.rs::fold_aset`; rustdoc: `crate::color::metrics`,
-`crate::color::metrics::aset`, and `crate::optics::raytracer::environment::aset_zone_amplitudes`).
-They read only the d-line trace, so both `MetricsWanted` passes (full and Fire-less) compute them and
-they do not depend on the lighting model: a lighting change recomputes them with Brilliance and
-changes no digit.
+Two face-up figures are read from the same ledger as the others
+(`color/metrics/ledger/appearance/zones.rs` and `contrast.rs`; the result is
+`color/metrics/aset.rs::AsetAreaShares`).
 
-- **One zone function.** `optics/raytracer/environment/rig.rs::aset_zone_amplitudes(d)` returns
-  `[red, green, blue, below]` along unit direction `d`. The Contrast view's `aset_radiance` calls it
-  and the metrics call it, so the picture and the counted shares cannot drift apart (test
-  `tests_aset_zones.rs` pins the radiance bit for bit). The rig is fixed overhead in the world frame:
-  green 0-45°, red 45-75° and blue 75-90° of elevation above the horizon plane, the ranges the
-  published ASET key uses. Face-up (every scored figure: `cam_yaw = 0`, `cam_pitch = 90°`) that is
-  exactly the viewer's frame. The edges are this program's own smoothing of the sharp limits: a
-  smoothstep on `d.y` (the sine of the elevation) across 43.4-46.6° (`ASET_EDGE_45_LO/HI`,
-  0.6871-0.7271) and 71.1-80.4° (`ASET_EDGE_75_LO/HI`, 0.9459-0.9859), times the horizon blend
-  `smoothstep(-0.05, 0.05, d.y)` (about ±2.87° around the horizon). Red, green and blue sum to the
-  horizon blend and `below = 1 - horizon_blend`, so the four amplitudes sum to one. For any exit with
-  `d.y > 0.05` the horizon blend is exactly 1 in `f32`, so `below` is exactly 0 there.
-- **Which zone a ray counts in.** Every camera ray of the grid that hits the stone (the existing
-  `total_rays`) carries five weights `AsetZoneWeights` that sum to one, or to one half per mode for an
-  anisotropic stone. Every ray weighs the same (an area share); there is no Fresnel or radiance
-  weight, and only the refracted path counts: first-surface glare, which the Contrast view's render
-  shows, is not in the shares.
-
-  | Ray fate | Weight |
-  | --- | --- |
-  | `Returned(ray)` (upward, visible) | `aset_zone_amplitudes(ray.exit_dir)` |
-  | `Extinct { exit_dir: Some(d) }` (upward exit, head-shadowed or unlit) | `aset_zone_amplitudes(d)`; most Blue comes from here |
-  | `Windowed` | Leak = 1 (the Windowing rays, so `leak_pct` and `windowing_pct` are the same bits: both are `(sum as f32 / n_total * 100).clamp(0, 100)`) |
-  | `Extinct { exit_dir: None }` (10 bounces, side exit, no hit) | Lost = 1 |
-  | `EntryBlocked`, `Invalid` | in the total and the spot's hits, in no zone |
-
-  Dark = Leak + Lost. Only Leak corresponds to ASET's leakage; Lost has no ASET counterpart and is
-  never called a color or zone of it.
-- **Identities** (hold under every lighting, within float rounding, up to the rare unclassified
-  rays): `Red + Green + Blue + Leak + Lost = 100 %`, and
-  `Extinction = Lost + (Red + Green + Blue) - Brilliance` (Red + Green + Blue is all the light that
-  leaves upward; Brilliance is the lit part of it outside the head shadow).
-- **Birefringent stones** (`stone.modes.is_some()`): each eigenmode adds its weights times
-  `MODE_WEIGHT` (0.5; `doubling.rs::accumulate_sample_pair`). The per-spot Blue share divides by the
-  sum of the mode weights of the spot's hit rays, so a doubled facet image that straddles a zone edge
-  reads as a half-blue spot and lowers Contrast a little.
-- **Frosted facets**: a scattered ray is classified by the direction it finally leaves in, like
-  Brilliance. The figures are the same reproducible Monte Carlo estimate as the other frosted
-  figures (per-ray seeds, independent of the thread count); Contrast is the noisiest because every
-  spot draws independently.
-- **Concave tiers**: the stone with tools goes through the same intersector, and a ray that leaves
-  through a groove wall is scored as having left (the simplification of section 12), so
-  a groove can add Leak or move a ray into another zone.
-- **Contrast** (`aset.rs::pattern_contrast`) is Pleochroma's own measure. For spot `i` of the
-  18 x 18 grid, `b_i` is the Blue weight of its rays over the weight of its rays that hit the stone
-  (0..1, mode-weighted). The pairs are every on-stone spot with its right neighbour and its lower
-  neighbour that is also on the stone (and has at least one hit):
-
-  ```
-  Contrast = 100 * sum over pairs of |b_i - b_j| / number of pairs      (0 with no pair)
-  ```
-
-  The disc `u^2 + v^2 <= 0.70` holds 180 spots and 328 pairs on a full grid (test
-  `the_full_disc_has_180_spots_and_328_pairs`). The result lies in 0-100: 0 for no blue, all blue
-  or one smooth patch; a perfect checkerboard reads 100; one spot flipping from bright to blue moves
-  at most 4 of the 328 pairs, about 1.2 points. Only Blue counts as shadow; Leak and Lost are not
-  shadow, so an edge between a Blue and a Dark spot counts like one between Blue and bright. The
-  spots are 6.3 % of the girdle width apart, so finer patterns average out, and the figure moves a few
-  points when the stone is turned under the grid. A high value means finely broken-up shadow, not an
-  AGS Ideal grade. GIA and AGS describe contrast in words only (the relative size, arrangement and
-  contrast of bright and dark areas seen face-up; Moses et al., Gems & Gemology 40(3), 2004); no
-  numeric formula is published, so this one is not a GIA or AGS figure.
-- **Determinism.** The five zone sums and the Contrast differences are `f64`, summed in a fixed
-  order (rays in grid order, spots row-major, the right pair before the lower pair), so thread count
-  and platform cannot change a digit. The cache needs nothing new: `MetricsCache` stores the whole
-  `GemOpticalMetrics`, and its key already holds every input the shares depend on.
-- **Elongated outlines.** The fan disc covers 95 % of the half-width along the short axis only
-  (`fan.rs`), so the ends of an oval or emerald are outside every face-up figure, these included.
+- **One zone function.** `optics/raytracer/environment/rig/aset.rs::aset_zone_amplitudes_about(d,
+  axis)` returns `[red, green, blue, below]` of the unit direction `d` about the unit direction
+  `axis`, with `sin e = dot(d, axis)` the sine of the elevation above the plane normal to `axis`.
+  `aset_zone_amplitudes(d)` is the same about `+Y`, table up. The Contrast view's `aset_radiance`
+  calls it about the sky axis of the frame, and the figures of a view call it about the line of
+  sight, so the picture and the counted shares follow one rule (test `tests_aset_zones.rs` pins the
+  radiance bit for bit). The zones are green 0-45°, red 45-75° and blue 75-90° of that elevation,
+  the ranges the published ASET key uses; they stay with the viewer. The edges are this program's
+  own smoothing of the sharp limits: a smoothstep on `sin e` across 43.4-46.6°
+  (`ASET_EDGE_45_LO/HI`, 0.6871-0.7271) and 71.1-80.4° (`ASET_EDGE_75_LO/HI`, 0.9459-0.9859),
+  times the horizon blend `smoothstep(-0.05, 0.05, sin e)` (about ±2.87° around the horizon). Red,
+  green and blue sum to the horizon blend and `below = 1 - horizon_blend`, so the four amplitudes
+  sum to one. For any exit with `sin e > 0.05` the horizon blend is exactly 1 in `f32`, so `below`
+  is exactly 0 there. The figures' closed back and the picture's backdrop are two things: the
+  figures count light that leaves through a back facet as leak whatever its direction, and the
+  picture shows the backdrop, or black with As Lit, below the horizon.
+- **Which zone a cell counts in.** A cell's zones are those of its **main leaf**, the leaf with
+  the most weight among those that were inside the stone, the first one on a tie; the elevation is
+  measured from the plane perpendicular to the line of sight of the pose. A cell without such a
+  leaf, or with more unresolved light than its main leaf carries, is Lost; a main leaf through the
+  back is Leak; any other cell adds the four amplitudes of its main leaf, the `below` one to Leak.
+  Glare takes no part. Every cell weighs the same (an area share), and Red + Green + Blue + Leak +
+  Lost = 100. Only Leak corresponds to ASET's leakage; Lost has no ASET counterpart and is never
+  called a color or zone of it. The zone Leak is decided by the main leaf and Windowing by the
+  whole light of a cell, so the two are not one number.
+- **Contrast** (`color/metrics/ledger/appearance/contrast.rs`) is Pleochroma's own measure. The
+  lightness of a cell is the CIE `L* / 100` of the light the eye gets from it, glare included,
+  above white counted as white. Contrast is 100 times the mean difference in lightness over every
+  pair of left-right and up-down neighbors that both have a value, times the grid over
+  `CONTRAST_GRID` = 48, at most 100, and 0 without a pair. An evenly bright or evenly dark face
+  reads 0. A high value means a finely broken pattern of bright and dark, not a better grade. GIA
+  and AGS describe contrast in words only (the relative size, arrangement and contrast of bright
+  and dark areas seen face-up; Moses et al., Gems & Gemology 40(3), 2004); no numeric formula is
+  published, so this one is not a GIA or AGS figure.
 - **Trademark.** ASET is a registered trademark of the Gemological Institute of America, Inc. (GIA).
   Pleochroma is not affiliated with or endorsed by GIA or the American Gem Society; "ASET-style"
   only means that the zones use the same elevation ranges.
+
+### 7.2 The tilt sweep
+
+A sweep covers the four azimuths 0, 45, 90 and 135 degrees with 181 tilts each, from -90 to +90
+degrees in steps of one (`color/metrics/sweep.rs`). The table-up pose is the rating's own pose and
+is the same value at tilt 0 of every axis, so a sweep of all four axes traces it once: 721 poses
+(`total_evaluations`). Each pose is one trace on the `FACE_GRID` square of its own view, summed as
+it runs (`color/metrics/pose_batch/pose_sinks.rs`). The stored curves are Brilliance, Extinction
+and Windowing under the standard: the sky and the head stay with the viewer while the stone is
+tilted. A sweep of all axes reads further curves from the same leaves
+(`color/metrics/sweep/extras.rs::AxisExtras`): the parts of the light budget, Brilliance without a
+head, the three curves for a dome that stays with the stone (a viewer who walks around it, where
+the zenith is over the table), Brightness under the even and the fading dome with the hard head,
+and figures of the table cells, those whose ray enters through the table. A point without a value
+holds -1. **Tilt to window** is the smallest tilt at which the Windowing of a half axis reaches
+`WINDOW_ONSET_PCT` = 10, interpolated between two degrees, and "never" when none does
+(`color/metrics/sweep/window_onset.rs::tilt_to_window`).
+
+### 7.3 Fire, Scintillation and the rock difference
+
+**Fire** (`color/metrics/ledger/fire.rs`) is the returned light that can show a spectral color.
+Every leaf that was inside the stone and carries at least `FIRE_LEAF_MIN` = 0.05 of its cell's
+light is followed again along its own path, surface by surface, at `FIRE_BLUE_NM` = 420 nm and at
+`FIRE_RED_NM` = 620 nm (`color/metrics/ledger/dispersion.rs::leaf_dispersion`); in a
+birefringent stone the leaf's own ray is followed with the crystal of each wavelength. The angle
+`delta` between the two exit directions is the spread of the leaf. A leaf is **unpaired** when its
+path cannot be followed at both wavelengths: another surface or none is met, a passage is a total
+reflection, the crystal solver has no answer, or the light of a concave stone meets it again. The
+color fill `f(delta)` rises linearly from 0 at `atan(FIRE_SPREAD_LO_MM / REFERENCE_DISTANCE_MM)`
+(2.0 mm at 300 mm, 0.382 degrees) to 1 at `atan(FIRE_SPREAD_HI_MM / REFERENCE_DISTANCE_MM)`
+(6.4 mm, 1.222 degrees). Fire is `100 / M` times the sum of `w f(delta) L V` over the paired
+leaves, `M` the cells on the stone with finite numbers; the weight of the unpaired strong leaves
+and the mean spread of the returned light are reported beside it.
+
+**Scintillation** and the **rock difference** (`color/metrics/ledger/rock.rs`) use five views on
+the cells of the pose: the pose and the same view turned by `ROCK_DEG` = 3 degrees about its right
+and about its up axis, both ways. The light and the viewer stay where they are, so the direction
+of a leaf of a turned view is turned back before the sky and the head are read. Scintillation is
+100 times the mean over the cells of the largest lightness less the smallest; the rock difference
+is 100 times the mean of half the difference of the two views about one axis plus half that about
+the other. Both are means over the same cells: those on the stone with a value in all five views.
+Without such a cell there is no figure.
+
+### 7.4 Other consumers and determinism
+
+**Doubling** (`color/metrics/doubling.rs::DoublingSink`) is the mean angle in arc-minutes between
+the strongest leaf of each of the two rays of a cell, where both leave through one facet and light
+the eye, weighted by the two weights and exit cosines; it is 0 without such a pair. The face-up
+tone reads the leaves that were inside the stone, each with `w L V` at its path through the stone
+(`color/metrics/tone/sink.rs`). The pattern stack classes each cell under the standard
+(`color/metrics/pattern.rs`), and the diagnostic image follows the chain along the rays of its
+perspective camera (`color/metrics/image.rs`, `color/metrics/image_scint.rs`). Sums are `f64`,
+over the cells in row order and the leaves of each in ledger order; rows are split statically over
+the workers, so the result does not depend on the number of threads. The optics call the
+platform's `sin`, `cos`, `atan` and `atan2`, so the figures are deterministic per platform and
+not promised equal across platforms.
 
 ## 8. The GPU routing predicate
 
@@ -837,23 +869,23 @@ With "Stone Shadow", spectral GPU tracing uses the megakernel with an additional
 storage buffer. Other spectral GPU routes, including browser event wavefront and
 legacy wavefront, or an adapter without spare buffer capacity, render on the CPU.
 Ray-Traced uses the same map on CPU and GPU; its RGB factors occupy the existing
-environment buffer. Beam tracing (in a build with the retired `beam` feature) and the path cache decline the shadow visibly.
+environment buffer. The path cache declines the shadow visibly.
 
 With "Tray Reflection", spectral GPU tracing uses the same megakernel tray variant: the
 buffer's header words 10 to 12 carry the mirror (see [gpu.md](gpu.md)), and a mirror-only
 scene uploads a header-only buffer. The event wavefront, the legacy wavefront and devices
 or pipelines that cannot run the variant render on the CPU ("Tray reflection is traced on
 the CPU on this graphics card."); Ray-Traced GPU never declines it, since its row is always
-carried. Ray-Traced GPU gets one more uniform row. Beam tracing (in a build with the retired
-`beam` feature) declines the reflection ("Beam tracing off: the tray reflection is traced
-without beams.") and so does the path cache ("Path cache off: the tray reflection needs paths the cache does
-not keep."), both visibly.
+carried. Ray-Traced GPU gets one more uniform row. The path cache declines the reflection
+("Path cache off: the tray reflection needs paths the cache does not keep.") visibly.
 
 ## 9. Deliberate deviations from physical truth — do not "fix" these
 
 - **The reflect/transmit selection clamp** (section 2.2) — `[0.02, 0.98]`, used for the
   branch draw *and* its weight. Without it, grazing incidence puts `1/p` at 1e4 and
-  produces fireflies; with it the estimator is still unbiased.
+  produces fireflies; with it the estimator is still unbiased. The clamp bounds the weight of a
+  branch that is really random: a branch that is exactly deterministic (a reflectance of exactly
+  0 or 1, or a crystal channel of exactly zero power) is not randomized.
 - **The path-density clamp** (section 2.2) — `[1e-4, 1 - 1e-4]`, only inside `path_pdf`.
   It keeps every technique's density positive so the MIS weights stay finite.
 - **The Russian-roulette survival floor** — `q = max_intensity.clamp(0.05, 1.0)` with a
@@ -892,38 +924,32 @@ those pixels through unfiltered, so the reflection stays noisier than the direct
 
 ## 10. Known simplifications and asymmetries (measured or bounded, not deliberate)
 
-- **Biaxial entry energy** is off by `0.5 (R_B - R_A)` (section 2.5).
-- **Mode relabelling** uses the hero's `R_o / (R_o + R_e)` for all eight channels, and 50/50
-  for biaxial materials (section 2.4).
 - **NEE exit transmittance** and the **frosted BSDF split** use the hero channel's index /
   reflectance for every channel (sections 3 and 4).
-- **Frosted entry mode draw** ignores incident polarisation (section 2.3).
-- **`spectral_mis_weight` fallback** to weight 1.0 when the density sum underflows
-  (section 1).
-- **The three spectral-MIS weight sites disagree on the underflow edge case.** When the
-  density sum (over all channels, or over a channel's family) is at most `1e-12`,
+- **Frosted entry mode draw** ignores incident polarization (section 3).
+- **`spectral_mis_weight` fallback** to weight 1.0 when the density sum is at most `1e-12`;
+  the densities are relative to the hero's (rescaled once per bounce, section 1), so only a
+  family that carries no light reaches it.
+- **The three spectral-MIS weight sites disagree on the `1e-12` edge case.** When the
+  density sum (over all channels, or over a channel's family) is at most `1e-12`, which with
+  the densities relative to the hero's (rescaled once per bounce, section 1) only a family
+  that carries no light reaches,
   `color.rs::spectral_mis_weight` and the family weight of
   `color.rs::integrate_channels_to_xyz_families` return 1.0, while the collected-leaf weight
   `refraction/exit_split.rs::leaf_mis_weight` returns 0.0 (the leaf is dropped). The case is a
   "should not happen" one (a live hero keeps its own density in every family it belongs to);
   `leaf_mis_weight` also returns 0.0 when the hero is not in the family, which is the correct
   value there.
-- **The closed-form uniaxial TIR branch assumes total reflection.** A channel past its own
-  critical angle skips the boundary solve and keeps its Stokes vector and `path_pdf` unchanged,
-  which takes the total reflectance as exactly 1 (`refraction/tir.rs::apply_tir_bounce`). The
-  solve returns 1 within 1e-3 there, bounded by
-  `uniaxial_fresnel/tests.rs::internal_total_reflectance_is_one_past_the_critical_angle`. The
-  hero's solve still runs, for the o-to-e relabelling probability.
 - **Chromatic termination at interior events**: a companion whose direction diverges at
   an entry event loses its radiance for the rest of the trace (only the exit event is
   split), and the mismatched fraction is re-sampled by other samples that draw that
   channel as hero.
 - **Mismatched-direction re-entry** at an exit probe is truncated (energy loss, section 2.6).
 - **Mueller depolarisation** at scatter and frosted events is total.
-- **HDR spectral lift** has no round-trip guarantee for saturated colors (section 5.3).
-- **Metrics** score light against the environment's own ambient level, but follow
-  unpolarised single-wavelength rays with no scattering and never sample the crown rim
-  (section 7).
+- **HDR spectral lift** has no metamerism: every color gets one fixed smooth spectrum, and the
+  XYZ of saturated colors round-trips to within the integration error stated in section 5.3.
+- **Figures** are computed for one eye direction per pose and for a clear stone at one
+  wavelength (Fire at two), without scattering inside the stone (section 7).
 - **Render-physics approximations.** The compensation table divides by the
   directional albedo of the whole ground event and uses the geometric-mean width for an
   anisotropic lobe; the directionality of multiple microfacet scattering is not modelled.
@@ -932,15 +958,33 @@ those pixels through unfiltered, so the reflection stays noisier than the direct
   between the presets. The GPU-versus-CPU Tier 2 ULP budgets of the oriented, Bragg and
   surface kernels (1024 to 2048) are provisional until a recorded harness run confirms them.
 
-The stone shadow uses twenty 20 nm bands over 380–780 nm. Preview maps are
-256 × 256 with 256 gathered directions per texel and 1,500,000 emitted photons;
-Final maps are 512 × 512 with 1,024 directions and 12,000,000 photons.
+The stone shadow uses twenty 20 nm bands over 380–780 nm. Preview maps start at
+256 × 256 texels with 256 gathered directions per texel and 1,500,000 emitted photons;
+Final maps start at 512 × 512 texels with 1,024 directions and 12,000,000 photons.
+The side of a map grows with the frame that holds the whole shadow: the base size is
+multiplied by a frame scale between 1 and 2 (`MAX_RESOLUTION_SCALE`), so a map is never
+smaller than its base size and never larger than twice it.
 The map extends three stone radii in the x/z plane and fades smoothly to one over
 its outer 15 %. Only the redirected term is filtered: a separable radius-two
 Gaussian with σ = 0.75 texel. Bilinear filtering uses texel centers, with linear
 interpolation between wavelength-band centers. Outside the map the factor is one.
 The live viewport (an interactive render request) gets Preview maps; exports, jobs,
 final images, batches and the passes of an adaptive export get Final maps.
+
+## Capabilities at a glance
+
+Each value below is the constant or the tested bound of the code; the doc-facts tests read the
+table and compare every row.
+
+| Capability | Value |
+| --- | --- |
+| Concave tools per stone (CPU tracer and GPU) | up to 128 |
+| Tool binding on the GPU | the megakernel and, through `accumulate_with_tools`, the event-wavefront kernels (`docs/gpu.md`) |
+| Absorption | attenuates the light at the wavelength it travels at; adds nothing at another wavelength |
+| HDR spectral lift, saturated colors | round trip to within 2e-3 per linear-sRGB channel |
+| Preview stone shadow map | 256 texels per side; 256 directions; 1500000 photons |
+| Final stone shadow map | 512 texels per side; 1024 directions; 12000000 photons |
+| Stone shadow map side | the base side times a frame scale of 1 up to 2 |
 
 ## 11. Bit-exact golden tests
 
@@ -953,12 +997,14 @@ kernel's text and parameter block gain the mirror row, whose all-zero value keep
 path.
 
 `tests/raytracer_tests/golden_regression.rs` pins `f32::to_bits()` patterns of
-`trace_spectral_ray` on real materials; `optics/raytracer/environment/tests.rs`
-(`BASELINE_BITS`) pins the studio environment; `renderer/tonemap.rs` and
-`renderer/frame_denoise.rs` pin output hashes; `tests/denoise_tests.rs` pins the
+`trace_spectral_ray` on real materials; `optics/raytracer/environment/tests/baseline_tests.rs`
+(its `tests_baseline_bits.txt` table) pins the studio environment; `renderer/tonemap.rs` and
+`renderer/frame_denoise.rs` pin output hashes; `tests/denoise_tests/main.rs` pins the
 denoiser; and, with the `gpu` feature, `renderer/gpu/pin_tests.rs` pins whole-frame
 `cpu_accumulate` output. They exist to catch *any* unintended drift in render output,
-however small, across a refactor.
+however small, across a refactor. Values that hold the bits of the platform math library are
+those of x86_64 Linux with glibc and are compared there only; `scripts/run_pins.sh` runs every
+pin of the workspace.
 
 **The convention is not "these values must never change" — it is "these values must never
 change silently."** When a genuine physics fix moves the pinned bits (a white-balance
@@ -1022,10 +1068,11 @@ the old code and stays bit-identical.
 - **Edge rounding.** `shading_normal_near_edge` blends toward the nearest *plane*, so it is
   skipped for a hit on a tool surface and for a plane hit within the rounding radius of a
   tool.
-- **Metrics.** The grid, scintillation and tilt-sweep tracers use the same intersector. Their
-  single-wavelength loop still ends at the first exit, so a ray that would re-enter across a
-  groove counts as having left. The 18 x 18 fan is a fixed sample set and under-samples a
-  narrow groove just as it under-samples a narrow facet.
+- **Figures.** The chain of the figures uses the same intersector and tests every leaf of a stone
+  with tools against it: light that meets the stone again is followed as a branch, and what the
+  list of `WORKLIST_CAPACITY` = 4 waiting branches cannot take, or what is below the cutoff, is
+  unresolved (`color/metrics/ledger/chain/reentry.rs`). The cell grid is a fixed sample set and
+  under-samples a narrow groove just as it under-samples a narrow facet.
 - **Caches.** `hash_geometry` extends `hash_planes` with the tool bytes only when tools are
   present, so a planar key is unchanged.
 
@@ -1036,8 +1083,9 @@ Every consumer of facet planes reads the same conventions (`geometry/plane.rs`,
 
 - **Half-space form.** A plane is `n . x + d <= 0` with a unit outward normal `n` and
   `d < 0`, so the origin is strictly inside (`GpuFacetPlane`, the form the tracer and the GPU
-  read). `GpuFacetPlane::new` normalizes `normal` and keeps `d` as the offset along the unit
-  normal: it does not rescale `d`, and a zero normal gives NaN components.
+  read). `GpuFacetPlane::try_new` normalizes `normal` and keeps `d` as the offset along the unit
+  normal: it does not rescale `d`, and a zero normal or a non-finite coefficient is a
+  `FacetPlaneError`.
   `GpuFacetPlane::to_halfspace_f64` gives the other form, `n . x <= m` with `m = -d`, which
   `stone_metrics` and the SIMD feasibility scan read.
 - **Tier side.** `geometry/plane.rs::tier_is_crown_side` decides crown or pavilion from the

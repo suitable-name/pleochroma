@@ -86,11 +86,22 @@ impl std::fmt::Display for JumpError {
     }
 }
 
-/// Whether `new`, the inverse a coalesced call just produced, reaches the same places as
-/// `kept`, the inverse on the undo stack: the same variant, on the same tiers. Only then does
-/// `kept` undo everything `new` would.
+/// Whether `new`, the inverse a coalesced call just produced, reaches no place that `kept`,
+/// the inverse on the undo stack, does not: the same variant, on the same tiers. Only then
+/// does `kept` undo everything `new` would.
+///
+/// A batch is read part by part: every part of `new` must be reached by some part of `kept`.
+/// The first step of a depth drag over a target is a batch (clear the target,
+/// set the constraint) and its later steps a lone constraint; the batch still undoes them
+/// all, so they merge into it and one undo restores the whole rule.
 fn inverse_reaches_same_targets(kept: &Edit, new: &Edit) -> bool {
     match (kept, new) {
+        (_, Edit::Batch(parts)) => parts
+            .iter()
+            .all(|part| inverse_reaches_same_targets(kept, part)),
+        (Edit::Batch(parts), single) => parts
+            .iter()
+            .any(|part| inverse_reaches_same_targets(part, single)),
         (Edit::RetargetAngles { changes: a }, Edit::RetargetAngles { changes: b }) => {
             let tiers = |changes: &[(usize, f64, f64)]| -> Vec<usize> {
                 let mut tiers: Vec<usize> = changes.iter().map(|&(index, _, _)| index).collect();
@@ -103,12 +114,6 @@ fn inverse_reaches_same_targets(kept: &Edit, new: &Edit) -> bool {
         (Edit::SetConstraint { index: a, .. }, Edit::SetConstraint { index: b, .. })
         | (Edit::SetIndices { index: a, .. }, Edit::SetIndices { index: b, .. })
         | (Edit::ModifyTier { index: a, .. }, Edit::ModifyTier { index: b, .. }) => a == b,
-        (Edit::Batch(a), Edit::Batch(b)) => {
-            a.len() == b.len()
-                && a.iter()
-                    .zip(b)
-                    .all(|(a, b)| inverse_reaches_same_targets(a, b))
-        }
         (a, b) => std::mem::discriminant(a) == std::mem::discriminant(b),
     }
 }
@@ -171,7 +176,7 @@ impl History {
 
     /// The most steps the undo stack holds. Beyond it the oldest step is dropped, and the
     /// design before that step is no longer reachable.
-    const MAX_UNDO_STEPS: usize = 1000;
+    pub const MAX_UNDO_STEPS: usize = 1000;
 
     /// A fresh, empty history (nothing to undo or redo), coalescing with the
     /// default [`Self::COALESCE_WINDOW`] (500ms).

@@ -11,11 +11,22 @@ use super::{
 /// oldest catalogue tables ([`seed_pre_migration_db`]) with one design (entry 1), and
 /// `diagram_previews`/`diagram_tilt_curves` with their BLOBs already last, holding one row each
 /// for entry 1. Closed, so the next `Database::new` runs the migration.
-fn seed_pre_fingerprint_db(label: &str) -> std::path::PathBuf {
+///
+/// The design states a refractive index: without one the open drops the cached results of
+/// an index pick as stand-ins, which is another step than the one tested here.
+fn seed_pre_fingerprint_db(label: &str) -> super::fixtures::TempDbPath {
     let path = temp_db_path(&format!("fingerprint_{label}"));
     seed_pre_migration_db(
         &path,
-        &[("Legacy", "local://legacy.asc", None, None, None, None, None)],
+        &[(
+            "Legacy",
+            "local://legacy.asc",
+            Some("1.54"),
+            None,
+            None,
+            None,
+            None,
+        )],
     );
     let conn = Connection::open(&path).unwrap();
     conn.execute_batch(
@@ -121,7 +132,6 @@ fn a_pre_fingerprint_database_gains_the_column_ahead_of_the_blobs_and_keeps_ever
     );
 
     drop(db);
-    std::fs::remove_file(&path).ok();
 }
 
 #[test]
@@ -139,7 +149,6 @@ fn adding_the_fingerprint_column_is_idempotent() {
     assert_eq!(db.get_preview_images(1).unwrap().front, Some(vec![1, 2]));
 
     drop(db);
-    std::fs::remove_file(&path).ok();
 }
 
 #[test]
@@ -157,11 +166,10 @@ fn a_fresh_database_has_the_column_before_the_blobs() {
     );
 
     drop(db);
-    std::fs::remove_file(&path).ok();
 }
 
 /// A cache row whose design is gone can only come from a tool that ran with foreign keys off.
-/// The rebuild copies rows with foreign keys on, so an orphan used to fail the copy and with it
+/// The rebuild copies rows with foreign keys on, so an orphan would fail the copy and with it
 /// `Database::new`, on every start. Now the orphan is left behind and every real row is kept.
 #[test]
 fn an_orphan_cache_row_does_not_stop_the_fingerprint_rebuild() {
@@ -207,5 +215,4 @@ fn an_orphan_cache_row_does_not_stop_the_fingerprint_rebuild() {
     }
 
     drop(db);
-    std::fs::remove_file(&path).ok();
 }

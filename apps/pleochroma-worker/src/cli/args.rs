@@ -1,6 +1,7 @@
 //! The parsed-argument types [`super::parse::parse`] produces -- one struct per
 //! subcommand, plus the [`Command`] enum that wraps them.
 
+use super::transport::Transport;
 use pleochroma_net::messages::{PeerRole, adaptive::PayloadChoice};
 use std::{
     net::{IpAddr, SocketAddrV4},
@@ -26,16 +27,43 @@ pub enum ComputeMode {
     /// declines (no adapter, unsupported material); this turns off only the
     /// concurrent split. Rejected at parse time without the `gpu` feature.
     OnlyGpu,
-    /// CPU only -- forces [`pleochroma::renderer::gpu_backend::GpuBackend::disabled`]
+    /// CPU only -- forces `pleochroma::renderer::gpu_backend::GpuBackend::disabled`
     /// even on a `gpu`-feature build with a usable adapter. Always valid, on any build.
     OnlyCpu,
+}
+
+/// The image engine `render --engine` names.
+///
+/// One type for the flag: the parser makes it from the text and `render_cmd` matches it
+/// exhaustively, so a third engine cannot be added in one place and forgotten in the other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EngineChoice {
+    /// `--engine path`: the path tracer.
+    Path,
+    /// `--engine ray`: the ray tracer.
+    Ray,
+}
+
+impl EngineChoice {
+    /// Reads the value of `--engine`.
+    ///
+    /// # Errors
+    ///
+    /// A message when the value is neither `path` nor `ray`.
+    pub fn from_flag(value: &str) -> Result<Self, String> {
+        match value {
+            "path" => Ok(Self::Path),
+            "ray" => Ok(Self::Ray),
+            _ => Err("--engine must be path or ray".to_owned()),
+        }
+    }
 }
 
 /// Arguments of `pleochroma-worker render`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RenderArgs {
     /// Optional image-engine override; absent preserves the JSON scene choice.
-    pub engine: Option<String>,
+    pub engine: Option<EngineChoice>,
     /// Scene file to render.
     pub scene: PathBuf,
     /// Output image path.
@@ -55,19 +83,15 @@ pub struct RenderArgs {
 
 /// Arguments of `pleochroma-worker serve`.
 #[derive(Debug, Clone, PartialEq)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "mirrors the `serve` command-line flags; the fields are independent switches"
-)]
 pub struct ServeArgs {
-    /// Listen address (`host:port`).
+    /// Listen address: an IP address and a port (`ip:port`).
     pub bind: String,
     /// `0` means "let the OS decide" -- see `render_core::effective_thread_count`.
     /// Governs only the CPU tracer -- see `USAGE_SERVE`'s `--threads` entry.
     pub threads: usize,
     /// Whether to bind a non-loopback address.
     pub allow_remote: bool,
-    /// CA certificate path. Required by `serve::run` unless `insecure_no_tls` is set;
+    /// CA certificate path. Required by `serve::start` unless `transport` is `InsecureNoTls`;
     /// left optional here because parsing doesn't validate that dependency.
     pub ca: Option<PathBuf>,
     /// Server certificate path.
@@ -76,13 +100,13 @@ pub struct ServeArgs {
     pub key: Option<PathBuf>,
     /// The VIEWER allowlist. Defaults to `pki::default_viewer_allowlist_path(ca)`
     /// (`allowlist-viewers.txt` next to `--ca`, or a pre-role `allowlist.txt` while only
-    /// that exists) when `None` -- see `serve::run`. A missing default file is created
+    /// that exists) when `None` -- see `serve::start`. A missing default file is created
     /// empty at start-up; a missing explicit path is an error.
     pub allowlist: Option<PathBuf>,
-    /// Accept any client certificate that chains to the CA, skipping the allowlist.
-    pub trust_any_client_cert: bool,
-    /// Serve plain TCP without TLS.
-    pub insecure_no_tls: bool,
+    /// TLS with the CA, or plain TCP (`--insecure-no-tls`). Everything that needs TLS
+    /// (trusting any client certificate, the pairing listeners, the worker port) lives
+    /// inside the TLS variant, so plain TCP cannot carry it.
+    pub transport: Transport,
     /// `--only-gpu`/`--only-cpu` (default `Hybrid`) -- see [`ComputeMode`]. `OnlyCpu`
     /// forces `Backend::Cpu` for every request even with a usable GPU adapter. Only
     /// meaningful with [`Self::render`]; either flag implies it.
@@ -91,35 +115,16 @@ pub struct ServeArgs {
     /// its own CPU/GPU lane. Without it `serve` serves the library and accepts joining
     /// workers, but never traces a sample itself and never acquires the GPU.
     pub render: bool,
-    /// `--enroll-bind`: address for the VIEWER token-based enrollment listener. Defaults
-    /// to the same host as `bind`, one port up (7879 for the default 7878). Unused when
-    /// `insecure_no_tls` is set.
-    pub enroll_bind: Option<String>,
-    /// `--no-enroll`: don't start either enrollment listener (viewer or worker).
-    pub no_enroll: bool,
-    /// `--worker-bind`: address of the worker port joining workers dial. Defaults to the
-    /// same host as `bind`, two ports up (7880 for 7878).
-    pub worker_bind: Option<String>,
-    /// `--worker-enroll-bind`: address for the WORKER enrollment listener. Defaults to
-    /// the worker port's host, one port up (7881 for 7880).
-    pub worker_enroll_bind: Option<String>,
-    /// `--no-workers`: don't open the worker port (nor its enrollment listener).
-    pub no_workers: bool,
-    /// `--worker-allowlist`: fingerprints of trusted WORKER certificates. Defaults to
-    /// `allowlist-workers.txt` next to `--ca`.
-    pub worker_allowlist: Option<PathBuf>,
-    /// `--db <path>`: the design-library database this `serve` instance serves (see
-    /// `crate::serve::library`). `None` uses `facet_diagrams.sqlite` relative to the
-    /// working directory.
-    pub db: Option<PathBuf>,
-    /// `--no-library`: serve no design library at all ("rendering only"). Without it, a
-    /// missing `--db` falls back to `facet_diagrams.sqlite`. With it, nothing is opened or
-    /// created for the library, and the jobs and cache folders are anchored on the data
-    /// folder instead of the library file: the data folder of the loaded settings (the
-    /// window), else the folder above the one holding `--ca`, else the working directory.
-    /// Cannot be combined with `--db`.
-    pub no_library: bool,
-    /// `--max-connections <n>`: the most connections `serve::run` handles at once
+    /// The design library this `serve` instance serves (see `crate::serve::library`):
+    /// `--db <path>` is [`Library::Db`], no flag is [`Library::Default`]
+    /// (`facet_diagrams.sqlite` relative to the working directory), `--no-library` is
+    /// [`Library::None`] ("rendering only": nothing is opened or created for the library,
+    /// and the jobs and cache folders are anchored on the data folder instead of the
+    /// library file: the data folder of the loaded settings (the window), else the folder
+    /// above the one holding `--ca`, else the working directory). `--db` and
+    /// `--no-library` cannot be combined.
+    pub library: Library,
+    /// `--max-connections <n>`: the most connections `serve::start` handles at once
     /// (default 64, see `serve::ConnectionLimiter`), counted separately for the viewer
     /// port and for joined workers on the worker port -- each listener gets its own cap
     /// of `n`, regardless of transport (TLS or `--insecure-no-tls`) or build mode
@@ -144,9 +149,10 @@ pub struct ServeArgs {
     /// fastest-by-rate rule applies. `None` (default): no pin.
     pub pin_interactive_worker: Option<String>,
     /// `--max-job-memory-mib <n>` (default [`super::DEFAULT_MAX_JOB_MEMORY_MIB`]): the
-    /// in-flight buffer budget of multi-lane coordinator jobs (each charged
-    /// width x height x 48 bytes, plus width x height x 36 bytes per lane and its HDR
-    /// map and viewer contribution bytes); a job that would exceed it even with a single
+    /// in-flight buffer budget of multi-lane coordinator jobs. Each job is charged
+    /// width x height x 48 bytes, width x height x 48 bytes per lane,
+    /// width x height x 12 bytes per parked frame (one more than the lanes), and its HDR
+    /// map and viewer contribution bytes; a job that would exceed it even with a single
     /// lane is refused.
     pub max_job_memory_mib: u32,
     /// `--whole-image-secs <secs>` (default [`super::DEFAULT_WHOLE_IMAGE_SECS`]): a
@@ -169,6 +175,39 @@ pub struct ServeArgs {
     /// code from `cert issue-token --role monitor|admin`, administer this coordinator
     /// over the viewer port. Off, such a device is refused in plain words.
     pub allow_remote_admin: bool,
+    /// The folder of the HDR asset cache. `None` (every flag set, the window): the environment's
+    /// `PLEOCHROMA_ASSET_CACHE_DIR`, then the folder the settings name, then `asset-cache`
+    /// beside the data folder (see `crate::assets::configured_location`). A folder set here wins
+    /// over all of those, so a caller that must own its cache (a test) is not redirected.
+    pub asset_cache_dir: Option<PathBuf>,
+}
+
+/// Which design library `serve` serves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Library {
+    /// No flag: `facet_diagrams.sqlite` relative to the working directory.
+    Default,
+    /// `--db <path>`.
+    Db(PathBuf),
+    /// `--no-library`: rendering only.
+    None,
+}
+
+impl ServeArgs {
+    /// `--no-library` was given.
+    #[must_use]
+    pub const fn no_library(&self) -> bool {
+        matches!(self.library, Library::None)
+    }
+
+    /// The `--db` path, when one was given.
+    #[must_use]
+    pub fn db(&self) -> Option<&std::path::Path> {
+        match &self.library {
+            Library::Db(path) => Some(path),
+            Library::Default | Library::None => None,
+        }
+    }
 }
 
 /// Arguments of `cert init`.
@@ -245,7 +284,9 @@ pub struct JoinArgs {
     pub threads: usize,
     /// `--only-gpu`/`--only-cpu` (default hybrid).
     pub compute_mode: ComputeMode,
-    /// `--token GW1-...`: claim a WORKER enrollment token first.
+    /// The `GW1-...` token read from `--token -` (standard input) or `--token-file <path>`
+    /// (a token typed after `--token` stays in the shell history): claim a WORKER enrollment
+    /// token first.
     pub token: Option<String>,
     /// `--enroll-addr`: the coordinator's worker enrollment listener. Defaults to the
     /// coordinator host, one port above `coordinator` (7881 for 7880).
@@ -258,7 +299,7 @@ pub struct JoinArgs {
 /// Arguments of `cert claim`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CertClaimArgs {
-    /// Enrollment token to redeem.
+    /// Enrollment token to redeem (from `--token`, `--token -` or `--token-file`, already read).
     pub token: String,
     /// Enrollment listener address.
     pub addr: String,
@@ -289,6 +330,8 @@ pub enum Command {
     Help(HelpTopic),
     /// `--version` / `-V`: print the program name and version, exit 0.
     Version,
+    /// `--licenses`: print the license of the program and of its font, exit 0.
+    Licenses,
 }
 
 /// Which `--help` page a command line resolves to.

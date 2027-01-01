@@ -1,96 +1,58 @@
 //! The pointer and button handlers of the view: orbit, zoom, presets, hover and click.
 //!
 //! Picking works from what the render thread last drew: the block's edges and corners are
-//! projected here, a facet or a stone is read from the published pick buffer of the frame on
+//! projected here, a facet or a stone is read from the pick buffer that came with the frame on
 //! screen.
 //!
 //! A click that would add a cut waits for the double-click interval (see
-//! [`ClickAdds`](super::state::ClickAdds)) before it adds the cut, so the second click of a
-//! double-click does not land on a model the first had already changed. The cut is added
-//! when a timer finds the click still alone, or at once when the gesture is a double-click.
-//! A double-click on empty space resets the view instead.
+//! [`ClickAdds`](pleochroma_editor::rough_planner::view::camera::ClickAdds)) before it adds
+//! the cut, so the second click of a double-click does not land on a model the first had
+//! already changed. The cut is added when a timer finds the click still alone, or at once
+//! when the gesture is a double-click. A double-click on empty space resets the view instead.
+//! The second click of a gesture whose first click a tool used (the brush, an axis pick, a
+//! handle) is used up too, and so is its double-click.
 
 use super::{
     RESIZE_QUIET, ViewState, WHEEL_QUIET,
-    picking::{BoxTarget, PICK_RADIUS_PX, pick_box},
-    render::{Hover, camera_for, refit_distance, reset_pose},
+    picking::{PICK_RADIUS_PX, pick_box},
+    renderer::{Hover, camera_for, refit_distance, reset_pose},
     request_render,
     scene::{SCENE_RADIUS, SceneKind, StoneInfo},
     state::DOUBLE_CLICK_INTERVAL,
+    tip::Tip,
 };
 use crate::{
     RoughPlanModel,
     gui::{
+        render::camera_lighting::OrbitHold,
         rough_plan::{
-            cut_faces::{canonical_normal, default_face},
             editing,
             format::to_i32,
             host::{Host, on_host},
+            settle::settle_or_answer,
         },
         tutorial_events::raise_weak,
     },
 };
 use pleochroma_cut_core::rough_plan::RoughCut;
-use pleochroma_editor::guide::viewing_events::{ROUGH_CUT_FROM_VIEW, ROUGH_VIEW_MOVED};
-use pleochroma_solid::preview::camera::{orbit_step, standard_view, zoom_step};
+pub(super) use pleochroma_editor::rough_planner::view::camera::Picked;
+pub(in crate::gui::rough_plan) use pleochroma_editor::rough_planner::view::pointer_look::ToolHover;
+use pleochroma_editor::{
+    guide::viewing_events::{ROUGH_CUT_FROM_VIEW, ROUGH_DESIGN_SELECTED, ROUGH_VIEW_MOVED},
+    rough_planner::{
+        cut_faces::{canonical_normal, default_face},
+        view::camera::{
+            ClickAction, ClickContext, ViewKey, ViewMode, aspect_of, click_action,
+            double_click_resets, key_pose, preset_pose,
+        },
+    },
+};
+use pleochroma_solid::preview::{
+    CameraPose,
+    camera::{FreeBand, zoom_step},
+};
 use slint::{ComponentHandle, TimerMode};
-use std::{rc::Rc, sync::PoisonError, time::Instant};
-
-/// What a click on the image does.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ClickAction {
-    /// Add the default cut of an edge or corner of the rough block.
-    AddBoxCut(BoxTarget),
-    /// Cut the model facet flat (face-from-view).
-    AddFaceCut(usize),
-    /// Select the cut whose face was clicked.
-    SelectCut(usize),
-    /// Select the design of the stone clicked in a result.
-    SelectStone(usize),
-    /// Clear the outlined design group of the shown result.
-    ClearGroup,
-    /// Nothing.
-    Nothing,
-}
-
-/// What decides the action of a click besides what is under the pointer.
-#[derive(Debug, Clone, Copy)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "the four flags are independent facts about the planner when a click arrives"
-)]
-struct ClickContext {
-    /// What the click landed on.
-    picked: Picked,
-    /// No plan is running (only then the model can be edited).
-    editable: bool,
-    /// A result scene is being built, so what is on screen is about to change.
-    building: bool,
-    /// A result is shown rather than the model.
-    result_view: bool,
-    /// A design group of the shown result is outlined.
-    group_selected: bool,
-}
-
-/// The action of a click.
-///
-/// Edge, corner and facet clicks edit the model, so they need an idle planner; the rest only
-/// selects. While a result is being built nothing is clicked, because the scene on screen is
-/// not the one being asked for.
-#[must_use]
-const fn click_action(context: &ClickContext) -> ClickAction {
-    if context.building {
-        return ClickAction::Nothing;
-    }
-    match context.picked {
-        Picked::Box(target) if context.editable => ClickAction::AddBoxCut(target),
-        Picked::Facet(facet) if context.editable => ClickAction::AddFaceCut(facet),
-        Picked::Cut(cut) => ClickAction::SelectCut(cut),
-        Picked::Stone(stone) => ClickAction::SelectStone(stone),
-        Picked::Nothing if context.result_view && context.group_selected => ClickAction::ClearGroup,
-        _ => ClickAction::Nothing,
-    }
-}
+use std::rc::Rc;
 
 /// The hint over a facet while the face-from-view mode is armed.
 const FACE_HINT: &str = "Click to cut this face flat";
@@ -98,19 +60,37 @@ const FACE_HINT: &str = "Click to cut this face flat";
 /// The hint over the model while a plan runs and the model cannot be edited.
 const LOCKED_HINT: &str = "Editing is locked while planning";
 
-/// What the pointer is over.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Picked {
-    /// Nothing that can be clicked.
-    Nothing,
-    /// An edge or corner of the rough block.
-    Box(BoxTarget),
-    /// A facet of the model (only looked for in the face-from-view mode).
-    Facet(usize),
-    /// The face of a cut of the model.
-    Cut(usize),
-    /// A stone of the selected result.
-    Stone(usize),
+/// What the pointer's place looks like and says.
+struct PointerLook {
+    /// What the frame marks.
+    mark: Hover,
+    /// The line of the hint strip.
+    hint: String,
+    /// The tooltip beside the pointer, if any.
+    tip: Option<Tip>,
+}
+
+impl PointerLook {
+    /// Nothing marked, said or shown.
+    const fn blank() -> Self {
+        Self {
+            mark: Hover::None,
+            hint: String::new(),
+            tip: None,
+        }
+    }
+}
+
+crate::gui::window_local::window_local! {
+    /// The orbit drag of the planner's view, from the press to the release; the callbacks run
+    /// on the UI thread.
+    static ORBIT: OrbitHold, holds: |_| false;
+}
+
+/// The pose after an orbit step of `(dx, dy)` logical pixels from `pose`, in the drag the press
+/// began.
+fn orbit_step(pose: CameraPose, dx: f32, dy: f32) -> CameraPose {
+    ORBIT.with(|hold| hold.step(pose, dx, dy))
 }
 
 /// Registers the view's callbacks on the planner window.
@@ -119,14 +99,21 @@ pub(super) fn register(host: &Rc<Host>) {
     model.on_view_resized(|width, height| on_host(|host| resized(host, width, height)));
     model.on_view_orbit(|dx, dy| on_host(|host| orbit(host, dx, dy)));
     model.on_view_zoom(|delta| on_host(|host| zoom(host, delta)));
-    model.on_view_drag_begin(|| on_host(drag_begin));
+    model.on_view_drag_begin(|x, y| on_host(|host| drag_begin(host, x, y)));
+    model.on_view_key(|key| on_host(|host| key_pressed(host, key)));
     model.on_view_drag_end(|| on_host(drag_end));
     model.on_view_hover(|x, y| on_host(|host| hover(host, x, y)));
     model.on_view_click(|x, y| on_host(|host| click(host, x, y)));
     model.on_view_double_click(|x, y| on_host(|host| double_click(host, x, y)));
     model.on_view_preset(|kind| on_host(|host| preset(host, kind)));
-    model.on_view_toggles_changed(|| on_host(|host| request_render(host)));
-    model.on_cut_selected(|_row| on_host(super::cut_selected));
+    model.on_view_toggles_changed(|| {
+        on_host(|host| {
+            // Face from View changes what a click means, so the pointer's place is read again.
+            rehover(host);
+            request_render(host);
+        });
+    });
+    model.on_cut_selected(|| on_host(super::cut_selected));
 }
 
 /// Runs `change` on the view state.
@@ -138,11 +125,6 @@ fn edit_view(host: &Rc<Host>, change: impl FnOnce(&mut ViewState)) {
 /// screen (the picture under the pointer changed without the pointer moving).
 fn request_rehover(host: &Rc<Host>) {
     edit_view(host, |view| view.rehover = true);
-}
-
-/// The image's width over its height.
-fn aspect_of(size: (f32, f32)) -> f32 {
-    if size.1 > 0.0 { size.0 / size.1 } else { 1.5 }
 }
 
 /// The image area was laid out or resized (logical pixels).
@@ -160,7 +142,7 @@ fn resized(host: &Rc<Host>, width: f32, height: f32) {
             view.pose = reset_pose(width / height);
         } else if old != (width, height) {
             view.pose.distance = refit_distance(view.pose.distance, aspect_of(old), width / height);
-            view.resizing = true;
+            view.motion.resizing = true;
             view.resize_timer
                 .start(TimerMode::SingleShot, RESIZE_QUIET, || {
                     on_host(resize_settled);
@@ -172,7 +154,7 @@ fn resized(host: &Rc<Host>, width: f32, height: f32) {
 
 /// The image area has stopped changing: the full-size frame.
 fn resize_settled(host: &Rc<Host>) {
-    edit_view(host, |view| view.resizing = false);
+    edit_view(host, |view| view.motion.resizing = false);
     request_rehover(host);
     request_render(host);
 }
@@ -195,7 +177,11 @@ fn orbit(host: &Rc<Host>, dx: f32, dy: f32) {
     if super::zoning_view::drag_move(host, dx, dy) || super::axis_gizmo::drag_move(host, dx, dy) {
         return;
     }
-    edit_view(host, |view| view.pose = orbit_step(view.pose, dx, dy));
+    // The way up was read at the press ([`drag_begin`]), so a drag across the pole keeps
+    // following the hand.
+    edit_view(host, |view| {
+        view.pose = orbit_step(view.pose, dx, dy);
+    });
     request_render(host);
     // A tutorial step may wait for the view to be moved.
     raise_weak(&host.main, ROUGH_VIEW_MOVED);
@@ -207,8 +193,8 @@ fn zoom(host: &Rc<Host>, delta: f32) {
         return;
     }
     edit_view(host, |view| {
-        view.pose.distance = zoom_step(view.pose.distance, delta, SCENE_RADIUS);
-        view.wheeling = true;
+        view.pose.distance = zoom_step(view.pose.distance, delta, SCENE_RADIUS, FreeBand::FULL);
+        view.motion.wheeling = true;
         view.wheel_timer
             .start(TimerMode::SingleShot, WHEEL_QUIET, || {
                 on_host(wheel_settled);
@@ -221,31 +207,43 @@ fn zoom(host: &Rc<Host>, delta: f32) {
 
 /// The wheel has been still: the full-size frame.
 fn wheel_settled(host: &Rc<Host>) {
-    edit_view(host, |view| view.wheeling = false);
+    edit_view(host, |view| view.motion.wheeling = false);
     request_rehover(host);
     request_render(host);
 }
 
-/// The pointer button went down on the image: no hover while the view is moved.
-fn drag_begin(host: &Rc<Host>) {
+/// The pointer button went down on the image at `(x, y)`: no hover while the view is moved.
+fn drag_begin(host: &Rc<Host>, x: f32, y: f32) {
     edit_view(host, |view| {
-        view.dragging = true;
-        view.hover = Hover::None;
+        view.pointer = Some((x, y));
+        view.motion.dragging = true;
+        ORBIT.with(|hold| hold.press(view.pose));
     });
-    host.window
-        .global::<RoughPlanModel>()
-        .set_view_hint("".into());
-    super::scan::show_tip(host, None, (0.0, 0.0));
+    show_look(host, &PointerLook::blank(), (0.0, 0.0));
     // A drag that starts on a zone handle edits the zone.
-    super::zoning_view::drag_begin(host);
     // A drag that starts on the crystal axis turns it, or turns the stone being turned by hand.
-    super::axis_gizmo::drag_begin(host);
+    let on_handle = press_owner(super::zoning_view::drag_begin(host, (x, y)), || {
+        super::axis_gizmo::drag_begin(host, (x, y))
+    });
+    edit_view(host, |view| view.press_on_handle = on_handle);
+}
+
+/// Whether a handle took the press: the zone's first, and the axis is asked only when it did
+/// not.
+fn press_owner(zone: bool, axis: impl FnOnce() -> bool) -> bool {
+    zone || axis()
+}
+
+/// Whether the click belongs to a press that landed on a handle.
+const fn click_taken_by_press(view: &ViewState) -> bool {
+    view.press_on_handle
 }
 
 /// The pointer button went up: the full-size frame, and the pointer looks at what is
 /// under it again.
 fn drag_end(host: &Rc<Host>) {
-    edit_view(host, |view| view.dragging = false);
+    edit_view(host, |view| view.motion.dragging = false);
+    ORBIT.with(OrbitHold::release);
     super::zoning_view::drag_end(host);
     super::axis_gizmo::drag_end(host);
     request_rehover(host);
@@ -262,20 +260,45 @@ fn reset_view(host: &Rc<Host>) {
     raise_weak(&host.main, ROUGH_VIEW_MOVED);
 }
 
+/// The view key the window numbers `key`, `None` for a number it has no key for.
+const fn view_key_of(key: i32) -> Option<ViewKey> {
+    match key {
+        0 => Some(ViewKey::Left),
+        1 => Some(ViewKey::Right),
+        2 => Some(ViewKey::Up),
+        3 => Some(ViewKey::Down),
+        4 => Some(ViewKey::ZoomIn),
+        5 => Some(ViewKey::ZoomOut),
+        6 => Some(ViewKey::Home),
+        _ => None,
+    }
+}
+
+/// A view key was pressed: the camera moves by one step, whatever the mouse rests on.
+fn key_pressed(host: &Rc<Host>, key: i32) {
+    // While the button is held the mouse owns the camera.
+    if host.session.borrow().view.motion.dragging {
+        return;
+    }
+    let Some(key) = view_key_of(key) else {
+        return;
+    };
+    edit_view(host, |view| {
+        view.pose = key_pose(view.pose, key, aspect_of(view.view_size));
+    });
+    request_rehover(host);
+    request_render(host);
+    raise_weak(&host.main, ROUGH_VIEW_MOVED);
+}
+
 /// A view button: 0 front, 1 top, 2 side, 3 reset.
 fn preset(host: &Rc<Host>, kind: i32) {
     if kind == 3 {
         reset_view(host);
         return;
     }
-    // `standard_view` numbers its views 0 front, 1 top, 4 right.
-    let standard = match kind {
-        1 => 1,
-        2 => 4,
-        _ => 0,
-    };
     edit_view(host, |view| {
-        view.pose = standard_view(standard, view.pose, SCENE_RADIUS);
+        view.pose = preset_pose(kind, view.pose, aspect_of(view.view_size));
     });
     request_rehover(host);
     request_render(host);
@@ -283,21 +306,29 @@ fn preset(host: &Rc<Host>, kind: i32) {
 }
 
 /// The facet under the point `cursor` (logical pixels) of the frame on screen.
+///
+/// Read from the pick buffer that came with the pixels on screen, and
+/// only while the image area is still the one the frame was drawn for and the frame is of the
+/// scene shown: a frame of another scene or shape has nothing under the pointer.
 fn facet_under(view: &ViewState, serial: u64, cursor: (f32, f32)) -> Option<usize> {
-    let picks = &view.runtime.as_ref()?.picks;
-    // Only the reference count is taken under the lock; the buffer is read outside it.
-    let snapshot = picks.lock().unwrap_or_else(PoisonError::into_inner).clone();
-    if snapshot.serial != serial || view.view_size.0 <= 0.0 || view.view_size.1 <= 0.0 {
+    let shown = view.shown.as_ref()?;
+    if shown.pick.serial != serial
+        || shown.area != view.view_size
+        || view.view_size.0 <= 0.0
+        || view.view_size.1 <= 0.0
+    {
         return None;
     }
-    snapshot.facet_at(cursor.0 / view.view_size.0, cursor.1 / view.view_size.1)
+    shown
+        .pick
+        .facet_at(cursor.0 / view.view_size.0, cursor.1 / view.view_size.1)
 }
 
 /// What is under `cursor` (logical pixels) in the shown scene.
 ///
 /// The stones of a result are not offered while another result's scene is being built: the
 /// scene on screen is the previous one.
-fn pick_at(view: &ViewState, cursor: (f32, f32), armed: bool) -> Picked {
+pub(super) fn pick_at(view: &ViewState, cursor: (f32, f32), armed: bool) -> Picked {
     let Some(scene) = &view.scene else {
         return Picked::Nothing;
     };
@@ -306,15 +337,16 @@ fn pick_at(view: &ViewState, cursor: (f32, f32), armed: bool) -> Picked {
             facet_under(view, scene.serial, cursor).map_or(Picked::Nothing, Picked::Facet)
         }
         SceneKind::Model(model) => {
-            let camera = camera_for(view.pose);
-            #[expect(
-                clippy::cast_possible_truncation,
-                clippy::cast_sign_loss,
-                reason = "the view size is a positive logical pixel count; the saturating cast maps NaN and negatives to 0"
-            )]
+            // The camera of the picture on screen, not the newest one: the pointer points at
+            // what is shown.
+            let Some(camera) = camera_for(view.display_pose()) else {
+                return Picked::Nothing;
+            };
+            // The view size is a logical pixel count; the saturating cast maps NaN and
+            // negatives to 0.
             let size = (
-                view.view_size.0.round() as u32,
-                view.view_size.1.round() as u32,
+                pleochroma::cast::f32_to_u32(view.view_size.0.round()),
+                pleochroma::cast::f32_to_u32(view.view_size.1.round()),
             );
             if model.block
                 && let Some(target) = pick_box(
@@ -328,9 +360,9 @@ fn pick_at(view: &ViewState, cursor: (f32, f32), armed: bool) -> Picked {
             {
                 return Picked::Box(target);
             }
-            facet_under(view, scene.serial, cursor)
-                .and_then(|facet| model.cut_of_facet(facet))
-                .map_or(Picked::Nothing, Picked::Cut)
+            facet_under(view, scene.serial, cursor).map_or(Picked::Nothing, |facet| {
+                Picked::picked_facet(model.cut_of_facet(facet))
+            })
         }
         SceneKind::Fit(_) if !view.fit_pickable() => Picked::Nothing,
         SceneKind::Fit(fit) => facet_under(view, scene.serial, cursor)
@@ -342,7 +374,7 @@ fn pick_at(view: &ViewState, cursor: (f32, f32), armed: bool) -> Picked {
 /// How the frame marks `picked` and what the hint strip says about it.
 fn describe(view: &ViewState, picked: Picked) -> (Hover, String) {
     match picked {
-        Picked::Nothing => (Hover::None, String::new()),
+        Picked::Nothing | Picked::Surface => (Hover::None, String::new()),
         Picked::Box(target) => (Hover::Box(target), target.hint()),
         Picked::Facet(facet) => (Hover::Facet(facet), FACE_HINT.to_string()),
         Picked::Cut(cut) => (Hover::None, format!("Click to select cut {}", cut + 1)),
@@ -364,40 +396,51 @@ fn model_shown(view: &ViewState) -> bool {
     )
 }
 
-/// The pointer moved over the image without a button (or left it, at a negative point).
-fn hover(host: &Rc<Host>, x: f32, y: f32) {
-    // The pointer lights a zone handle under it and leaves the rest alone.
-    if super::zoning_view::hover(host, x, y) || super::axis_gizmo::hover(host, x, y) {
-        return;
-    }
+/// What is under `(x, y)` when no tool of the view claims the pointer.
+fn pointer_look(host: &Rc<Host>, x: f32, y: f32) -> PointerLook {
     let model = host.window.global::<RoughPlanModel>();
     let armed = model.get_face_from_view_armed();
     let editable = !model.get_running();
     let inside = x >= 0.0 && y >= 0.0;
-    let (mark, hint, tip) = {
-        let mut guard = host.session.borrow_mut();
-        let session = &mut *guard;
-        let view = &mut session.view;
-        view.pointer = inside.then_some((x, y));
-        if !inside || view.dragging {
-            (Hover::None, String::new(), None)
-        } else if model_shown(view) && !editable {
-            (Hover::None, LOCKED_HINT.to_string(), None)
-        } else {
-            let picked = pick_at(view, (x, y), armed);
-            let (mark, hint) = describe(view, picked);
-            let tip = super::scan::tip_for(view, &session.run.layouts, picked, &hint);
-            (mark, hint, tip)
-        }
+    let session = host.session.borrow();
+    let view = &session.view;
+    if !inside || view.motion.dragging {
+        return PointerLook::blank();
+    }
+    if model_shown(view) && !editable {
+        return PointerLook {
+            hint: LOCKED_HINT.to_string(),
+            ..PointerLook::blank()
+        };
+    }
+    let picked = pick_at(view, (x, y), armed);
+    let (mark, hint) = describe(view, picked);
+    let tip = super::tip::tip_for(view, &session.run.shown.layouts, picked, &hint);
+    PointerLook { mark, hint, tip }
+}
+
+/// The look a tool's answer asks for; `below` is asked only when the pointer is over nothing of
+/// a tool. `None`: leave everything as it is.
+fn look_of(tool: &ToolHover, below: impl FnOnce() -> PointerLook) -> Option<PointerLook> {
+    let only_hint = |hint: &'static str| PointerLook {
+        hint: hint.to_string(),
+        ..PointerLook::blank()
     };
-    super::scan::show_tip(host, tip.as_ref(), (x, y));
-    if model.get_view_hint().as_str() != hint {
-        model.set_view_hint(hint.into());
+    pleochroma_editor::rough_planner::view::pointer_look::look_of(tool, only_hint, below)
+}
+
+/// Writes `look` into the window: the tooltip beside `at`, the hint strip and the mark of the
+/// frame.
+fn show_look(host: &Rc<Host>, look: &PointerLook, at: (f32, f32)) {
+    let model = host.window.global::<RoughPlanModel>();
+    super::tip::show_tip(host, look.tip.as_ref(), at);
+    if model.get_view_hint().as_str() != look.hint {
+        model.set_view_hint(look.hint.as_str().into());
     }
     let changed = {
         let mut session = host.session.borrow_mut();
-        let changed = session.view.hover != mark;
-        session.view.hover = mark;
+        let changed = session.view.hover != look.mark;
+        session.view.hover = look.mark;
         changed
     };
     if changed {
@@ -405,13 +448,32 @@ fn hover(host: &Rc<Host>, x: f32, y: f32) {
     }
 }
 
-/// Looks up what is under the pointer again, where it last was (the picture under it
-/// changed while it stood still).
+/// The pointer moved over the image without a button (or left it, at a negative point).
+fn hover(host: &Rc<Host>, x: f32, y: f32) {
+    // Where the pointer is stays current even when this returns early: the next lookup without a
+    // move starts there.
+    edit_view(host, |view| {
+        view.pointer = (x >= 0.0 && y >= 0.0).then_some((x, y));
+    });
+    let zone = super::zoning_view::hover(host, x, y);
+    let tool = if zone == ToolHover::Free {
+        super::axis_gizmo::hover(host, x, y)
+    } else {
+        // The axis handle must not stay lit while a zone handle has the pointer.
+        let _ = super::axis_gizmo::hover(host, -1.0, -1.0);
+        zone
+    };
+    if let Some(look) = look_of(&tool, || pointer_look(host, x, y)) {
+        show_look(host, &look, (x, y));
+    }
+}
+
+/// Looks up what is under the pointer again, where it last was (the picture under it, or what a
+/// click means, changed while it stood still). A pointer that is outside gives the empty look.
 pub(super) fn rehover(host: &Rc<Host>) {
     let pointer = host.session.borrow().view.pointer;
-    if let Some((x, y)) = pointer {
-        hover(host, x, y);
-    }
+    let (x, y) = pointer.unwrap_or((-1.0, -1.0));
+    hover(host, x, y);
 }
 
 /// A click that asks for a cut: an earlier click that this one does not belong to is
@@ -420,10 +482,8 @@ fn queue_add(host: &Rc<Host>, picked: Picked, at: (f32, f32)) {
     let earlier = {
         let mut guard = host.session.borrow_mut();
         let session = &mut *guard;
-        session
-            .view
-            .adds
-            .settle(at, Instant::now(), session.revision)
+        let now = session.view.now_ms();
+        session.view.adds.settle(at, now, session.history.revision)
     };
     if let Some(earlier) = earlier {
         perform_add(host, earlier);
@@ -431,10 +491,11 @@ fn queue_add(host: &Rc<Host>, picked: Picked, at: (f32, f32)) {
     // The earlier cut may have moved the revision on; this click saw the model as it is now.
     let mut guard = host.session.borrow_mut();
     let session = &mut *guard;
+    let now = session.view.now_ms();
     session
         .view
         .adds
-        .click(picked, at, Instant::now(), session.revision);
+        .click(picked, at, now, session.history.revision);
     session
         .view
         .add_timer
@@ -451,7 +512,7 @@ fn add_due(host: &Rc<Host>) {
         let mut guard = host.session.borrow_mut();
         let session = &mut *guard;
         let may_edit = !running && model_shown(&session.view) && !session.view.building;
-        session.view.adds.due(session.revision, may_edit)
+        session.view.adds.due(session.history.revision, may_edit)
     };
     if let Some(picked) = due {
         perform_add(host, picked);
@@ -465,13 +526,19 @@ fn perform_add(host: &Rc<Host>, picked: Picked) {
     if model.get_running() {
         return;
     }
-    // A size typed but not committed yet is part of the rough being cut.
-    if !editing::commit_pending_sizes(host) {
+    // A text typed but not applied yet is part of the rough being cut.
+    if !settle_or_answer(host) {
         return;
     }
     let cut = match picked {
         Picked::Box(target) => {
-            let extents = host.session.borrow().model.base.bounding_box_extents();
+            let extents = host
+                .session
+                .borrow()
+                .history
+                .model
+                .base
+                .bounding_box_extents();
             Some(target.default_cut(extents))
         }
         Picked::Facet(facet) => cut_from_facet(host, facet),
@@ -480,23 +547,40 @@ fn perform_add(host: &Rc<Host>, picked: Picked) {
     let Some(cut) = cut else {
         return;
     };
+    edit_view(host, |view| view.hover = Hover::None);
+    model.set_view_hint("".into());
+    let added = editing::add_committed_cut(host, cut);
+    request_rehover(host);
+    if !added {
+        return;
+    }
     if matches!(picked, Picked::Facet(_)) {
         model.set_face_from_view_armed(false);
     }
-    edit_view(host, |view| view.hover = Hover::None);
-    model.set_view_hint("".into());
-    editing::add_committed_cut(host, cut);
-    request_rehover(host);
     // A tutorial step may wait for a cut made by clicking the picture.
     raise_weak(&host.main, ROUGH_CUT_FROM_VIEW);
+}
+
+/// Whether the double-click at `at`, `now_ms` must do nothing: a tool used its clicks, or
+/// another layout is being built, so nothing on screen can be picked.
+fn double_click_is_spent(view: &ViewState, at: (f32, f32), now_ms: f64) -> bool {
+    view.building || view.tool_click.is_continued_by(at, now_ms)
 }
 
 /// A double-click on the image at `(x, y)`.
 ///
 /// A click waiting to add a cut is added now rather than after the interval, and the camera
 /// stays where it is. Without a waiting click, a double-click on empty space resets the view;
-/// one on a cut face or a stone does nothing beyond what its two clicks did.
+/// one on a face, a cut face or a stone does nothing beyond what its two clicks did. A
+/// spent double-click ([`double_click_is_spent`]) does nothing at all.
 fn double_click(host: &Rc<Host>, x: f32, y: f32) {
+    let spent = {
+        let session = host.session.borrow();
+        double_click_is_spent(&session.view, (x, y), session.view.now_ms())
+    };
+    if spent {
+        return;
+    }
     let model = host.window.global::<RoughPlanModel>();
     let running = model.get_running();
     let armed = model.get_face_from_view_armed();
@@ -505,14 +589,14 @@ fn double_click(host: &Rc<Host>, x: f32, y: f32) {
         let session = &mut *guard;
         session.view.add_timer.stop();
         let may_edit = !running && model_shown(&session.view) && !session.view.building;
-        session.view.adds.due(session.revision, may_edit)
+        session.view.adds.due(session.history.revision, may_edit)
     };
     if let Some(picked) = pending {
         perform_add(host, picked);
         return;
     }
-    let on_nothing = pick_at(&host.session.borrow().view, (x, y), armed) == Picked::Nothing;
-    if on_nothing {
+    let picked = pick_at(&host.session.borrow().view, (x, y), armed);
+    if double_click_resets(picked) {
         reset_view(host);
     }
 }
@@ -526,19 +610,40 @@ fn cut_from_facet(host: &Rc<Host>, facet: usize) -> Option<RoughCut> {
     };
     let normal = model.facet_normal(facet)?;
     Some(default_face(
-        &session.model.base,
+        &session.history.model.base,
         canonical_normal([normal.x, normal.y, normal.z]),
     ))
+}
+
+/// Notes that a tool used the click at `at`, `now_ms`.
+fn note_tool_click(host: &Rc<Host>, at: (f32, f32), now_ms: f64) {
+    edit_view(host, |view| view.tool_click.note(at, now_ms));
 }
 
 /// A click on the image.
 ///
 /// In the model view it asks for the cut under the pointer, which is added after the
 /// double-click interval; in a result it selects the design of the stone under the pointer.
+/// A click a tool used, and the second click of its gesture, do none of this.
 fn click(host: &Rc<Host>, x: f32, y: f32) {
-    // A click on a zone handle is not a click on the model, and while the wizard
-    // paints polished windows a click on the mesh paints.
-    if super::zoning_view::click(host, x, y) || super::axis_gizmo::click(host, x, y) {
+    let now_ms = host.session.borrow().view.now_ms();
+    if click_taken_by_press(&host.session.borrow().view) {
+        note_tool_click(host, (x, y), now_ms);
+        return;
+    }
+    // While the wizard paints polished windows a click on the mesh paints.
+    if super::zoning_view::paint_click(host, x, y) || super::axis_gizmo::click(host, x, y) {
+        note_tool_click(host, (x, y), now_ms);
+        return;
+    }
+    let second_of_a_tool = host
+        .session
+        .borrow()
+        .view
+        .tool_click
+        .is_continued_by((x, y), now_ms);
+    if second_of_a_tool {
+        note_tool_click(host, (x, y), now_ms);
         return;
     }
     let model = host.window.global::<RoughPlanModel>();
@@ -551,7 +656,11 @@ fn click(host: &Rc<Host>, x: f32, y: f32) {
         picked,
         editable: !model.get_running(),
         building,
-        result_view: model.get_view_mode() == 1,
+        mode: if model.get_view_mode() == 1 {
+            ViewMode::Result
+        } else {
+            ViewMode::Model
+        },
         group_selected: model.get_selected_group() >= 0,
     };
     match click_action(&context) {
@@ -561,282 +670,62 @@ fn click(host: &Rc<Host>, x: f32, y: f32) {
             super::cut_selected(host);
         }
         ClickAction::SelectStone(stone) => select_stone(host, stone),
-        ClickAction::ClearGroup => {
-            model.set_selected_group(-1);
-            request_render(host);
-        }
+        ClickAction::ClearGroup => clear_group(host),
         ClickAction::Nothing => {}
     }
     request_rehover(host);
 }
 
-/// Selects the design group of stone `stone` of the shown result. Nothing is selected
-/// while another result is being built: the scene on screen is not that result's.
-fn select_stone(host: &Rc<Host>, stone: usize) {
-    let group = {
-        let session = host.session.borrow();
-        let view = &session.view;
-        if !view.fit_pickable() {
-            return;
-        }
-        view.scene.as_deref().and_then(|scene| match &scene.kind {
-            SceneKind::Fit(fit) => fit.stone_group.get(stone).copied(),
-            SceneKind::Model(_) => None,
-        })
+/// What a click on stone `stone` of the shown scene selects: its design row, and whether that
+/// row differs from the `selected` one, which is what an open lesson is told.
+///
+/// `None` without such a stone, and while another result is being built: the scene on screen
+/// is not that result's.
+fn stone_selection(view: &ViewState, selected: i32, stone: usize) -> Option<(i32, bool)> {
+    if !view.fit_pickable() {
+        return None;
+    }
+    let SceneKind::Fit(fit) = &view.scene.as_deref()?.kind else {
+        return None;
     };
-    if let Some(group) = group {
-        host.window
-            .global::<RoughPlanModel>()
-            .set_selected_group(to_i32(group));
+    let group = to_i32(*fit.stone_group.get(stone)?);
+    Some((group, selected != group))
+}
+
+/// Clears the outline of a design: a click beside the stones.
+fn clear_group(host: &Rc<Host>) {
+    if !settle_or_answer(host) {
+        return;
+    }
+    host.window
+        .global::<RoughPlanModel>()
+        .set_selected_group(-1);
+    request_render(host);
+    super::axis::sync(host);
+}
+
+/// Selects the design group of stone `stone` of the shown result ([`stone_selection`]).
+fn select_stone(host: &Rc<Host>, stone: usize) {
+    if !settle_or_answer(host) {
+        return;
+    }
+    let model = host.window.global::<RoughPlanModel>();
+    let selection = stone_selection(
+        &host.session.borrow().view,
+        model.get_selected_group(),
+        stone,
+    );
+    if let Some((group, newly)) = selection {
+        model.set_selected_group(group);
         request_render(host);
+        // The rule editor and the rows follow the group the click selected.
+        super::axis::sync(host);
+        // A click on a stone selects its design as a click on the design row does.
+        if newly {
+            raise_weak(&host.main, ROUGH_DESIGN_SELECTED);
+        }
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::gui::rough_plan::view::scene::{FitScene, ModelScene, PiecePosition, Scene};
-    use pleochroma::geometry::stone_metrics::SolidMesh;
-    use pleochroma_solid::raster::project_point;
-    use std::sync::Arc;
-
-    const VIEW: (f32, f32) = (800.0, 600.0);
-
-    fn model_view(block: bool) -> ViewState {
-        ViewState {
-            view_size: VIEW,
-            scene: Some(Arc::new(Scene::new(SceneKind::Model(ModelScene {
-                mesh: SolidMesh::default(),
-                inclusions: SolidMesh::default(),
-                base_facets: 6,
-                cut_count: 1,
-                half_extents: [0.6, 0.5, 0.4],
-                block,
-                cut_planes: Vec::new(),
-            })))),
-            ..ViewState::default()
-        }
-    }
-
-    fn fit_view() -> ViewState {
-        let fit = FitScene {
-            info: vec![StoneInfo {
-                title: "Barion".to_string(),
-                carat: 0.62,
-                position: Some(PiecePosition {
-                    slab: 2,
-                    bar: 1,
-                    piece: 3,
-                }),
-                note: String::new(),
-            }],
-            ..FitScene::default()
-        };
-        ViewState {
-            view_size: VIEW,
-            scene: Some(Arc::new(Scene::new(SceneKind::Fit(Box::new(fit))))),
-            ..ViewState::default()
-        }
-    }
-
-    /// The pixel 4 px below the middle of the Top-Front edge of the model view's box.
-    fn near_top_front_edge(view: &ViewState) -> (f32, f32) {
-        let camera = camera_for(view.pose);
-        let ends = BoxTarget::Edge(0).points([0.6, 0.5, 0.4]);
-        let a = project_point(&camera, ends[0], 800, 600).expect("in front of the camera");
-        let b = project_point(&camera, ends[1], 800, 600).expect("in front of the camera");
-        (a.0.midpoint(b.0), a.1.midpoint(b.1) + 4.0)
-    }
-
-    fn context(picked: Picked) -> ClickContext {
-        ClickContext {
-            picked,
-            editable: true,
-            building: false,
-            result_view: false,
-            group_selected: false,
-        }
-    }
-
-    #[test]
-    fn a_click_on_the_box_asks_for_its_cut_unless_the_planner_runs() {
-        let edge = BoxTarget::Edge(3);
-        assert_eq!(
-            click_action(&context(Picked::Box(edge))),
-            ClickAction::AddBoxCut(edge)
-        );
-        assert_eq!(
-            click_action(&context(Picked::Facet(4))),
-            ClickAction::AddFaceCut(4)
-        );
-        for picked in [Picked::Box(edge), Picked::Facet(4)] {
-            let running = ClickContext {
-                editable: false,
-                ..context(picked)
-            };
-            assert_eq!(click_action(&running), ClickAction::Nothing, "{picked:?}");
-        }
-    }
-
-    #[test]
-    fn selecting_clicks_work_while_a_plan_runs() {
-        let busy = ClickContext {
-            editable: false,
-            ..context(Picked::Cut(2))
-        };
-        assert_eq!(click_action(&busy), ClickAction::SelectCut(2));
-        let busy_stone = ClickContext {
-            picked: Picked::Stone(7),
-            ..busy
-        };
-        assert_eq!(click_action(&busy_stone), ClickAction::SelectStone(7));
-    }
-
-    #[test]
-    fn nothing_is_clicked_while_a_result_is_being_built() {
-        for picked in [
-            Picked::Box(BoxTarget::Corner(1)),
-            Picked::Facet(2),
-            Picked::Cut(0),
-            Picked::Stone(3),
-            Picked::Nothing,
-        ] {
-            let building = ClickContext {
-                building: true,
-                result_view: true,
-                group_selected: true,
-                ..context(picked)
-            };
-            assert_eq!(click_action(&building), ClickAction::Nothing, "{picked:?}");
-        }
-    }
-
-    #[test]
-    fn a_click_on_nothing_clears_the_outline_only_in_a_result_with_one() {
-        let mut nothing = context(Picked::Nothing);
-        assert_eq!(click_action(&nothing), ClickAction::Nothing);
-        nothing.result_view = true;
-        assert_eq!(click_action(&nothing), ClickAction::Nothing);
-        nothing.group_selected = true;
-        assert_eq!(click_action(&nothing), ClickAction::ClearGroup);
-        nothing.result_view = false;
-        assert_eq!(click_action(&nothing), ClickAction::Nothing);
-    }
-
-    #[test]
-    fn nothing_is_picked_without_a_scene() {
-        let view = ViewState {
-            view_size: VIEW,
-            ..ViewState::default()
-        };
-        assert_eq!(pick_at(&view, (400.0, 300.0), false), Picked::Nothing);
-        assert_eq!(pick_at(&view, (400.0, 300.0), true), Picked::Nothing);
-    }
-
-    #[test]
-    fn the_edge_under_the_pointer_is_picked_on_a_block() {
-        let view = model_view(true);
-        let cursor = near_top_front_edge(&view);
-        assert_eq!(
-            pick_at(&view, cursor, false),
-            Picked::Box(BoxTarget::Edge(0))
-        );
-        // Far from the box nothing is picked.
-        assert_eq!(pick_at(&view, (3.0, 3.0), false), Picked::Nothing);
-    }
-
-    #[test]
-    fn a_cut_away_edge_is_not_picked() {
-        // A plane y <= 0.3 takes the whole Top-Front edge (at y = 0.5) away.
-        let mut view = model_view(true);
-        let cursor = near_top_front_edge(&view);
-        let Some(scene) = view.scene.take() else {
-            panic!("a scene");
-        };
-        let Ok(mut scene) = Arc::try_unwrap(scene) else {
-            panic!("the only owner");
-        };
-        let SceneKind::Model(model) = &mut scene.kind else {
-            panic!("a model scene");
-        };
-        model.cut_planes = vec![(glam::Vec3::Y, 0.3)];
-        view.scene = Some(Arc::new(scene));
-        assert_ne!(
-            pick_at(&view, cursor, false),
-            Picked::Box(BoxTarget::Edge(0)),
-            "the edge no longer exists"
-        );
-    }
-
-    #[test]
-    fn other_bases_offer_no_edges_and_the_face_mode_looks_for_facets_only() {
-        let cylinder = model_view(false);
-        let cursor = near_top_front_edge(&cylinder);
-        assert_eq!(pick_at(&cylinder, cursor, false), Picked::Nothing);
-        // Armed, the box edges are not offered either (a facet is wanted); without a
-        // rendered frame to read a facet from, nothing is under the pointer.
-        let block = model_view(true);
-        assert_eq!(pick_at(&block, cursor, true), Picked::Nothing);
-    }
-
-    #[test]
-    fn a_result_scene_picks_stones_from_the_frame_only() {
-        let view = fit_view();
-        assert_eq!(pick_at(&view, (400.0, 300.0), false), Picked::Nothing);
-    }
-
-    #[test]
-    fn a_result_scene_offers_no_stones_while_another_result_is_built() {
-        let mut view = fit_view();
-        assert!(view.fit_pickable());
-        view.begin_build(1);
-        assert!(!view.fit_pickable());
-        assert_eq!(pick_at(&view, (400.0, 300.0), false), Picked::Nothing);
-        // The model scene is not affected by a build under way.
-        let mut model = model_view(true);
-        model.begin_build(1);
-        let cursor = near_top_front_edge(&model);
-        assert_eq!(
-            pick_at(&model, cursor, false),
-            Picked::Box(BoxTarget::Edge(0))
-        );
-    }
-
-    #[test]
-    fn the_hover_mark_and_the_hint_follow_what_is_picked() {
-        let model = model_view(true);
-        assert_eq!(
-            describe(&model, Picked::Nothing),
-            (Hover::None, String::new())
-        );
-        let edge = BoxTarget::Edge(0);
-        assert_eq!(
-            describe(&model, Picked::Box(edge)),
-            (Hover::Box(edge), "Click to cut edge Top-Front".to_string())
-        );
-        assert_eq!(
-            describe(&model, Picked::Facet(4)),
-            (Hover::Facet(4), FACE_HINT.to_string())
-        );
-        assert_eq!(
-            describe(&model, Picked::Cut(2)),
-            (Hover::None, "Click to select cut 3".to_string()),
-            "rows are numbered from 1"
-        );
-    }
-
-    #[test]
-    fn a_stone_hint_names_design_weight_and_position_in_the_cut_plan() {
-        let view = fit_view();
-        assert_eq!(
-            describe(&view, Picked::Stone(0)),
-            (
-                Hover::None,
-                "Barion \u{00B7} 0.62 ct \u{00B7} slab 2, bar 1, piece 3".to_string()
-            )
-        );
-        // A stone the scene has no info for gets no hint, and a model scene has none.
-        assert_eq!(describe(&view, Picked::Stone(9)).1, "");
-        assert_eq!(describe(&model_view(true), Picked::Stone(0)).1, "");
-    }
-}
+mod tests;

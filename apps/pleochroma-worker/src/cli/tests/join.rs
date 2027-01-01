@@ -6,6 +6,24 @@ use crate::cli::{Command, ComputeMode, DEFAULT_JOIN_CERT_DIR, JoinArgs};
 #[cfg(feature = "worker")]
 use std::path::PathBuf;
 
+/// `--threads` is what one request may use; every request of the process shares one pool
+/// of cores. The help of `serve` and `join` says so, since neither is a per-slot allowance.
+#[test]
+fn the_threads_help_says_the_cores_are_shared_by_all_requests() {
+    for usage in [crate::cli::USAGE_SERVE, crate::cli::USAGE_JOIN] {
+        let flag = usage
+            .find("\n    --threads <n>")
+            .expect("the usage text documents --threads");
+        let entry = &usage[flag..];
+        let end = entry.find("\n    --only-gpu").unwrap_or(entry.len());
+        let words = entry[..end]
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(words.contains("share one pool of cores"), "{words}");
+    }
+}
+
 #[cfg(feature = "worker")]
 #[test]
 fn parses_join_with_a_positional_coordinator_and_defaults() {

@@ -1,16 +1,18 @@
 //! CLI observer for the runner's diagnostic progress handle.
 
 use std::{
-    io::{BufWriter, Write},
+    fmt::Write as _,
+    io::{self, BufWriter, Write},
     path::{Path, PathBuf},
-    sync::mpsc,
+    sync::{Arc, mpsc},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
 use crate::{
     cli_console::Console,
-    runner::progress::{ProgressSnapshot, TrainingProgress},
+    cli_resume::{OutputPlan, Role},
+    runner::progress::{ProgressSnapshot, TrainingProgress, ValidationPassPosition},
 };
 
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
@@ -18,9 +20,9 @@ const REPORT_INTERVAL: Duration = Duration::from_secs(30);
 const SNAPSHOT_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Periodically prints real runner state and writes a small sidecar JSON snapshot.
-pub(super) struct LiveProgressObserver {
+pub struct LiveProgressObserver {
     stop: mpsc::Sender<()>,
-    handle: Option<JoinHandle<()>>,
+    handle: Option<JoinHandle<io::Result<()>>>,
 }
 
 impl LiveProgressObserver {
@@ -29,47 +31,67 @@ impl LiveProgressObserver {
         path: PathBuf,
         console: Console,
         total_iterations: usize,
-    ) -> Self {
+        outputs: Arc<OutputPlan>,
+    ) -> io::Result<Self> {
         let (stop, stopped) = mpsc::channel();
-        let observer_console = console.clone();
         let handle = thread::Builder::new()
             .name("trainer-progress-observer".into())
             .spawn(move || {
                 observe(
                     &progress,
                     &path,
-                    &observer_console,
+                    &console,
                     total_iterations,
                     &stopped,
+                    |snapshot| {
+                        outputs.write(Role::Progress, &path, |scratch| {
+                            write_snapshot(scratch, snapshot)
+                        })
+                    },
                 )
-            })
-            .ok();
-        if handle.is_none() {
-            console.warning("warning: could not start the live progress observer");
-        }
-        Self { stop, handle }
+            })?;
+        Ok(Self {
+            stop,
+            handle: Some(handle),
+        })
+    }
+
+    pub(super) fn finish(mut self) -> io::Result<()> {
+        self.join()
+    }
+
+    fn join(&mut self) -> io::Result<()> {
+        let Some(handle) = self.handle.take() else {
+            return Ok(());
+        };
+        let _ = self.stop.send(());
+        handle
+            .join()
+            .map_err(|_| io::Error::other("live progress observer panicked"))?
     }
 }
 
 impl Drop for LiveProgressObserver {
     fn drop(&mut self) {
-        let _ = self.stop.send(());
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
+        let _ = self.join();
     }
 }
 
 /// Sets failed status on all early returns and unwinding; callers mark success explicitly.
-pub(super) struct ProgressStatusGuard(TrainingProgress, bool);
+pub struct ProgressStatusGuard(TrainingProgress, bool);
 
 impl ProgressStatusGuard {
-    pub(super) fn new(progress: TrainingProgress) -> Self {
+    pub(super) const fn new(progress: TrainingProgress) -> Self {
         Self(progress, false)
     }
 
     pub(super) fn complete(&mut self) {
         self.0.finish("completed");
+        self.1 = true;
+    }
+
+    pub(super) fn stopped(&mut self) {
+        self.0.finish("stopped");
         self.1 = true;
     }
 }
@@ -88,7 +110,8 @@ fn observe(
     console: &Console,
     total_iterations: usize,
     stopped: &mpsc::Receiver<()>,
-) {
+    mut write: impl FnMut(&ProgressSnapshot) -> io::Result<()>,
+) -> io::Result<()> {
     let mut last_phase = None;
     let mut last_status = None;
     let mut last_report = Instant::now();
@@ -96,23 +119,45 @@ fn observe(
     let mut write_warned = false;
     let mut stop_requested = false;
     loop {
-        let snapshot = progress.snapshot();
+        let snapshot = if stop_requested {
+            progress.snapshot()
+        } else {
+            progress.console_snapshot()
+        };
+        if stop_requested {
+            let result = write(&snapshot).map_err(|error| {
+                io::Error::other(format!(
+                    "could not persist terminal progress at {}: {error}",
+                    path.display()
+                ))
+            });
+            if result.is_ok() || snapshot.status != "completed" {
+                console.progress(&format_progress(&snapshot, total_iterations));
+            }
+            console.finish();
+            return result;
+        }
+        let completion_pending = snapshot.status == "completed";
         let phase_key = (snapshot.iteration, snapshot.status, snapshot.phase);
         let phase_changed = last_phase != Some(phase_key);
         let status_key = (snapshot.iteration, snapshot.status);
-        if display_due(
-            console.is_live(),
-            last_status,
-            status_key,
-            last_report.elapsed(),
-            stop_requested,
-        ) {
+        if !completion_pending
+            && display_due(
+                console.is_live(),
+                last_status,
+                status_key,
+                last_report.elapsed(),
+                stop_requested,
+            )
+        {
             console.progress(&format_progress(&snapshot, total_iterations));
             last_report = Instant::now();
             last_status = Some(status_key);
         }
-        if phase_changed || last_snapshot.elapsed() >= SNAPSHOT_INTERVAL || stop_requested {
-            if let Err(error) = write_snapshot(path, &snapshot)
+        if !completion_pending && (phase_changed || last_snapshot.elapsed() >= SNAPSHOT_INTERVAL) {
+            let sidecar = progress.snapshot();
+            if sidecar.status != "completed"
+                && let Err(error) = write(&sidecar)
                 && !write_warned
             {
                 console.warning(&format!(
@@ -123,10 +168,6 @@ fn observe(
             }
             last_phase = Some(phase_key);
             last_snapshot = Instant::now();
-        }
-        if stop_requested {
-            console.finish();
-            break;
         }
         match stopped.recv_timeout(POLL_INTERVAL) {
             Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => stop_requested = true,
@@ -219,6 +260,9 @@ fn format_progress(snapshot: &ProgressSnapshot, total_iterations: usize) -> Vec<
             |seconds| format!("last task completed {} ago", human_time(seconds)),
         )),
     }
+    if let Some(position) = validation_position(snapshot) {
+        rows.push(position);
+    }
     if snapshot.total_steps > 0 {
         rows.push(format!(
             "label requests: {} fresh / {} cached",
@@ -250,6 +294,46 @@ fn format_progress(snapshot: &ProgressSnapshot, total_iterations: usize) -> Vec<
         ));
     }
     rows
+}
+
+fn validation_position(snapshot: &ProgressSnapshot) -> Option<String> {
+    let case = snapshot
+        .validation_cases
+        .iter()
+        .find(|case| case.active)
+        .or_else(|| {
+            snapshot.validation_cases.iter().find(|case| {
+                matches!(snapshot.status, "failed" | "stopped" | "cancelled")
+                    && !case.result_durable
+                    && case.current_pass.is_some()
+                    && (!case.result_completed
+                        || case.passes.values().any(|pass| pass.durable.is_some()))
+            })
+        })?;
+    let key = case.current_pass?;
+    let pass = case.passes.get(key)?;
+    let completed = validation_step(pass.completed);
+    let durable = pass.durable.map_or_else(|| "none".into(), validation_step);
+    let mut row = format!(
+        "case {} entry {} {key} | completed {completed} | durable {durable}",
+        case.case, case.entry,
+    );
+    if let Some(teacher) = &pass.teacher {
+        let saved = teacher
+            .durable_units
+            .map_or_else(|| "none".into(), |units| units.to_string());
+        let _ = write!(
+            row,
+            " | step {} teacher units completed {} / durable {saved}",
+            teacher.step, teacher.completed_units,
+        );
+    }
+    Some(row)
+}
+
+fn validation_step(position: ValidationPassPosition) -> String {
+    let terminal = if position.terminal { " (terminal)" } else { "" };
+    format!("step {}{terminal}", position.steps)
 }
 
 /// A coarse rollout-only estimate; early samples and non-rollout phases are not predictive.
@@ -299,6 +383,37 @@ fn human_time(seconds: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_terminal_write_failure_reaches_the_owner_when_the_observer_joins() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let writes = Arc::new(AtomicUsize::new(0));
+        let thread_writes = Arc::clone(&writes);
+        let (stop, stopped) = mpsc::channel();
+        let handle = thread::spawn(move || {
+            let progress = TrainingProgress::default();
+            progress.finish("completed");
+            observe(
+                &progress,
+                Path::new("run.progress.json"),
+                &Console::new(),
+                1,
+                &stopped,
+                |_| {
+                    thread_writes.fetch_add(1, Ordering::Relaxed);
+                    Err(io::Error::other("injected write failure"))
+                },
+            )
+        });
+        let result = LiveProgressObserver {
+            stop,
+            handle: Some(handle),
+        }
+        .finish();
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("terminal progress") && error.contains("injected write failure"));
+        assert_eq!(writes.load(Ordering::Relaxed), 1);
+    }
 
     #[test]
     fn plain_output_waits_thirty_seconds_but_status_and_stop_are_immediate() {
@@ -386,6 +501,57 @@ mod tests {
     }
 
     #[test]
+    fn console_distinguishes_terminal_completion_and_the_last_durable_step() {
+        use crate::runner::progress::{
+            ValidationCaseProgress, ValidationPassProgress, ValidationTeacherProgress,
+        };
+
+        let progress = TrainingProgress::default();
+        progress.phase("validation: CPU", 2);
+        let mut snapshot = progress.snapshot();
+        snapshot
+            .validation_cases
+            .push(Arc::new(ValidationCaseProgress {
+                phase: snapshot.phase,
+                case: 1,
+                entry: 7,
+                active: true,
+                current_pass: Some("oracle"),
+                passes: [(
+                    "oracle",
+                    ValidationPassProgress {
+                        completed: ValidationPassPosition {
+                            steps: 3,
+                            terminal: true,
+                        },
+                        durable: Some(ValidationPassPosition {
+                            steps: 2,
+                            terminal: false,
+                        }),
+                        teacher: Some(ValidationTeacherProgress {
+                            step: 3,
+                            completed_units: 4,
+                            durable_units: Some(1),
+                        }),
+                    },
+                )]
+                .into(),
+                result_completed: false,
+                result_durable: false,
+            }));
+        let live = format_progress(&snapshot, 1).join(" | ");
+        assert!(
+            live.contains("case 1 entry 7 oracle | completed step 3 (terminal) | durable step 2")
+        );
+        assert!(live.contains("step 3 teacher units completed 4 / durable 1"));
+        snapshot.status = "failed";
+        Arc::make_mut(&mut snapshot.validation_cases[0]).active = false;
+        let terminal = format_progress(&snapshot, 1).join(" | ");
+        assert!(terminal.contains("completed step 3 (terminal) | durable step 2"));
+        assert!(terminal.contains("cases 0/2"));
+    }
+
+    #[test]
     fn resumed_validation_shows_cases_and_proof_work_without_an_expected_rollout() {
         let progress = TrainingProgress::default();
         progress.begin(5, 0);
@@ -398,7 +564,7 @@ mod tests {
             cpu_optical_fallbacks: 0,
             last_fallback: None,
             failure: None,
-            optics: Default::default(),
+            optics: pleochroma_ai::gpu_optics::OpticalDiagnostics::default(),
             geometry: pleochroma_ai::gpu_geometry::GeometryDiagnostics {
                 arrangement_probes: 321_030,
                 arrangement_triples: 254_506_874_708,
@@ -406,7 +572,7 @@ mod tests {
                 arrangement_service_ms: 18_528_000.0,
                 ..Default::default()
             },
-            solid: Default::default(),
+            solid: pleochroma_ai::gpu_solid::SolidDiagnostics::default(),
         });
         let rows = format_progress(&snapshot, 300).join(" | ");
         assert!(rows.contains("iter 5/300"));

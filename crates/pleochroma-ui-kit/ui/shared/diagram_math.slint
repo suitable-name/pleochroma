@@ -1,0 +1,24 @@
+// The Diagram view's zoom and pan arithmetic, pure functions of their arguments
+// (the view that shows the picture keeps the state).
+export global DiagramMath {
+    // The picture is anchored at its top left corner and is `extent * zoom` wide at `pan`, so it
+    // covers the view only while the pan lies in `[extent * (1 - zoom), 0]` on each axis.
+    public pure function clamp_pan(value: length, extent: length, zoom: float) -> length {
+        return max(extent * (1 - zoom), min(0px, value));
+    }
+    // Maps a view-local pointer position back to the unzoomed logical-pixel space, the point at
+    // zoom 1.0 and no pan.
+    public pure function unzoomed(mouse: length, pan: length, zoom: float) -> length {
+        return (mouse - pan) / zoom;
+    }
+    // The zoom after a turn of the wheel by `turn` logical pixels. Turning up (a positive value)
+    // enlarges, as in the 3D views; 1 shows the whole diagram, 6 is the closest.
+    public pure function wheel_zoom(zoom: float, turn: float) -> float {
+        return max(1.0, min(6.0, zoom + turn * 0.003));
+    }
+    // The pan on one axis after the zoom changed from `from` to `to` with the pointer at `mouse`:
+    // the point under the pointer stays there, as far as the clamp allows.
+    public pure function pan_about(mouse: length, pan: length, extent: length, from: float, to: float) -> length {
+        return clamp_pan(mouse - unzoomed(mouse, pan, from) * to, extent, to);
+    }
+}

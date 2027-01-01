@@ -117,6 +117,51 @@ fn interruption_at_every_completed_unit_preserves_the_reference_label() {
 }
 
 #[test]
+fn a_measured_legacy_probe_resumes_only_in_an_equivalent_movement_window() {
+    use crate::env::test_fixtures::fixture_env_with;
+    let env = fixture_env();
+    let h = env.config().probe_scale_deg;
+    let mut older = TeacherSearchSnapshot::new(&env.core, h, &DEFAULT_LINE_SEARCH);
+    older.identity = identity(&env.core, LEGACY_TEACHER_SEARCH_REVISION);
+    let tier = older.free_tiers[0];
+    let probe = env.probe_tier(tier, h);
+    assert!(
+        probe.evaluations > 0,
+        "fixture should retain actual scored work"
+    );
+    older.probes[tier] = Some(probe);
+    env.core.candidate_scorer_calls.store(0, Ordering::Relaxed);
+    let expected = env.teacher_label(h, &DEFAULT_LINE_SEARCH);
+    let full_calls = env.core.candidate_scorer_calls.swap(0, Ordering::Relaxed);
+    let (actual, completed) = interrupt_every_boundary(&env, h, Some(older));
+    assert_same_label(&actual, &expected);
+    assert_eq!(
+        completed.identity,
+        identity(&env.core, TEACHER_SEARCH_RECOVERY_REVISION)
+    );
+    assert_eq!(
+        env.core.candidate_scorer_calls.load(Ordering::Relaxed),
+        full_calls - probe.evaluations
+    );
+
+    let bounded = fixture_env_with(|config| {
+        let design = pleochroma_cut_core::Design::concave_fixture();
+        let angle = design.tiers[tier].angle_deg;
+        config.angle_bounds.insert(tier, (angle, angle + 0.1));
+    });
+    let mut incompatible = TeacherSearchSnapshot::new(&bounded.core, h, &DEFAULT_LINE_SEARCH);
+    incompatible.identity = identity(&bounded.core, LEGACY_TEACHER_SEARCH_REVISION);
+    let result = bounded.teacher_label_with_recovery_adaptive(
+        h,
+        &DEFAULT_LINE_SEARCH,
+        Some(incompatible),
+        &|| false,
+        &|_| panic!("an incompatible legacy probe must not run"),
+    );
+    assert!(result.unwrap_err().contains("version changed"));
+}
+
+#[test]
 fn a_completed_empty_probe_is_not_mistaken_for_unstarted_work() {
     let env = fixture_env();
     // Invalid h is a supported empty-label request and makes every free probe return default.
@@ -177,6 +222,7 @@ fn parallel_completion_order_does_not_change_the_winner_or_counts() {
                         "older checkpoint overwrote newer work"
                     );
                     *prior = saved.completed_units();
+                    drop(prior);
                     Ok(())
                 },
             )

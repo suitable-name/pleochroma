@@ -23,13 +23,56 @@ type MigratedDetailRow = (
     Option<i64>,
 );
 
+/// The declared type of every retyped or split column of `diagram_details` after the migration.
+fn assert_the_retyped_column_types(db: &Database) {
+    let mut type_stmt = db
+        .conn
+        .prepare("PRAGMA table_info(diagram_details)")
+        .unwrap();
+    let types: std::collections::HashMap<String, String> = type_stmt
+        .query_map([], |r| {
+            Ok((r.get::<_, String>("name")?, r.get::<_, String>("type")?))
+        })
+        .unwrap()
+        .flatten()
+        .collect();
+    assert_eq!(types["refractive_index"], "REAL");
+    assert_eq!(types["lw_ratio"], "REAL");
+    assert_eq!(types["volume"], "REAL");
+    assert_eq!(types["index_gear"], "INTEGER");
+    assert_eq!(types["facets_count"], "TEXT");
+    assert_eq!(types["facets"], "INTEGER");
+    assert_eq!(types["girdle_facets"], "INTEGER");
+}
+
+/// The migrated detail rows, ordered by title.
+fn migrated_detail_rows(db: &Database) -> Vec<MigratedDetailRow> {
+    let mut stmt = db
+        .conn
+        .prepare(
+            "SELECT de.title, dd.refractive_index, dd.lw_ratio, dd.volume, dd.index_gear,
+                        dd.facets, dd.girdle_facets
+                 FROM diagram_details dd JOIN diagram_entries de ON de.id = dd.entry_id
+                 ORDER BY de.title",
+        )
+        .unwrap();
+    stmt.query_map([], |r| {
+        Ok((
+            r.get(0)?,
+            r.get(1)?,
+            r.get(2)?,
+            r.get(3)?,
+            r.get(4)?,
+            r.get(5)?,
+            r.get(6)?,
+        ))
+    })
+    .unwrap()
+    .collect::<rusqlite::Result<Vec<_>>>()
+    .unwrap()
+}
+
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "a single migration-correctness test walking several seeded rows \
-                  through the migration and asserting each one; splitting it would \
-                  separate the setup from the assertions it's checking"
-)]
 fn migration_retypes_columns_and_splits_facets_count() {
     let path = temp_db_path("retype");
     seed_pre_migration_db(
@@ -81,24 +124,7 @@ fn migration_retypes_columns_and_splits_facets_count() {
     assert!(Database::column_exists(&db.conn, "diagram_details", "girdle_facets").unwrap());
     assert!(Database::column_exists(&db.conn, "diagram_details", "facets_count").unwrap());
 
-    let mut type_stmt = db
-        .conn
-        .prepare("PRAGMA table_info(diagram_details)")
-        .unwrap();
-    let types: std::collections::HashMap<String, String> = type_stmt
-        .query_map([], |r| {
-            Ok((r.get::<_, String>("name")?, r.get::<_, String>("type")?))
-        })
-        .unwrap()
-        .flatten()
-        .collect();
-    assert_eq!(types["refractive_index"], "REAL");
-    assert_eq!(types["lw_ratio"], "REAL");
-    assert_eq!(types["volume"], "REAL");
-    assert_eq!(types["index_gear"], "INTEGER");
-    assert_eq!(types["facets_count"], "TEXT");
-    assert_eq!(types["facets"], "INTEGER");
-    assert_eq!(types["girdle_facets"], "INTEGER");
+    assert_the_retyped_column_types(&db);
 
     let count: i64 = db
         .conn
@@ -107,30 +133,7 @@ fn migration_retypes_columns_and_splits_facets_count() {
     assert_eq!(count, 5);
 
     // Values round-trip, including the "55+6" / "57" / "78-7" splits.
-    let mut stmt = db
-        .conn
-        .prepare(
-            "SELECT de.title, dd.refractive_index, dd.lw_ratio, dd.volume, dd.index_gear,
-                        dd.facets, dd.girdle_facets
-                 FROM diagram_details dd JOIN diagram_entries de ON de.id = dd.entry_id
-                 ORDER BY de.title",
-        )
-        .unwrap();
-    let got: Vec<MigratedDetailRow> = stmt
-        .query_map([], |r| {
-            Ok((
-                r.get(0)?,
-                r.get(1)?,
-                r.get(2)?,
-                r.get(3)?,
-                r.get(4)?,
-                r.get(5)?,
-                r.get(6)?,
-            ))
-        })
-        .unwrap()
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .unwrap();
+    let got = migrated_detail_rows(&db);
 
     assert_eq!(
         got[0],
@@ -178,8 +181,6 @@ fn migration_retypes_columns_and_splits_facets_count() {
             Some(7)
         )
     );
-
-    let _ = std::fs::remove_file(&path);
 }
 
 /// A fresh `diagram_details` already declares `refractive_index`/`lw_ratio`/`volume`/
@@ -293,8 +294,6 @@ fn migration_is_idempotent_across_two_opens() {
     // 2 (concave counts) = 29; no duplicated `__migrated` staging columns left behind
     // by a re-run.
     assert_eq!(column_count, 29);
-
-    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
@@ -373,19 +372,20 @@ fn source_id_migration_backfills_legacy_rows_and_is_idempotent_across_two_opens(
         vec![
             "created_at",
             "derived_from_entry_id",
+            "derived_from_verified",
             "design_id",
             "file_fields",
             "hand_edits",
             "id",
             "ignored",
+            // `migrate_material_override_hash` runs on every open.
+            "material_override_hash",
             "source_id",
             "title",
             "updated_at",
             "url",
         ]
     );
-
-    let _ = std::fs::remove_file(&path);
 }
 
 /// A design that predates the timestamp and provenance columns keeps `NULL` in them: its real
@@ -426,7 +426,6 @@ fn timestamp_and_provenance_migrations_leave_old_rows_null_and_are_idempotent() 
     assert_eq!(columns(&db), columns_before);
 
     drop(db);
-    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
@@ -434,7 +433,6 @@ fn a_fresh_database_already_has_the_source_id_column() {
     let path = temp_db_path("fresh_source_id");
     let db = Database::new(Some(path.to_str().unwrap())).expect("create fresh db");
     assert!(Database::column_exists(&db.conn, "diagram_entries", "source_id").unwrap());
-    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
@@ -523,7 +521,6 @@ fn a_fresh_database_already_has_the_designer_and_attachment_columns() {
             "a fresh database's CREATE TABLE must already include {column}"
         );
     }
-    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
@@ -551,5 +548,4 @@ fn migrate_drop_unused_designer_index_removes_a_pre_existing_index() {
         )
         .unwrap();
     assert_eq!(indexed, 0);
-    let _ = std::fs::remove_file(&path);
 }

@@ -94,6 +94,9 @@ impl StoredSurfaceFinish {
     /// This finish in canonical form: one entry per tier (a later entry for the same tier
     /// wins), tiers ascending, each tier's facets ascending by slot with a later entry for the
     /// same slot winning; a tier that states nothing and an edge that is off are dropped.
+    ///
+    /// Slots are integers, so this form needs no gear; the gear is applied when a file's
+    /// positions are mapped to slots (`local::surface_finish_of`).
     #[must_use]
     pub fn normalised(self) -> Self {
         let mut by_tier: std::collections::BTreeMap<u32, StoredTierSurface> =

@@ -67,6 +67,7 @@ mod args;
 mod commands;
 mod format;
 mod help;
+mod licenses;
 mod load;
 mod materials;
 mod outcome;
@@ -111,8 +112,9 @@ fn execute(args: &[String], progress: &mut dyn std::io::Write, terminal: bool) -
 /// of its own, except for `render` and `tilt-video`, which write their pictures and frames
 /// themselves.
 ///
-/// The files the command wants written are in [`Outcome::files`]; [`run`] writes them. The
-/// progress of `render` and `tilt-video` (never a terminal here) is put in front of
+/// The files the command wants written are in [`Outcome::files`]; [`run`] writes them and
+/// emits any [`OutFile::write_note`] after the write succeeds.
+/// The progress of `render` and `tilt-video` (never a terminal here) is put in front of
 /// [`Outcome::stderr`], so a caller sees everything the command printed.
 #[must_use]
 pub fn run_command_line(args: &[String]) -> Outcome {
@@ -154,6 +156,9 @@ pub fn run(args: &[String]) -> Outcome {
         match std::fs::write(&file.path, file.contents()) {
             Ok(()) => {
                 let _ = writeln!(outcome.stderr, "wrote {}", file.path.display());
+                if let Some(note) = &file.write_note {
+                    let _ = writeln!(outcome.stderr, "{note}");
+                }
             }
             Err(error) => {
                 let _ = writeln!(
@@ -212,6 +217,24 @@ mod tests {
             assert_eq!(outcome.exit, EXIT_OK, "{line}");
             assert!(!outcome.stdout.is_empty(), "{line}");
         }
+    }
+
+    /// `--licenses` prints the program's license and the font license, exits 0 and is on the
+    /// help page.
+    #[test]
+    fn licenses_prints_the_program_and_the_font_license() {
+        let outcome = run_command_line(&words("--licenses"));
+        assert_eq!(outcome.exit, EXIT_OK, "{}", outcome.stderr);
+        assert!(outcome.stdout.contains("MIT License"), "{}", outcome.stdout);
+        assert!(outcome.stdout.contains("Noto Sans"), "{}", outcome.stdout);
+        assert!(
+            outcome.stdout.contains("SIL OPEN FONT LICENSE Version 1.1"),
+            "{}",
+            outcome.stdout
+        );
+        assert_eq!(outcome.stderr, "");
+        let help = run_command_line(&words("--help"));
+        assert!(help.stdout.contains("--licenses"), "{}", help.stdout);
     }
 
     #[test]

@@ -461,6 +461,42 @@ fn absurd_inputs_return_an_empty_or_finite_result_without_panicking() {
     }
 }
 
+/// `choose_grid` has no shrink step. Whatever the proportions, a cube gets 30 units an
+/// axis and every axis stays within 8..=48, so the six DPs stay far below `OP_CAP` and no axis
+/// falls under the floor of 8.
+#[test]
+fn the_grid_stays_within_8_to_48_units_an_axis_without_a_shrink() {
+    let settings = settings_with(1, 0.3, 0.2, 1.0);
+    let cube_grid = choose_grid(
+        &RoughBlock {
+            x_mm: 40.0,
+            y_mm: 40.0,
+            z_mm: 40.0,
+        },
+        &settings,
+    );
+    assert_eq!(cube_grid.cells(), [30, 30, 30]);
+    for (x_mm, y_mm, z_mm) in [
+        (500.0, 500.0, 500.0),
+        (2000.0, 2000.0, 0.5),
+        (2000.0, 3.0, 3.0),
+        (4.0, 4.0, 4.0),
+        (0.1, 0.1, 0.1),
+    ] {
+        let rough = RoughBlock { x_mm, y_mm, z_mm };
+        let cells = choose_grid(&rough, &settings).cells();
+        let widest = cells.iter().copied().max().expect("three axes") as f64;
+        let ops = 6.0 * widest.mul_add(widest, widest.powi(4) + widest.powi(3));
+        assert!(
+            ops < super::OP_CAP / 50.0,
+            "{rough:?}: {cells:?} cost {ops}"
+        );
+        for cell in cells {
+            assert!((8..=48).contains(&cell), "{rough:?}: {cells:?}");
+        }
+    }
+}
+
 #[test]
 fn the_grid_of_a_thin_slab_keeps_its_ideal_size() {
     // 100 x 100 x 2 mm: the ideal grid is [48, 48, 8] (30 units per axis scaled to the

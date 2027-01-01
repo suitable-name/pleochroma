@@ -1,19 +1,15 @@
 //! The zoning wire extension end to end through the real connection handler.
 //!
 //! Covers the capability marker, a zoned render and a zoned batch that equal the local CPU
-//! render of the same scene, and the refusals for a payload that does not fit. Runs in
-//! `zoning` builds.
+//! render of the same scene, and the refusals for a payload that does not fit.
 
 use super::fixtures::{DuplexHalf, heavier_scene, read_stream_until_done, test_db, tiny_scene};
-use crate::{render_core, serve::handle_connection};
-use pleochroma::{
-    optics::{
-        absorption::{AbsorptionBand, AbsorptionTensor},
-        materials::{AbsorptionUnit, GemMaterial},
-        zoning::{Zone, ZoneAbsorption, ZoneShape, ZonedAbsorption},
-    },
-    renderer::gpu_backend::GpuBackend,
+use crate::{
+    render_core,
+    serve::handle_connection,
+    test_support::{assert_radiance_close, zoned_material},
 };
+use pleochroma::{optics::materials::AbsorptionUnit, renderer::gpu_backend::GpuBackend};
 use pleochroma_net::{
     SceneState,
     client::{Accumulator, send_render_request_for_peer},
@@ -25,25 +21,6 @@ use pleochroma_net::{
     },
 };
 use std::io::Cursor;
-
-/// A bicolour stone: the base absorbs red, a half space (+X side) absorbs blue, both strong
-/// enough that the picture differs plainly from the unzoned stone.
-fn zoned_material() -> GemMaterial {
-    let band = |center: f32| {
-        ZoneAbsorption::per_mm(AbsorptionTensor::isotropic(vec![AbsorptionBand::new(
-            center, 60.0, 1.0,
-        )]))
-    };
-    let mut zoned = ZonedAbsorption::new(band(640.0));
-    zoned.zones.push(Zone {
-        shape: ZoneShape::HalfSpace {
-            normal: glam::DVec3::X,
-            offset: 0.0,
-        },
-        absorption: band(450.0),
-    });
-    GemMaterial::diamond().with_zoning(zoned)
-}
 
 fn zoned_scene(base: SceneState) -> SceneState {
     SceneState {
@@ -139,16 +116,67 @@ fn a_zoned_render_with_its_payload_equals_the_local_cpu_render() {
         acc.apply(event, payload.as_deref()).unwrap();
     }
     assert_eq!(acc.samples_done(), samples);
-    for (a, b) in acc.buffer().iter().zip(&local) {
-        let scale = a.abs().max(b.abs()).max(glam::Vec3::splat(1e-6));
-        assert!(
-            ((*a - *b).abs() / scale).max_element() < 1e-3,
-            "worker={a:?} local={b:?}"
-        );
-    }
+    assert_radiance_close(acc.buffer(), &local, 1e-3, "zoned worker vs local render");
 
     // Control: the same wire scene WITHOUT the zones renders differently, so the payload
     // really was applied.
+    let mut stripped = local_scene;
+    stripped.material.zoning = None;
+    let base_only = render_core::trace_samples(&stripped, 0, samples, 2);
+    let l1_difference: f32 = acc
+        .buffer()
+        .iter()
+        .zip(&base_only)
+        .map(|(a, b)| (*a - *b).abs().element_sum())
+        .sum();
+    let l1_base: f32 = base_only.iter().map(|b| b.abs().element_sum()).sum();
+    assert!(
+        l1_difference > 0.02 * l1_base,
+        "zoned vs base-only differ by only {l1_difference} of {l1_base}: the zones changed nothing"
+    );
+}
+
+/// A Ray-Traced request of a zoned stone reaches the worker with its payload
+/// through the client path and renders the zones: the frame equals the local deterministic
+/// trace of the zoned scene and differs from the stripped scene's frame.
+#[test]
+fn a_ray_traced_zoned_render_with_its_payload_equals_the_local_ray_trace() {
+    let mut local_scene = zoned_scene(heavier_scene());
+    local_scene.engine.engine = pleochroma::renderer::engine::RenderEngine::RayTraced;
+    local_scene.engine.ray.aa_taps = 4;
+    let samples = 4;
+    let local = render_core::trace_samples(&local_scene, 0, samples, 2);
+
+    let mut out = run(true, |input| {
+        send_render_request_for_peer(
+            input,
+            &render_request(32, local_scene.clone(), samples),
+            true,
+        )
+        .unwrap();
+    });
+    let (welcome, tail) = read_welcome(&mut out);
+    assert!(tail);
+    assert!(welcome.render.is_some());
+    let events = read_stream_until_done(&mut out);
+    assert!(
+        matches!(events.last().unwrap().0, StreamEvent::Done(d) if !d.cancelled),
+        "{:?}",
+        events.last()
+    );
+    let mut acc = Accumulator::new(local_scene.width, local_scene.height);
+    acc.begin_request_contiguous(32, 0, samples);
+    for (event, payload) in &events {
+        acc.apply(event, payload.as_deref()).unwrap();
+    }
+    assert_eq!(acc.samples_done(), samples);
+    assert_radiance_close(
+        acc.buffer(),
+        &local,
+        1e-3,
+        "Ray-Traced zoned worker vs local",
+    );
+
     let mut stripped = local_scene;
     stripped.material.zoning = None;
     let base_only = render_core::trace_samples(&stripped, 0, samples, 2);
@@ -213,10 +241,7 @@ fn a_request_without_a_payload_renders_as_an_ordinary_scene() {
     for (event, payload) in &events {
         acc.apply(event, payload.as_deref()).unwrap();
     }
-    for (a, b) in acc.buffer().iter().zip(&direct) {
-        let scale = a.abs().max(b.abs()).max(glam::Vec3::splat(1e-6));
-        assert!(((*a - *b).abs() / scale).max_element() < 1e-3);
-    }
+    assert_radiance_close(acc.buffer(), &direct, 1e-3, "plain worker vs direct render");
 }
 
 const fn batch_item(item_id: u32, scene: SceneState) -> BatchItem {

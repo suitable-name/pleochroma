@@ -6,6 +6,7 @@ import { EditorModel } from "../models/editor.slint";
 import { ExportModel } from "../models/export.slint";
 import { TiltModel } from "../models/tilt.slint";
 import { GuideModel } from "../models/guide.slint";
+import { CommandModel } from "../models/commands.slint";
 import { KitButton, KitIconButton } from "kit/kit.slint";
 
 // The link icon of the "Copy URL" button.
@@ -22,6 +23,19 @@ component FilesTitle inherits Text {
     letter-spacing: 0.8px;
     color: Theme.text-muted;
     vertical-alignment: center;
+    overflow: elide;
+    min-width: 0px;
+}
+
+// One cell of the Make grid: cells of one width, as many per row as fit.
+component MakeCell inherits KitButton {
+    in property <int> index;
+    in property <int> cols;
+    in property <length> cell;
+
+    width: root.cell;
+    x: Math.mod(root.index, root.cols) * (root.cell + 8px);
+    y: Math.floor(root.index / root.cols) * 40px;
 }
 
 // One attached file as a card: its name and size, Save a Copy..., Open and the link button.
@@ -62,13 +76,13 @@ component FileCard inherits Rectangle {
                 alignment: center;
                 spacing: 3px;
                 Text { text: root.file.name; font-size: 14px; font-weight: 700; color: Theme.text-primary; overflow: elide; }
-                Text { text: root.file.size_str != "" ? root.file.size_str : "Binary Content"; font-size: 12px; color: Theme.text-muted; overflow: elide; }
+                Text { text: root.file.size_str; font-size: 12px; color: Theme.text-muted; overflow: elide; }
             }
         }
         HorizontalLayout {
             spacing: 6px;
             KitButton {
-                text: "Save a Copy…";
+                text: "Save a Copy...";
                 icon: FilesIcons.download;
                 h: 30px;
                 hint: "Write a copy of this file to a place you choose.";
@@ -95,23 +109,21 @@ component FileCard inherits Rectangle {
     }
 }
 
-// The Files tab: the files attached to the design as cards (Save a Copy..., Open, Copy URL), and
-// below them what can be made from the design, with the folder the exports go to. Every Make button
-// opens the dialog or runs the export that exists elsewhere in the app; nothing is tracked here.
+// The Files & Downloads place: the files attached to the design as cards (Save a Copy..., Open,
+// Copy URL), and below them what can be made from the design. Every Make button opens the dialog
+// or runs the export that exists elsewhere in the app; nothing is tracked here.
 export component AttachmentsView inherits Rectangle {
     in property <[FileItem]> files: LibraryModel.current_files;
 
     callback export_file(string);
-    export_file(name) => { LibraryModel.export_file(name); }
+    export_file(id) => { LibraryModel.export_file(id); }
     callback open_file(string);
-    open_file(url) => { LibraryModel.open_diagram_url(url); }
+    open_file(id) => { LibraryModel.open_file_link(id); }
     callback copy_file_url(string);
     copy_file_url(url) => { LibraryModel.copy_text(url); }
 
-    // The exports of the open design need that design; the still and the tilt video are
-    // rendered from the live view and ask for what they need in their own dialogs.
-    property <bool> has_edit_design: EditorModel.enabled && EditorModel.has_design && GuideModel.allows_file_ops();
-    property <string> edit_reason: "Open a design in the Design view first.";
+    // Whether a design is open in the editor; the heading names it.
+    property <bool> design_open: EditorModel.enabled && EditorModel.has_design;
 
     // Cards per row: at least 330 px a card.
     property <length> gap: 14px;
@@ -120,6 +132,12 @@ export component AttachmentsView inherits Rectangle {
     property <length> card_w: (root.grid_w - (root.cols - 1) * root.gap) / root.cols;
     property <int> card_rows: Math.ceil(root.files.length / root.cols);
     property <length> grid_h: root.card_rows <= 0 ? 0px : root.card_rows * (130px + root.gap) - root.gap;
+
+    // The Make buttons per row: cells of one width, wide enough for the longest text.
+    property <length> make_w: 200px;
+    property <int> make_cols: Math.max(1, Math.floor((root.grid_w + 8px) / (root.make_w + 8px)));
+    property <int> make_count: GuideModel.shows_advanced() ? 6 : 5;
+    property <length> make_h: Math.ceil(root.make_count / root.make_cols) * 40px - 8px;
 
     background: Theme.bg-darkest;
     border-radius: Theme.radius-md;
@@ -154,7 +172,7 @@ export component AttachmentsView inherits Rectangle {
                     alignment: center;
                     Image { source: @image-url("../icons/folder.svg"); colorize: Theme.text-muted; width: 32px; height: 32px; }
                 }
-                Text { text: "No files or GemCAD data attached to this diagram"; font-size: 13px; color: Theme.text-muted; horizontal-alignment: center; }
+                Text { text: "No files or GemCAD data attached to this design"; font-size: 13px; color: Theme.text-muted; horizontal-alignment: center; wrap: word-wrap; }
             }
 
             if root.files.length > 0: Rectangle {
@@ -164,66 +182,82 @@ export component AttachmentsView inherits Rectangle {
                     y: Math.floor(i / root.cols) * (130px + root.gap);
                     width: root.card_w;
                     file: item;
-                    save_copy => { root.export_file(item.name); }
-                    open_file => { root.open_file(item.url); }
+                    save_copy => { root.export_file(item.id); }
+                    open_file => { root.open_file(item.id); }
                     copy_url => { root.copy_file_url(item.url); }
                 }
             }
 
             Rectangle { height: 1px; background: Theme.border-subtle; }
 
-            HorizontalLayout {
+            // The files above belong to the library design selected there; these exports are
+            // made from the design open in the editor, which can be another one.
+            FilesTitle {
+                text: root.design_open ? "MADE FROM THE OPEN DESIGN: " + EditorModel.design_label : "MADE FROM THE OPEN DESIGN";
                 height: 28px;
-                spacing: 10px;
-                FilesTitle { text: "MADE FROM THIS DESIGN"; }
-                Rectangle { horizontal-stretch: 1; }
-                Text {
-                    text: "Exports are saved to the folder you choose when you export, or to ./exports/";
-                    font-size: 12px;
-                    color: Theme.text-muted;
-                    vertical-alignment: center;
-                    overflow: elide;
-                }
             }
 
             // Make: each button opens the dialog or runs the export the app already has.
-            HorizontalLayout {
-                spacing: 8px;
-                Text { text: "Make:"; font-size: 13px; color: Theme.text-muted; vertical-alignment: center; }
-                KitButton {
-                    text: "Picture…";
+            Text { text: "Make:"; font-size: 13px; color: Theme.text-muted; vertical-alignment: center; height: 20px; }
+
+            // The order of the cells here is the Tab order; it matches their indices.
+            Rectangle {
+                height: root.make_h;
+
+                make_picture := MakeCell {
+                    index: 0;
+                    cols: root.make_cols;
+                    cell: root.make_w;
+                    text: "Picture...";
+                    enabled: CommandModel.can("tools.export_render");
                     hint: "Render a picture of the design and save it.";
-                    clicked => { ExportModel.is_open = true; }
+                    reason: CommandModel.why_not("tools.export_render");
+                    clicked => { CommandModel.run("tools.export_render"); }
                 }
-                KitButton {
-                    text: "Tilt Video…";
+                make_video := MakeCell {
+                    index: 1;
+                    cols: root.make_cols;
+                    cell: root.make_w;
+                    text: "Tilt Video...";
+                    enabled: GuideModel.allows_advanced();
                     hint: "Open the tilt performance window, where the tilt video is set up and exported.";
-                    clicked => {
-                        if !TiltModel.dialog_open {
-                            TiltModel.toggle_dialog();
-                        }
-                    }
+                    reason: GuideModel.locked_hint;
+                    clicked => { TiltModel.open_dialog(); }
                 }
-                KitButton {
-                    text: "Cutting Sheet (PDF)…";
-                    enabled: root.has_edit_design;
-                    hint: root.has_edit_design ? "The standard one-page cutting instructions of the open design, ready to print." : root.edit_reason;
-                    clicked => { EditorModel.export_cutting_sheet_pdf(); }
+                make_sheet := MakeCell {
+                    index: 2;
+                    cols: root.make_cols;
+                    cell: root.make_w;
+                    text: "Cutting Sheet (PDF)...";
+                    enabled: CommandModel.can("file.export_cutting_sheet_pdf");
+                    hint: "Write the one-page cutting sheet of the open design as a PDF, ready to print.";
+                    reason: CommandModel.why_not("file.export_cutting_sheet_pdf");
+                    clicked => { CommandModel.run("file.export_cutting_sheet_pdf"); }
                 }
-                KitButton {
-                    text: "Edited .asc…";
-                    enabled: root.has_edit_design;
-                    hint: root.has_edit_design ? "Write the design as edited to an .asc file. Your library is not updated." : root.edit_reason;
-                    clicked => { EditorModel.export_asc(); }
+                make_asc := MakeCell {
+                    index: 3;
+                    cols: root.make_cols;
+                    cell: root.make_w;
+                    text: "Edited .asc...";
+                    enabled: CommandModel.can("file.export_asc");
+                    hint: "Write the design as edited to an .asc file. Your library is not updated.";
+                    reason: CommandModel.why_not("file.export_asc");
+                    clicked => { CommandModel.run("file.export_asc"); }
                 }
-                if GuideModel.shows_advanced(): KitButton {
-                    text: ".gcs…";
-                    enabled: root.has_edit_design;
-                    hint: root.has_edit_design ? "Experimental: write the open design as a Gem Cut Studio file." : root.edit_reason;
-                    clicked => { EditorModel.export_gcs(); }
+                if GuideModel.shows_advanced(): make_gcs := MakeCell {
+                    index: 4;
+                    cols: root.make_cols;
+                    cell: root.make_w;
+                    text: ".gcs...";
+                    enabled: CommandModel.can("file.export_gcs");
+                    hint: "Write the open design as a Gem Cut Studio file.";
+                    reason: CommandModel.why_not("file.export_gcs");
+                    clicked => { CommandModel.run("file.export_gcs"); }
                 }
-                Rectangle { horizontal-stretch: 1; min-width: 0px; }
-                KitButton {
+                make_folder := MakeCell {
+                    index: root.make_count - 1;
+                    cols: root.make_cols;
+                    cell: root.make_w;
                     text: "Open Exports Folder";
                     icon: FilesIcons.folder;
                     hint: "Show the folder your exports go to in the file manager.";

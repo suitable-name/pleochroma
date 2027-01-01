@@ -27,13 +27,15 @@
 //! along that line changes nothing.
 //!
 //! The azimuth is read from the solved plane's own normal, not recomputed from the
-//! index list, so a gear reference angle and a cheater offset are already in it.
+//! index list, so a gear index offset and a cheater offset are already in it.
 //!
 //! Also here: [`tier_plane_ranges`] and [`solid_facets_in`], which say which planes belong
 //! to which tier and which of them reach the solid's surface. Retarget's validity checks
 //! use them to tell a facet that survived from one that vanished.
 
-use super::{Design, girdle_band::corner_resolution, is_girdle_angle, is_horizontal_angle};
+use super::{
+    AlignedMasts, Design, girdle_band::corner_resolution, is_girdle_angle, is_horizontal_angle,
+};
 use glam::DVec3;
 use pleochroma::geometry::{
     meet_solver::SolvedTier,
@@ -113,48 +115,18 @@ pub fn mast_through(angle_deg: f64, azimuth_rad: f64, side: FacetSide, hinge: DV
 /// A tier whose plane duplicated an earlier tier's contributes fewer planes than it has
 /// indices, so the ranges are the authoritative count, not `indices.len()`.
 ///
-/// # Panics
+/// The ranges depend on the design's gear index offset: it turns every plane's azimuth in
+/// `f32`, and a duplicate test at the edge of its tolerance can fall either way once the
+/// planes are rounded differently. So the schedule here carries the design's own index
+/// offset, the one [`Design::planes_from_solved`] builds its planes with, and the ranges are
+/// the same planes' counts, not those of a stone with index offset `0`.
 ///
-/// Same alignment contract as [`Design::planes_from_solved`]: `solved` must have one entry
-/// per tier.
+/// The ranges are the counts of the planes [`Design::planes_with_provenance`] names, so they
+/// follow its dedup (which runs on the planes as drawn, cheater turns included).
 #[must_use]
-pub fn tier_plane_ranges(design: &Design, solved: &[SolvedTier]) -> Vec<Range<usize>> {
-    assert!(
-        solved.len() == design.tiers.len(),
-        "tier_plane_ranges: `solved` ({} masts) is not aligned with this design's current {} \
-         tier(s)",
-        solved.len(),
-        design.tiers.len()
-    );
-    // Only the angle, mast and indices of a tier decide which planes are duplicates of an
-    // earlier tier's, so the schedule carries nothing else: no names, notes, headers or
-    // material lookup.
-    let schedule = AscSchedule {
-        gemcad_version: String::new(),
-        gear_teeth: design.meta.gear_teeth,
-        gear_reference_angle: 0.0,
-        symmetry_order: design.meta.symmetry_order,
-        mirror: design.meta.mirror,
-        refractive_index: design.meta.refractive_index,
-        headers: Vec::new(),
-        footnotes: Vec::new(),
-        tiers: design
-            .tiers
-            .iter()
-            .zip(solved)
-            .map(|(tier, solved)| AscTier {
-                angle_deg: tier.angle_deg,
-                mast: solved.mast,
-                name: String::new(),
-                indices: tier.indices.clone(),
-                index_names: Vec::new(),
-                notes: String::new(),
-            })
-            .collect(),
-        warnings: Vec::new(),
-        line_ending: AscLineEnding::default(),
-    };
-    let boundaries = crate::manufacturability::facet_plane_boundaries(&schedule);
+pub fn tier_plane_ranges_aligned(design: &Design, masts: &AlignedMasts<'_>) -> Vec<Range<usize>> {
+    let schedule = bare_schedule(design, masts.as_slice());
+    let boundaries = design.turned_tier_plane_boundaries(&schedule);
     let preform_len = design.preform.plane_count();
     let mut start = 0;
     boundaries
@@ -165,6 +137,53 @@ pub fn tier_plane_ranges(design: &Design, solved: &[SolvedTier]) -> Vec<Range<us
             range
         })
         .collect()
+}
+
+/// [`tier_plane_ranges_aligned`] for a mast list the caller has not proven aligned.
+///
+/// For tests and the `pleochroma-ai` crate only: production code builds an [`AlignedMasts`]
+/// ([`AlignedMasts::try_new`]) and reports a mismatch through its own error path.
+///
+/// # Panics
+///
+/// Same alignment contract as [`Design::planes_from_solved`]: `solved` must have one entry
+/// per tier.
+#[must_use]
+pub fn tier_plane_ranges(design: &Design, solved: &[SolvedTier]) -> Vec<Range<usize>> {
+    let masts = AlignedMasts::try_new(design, solved).unwrap_or_else(|e| {
+        panic!(
+            "tier_plane_ranges: `solved` ({} masts) is not aligned with this design's current \
+             {} tier(s)",
+            e.got_tiers, e.expected_tiers
+        )
+    });
+    tier_plane_ranges_aligned(design, &masts)
+}
+
+/// The schedule [`tier_plane_ranges`] counts planes from. Only the angle, mast and indices of a
+/// tier decide which planes are duplicates of an earlier tier's, so it carries nothing else: no
+/// names, notes, headers or material lookup (it is not a build of the full schedule).
+pub(crate) fn bare_schedule(design: &Design, solved: &[SolvedTier]) -> AscSchedule {
+    AscSchedule {
+        gemcad_version: String::new(),
+        gear_teeth: design.meta.gear_teeth,
+        gear_index_offset: design.meta.gear_index_offset,
+        symmetry_order: design.meta.symmetry_order,
+        mirror: design.meta.mirror,
+        refractive_index: design.meta.refractive_index,
+        headers: Vec::new(),
+        footnotes: Vec::new(),
+        tiers: design
+            .tiers
+            .iter()
+            .zip(solved)
+            .map(|(tier, solved)| {
+                AscTier::new(tier.angle_deg, solved.mast, "", tier.indices.clone())
+            })
+            .collect(),
+        warnings: Vec::new(),
+        line_ending: AscLineEnding::default(),
+    }
 }
 
 /// The set of plane indices whose face reaches the surface of `mesh`.
@@ -261,23 +280,19 @@ fn hinge_of_ring(
 }
 
 /// [`tier_hinges`] over planes and a mesh the caller has already built (`planes` from
-/// [`Design::planes_from_solved`], `mesh` from `build_solid_mesh(planes)`).
+/// [`Design::planes_from_aligned`], `mesh` from `build_solid_mesh(planes)`).
 ///
 /// Maps a tier's position in [`Design::tiers`] to its hinge. Left out: horizontal tiers
 /// (the table and the culet have no girdle corners to hinge on), girdle tiers, and any tier
 /// none of whose facets reach the surface.
-///
-/// # Panics
-///
-/// Same alignment contract as [`Design::planes_from_solved`].
 #[must_use]
 pub fn tier_hinges_in(
     design: &Design,
-    solved: &[SolvedTier],
+    masts: &AlignedMasts<'_>,
     planes: &[(DVec3, f64)],
     mesh: &SolidMesh,
 ) -> BTreeMap<usize, TierHinge> {
-    let ranges = tier_plane_ranges(design, solved);
+    let ranges = tier_plane_ranges_aligned(design, masts);
     let rings: BTreeMap<usize, &Vec<DVec3>> = mesh
         .rings
         .iter()
@@ -324,27 +339,33 @@ pub fn tier_hinges_in(
 /// The hinge of every flat crown or pavilion tier of the solved stone -- see
 /// [`tier_hinges_in`] for what is left out.
 ///
-/// Empty when the stone is not a closed solid.
-///
-/// # Panics
-///
-/// Same alignment contract as [`Design::planes_from_solved`].
+/// Empty when the stone is not a closed solid, and when `solved` is not one entry per tier of
+/// `design` (the masts of another design have no hinges to give).
 #[must_use]
 pub fn tier_hinges(design: &Design, solved: &[SolvedTier]) -> BTreeMap<usize, TierHinge> {
-    let planes = design.planes_from_solved(solved);
+    AlignedMasts::try_new(design, solved).map_or_else(
+        |_| BTreeMap::new(),
+        |masts| tier_hinges_aligned(design, &masts),
+    )
+}
+
+/// [`tier_hinges`] for masts already proven to belong to `design`: empty only when the stone
+/// is not a closed solid.
+#[must_use]
+pub fn tier_hinges_aligned(
+    design: &Design,
+    masts: &AlignedMasts<'_>,
+) -> BTreeMap<usize, TierHinge> {
+    let planes = design.planes_from_aligned(masts);
     match build_solid_mesh(&planes) {
-        SolidStatus::Closed(mesh) => tier_hinges_in(design, solved, &planes, &mesh),
+        SolidStatus::Closed(mesh) => tier_hinges_in(design, masts, &planes, &mesh),
         _ => BTreeMap::new(),
     }
 }
 
 /// [`tier_hinges`] reduced to the points: the centroid of the girdle corners (the girdle
 /// outline) of each flat tier's first live facet, keyed by the tier's position in
-/// [`Design::tiers`].
-///
-/// # Panics
-///
-/// Same alignment contract as [`Design::planes_from_solved`].
+/// [`Design::tiers`]. Empty as [`tier_hinges`] is.
 #[must_use]
 pub fn tier_hinge_points(design: &Design, solved: &[SolvedTier]) -> BTreeMap<usize, DVec3> {
     tier_hinges(design, solved)
@@ -376,21 +397,17 @@ pub struct SolidFacets {
 }
 
 /// Counts the live facets of every tier, from planes and a mesh the caller has already
-/// built (`planes` from [`Design::planes_from_solved`], `mesh` from `build_solid_mesh`).
-///
-/// # Panics
-///
-/// Same alignment contract as [`Design::planes_from_solved`].
+/// built (`planes` from [`Design::planes_from_aligned`], `mesh` from `build_solid_mesh`).
 #[must_use]
 pub fn solid_facets_in(
     design: &Design,
-    solved: &[SolvedTier],
+    masts: &AlignedMasts<'_>,
     planes: &[(DVec3, f64)],
     mesh: &SolidMesh,
 ) -> SolidFacets {
     let live = live_planes(mesh);
     let preform_len = design.preform.plane_count();
-    let tiers = tier_plane_ranges(design, solved)
+    let tiers = tier_plane_ranges_aligned(design, masts)
         .into_iter()
         .map(|range| {
             let first_live = range.clone().find(|plane| live.contains(plane));

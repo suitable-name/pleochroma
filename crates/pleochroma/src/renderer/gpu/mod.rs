@@ -23,13 +23,14 @@
 //! - `rng_check`: RNG/integer bit-exactness test against the CPU.
 //! - `determinism_check`: GPU self-determinism test.
 //! - `camera_check`/`environment_check`/`furnace_check`/`polyhedron_check`/`estimator_check`/
-//!   `transport_check`/`shading_normal_check`/`tool_check`, with their shared helpers `ulp`,
-//!   `z_stats` and `zoned_cases`.
+//!   `transport_check`/`shading_normal_check`/`tool_check`, with their shared helpers `ulp`
+//!   (and `z_stats` and `zoned_cases`, which `renderer` declares behind the same gate).
 //! - [`frame`]'s own chunk/wavefront/specialisation equivalence checks.
 //!
 //! `examples/gpu_equivalence_harness/` (needs `gpu-self-test` and a real adapter, so it isn't a
 //! `cargo test` target) runs every one of them.
 
+pub mod cie_tables;
 pub mod compute;
 pub mod context;
 pub mod pipeline_cache;
@@ -40,10 +41,13 @@ pub mod timing;
 // Struct layout, RNG bit-exactness and GPU self-determinism.
 #[cfg(any(test, feature = "gpu-self-test"))]
 pub mod determinism_check;
+// The failure type every self-check returns when it cannot produce a measurement.
 #[cfg(any(test, feature = "gpu-self-test"))]
 pub mod layout_check;
 #[cfg(any(test, feature = "gpu-self-test"))]
 pub mod rng_check;
+#[cfg(any(test, feature = "gpu-self-test"))]
+pub mod self_check_error;
 
 // Geometry/environment self-tests against analytic truth: camera rays, the
 // `intersect_polyhedron` slab test, studio environment sampling, CIE 1931 CMF
@@ -67,9 +71,11 @@ pub mod estimator_check;
 pub mod transport_check;
 
 // Welford/z-score/connected-component statistics and the pass criteria shared by
-// `estimator_check`'s Tier 3 image comparisons and `merge_tests`.
+// `estimator_check`'s Tier 3 image comparisons and `merge_tests`. The module is declared in
+// `renderer`, behind the same self-test gate, because the golden capture comparison uses it too;
+// this is the same module.
 #[cfg(any(test, feature = "gpu-self-test"))]
-pub mod z_stats;
+pub use super::z_stats;
 
 // Self-test for `shading_normal_near_edge`; kept separate (own `planes`
 // binding) from `transport_check`.
@@ -83,15 +89,31 @@ pub mod tool_check;
 
 // Not a self-test: renders an arbitrary scene with the megakernel every
 // module above verifies, via the dispatch routine `estimator_check` uses.
+#[cfg(all(feature = "gpu-bench-telemetry", not(target_arch = "wasm32")))]
+pub mod bench_measurement;
+// Also in the unit tests, which count the submissions of one stage at the queue boundary.
+#[cfg(all(
+    any(test, feature = "gpu-bench-telemetry"),
+    not(target_arch = "wasm32")
+))]
+pub mod bench_timing;
 pub mod event_wavefront;
 pub mod frame;
+// The per-device upload of the HDR environment the megakernel passes share.
+pub mod hdr_env_cache;
+// The keyed most-recently-used cache behind the per-scene uploads and the HDR environment cache.
+pub(crate) mod lru_slots;
+// The host side of the lost-light words the transport and reduce kernels write.
+mod lost_light;
 // Path cache phase B on the GPU: the kernel source and the slab streaming (a child of `frame`).
+mod async_readback;
 pub mod path_cache;
-// Beam tracing on the GPU: leaf and kept buffers, fragment kernels, the reference variant.
-#[cfg(feature = "beam")]
-pub mod beam;
+
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) mod test_support;
+// The abraded-edge band of the megakernel against `surface::edge`.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod edge_band_check;
 // One creation or teardown of an instance and device at a time, process-wide.
 #[cfg(not(target_arch = "wasm32"))]
 mod lifecycle;
@@ -103,18 +125,17 @@ mod lifecycle_repro_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod lifecycle_exit_repro_tests;
 pub mod whitted;
-// The zoned stones the GPU checks render.
+// The zoned stones the GPU checks render. `renderer` declares the module behind the self-test
+// gate (the golden capture scenes use it too); this is the same module.
 #[cfg(any(test, feature = "gpu-self-test"))]
-pub mod zoned_cases;
+pub use super::zoned_cases;
 // `shader_validation_tests` is declared in `renderer/mod.rs`, outside this module's `gpu`
 // feature gate, because it needs no GPU adapter.
 
-// CPU+GPU hybrid rendering: GPU and every CPU core trace disjoint sample
-// ranges of one frame concurrently, merging into one image.
+// The CPU mirror of `GpuFrameRenderer::accumulate` (`cpu_accumulate`): every CPU core traces a
+// range of sample indices of one frame.
 //
-// Excluded on wasm32: `std::thread::scope` needs real OS threads, and the
-// `webgpu` backend's `wgpu::Device` holds `Rc`-based handles that aren't
-// `Send` -- a hard compile error there regardless. `apps/pleochroma-web`
+// Excluded on wasm32: `std::thread::scope` needs real OS threads. `apps/pleochroma-web`
 // never calls this module.
 #[cfg(not(target_arch = "wasm32"))]
 pub mod hybrid;
@@ -122,7 +143,7 @@ pub mod hybrid;
 // Cross-backend merge tests (CPU and GPU over disjoint sample ranges, merged by summed
 // buffers and summed counts) -- see the module's own doc comment.
 #[cfg(all(test, not(target_arch = "wasm32")))]
-mod merge_tests;
+pub(crate) mod merge_tests;
 
 // The adapter self-checks of the equivalence harness, run as unit tests.
 #[cfg(all(test, not(target_arch = "wasm32")))]

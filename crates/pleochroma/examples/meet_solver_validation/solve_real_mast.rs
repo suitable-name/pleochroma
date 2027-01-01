@@ -4,25 +4,22 @@
 
 use pleochroma::geometry::{
     meet_solver::{
-        MeetConstraint, MeetTierInput, SolvedTier, SolvedTierFacts, VerifiedSolveReport,
-        meet_tier_inputs_from_asc,
+        MeetConstraint, MeetTierInput, SolveError, VerifiedSolveReport, meet_tier_inputs_from_asc,
     },
     stone_metrics::ExternalProportions,
 };
 use pleochroma_formats::asc;
 
 use crate::{
-    scoring::{classify_named_resolution, score_solved_tiers, solve_plain, solve_verified},
-    types::{AscRow, ConstraintKind, DesignResult},
+    scoring::{
+        SolvedWithFacts, classify_named_resolution, score_solved_tiers, solve_plain, solve_verified,
+    },
+    types::{AscRow, ConstraintKind, DesignResult, KindsPresent},
 };
 
 /// What a solve of one design returns: the tiers, the solver's facts about each, and the repair
 /// report of a verified solve.
-type Solution = (
-    Vec<SolvedTier>,
-    Vec<SolvedTierFacts>,
-    Option<VerifiedSolveReport>,
-);
+type Solution = Result<(SolvedWithFacts, Option<VerifiedSolveReport>), SolveError>;
 
 /// Solves one design end-to-end (parse, bootstrap scale reference if needed, solve,
 /// score against the file's own real masts) and returns everything the aggregate
@@ -30,8 +27,7 @@ type Solution = (
 /// thread on a disjoint row.
 pub fn solve_one(row: &AscRow) -> DesignResult {
     solve_one_impl(row, |gear, tiers| {
-        let (solved, facts) = solve_plain(gear, tiers);
-        (solved, facts, None)
+        solve_plain(gear, tiers).map(|solved| (solved, None))
     })
 }
 
@@ -47,8 +43,7 @@ pub fn solve_one_verified(row: &AscRow) -> DesignResult {
         hw: row.hw_ratio,
     };
     solve_one_impl(row, move |gear, tiers| {
-        let (solved, facts, report) = solve_verified(gear, tiers, &targets, &[]);
-        (solved, facts, Some(report))
+        solve_verified(gear, tiers, &targets, &[]).map(|(solved, report)| (solved, Some(report)))
     })
 }
 
@@ -64,6 +59,10 @@ fn solve_one_impl(
     };
     out.parse_ok = true;
     if schedule.tiers.is_empty() {
+        out.worst_err = pleochroma::observation::Observation::unavailable(
+            pleochroma::observation::ObservationReason::NoGeometry,
+            0,
+        );
         return out;
     }
 
@@ -86,9 +85,7 @@ fn solve_one_impl(
             _ => None,
         })
         .collect();
-    out.has_meet_named = original_kinds.contains(&ConstraintKind::MeetNamed);
-    out.has_meet_existing = original_kinds.contains(&ConstraintKind::MeetExisting);
-    out.has_scale_reference = original_kinds.contains(&ConstraintKind::ScaleReference);
+    out.kinds = KindsPresent::of(&original_kinds);
 
     // Per-block scale anchors. Each block (crown, pavilion, girdle; classified by facet-normal
     // y-sign) has a continuous freedom that preserves every vertex incidence, so each block
@@ -125,7 +122,7 @@ fn solve_one_impl(
                 tiers[first].constraint =
                     MeetConstraint::ScaleReference(schedule.tiers[first].mast);
                 bootstrapped[first] = true;
-                out.no_scale_reference = true; // >=1 block needed a bootstrap
+                out.anchoring.no_scale_reference = true; // >=1 block needed a bootstrap
             }
         }
     }
@@ -134,11 +131,16 @@ fn solve_one_impl(
     // above), so the result matches the solver's own resolution. See `classify_named_resolution`.
     let named_resolution = classify_named_resolution(&tiers, &original_named_names);
 
-    let (solved, facts, verify_report) = solve(schedule.gear_teeth_abs(), &tiers);
-    // The solver returns one entry per tier, in input order.
-    debug_assert_eq!(solved.len(), schedule.tiers.len());
-    debug_assert_eq!(facts.len(), solved.len());
-    out.verify = verify_report;
+    let (solved, facts) = match solve(schedule.gear_teeth_abs(), &tiers) {
+        Ok((result, report)) => {
+            out.verify = report;
+            result
+        }
+        Err(error) => {
+            out.solve_error = Some(error);
+            (Vec::new(), Vec::new())
+        }
+    };
 
     score_solved_tiers(
         &schedule,

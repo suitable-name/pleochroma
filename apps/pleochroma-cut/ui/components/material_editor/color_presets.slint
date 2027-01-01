@@ -1,8 +1,10 @@
 import { Theme } from "../../theme.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
+import { PhysicscolorModel } from "../../models/physics_color.slint";
 
-// One body-colour swatch: a small coloured chip with its name. One of a group where exactly one
+// One body-color swatch: a small colored chip with its name. One of a group where exactly one
 // is chosen, so a screen reader hears a radio button; Tab reaches it, Space and Enter pick it.
-// `fill` and `edge` are the colour the swatch stands for (data, not theme), `ink` the label colour
+// `fill` and `edge` are the color the swatch stands for (data, not theme), `ink` the label color
 // that reads on it.
 component ColorSwatch inherits Rectangle {
     in property <string> label;
@@ -30,8 +32,6 @@ component ColorSwatch inherits Rectangle {
     accessible-checked: root.chosen;
     accessible-action-default => { root.picked(); }
 
-    Tooltip { text: @markdown("\{root.hint}"); }
-
     swatch_focus := FocusScope {
         key-pressed(event) => {
             if event.text == Key.Space || event.text == Key.Return {
@@ -55,15 +55,16 @@ component ColorSwatch inherits Rectangle {
         mouse-cursor: MouseCursor.pointer;
         clicked => { root.picked(); }
     }
+    Tooltip { TooltipText { text: @markdown("\{root.hint}"); } }
 }
 
 // Body Color & Transmission preset swatches. `selected_color_preset` is owned by
 // `MaterialEditorDialog` (the template presets write it too); the two-way binding sends a
 // click straight back to it.
 //
-// The eight coloured swatches are DATA: each `fill` and `edge` is the colour of the gem body it
-// stands for, the same in every palette, so they stay literals (`tests/theme_tokens.rs` lists
-// them as the only colours this file may hold). "Clear" and "Keep" are chrome and use tokens.
+// The eight colored swatches are DATA: each `fill` and `edge` is the color of the gem body it
+// stands for, the same in every palette, so they stay literals (`tests/rules/colors.rs` lists
+// them as the only colors this file may hold). "Clear" and "Keep" are chrome and use tokens.
 export component MaterialColorPresets inherits VerticalLayout {
     spacing: 6px;
 
@@ -86,7 +87,7 @@ export component MaterialColorPresets inherits VerticalLayout {
 
     Rectangle {
         height: presets_caption.preferred-height;
-        Tooltip { text: @markdown("The color of the stone body and how much light it lets through. Pick a swatch, or use Pick below for any color."); }
+        Tooltip { TooltipText { text: @markdown("The color of the stone body and how much light it lets through. Pick a swatch, or use Pick below for any color."); } }
         presets_caption := Text { text: "Gem Body Color & Transmission:"; font-size: 11px; font-weight: 600; color: Theme.text-secondary; }
     }
 
@@ -183,12 +184,12 @@ export component MaterialColorPresets inherits VerticalLayout {
             picked => { root.choose(8); }
         }
 
-        // 9: "Keep". Selected for a saved color that matches none of the eight presets
-        // (see `ViewportModel.selected_custom_material_color_idx`). A faint chip stands in
-        // for a swatch, since there is no single RGB to preview. Clicking it is a valid choice.
-        ColorSwatch {
+        // 9: "Keep", drawn while the dialog holds a color that no swatch stands for: the saved
+        // one, the picked one or the recipe's. A faint chip, since it has no color of its own to
+        // show.
+        if PhysicscolorModel.keep_offered: ColorSwatch {
             label: "Keep";
-            hint: "Keep the color this material was saved with. It matches none of the swatches.";
+            hint: PhysicscolorModel.keep_hint;
             fill: Theme.swatch-keep;
             ink: root.shown == 9 ? Theme.text-primary : Theme.text-secondary;
             chosen: root.shown == 9;

@@ -11,12 +11,26 @@ use super::{
 };
 use crate::optics_hints::critical_angle_deg;
 use pleochroma::{
+    cast::f64_to_f32,
+    color::metrics::{FIRE_BLUE_NM, FIRE_RED_NM},
     optics::{
         dispersion::DispersionModel,
         materials::{GemMaterial, body_color::preset_label_for_rgb},
     },
     render_setup::PHYSICS_DEFAULT_STONE_WIDTH_MM,
 };
+
+/// The sodium D line in nanometres, where a refractive index is quoted.
+const D_LINE_NM: f32 = 589.3;
+
+/// The source of the specific gravity used for the carat estimate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpecificGravitySource {
+    /// A finite, positive value supplied by the design.
+    Override,
+    /// The selected built-in or custom material's catalogue entry.
+    Material,
+}
 
 /// A design's material choice for the carat-weight estimate.
 ///
@@ -33,9 +47,8 @@ pub struct MaterialSelection {
     /// "no preset selected" (a brand-new design, or one relying entirely on
     /// `specific_gravity_override` for a species with no preset, e.g. garnet).
     pub name: Option<String>,
-    /// A user-authored SG that overrides whatever `name` looks up, or supplies one
-    /// outright when `name` is `None` or looks up to `None`. `None` means "use the
-    /// selected preset's own representative figure".
+    /// A finite, positive user value supplies the SG even when there is no material.
+    /// Missing, zero, negative and non-finite values leave the catalogue SG in effect.
     pub specific_gravity_override: Option<f64>,
     /// A user-authored refractive index (sodium D line) that overrides whatever
     /// `name` resolves to, same precedence as `specific_gravity_override`. `None`
@@ -156,7 +169,7 @@ impl MaterialSelection {
         self
     }
 
-    /// Returns this selection with the N-band colour set: the nearest triple in
+    /// Returns this selection with the N-band color set: the nearest triple in
     /// `body_color_override` (for older builds), the band rows and the path scale they
     /// were solved for. `bands = None` clears both band fields (the triple is left to the
     /// caller, see [`Self::with_body_color`]). Any color variant is dropped: it would win
@@ -224,8 +237,8 @@ impl MaterialSelection {
     }
 
     /// `gem` with this selection's per-design overrides applied: the
-    /// `refractive_index_override` as a flat (non-dispersive) Cauchy fit at exactly
-    /// the typed value (see below for what "flat" covers), then the color: a
+    /// `refractive_index_override` (the material's own curves moved to the typed index, see
+    /// below), then the color: a
     /// `color_variant_override` via `GemMaterial::with_color_variant_tensor` (the host's
     /// pleochroism rank and every other property kept), else the legacy
     /// `body_color_bands_override` / `body_color_override` via
@@ -239,17 +252,30 @@ impl MaterialSelection {
     /// The one place a selection turns a looked-up material into the stone that the
     /// optimizer, tilt curve, live render and export see: every "selection -> `GemMaterial`"
     /// helper routes through it, so an override cannot reach one consumer and miss another.
-    /// An RI override is one typed index with no dispersion data, so "flat at the override"
-    /// is the only honest curve.
     ///
-    /// The contract is flat at the override for ALL principal indices, with the
-    /// spreads at the D line kept. The ordinary (or biaxial `n_beta`) curve becomes the
-    /// flat Cauchy fit, and the uniaxial extraordinary curve and the biaxial
-    /// `n_alpha` / `n_gamma` curves are dropped, so the indices fall back to the
-    /// override plus `birefringence_delta` (and, for a biaxial stone, minus
-    /// `biaxial_delta_beta_alpha`). A uniaxial stone therefore keeps the sign and size
-    /// of its birefringence and a biaxial one its ordered triplet; only the color
-    /// dependence of the indices is lost.
+    /// # The index override
+    ///
+    /// With `delta` = typed index minus the base curve's index at 589.3 nm, every curve
+    /// the material has (the base curve, and the uniaxial extraordinary or the biaxial
+    /// `n_alpha` / `n_gamma` curves) is moved by that one `delta`, so the stone keeps its
+    /// species' dispersion. The result is stored as a Cauchy curve:
+    ///
+    /// - A Cauchy curve is moved exactly: only its first coefficient changes.
+    /// - Any other curve becomes the Cauchy curve through `n + delta` at [`FIRE_BLUE_NM`],
+    ///   589.3 nm and [`FIRE_RED_NM`]. It is exact at those three wavelengths (to the
+    ///   storage precision) and approximates the curve between them.
+    /// - A flat curve stays flat.
+    ///
+    /// A material without its own extraordinary or outer curves keeps its constant offsets
+    /// (`birefringence_delta`, `biaxial_delta_beta_alpha`).
+    ///
+    /// The moved material is used only as a whole, and only when its principal indices pass
+    /// [`GemMaterial::principal_indices_exceed_one`]: above 1 in visible light, and finite and
+    /// ordered wherever the tracers read them. Otherwise every curve is flat at the typed
+    /// index (the extraordinary and outer curves are dropped), with the same test. When
+    /// that fails too, or the index itself is not usable, the override is not applied, the
+    /// material keeps its own curves and a warning is logged; a caller that shows errors asks
+    /// [`Self::index_override_fits`] first.
     #[must_use]
     pub fn apply_overrides(&self, gem: GemMaterial) -> GemMaterial {
         self.apply_overrides_at_width(gem, f64::from(PHYSICS_DEFAULT_STONE_WIDTH_MM))
@@ -266,17 +292,34 @@ impl MaterialSelection {
     /// fields replace the whole tensor with an isotropic one.
     #[must_use]
     pub fn apply_overrides_at_width(&self, mut gem: GemMaterial, width_mm: f64) -> GemMaterial {
-        // An override the dispersion model refuses (a number that is not finite, or an index at
-        // or below 1) is ignored: the material keeps its own curve.
-        if let Some(model) = self.refractive_index_override.and_then(flat_cauchy) {
-            gem.dispersion = model;
-            // The override is one typed index with no dispersion data: every principal curve goes
-            // flat with it. The D-line spreads (`birefringence_delta`, `biaxial_delta_beta_alpha`)
-            // are kept, so a uniaxial stone keeps its sign and size of birefringence and a biaxial
-            // one its ordered triplet; only the color dependence of the indices is dropped.
-            gem.uniaxial_extraordinary_dispersion = None;
-            gem.biaxial_principal_dispersion = None;
+        if let Some(n_d) = self.refractive_index_override {
+            // The species' curves moved to the typed index, or the flat curves at it; an
+            // override that neither can hold leaves the material its own curves.
+            if let Some(at_index) = material_at_index(&gem, n_d) {
+                gem = at_index;
+            } else {
+                tracing::warn!(
+                    n_d,
+                    material = %gem.name,
+                    "the refractive index override was not applied: the material's principal indices would not all stay above 1"
+                );
+            }
         }
+        self.apply_color_overrides(gem, width_mm)
+    }
+
+    /// Whether [`Self::apply_overrides`] can apply this selection's index override to `gem`.
+    ///
+    /// `true` without an override. `false` when the index is not usable, or when neither the
+    /// moved nor the flat curves keep every principal index of `gem` above 1 and in order.
+    #[must_use]
+    pub fn index_override_fits(&self, gem: &GemMaterial) -> bool {
+        self.refractive_index_override
+            .is_none_or(|n_d| material_at_index(gem, n_d).is_some())
+    }
+
+    /// The color half of [`Self::apply_overrides_at_width`].
+    fn apply_color_overrides(&self, mut gem: GemMaterial, width_mm: f64) -> GemMaterial {
         if let Some(pattern) = &self.color_pattern_override {
             return match apply_color_pattern(gem.clone(), pattern, width_mm) {
                 Ok(patterned) => patterned,
@@ -288,8 +331,8 @@ impl MaterialSelection {
                 }
             };
         }
-        // A zoned material's colour is its zones; the base zone is edited in the material
-        // editor. A body-colour override would be a silent no-op for the colour (the zoned
+        // A zoned material's color is its zones; the base zone is edited in the material
+        // editor. A body-color override would be a silent no-op for the color (the zoned
         // tracer ignores `absorption`) and would flip the unit to `ModelUnit`, which breaks the
         // "zoned materials are PerMm only" invariant and mis-scales the zone geometry. So only
         // the refractive-index override applies to a zoned material.
@@ -308,7 +351,7 @@ impl MaterialSelection {
             .filter(|b| !b.is_empty())
         {
             // The N-band form wins over the triple stored next to it (the triple is only
-            // there so an older build still shows a close colour).
+            // there so an older build still shows a close color).
             let scale = self
                 .absorption_path_scale_override
                 .unwrap_or(gem.absorption_path_scale);
@@ -345,35 +388,38 @@ impl MaterialSelection {
             .filter(|sg| sg.is_finite() && *sg > 0.0)
     }
 
-    /// The specific gravity actually in effect: the override when it is usable (finite and above
-    /// zero), else the
-    /// selected preset's own representative figure, else `None` (nothing to estimate
-    /// a carat weight from -- see [`crate::yield_metrics::YieldReport`]).
+    /// A finite, positive design override takes precedence over the selected preset's
+    /// representative figure. Without either, the carat estimate is unavailable.
     ///
     /// Built-ins only -- see [`Self::effective_specific_gravity_with`] for a
     /// catalogue-aware version that also resolves a CUSTOM material's own SG.
     #[must_use]
     pub fn effective_specific_gravity(&self) -> Option<f64> {
-        self.usable_specific_gravity_override().or_else(|| {
-            self.name
-                .as_deref()
-                .and_then(built_in_specific_gravity)
-                .map(|sg| sg.representative)
-        })
+        self.effective_specific_gravity_with(&BuiltinMaterials)
     }
 
     /// Like [`Self::effective_specific_gravity`], but resolves `name` through
     /// `catalogue` (see [`MaterialLookup::specific_gravity`]) instead of only this
     /// crate's own built-in table, so a CUSTOM catalogue material's authored SG
-    /// reaches the carat-weight estimate too. The per-design override still wins over
-    /// everything, exactly as in the built-ins-only path.
+    /// reaches the carat-weight estimate too. A usable per-design override still wins.
     #[must_use]
     pub fn effective_specific_gravity_with(&self, catalogue: &dyn MaterialLookup) -> Option<f64> {
-        self.usable_specific_gravity_override().or_else(|| {
-            self.name
-                .as_deref()
-                .and_then(|name| catalogue.specific_gravity(name))
-        })
+        self.effective_specific_gravity_source_with(catalogue)
+            .map(|(sg, _)| sg)
+    }
+
+    /// Resolves the figure and its source together, even when the design's override
+    /// equals the catalogue figure. An unusable override leaves the material in effect.
+    #[must_use]
+    pub fn effective_specific_gravity_source_with(
+        &self,
+        catalogue: &dyn MaterialLookup,
+    ) -> Option<(f64, SpecificGravitySource)> {
+        if let Some(sg) = self.usable_specific_gravity_override() {
+            return Some((sg, SpecificGravitySource::Override));
+        }
+        let sg = catalogue.specific_gravity(self.name.as_deref()?)?;
+        Some((sg, SpecificGravitySource::Material))
     }
 
     /// Resolves this selection to a real [`GemMaterial`] plus its refractive index
@@ -381,8 +427,8 @@ impl MaterialSelection {
     ///
     /// Always returns something usable: an absent or unrecognized `name` falls back
     /// to [`GemMaterial::diamond`] rather than failing a caller that needs SOME
-    /// concrete material to run against. `refractive_index_override` always wins
-    /// over the resolved material's own `n_D` when present.
+    /// concrete material to run against. `refractive_index_override` wins over the resolved
+    /// material's own `n_D` when present and [`Self::index_override_fits`] that material.
     #[must_use]
     pub fn resolve(&self, catalogue: &dyn MaterialLookup) -> ResolvedMaterial {
         let gem = self
@@ -393,7 +439,7 @@ impl MaterialSelection {
         // The override that [`Self::apply_overrides_at_width`] applies: a refused one is ignored.
         let n_d = self
             .refractive_index_override
-            .filter(|&n_d| flat_cauchy(n_d).is_some())
+            .filter(|&n_d| material_at_index(&gem, n_d).is_some())
             .unwrap_or_else(|| n_d_of(&gem));
         ResolvedMaterial {
             critical_angle_deg: critical_angle_deg(n_d),
@@ -406,13 +452,92 @@ impl MaterialSelection {
 /// The flat Cauchy model at exactly the typed index `n_d`, or `None` when
 /// `DispersionModel::validate` refuses it (not finite, or not above 1 once stored as `f32`).
 fn flat_cauchy(n_d: f64) -> Option<DispersionModel> {
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "f32 is the material storage precision; a refractive index is in the normal float range"
-    )]
-    let a = n_d as f32;
-    let model = DispersionModel::Cauchy { a, b: 0.0, c: 0.0 };
+    let model = DispersionModel::Cauchy {
+        a: f64_to_f32(n_d),
+        b: 0.0,
+        c: 0.0,
+    };
     model.validate().is_ok().then_some(model)
+}
+
+/// `gem` at the typed index `n_d` (see [`MaterialSelection::apply_overrides`]): its curves
+/// moved, else flat, else `None`.
+pub(in crate::material) fn material_at_index(gem: &GemMaterial, n_d: f64) -> Option<GemMaterial> {
+    let flat = flat_cauchy(n_d)?;
+    let delta = n_d - n_d_of(gem);
+    let mut moved = gem.clone();
+    moved.dispersion = moved_curve(&gem.dispersion, delta);
+    moved.uniaxial_extraordinary_dispersion = gem
+        .uniaxial_extraordinary_dispersion
+        .map(|curve| moved_curve(&curve, delta));
+    moved.biaxial_principal_dispersion = gem
+        .biaxial_principal_dispersion
+        .map(|curves| curves.map(|curve| moved_curve(&curve, delta)));
+    if moved.principal_indices_exceed_one() {
+        return Some(moved);
+    }
+    Some(flat_material(gem.clone(), flat)).filter(GemMaterial::principal_indices_exceed_one)
+}
+
+/// `gem` with every principal curve flat: the base curve becomes `model`, the other curves are
+/// dropped, so their indices follow the constant offsets.
+const fn flat_material(mut gem: GemMaterial, model: DispersionModel) -> GemMaterial {
+    gem.dispersion = model;
+    gem.uniaxial_extraordinary_dispersion = None;
+    gem.biaxial_principal_dispersion = None;
+    gem
+}
+
+/// `source` moved by `delta`, as a Cauchy curve: exactly for a Cauchy or a flat source, else
+/// through three points.
+fn moved_curve(source: &DispersionModel, delta: f64) -> DispersionModel {
+    let sample = |nm: f32| f64::from(source.evaluate(nm)) + delta;
+    match *source {
+        DispersionModel::Cauchy { a, b, c } => DispersionModel::Cauchy {
+            a: f64_to_f32(f64::from(a) + delta),
+            b,
+            c,
+        },
+        // Rounding makes a flat Sellmeier curve wobble by an ulp; fitting that would not give
+        // an exactly flat curve.
+        _ if is_flat_sellmeier(source) => DispersionModel::Cauchy {
+            a: f64_to_f32(sample(D_LINE_NM)),
+            b: 0.0,
+            c: 0.0,
+        },
+        _ => cauchy_through([FIRE_BLUE_NM, D_LINE_NM, FIRE_RED_NM].map(|nm| (nm, sample(nm)))),
+    }
+}
+
+/// Whether every term of a Sellmeier curve is independent of the wavelength: it has no weight,
+/// or its resonance is at zero.
+fn is_flat_sellmeier(source: &DispersionModel) -> bool {
+    match source {
+        DispersionModel::Sellmeier1 { b1, c1 } => *b1 == 0.0 || *c1 == 0.0,
+        DispersionModel::Sellmeier3 { b, c } => {
+            b.iter().zip(c).all(|(b, c)| *b == 0.0 || *c == 0.0)
+        }
+        DispersionModel::Cauchy { .. } => false,
+    }
+}
+
+/// The Cauchy curve through three `(wavelength in nm, index)` points: divided differences in
+/// `x = 1 / lambda_um^2`, solved in `f64` and narrowed once.
+fn cauchy_through(points: [(f32, f64); 3]) -> DispersionModel {
+    let [(x0, y0), (x1, y1), (x2, y2)] = points.map(|(nm, n)| {
+        let um = f64::from(nm) * 1.0e-3;
+        ((um * um).recip(), n)
+    });
+    let first = (y1 - y0) / (x1 - x0);
+    let second = (y2 - y1) / (x2 - x1);
+    let c = (second - first) / (x2 - x0);
+    let b = c.mul_add(-(x0 + x1), first);
+    let a = b.mul_add(-x0, c.mul_add(-(x0 * x0), y0));
+    DispersionModel::Cauchy {
+        a: f64_to_f32(a),
+        b: f64_to_f32(b),
+        c: f64_to_f32(c),
+    }
 }
 
 /// A material's refractive index at the sodium D line (589.3nm), read from its own
@@ -422,7 +547,7 @@ fn flat_cauchy(n_d: f64) -> Option<DispersionModel> {
 /// Visible across [`crate::material`]'s submodules only: [`super::catalogue`] needs it
 /// too, for [`super::catalogue::MaterialEntry::ri_d`].
 pub(in crate::material) fn n_d_of(gem: &GemMaterial) -> f64 {
-    f64::from(gem.dispersion.evaluate(589.3))
+    f64::from(gem.dispersion.evaluate(D_LINE_NM))
 }
 
 /// Looks up a built-in material by name, matched EXACTLY (case-insensitively

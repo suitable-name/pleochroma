@@ -5,24 +5,20 @@
 //!
 //! Failures are swallowed exactly like [`super::local`]'s.
 
-fn storage() -> Option<web_sys::Storage> {
-    web_sys::window()?.session_storage().ok().flatten()
-}
+use crate::platform::{Area, small};
 
 /// Reads `key`, or `None` when absent or storage is unavailable.
 #[must_use]
 pub fn get(key: &str) -> Option<String> {
-    storage()?.get_item(key).ok().flatten()
+    small::get(Area::Session, key)
 }
 
 /// Writes `value` under `key`; `false` when storage is unavailable or full.
 pub fn set(key: &str, value: &str) -> bool {
-    storage().is_some_and(|s| s.set_item(key, value).is_ok())
+    small::set(Area::Session, key, value)
 }
 
 /// Removes `key` (a missing key or unavailable storage is not an error).
 pub fn remove(key: &str) {
-    if let Some(storage) = storage() {
-        let _ = storage.remove_item(key);
-    }
+    small::remove(Area::Session, key);
 }

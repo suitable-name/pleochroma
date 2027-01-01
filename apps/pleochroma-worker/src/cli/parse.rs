@@ -9,9 +9,15 @@
 //! would add a variant per malformed flag for no caller that needs one, so this module
 //! keeps returning ready-to-print `String`s instead.
 
-use super::args::{
-    CertClaimArgs, CertInitArgs, CertIssueClientArgs, CertIssueServerArgs, CertIssueTokenArgs,
-    Command, ComputeMode, HelpTopic, JoinArgs, RenderArgs, ServeArgs,
+use super::{
+    args::{
+        CertClaimArgs, CertInitArgs, CertIssueClientArgs, CertIssueServerArgs, CertIssueTokenArgs,
+        Command, ComputeMode, EngineChoice, HelpTopic, JoinArgs, RenderArgs, ServeArgs,
+    },
+    flags::reject_unknown,
+    global::command_word,
+    serve_flags::{default_serve_args, parse_serve_flags, serve_args_over},
+    token_input::{SystemInput, TokenInput, resolve as resolve_token},
 };
 use pleochroma_net::{
     messages::{PeerRole, adaptive::PayloadChoice},
@@ -19,7 +25,7 @@ use pleochroma_net::{
 };
 use std::{
     net::{IpAddr, SocketAddrV4},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 impl HelpTopic {
@@ -71,7 +77,9 @@ fn parse_compute_mode_flag(
 /// a [`ComputeMode`]: `None` becomes [`ComputeMode::default`] (`Hybrid`). Rejects
 /// `OnlyGpu` on a build without the `gpu` feature, where it would otherwise silently
 /// behave like `OnlyCpu`.
-fn resolve_compute_mode(compute_mode: Option<ComputeMode>) -> Result<ComputeMode, String> {
+pub(super) fn resolve_compute_mode(
+    compute_mode: Option<ComputeMode>,
+) -> Result<ComputeMode, String> {
     let mode = compute_mode.unwrap_or_default();
     if matches!(mode, ComputeMode::OnlyGpu) && !cfg!(feature = "gpu") {
         return Err(
@@ -97,22 +105,26 @@ pub fn version_line() -> String {
 /// output holds the version line and nothing else.
 #[must_use]
 pub fn wants_version(argv: &[String]) -> bool {
+    early_word(argv).is_some_and(|word| word == "--version" || word == "-V")
+}
+
+/// Whether `argv` (global flags already taken out) is a plain license request.
+///
+/// `--licenses` under the same rule as [`wants_version`]: at most the start-up switches before it,
+/// and no `--help`. `main` answers it before anything else starts, so standard output holds the
+/// license text and nothing else.
+#[must_use]
+pub fn wants_licenses(argv: &[String]) -> bool {
+    early_word(argv).is_some_and(|word| word == "--licenses")
+}
+
+/// The first word of `argv` that is not a start-up switch (`--no-update-check`,
+/// `--radv-workaround <value>`); `None` when there is none or the line asks for help.
+fn early_word(argv: &[String]) -> Option<&str> {
     if argv.iter().any(|a| a == "-h" || a == "--help") {
-        return false;
+        return None;
     }
-    let mut words = argv.iter();
-    while let Some(arg) = words.next() {
-        match arg.as_str() {
-            "--version" | "-V" => return true,
-            "--no-update-check" => {}
-            "--radv-workaround" => {
-                let _ = words.next();
-            }
-            other if other.starts_with("--radv-workaround=") => {}
-            _ => return false,
-        }
-    }
-    false
+    command_word(argv)
 }
 
 /// Parses `argv` (without the program name).
@@ -134,6 +146,7 @@ pub fn parse(argv: &[String]) -> Result<Command, String> {
     }
     match argv[0].as_str() {
         "--version" | "-V" => Ok(Command::Version),
+        "--licenses" => Ok(Command::Licenses),
         "render" => parse_render(&argv[1..]).map(Command::Render),
         "serve" => parse_serve(&argv[1..]).map(|args| Command::Serve(Box::new(args))),
         "join" => parse_join(&argv[1..]).map(Command::Join),
@@ -166,6 +179,7 @@ fn parse_cert(args: &[String]) -> Result<Command, String> {
 }
 
 fn parse_cert_init(args: &[String]) -> Result<CertInitArgs, String> {
+    reject_unknown("cert init", args)?;
     let mut dir = None;
     let mut i = 0;
     while i < args.len() {
@@ -188,6 +202,7 @@ fn parse_cert_init(args: &[String]) -> Result<CertInitArgs, String> {
 }
 
 fn parse_cert_issue_server(args: &[String]) -> Result<CertIssueServerArgs, String> {
+    reject_unknown("cert issue-server", args)?;
     let mut dir = None;
     let mut hosts = Vec::new();
     let mut ips = Vec::new();
@@ -226,6 +241,7 @@ fn parse_cert_issue_server(args: &[String]) -> Result<CertIssueServerArgs, Strin
 }
 
 fn parse_cert_issue_client(args: &[String]) -> Result<CertIssueClientArgs, String> {
+    reject_unknown("cert issue-client", args)?;
     let mut dir = None;
     let mut name = None;
     let mut out = None;
@@ -266,6 +282,7 @@ fn parse_cert_issue_client(args: &[String]) -> Result<CertIssueClientArgs, Strin
 }
 
 fn parse_cert_issue_token(args: &[String]) -> Result<CertIssueTokenArgs, String> {
+    reject_unknown("cert issue-token", args)?;
     let mut ca = None;
     let mut admin_addr = None;
     let mut name = None;
@@ -351,7 +368,17 @@ fn parse_link_address(raw: &str) -> Result<SocketAddrV4, String> {
 }
 
 fn parse_cert_claim(args: &[String]) -> Result<CertClaimArgs, String> {
+    parse_cert_claim_with(args, &SystemInput)
+}
+
+/// [`parse_cert_claim`] with the token sources given (a test supplies its own).
+pub(super) fn parse_cert_claim_with(
+    args: &[String],
+    input: &dyn TokenInput,
+) -> Result<CertClaimArgs, String> {
+    reject_unknown("cert claim", args)?;
     let mut token = None;
+    let mut token_file = None;
     let mut addr = None;
     let mut out = None;
     let mut i = 0;
@@ -360,6 +387,10 @@ fn parse_cert_claim(args: &[String]) -> Result<CertClaimArgs, String> {
             "--token" => {
                 i += 1;
                 token = Some(arg_at(args, i, "--token")?.to_string());
+            }
+            "--token-file" => {
+                i += 1;
+                token_file = Some(PathBuf::from(arg_at(args, i, "--token-file")?));
             }
             "--addr" => {
                 i += 1;
@@ -377,8 +408,12 @@ fn parse_cert_claim(args: &[String]) -> Result<CertClaimArgs, String> {
         }
         i += 1;
     }
+    let token = resolve_token("cert claim", token, token_file, input)?;
     Ok(CertClaimArgs {
-        token: token.ok_or_else(|| "\"cert claim\" requires --token <token>".to_string())?,
+        token: token.ok_or_else(|| {
+            "\"cert claim\" requires --token <token> (or --token - / --token-file <path>)"
+                .to_string()
+        })?,
         addr: addr.ok_or_else(|| "\"cert claim\" requires --addr <host:port>".to_string())?,
         out: out.ok_or_else(|| "\"cert claim\" requires --out <path>".to_string())?,
     })
@@ -395,18 +430,52 @@ fn parse_role(raw: &str) -> Result<PeerRole, String> {
     }
 }
 
-fn arg_at<'a>(args: &'a [String], i: usize, flag: &str) -> Result<&'a str, String> {
-    args.get(i)
+/// The value of `flag`, the word at `args[i]`.
+///
+/// A missing value is an error, and so is a word that starts with `--`: it is the next flag, and
+/// taking it as the value would swallow it (`serve --db --no-library` would open a database
+/// named `--no-library`). A single dash is fine: `--token -` reads the token from standard input.
+pub(super) fn arg_at<'a>(args: &'a [String], i: usize, flag: &str) -> Result<&'a str, String> {
+    let value = args
+        .get(i)
         .map(String::as_str)
-        .ok_or_else(|| format!("{flag} requires a value"))
+        .ok_or_else(|| format!("{flag} requires a value"))?;
+    if value.starts_with("--") {
+        return Err(format!("{flag} needs a value, not the flag {value}"));
+    }
+    Ok(value)
 }
 
-fn parse_u32(flag: &str, raw: &str) -> Result<u32, String> {
+pub(super) fn parse_u32(flag: &str, raw: &str) -> Result<u32, String> {
     raw.parse::<u32>()
         .map_err(|_| format!("{flag} expects a non-negative integer, got {raw:?}"))
 }
 
+/// Checks the name `render --out` was given.
+///
+/// The picture is always written as a PNG, so a name with an extension other than `.png` (any case) is refused. A name without an extension is
+/// fine; it is written as a PNG all the same.
+///
+/// `render_cmd::run` checks the same rule, so the window's Tools page (which does not parse a
+/// command line) cannot get around it.
+///
+/// # Errors
+///
+/// A message naming the extension and what `--out` must be.
+pub fn check_render_out(out: &Path) -> Result<(), String> {
+    match out.extension() {
+        Some(extension) if !extension.eq_ignore_ascii_case("png") => Err(format!(
+            "--out must name a .png file (the picture is always written as a PNG), got {} \
+             with the extension .{}",
+            out.display(),
+            extension.to_string_lossy()
+        )),
+        _ => Ok(()),
+    }
+}
+
 fn parse_render(args: &[String]) -> Result<RenderArgs, String> {
+    reject_unknown("render", args)?;
     let mut scene = None;
     let mut engine = None;
     let mut out = None;
@@ -421,11 +490,7 @@ fn parse_render(args: &[String]) -> Result<RenderArgs, String> {
         match args[i].as_str() {
             "--engine" => {
                 i += 1;
-                let value = arg_at(args, i, "--engine")?;
-                if !matches!(value, "path" | "ray") {
-                    return Err("--engine must be path or ray".to_owned());
-                }
-                engine = Some(value.to_owned());
+                engine = Some(EngineChoice::from_flag(arg_at(args, i, "--engine")?)?);
             }
             "--scene" => {
                 i += 1;
@@ -462,221 +527,49 @@ fn parse_render(args: &[String]) -> Result<RenderArgs, String> {
         i += 1;
     }
 
-    Ok(RenderArgs {
+    let out = out.ok_or_else(|| "\"render\" requires --out <path>".to_string())?;
+    check_render_out(&out)?;
+    let parsed = RenderArgs {
         engine,
         scene: scene.ok_or_else(|| "\"render\" requires --scene <path>".to_string())?,
-        out: out.ok_or_else(|| "\"render\" requires --out <path>".to_string())?,
+        out,
         width: width.ok_or_else(|| "\"render\" requires --width <pixels>".to_string())?,
         height: height.ok_or_else(|| "\"render\" requires --height <pixels>".to_string())?,
         samples: samples.ok_or_else(|| "\"render\" requires --samples <count>".to_string())?,
         threads,
         compute_mode: resolve_compute_mode(compute_mode)?,
-    })
-}
-
-/// `serve`'s defaults: everything off, `--bind` [`super::DEFAULT_BIND`], 64 connections.
-fn default_serve_args() -> ServeArgs {
-    ServeArgs {
-        bind: super::DEFAULT_BIND.to_string(),
-        threads: 0,
-        allow_remote: false,
-        ca: None,
-        cert: None,
-        key: None,
-        allowlist: None,
-        trust_any_client_cert: false,
-        insecure_no_tls: false,
-        compute_mode: ComputeMode::default(),
-        render: false,
-        enroll_bind: None,
-        no_enroll: false,
-        worker_bind: None,
-        worker_enroll_bind: None,
-        no_workers: false,
-        worker_allowlist: None,
-        db: None,
-        no_library: false,
-        max_connections: super::DEFAULT_MAX_CONNECTIONS,
-        max_preauth_per_ip: super::DEFAULT_MAX_PREAUTH_PER_IP,
-        interactive_workers: super::ALL_INTERACTIVE_WORKERS,
-        pin_interactive_worker: None,
-        max_job_memory_mib: super::DEFAULT_MAX_JOB_MEMORY_MIB,
-        whole_image_secs: super::DEFAULT_WHOLE_IMAGE_SECS,
-        whole_image_pixel_samples: super::DEFAULT_WHOLE_IMAGE_PIXEL_SAMPLES,
-        jobs_per_viewer: super::DEFAULT_JOBS_PER_VIEWER,
-        payload_encoding: PayloadChoice::Auto,
-        allow_remote_admin: false,
-    }
-}
-
-fn parse_serve(args: &[String]) -> Result<ServeArgs, String> {
-    let mut out = default_serve_args();
-    let mut compute_mode = None;
-    let mut explicit_render = false;
-
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--render" => explicit_render = true,
-            "--only-gpu" => parse_compute_mode_flag(ComputeMode::OnlyGpu, &mut compute_mode)?,
-            "--only-cpu" => parse_compute_mode_flag(ComputeMode::OnlyCpu, &mut compute_mode)?,
-            flag => i = parse_serve_flag(&mut out, args, i, flag)?,
-        }
-        i += 1;
-    }
-
-    if out.max_connections == 0 {
-        return Err(
-            "--max-connections must be at least 1 -- 0 would refuse every connection (see --help)"
-                .to_string(),
-        );
-    }
-    if out.no_library && out.db.is_some() {
-        return Err(
-            "--no-library and --db cannot be combined: one serves no library, the other names it \
-             (see --help)"
-                .to_string(),
-        );
-    }
-    // `--only-gpu`/`--only-cpu` select the engine of the coordinator's own lane, so
-    // either one implies `--render`.
-    out.render = explicit_render || compute_mode.is_some();
-    if out.render && !cfg!(feature = "worker") {
-        return Err(
-            "--render (and --only-gpu/--only-cpu, which imply it) needs a binary built with the \
-             `worker` feature -- this build serves the design library only (see --help)"
-                .to_string(),
-        );
-    }
-    out.compute_mode = resolve_compute_mode(compute_mode)?;
-    Ok(out)
-}
-
-/// One `serve` flag other than the compute-mode switches: applies it to `out` and
-/// returns the index of the last argument it consumed.
-fn parse_serve_flag(
-    out: &mut ServeArgs,
-    args: &[String],
-    mut i: usize,
-    flag: &str,
-) -> Result<usize, String> {
-    let value = |i: &mut usize| -> Result<String, String> {
-        *i += 1;
-        arg_at(args, *i, flag).map(str::to_string)
     };
-    match flag {
-        "--bind" => out.bind = value(&mut i)?,
-        "--threads" => out.threads = parse_u32(flag, &value(&mut i)?)? as usize,
-        "--allow-remote" => out.allow_remote = true,
-        "--allow-remote-admin" => out.allow_remote_admin = true,
-        "--ca" => out.ca = Some(PathBuf::from(value(&mut i)?)),
-        "--cert" => out.cert = Some(PathBuf::from(value(&mut i)?)),
-        "--key" => out.key = Some(PathBuf::from(value(&mut i)?)),
-        "--allowlist" => out.allowlist = Some(PathBuf::from(value(&mut i)?)),
-        "--trust-any-client-cert" => out.trust_any_client_cert = true,
-        "--insecure-no-tls" => out.insecure_no_tls = true,
-        "--enroll-bind" => out.enroll_bind = Some(value(&mut i)?),
-        "--no-enroll" => out.no_enroll = true,
-        "--worker-bind" => out.worker_bind = Some(value(&mut i)?),
-        "--worker-enroll-bind" => out.worker_enroll_bind = Some(value(&mut i)?),
-        "--no-workers" => out.no_workers = true,
-        "--worker-allowlist" => out.worker_allowlist = Some(PathBuf::from(value(&mut i)?)),
-        "--db" => out.db = Some(PathBuf::from(value(&mut i)?)),
-        "--no-library" => out.no_library = true,
-        "--max-connections" => {
-            let max_connections = parse_u32(flag, &value(&mut i)?)?;
-            if max_connections == 0 {
-                return Err(
-                    "--max-connections must be positive (0 would accept no connections at all)"
-                        .to_string(),
-                );
-            }
-            out.max_connections = max_connections as usize;
-        }
-        "--max-preauth-per-ip" => {
-            let max = parse_u32(flag, &value(&mut i)?)?;
-            if max == 0 {
-                return Err(
-                    "--max-preauth-per-ip must be positive (0 would refuse every connection)"
-                        .to_string(),
-                );
-            }
-            out.max_preauth_per_ip = max as usize;
-        }
-        "--interactive-workers" => {
-            out.interactive_workers = parse_interactive_workers(&value(&mut i)?)?;
-        }
-        "--pin-interactive-worker" => {
-            out.pin_interactive_worker = Some(parse_worker_label(&value(&mut i)?)?);
-        }
-        "--max-job-memory-mib" => out.max_job_memory_mib = parse_u32(flag, &value(&mut i)?)?,
-        "--whole-image-secs" => out.whole_image_secs = parse_whole_image_secs(&value(&mut i)?)?,
-        "--whole-image-pixel-samples" => {
-            let raw = value(&mut i)?;
-            out.whole_image_pixel_samples = raw
-                .parse::<u64>()
-                .map_err(|_| format!("{flag} expects a non-negative integer, got {raw:?}"))?;
-        }
-        "--payload-encoding" => out.payload_encoding = parse_payload_choice(&value(&mut i)?)?,
-        "--jobs-per-viewer" => {
-            let jobs = parse_u32(flag, &value(&mut i)?)?;
-            if jobs == 0 {
-                return Err(
-                    "--jobs-per-viewer must be positive (0 would run no whole-image job at all)"
-                        .to_string(),
-                );
-            }
-            out.jobs_per_viewer = jobs;
-        }
-        other => return Err(format!("unknown flag {other:?} for \"serve\" (see --help)")),
+    // Like `join`: a usage error with the page (status 2), not a run-time error.
+    if !cfg!(feature = "worker") {
+        return Err(
+            "\"render\" needs a binary built with the `worker` feature -- this build has no \
+             render capacity (see --help)"
+                .to_string(),
+        );
     }
-    Ok(i)
+    Ok(parsed)
+}
+
+/// `serve` over the command-line defaults (see [`serve_args_over`] for a settings file's).
+fn parse_serve(args: &[String]) -> Result<ServeArgs, String> {
+    serve_args_over(default_serve_args(), &parse_serve_flags(args)?)
 }
 
 /// `--payload-encoding`'s value: `auto`, `raw`, `lz4`, `zstd` or `zstd:LEVEL`.
-fn parse_payload_choice(raw: &str) -> Result<PayloadChoice, String> {
+pub(super) fn parse_payload_choice(raw: &str) -> Result<PayloadChoice, String> {
     raw.parse()
         .map_err(|e| format!("--payload-encoding: {e} (see --help)"))
 }
 
-/// `--interactive-workers`'s value: `all` ([`super::ALL_INTERACTIVE_WORKERS`]) or a count.
-fn parse_interactive_workers(raw: &str) -> Result<u32, String> {
-    if raw == "all" {
-        return Ok(super::ALL_INTERACTIVE_WORKERS);
-    }
-    raw.parse::<u32>().map_err(|_| {
-        format!("--interactive-workers expects \"all\" or a non-negative integer, got {raw:?}")
-    })
-}
-
-/// `--whole-image-secs`'s value: a finite, non-negative number of seconds. `0` is never
-/// satisfied, so with `--whole-image-pixel-samples 0` as well no request is rendered whole.
-fn parse_whole_image_secs(raw: &str) -> Result<f64, String> {
-    match raw.parse::<f64>() {
-        Ok(secs) if secs.is_finite() && secs >= 0.0 => Ok(secs),
-        _ => Err(format!(
-            "--whole-image-secs expects a non-negative number of seconds, got {raw:?}"
-        )),
-    }
-}
-
-/// `--pin-interactive-worker`'s value: a worker certificate label, given bare (`gpu-box`)
-/// or as the certificate's full Common Name (`worker:gpu-box`).
-fn parse_worker_label(value: &str) -> Result<String, String> {
-    let label = value
-        .strip_prefix(crate::pki::WORKER_CN_PREFIX)
-        .unwrap_or(value);
-    if label.is_empty() {
-        return Err(
-            "--pin-interactive-worker needs a worker certificate label (the --name the worker \
-             certificate was issued with)"
-                .to_string(),
-        );
-    }
-    Ok(label.to_string())
-}
-
 fn parse_join(args: &[String]) -> Result<JoinArgs, String> {
+    parse_join_with(args, &SystemInput)
+}
+
+/// [`parse_join`] with the token sources given (a test supplies its own).
+pub(super) fn parse_join_with(args: &[String], input: &dyn TokenInput) -> Result<JoinArgs, String> {
+    reject_unknown("join", args)?;
+    let mut token: Option<String> = None;
+    let mut token_file: Option<PathBuf> = None;
     let mut out = JoinArgs {
         coordinator: String::new(),
         cert_dir: PathBuf::from(super::DEFAULT_JOIN_CERT_DIR),
@@ -702,7 +595,8 @@ fn parse_join(args: &[String]) -> Result<JoinArgs, String> {
             "--cert-dir" => out.cert_dir = PathBuf::from(value(&mut i)?),
             "--slots" => out.slots = parse_u32(flag, &value(&mut i)?)? as usize,
             "--threads" => out.threads = parse_u32(flag, &value(&mut i)?)? as usize,
-            "--token" => out.token = Some(value(&mut i)?),
+            "--token" => token = Some(value(&mut i)?),
+            "--token-file" => token_file = Some(PathBuf::from(value(&mut i)?)),
             "--enroll-addr" => out.enroll_addr = Some(value(&mut i)?),
             "--payload-encoding" => out.payload_encoding = parse_payload_choice(&value(&mut i)?)?,
             "--only-gpu" => parse_compute_mode_flag(ComputeMode::OnlyGpu, &mut compute_mode)?,
@@ -715,6 +609,7 @@ fn parse_join(args: &[String]) -> Result<JoinArgs, String> {
         i += 1;
     }
 
+    out.token = resolve_token("join", token, token_file, input)?;
     if !(1..=super::MAX_JOIN_SLOTS).contains(&out.slots) {
         return Err(format!(
             "--slots must be between 1 and {} (see --help)",

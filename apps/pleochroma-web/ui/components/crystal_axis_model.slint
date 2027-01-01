@@ -1,0 +1,71 @@
+// State of the Crystal Axis overlay in the browser's three views: the toolbar pills' switch
+// and availability, and the lines, markers and labels drawn over the picture.
+//
+// The Rust side is `src/views/axis_overlay.rs` (the lines) and `src/views/manip/axis_drag.rs`
+// (the handles' pointer events); the Stone tab's Crystal Axis card is
+// `src/editor/stone/axis.rs` (`AxisCardModel`). Exported from `app.slint` so Rust can use the
+// global and its line struct as types.
+
+// One line of the overlay in the view's logical coordinates (the Diagram view's unzoomed
+// ones; `CrystalAxisOverlay` maps them through the view's zoom and pan). `(x1, y1)` is the
+// line's upper end, where its marker or label sits.
+export struct AxisLine {
+    x0: length,
+    y0: length,
+    x1: length,
+    y1: length,
+}
+
+export global CrystalAxisModel {
+    // The toolbar pills' "Crystal Axis" switch, remembered per user (`RenderSettings::
+    // show_crystal_axis`): show the stone's crystal axis over the picture, with a handle to
+    // turn it. The Stone tab's axis edits switch it on for the session without saving it.
+    in-out property <bool> show-axis: false;
+    // Whether the traced material has a crystal axis to show (an anisotropic stone): the pills
+    // and the overlay appear only then.
+    in property <bool> available: false;
+    // Whether the Render tab's picture follows the design (`RenderSettings::link_material`):
+    // the Render tab's pill is enabled only while linked, because an unlinked render traces
+    // the Render Settings' own material.
+    in property <bool> render-linked: true;
+    // Whether the overlay is drawn: the switch is on, the material has an axis and a frame (or
+    // the render picture) is shown.
+    in property <bool> overlay-visible: false;
+    // Whether the traced material is biaxial: the axis is then lettered "Z (γ)" and the Second
+    // Axis "X (α)"; a uniaxial stone reads "c-axis".
+    in property <bool> biaxial: false;
+    // The Crystal Axis line through the stone's centre, and its marked upper end.
+    in property <AxisLine> axis-line;
+    // The Second Axis of a biaxial stone, the same way.
+    in property <bool> second-visible: false;
+    in property <AxisLine> second-line;
+    // The read-only lines of a biaxial stone: Y (beta), zero or one line, and the optic axes,
+    // zero or two lines.
+    in property <[AxisLine]> third-lines: [];
+    in property <[AxisLine]> optic-lines: [];
+    // The silk direction lines of the stone's inclusion families ("Show Silk Directions").
+    in property <[AxisLine]> silk-lines: [];
+    // Handle under the pointer or being dragged: -1 none, 0 Crystal Axis, 1 Second Axis.
+    in property <int> hovered: -1;
+    // `true` from a granted drag of a handle until it ends or is cancelled.
+    in-out property <bool> dragging: false;
+    // The Diagram view's zoom, which maps its unzoomed logical coordinates to the screen
+    // (`diagram.slint`): the handle hit radius shrinks with it so a marker keeps its on-screen
+    // grab size. 1.0 in the Solid and Render views.
+    in property <float> view-zoom: 1.0;
+    // A toolbar pill was clicked; `show-axis` already holds the new value.
+    callback show-axis-toggled(bool);
+    // A left press at the logical view point (x, y): returns whether it grabbed a handle, in
+    // which case the press neither orbits nor selects and moves drive `drag-move`.
+    callback pressed(length, length) -> bool;
+    // The pointer moved with no drag in progress: light the handle under it and show its hint.
+    callback hover(length, length);
+    // The pointer left the view: clear the lit handle and its hint.
+    callback hover-left();
+    // The pointer moved during a grabbed drag of a handle.
+    callback drag-move(length, length);
+    // The button was released: keep the drag as one undo step.
+    callback drag-end();
+    // Escape (or a cancelled pointer): put the axis back as it was at the press.
+    callback drag-cancel();
+}

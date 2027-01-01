@@ -5,40 +5,58 @@
 //! they count, the page texts and the index wheel -- is `pleochroma_editor::cutting_mode`. This
 //! module is the window side:
 //!
-//! - **opening** (`CuttingModeModel.open_cutting_mode`, from the command bar, Edit > Cutting
-//!   Mode... and the palette): the design is solved and its steps built on a worker thread, then
-//!   the marks are read from the library and the page opens at the first step not done;
-//! - **stepping** (arrow keys, buttons): moves the page, and [`viewport`] shows the stone after
-//!   that step and highlights its tier;
+//! - **opening** (`CuttingModeModel.open_cutting_mode`, the one entry for every button, menu
+//!   item and command, and for a design that was just loaded for cutting): the design is solved
+//!   and its steps built on a worker thread ([`preparation`]), then the marks are read from the
+//!   library and the page opens at the first step not done. Without steps the screen says why;
+//! - **stepping** (arrow keys, buttons): moves the page, and [`picture`] draws the stone after
+//!   that step, with its tier highlighted, on a thread of its own and at the size of the page;
 //! - **marking** (Space or D, the button, a click on an index chip): stores the change in the
-//!   library ([`store`]) before the page shows it, so what the page shows is what is stored;
-//! - **design changes** (Undo, Open, an edit made while the screen is up): a timer compares the
-//!   design's identity and generation with those the steps were built from, and rebuilds,
-//!   staying on the same tier when it still exists;
-//! - **closing** puts the Cut slider, the selection and the view mode back.
+//!   library ([`store`]) on the io worker, and the page shows the marks that are stored once the
+//!   write answers, so what the page shows is what is stored;
+//! - **design changes** (Undo, Open, an edit made while the screen is up): a change is announced
+//!   by [`design_moved`]; the steps are built again, staying on the same tier when it still
+//!   exists;
+//! - **closing** drops the steps. The editor's viewport was never touched.
 //!
-//! Everything runs on the UI thread except the solve. The state lives in a thread-local session
-//! (the same way the editor's other per-window state does), and no `EditorState` borrow is held
-//! across a call into Slint.
+//! Everything runs on the UI thread except the solve and the progress I/O: loading, saving and
+//! clearing the marks run in order on the one [`io`] worker thread, and their answers land back on
+//! the UI thread. The state lives in a thread-local session (the same way the editor's other
+//! per-window state does), and no `EditorState` borrow is held across a call into Slint.
 
+mod actions;
+mod deliver;
+mod gate;
+mod io;
+mod picture;
+mod preparation;
 mod push;
 mod store;
-mod viewport;
+#[cfg(test)]
+mod test_page;
 
+use self::{
+    gate::{Observed, RetryGate, Tick, Verdict, judge, resume_key_for, tick},
+    io::{Actions, Intent},
+    picture::StepStone,
+    preparation::prepare_from_library,
+};
 use super::state::EditorState;
 use crate::{
     CuttingModeModel, MainWindow,
     gui::{
-        batch::catalogue_material::load_custom_materials,
-        optics::crystal_optics::stored_default_orientation_of, show_toast, tutorial_events::raise,
+        background::{CancelOnDrop, OrderedWorker, run_in_background},
+        latest_worker::LatestWorker,
+        messages::MessageKind,
+        show_toast,
+        tutorial_events::raise,
     },
 };
-use pleochroma::optics::materials::GemMaterial;
-use pleochroma_cut_core::{CrystalOrientation, Design};
+use pleochroma_cut_core::Design;
 use pleochroma_editor::{
     cutting_mode::{
-        CuttingPlan, build_plan_with_default,
-        progress::{MarkChange, Progress, next_position, previous_position},
+        CuttingPlan,
+        progress::{Progress, next_position, previous_position},
     },
     guide::viewing_events as events,
 };
@@ -46,14 +64,13 @@ use pleochroma_vault::{db::sqlite::Database, model::design_key::normalize_design
 use slint::{ComponentHandle, Timer, TimerMode};
 use std::{
     cell::RefCell,
-    panic::{AssertUnwindSafe, catch_unwind},
     rc::Rc,
-    sync::{Arc, Mutex, atomic::Ordering},
+    sync::{Arc, Mutex, atomic::AtomicBool, atomic::Ordering},
     time::Duration,
 };
 
-/// How often the open screen checks that the design is still the one its steps came from.
-const WATCH_INTERVAL: Duration = Duration::from_millis(400);
+/// How long a preparation that failed for a passing reason waits before it is tried again.
+const RETRY_AFTER: Duration = Duration::from_millis(400);
 
 /// What names the design the steps were built from: if any part differs, the steps are stale.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,13 +83,21 @@ struct Watch {
     epoch: u64,
 }
 
-/// The editor state and the library, as the callbacks and the timer reach them.
+/// The editor state and the library, as the callbacks reach them.
 type EditorHandles = (Rc<RefCell<EditorState>>, Arc<Mutex<Database>>);
 
-/// The handles the callbacks and the timer work through.
+/// The handles the callbacks work through.
 struct Handles {
     state: Rc<RefCell<EditorState>>,
     db: Arc<Mutex<Database>>,
+}
+
+/// The steps of a preparation while the marks are being read.
+struct Loading {
+    watch: Watch,
+    /// The window holds the only strong reference while the progress job is queued.
+    plan: Arc<CuttingPlan>,
+    stone: Arc<StepStone>,
 }
 
 /// What this window remembers while cutting mode is open.
@@ -83,8 +108,22 @@ struct Session {
     ticket: u64,
     /// A preparation is running on the worker thread.
     preparing: bool,
+    /// Raises the flag of the running solve when it is dropped or replaced.
+    solving: Option<CancelOnDrop>,
+    /// One tick that tries a failed preparation again.
+    retry: Option<Timer>,
+    /// The steps that wait for their marks.
+    loading: Option<Loading>,
     /// The steps, once built.
     plan: Option<CuttingPlan>,
+    /// What the pictures of the steps are drawn from.
+    stone: Option<Arc<StepStone>>,
+    /// The size of the picture area in logical pixels, as the screen reports it.
+    picture_size: Option<(f32, f32)>,
+    /// The size and theme of the last request; `None` while this page has asked for none.
+    drawn_for: Option<(f32, f32, bool)>,
+    /// The thread that draws the pictures, started on first use.
+    picture: Option<LatestWorker<picture::Queued>>,
     /// The marks of the design, as stored.
     progress: Progress,
     /// The step showing.
@@ -94,38 +133,22 @@ struct Session {
     /// The step key to stay on when the steps are rebuilt (a refresh), else the page opens at
     /// the first step not done.
     resume_key: Option<String>,
-    /// The viewport as it was before cutting mode, and the design epoch and UUID it was for.
-    saved: Option<(viewport::Saved, String, u64)>,
-    /// The timer that watches for design changes; alive while the screen is open.
-    timer: Option<Timer>,
+    /// Bounds the rebuilds of a design whose steps keep failing.
+    gate: RetryGate,
+    /// The revision token of the marking write in flight.
+    actions: Actions,
+    /// The thread that reads and writes the marks, started on first use.
+    worker: Option<OrderedWorker>,
 }
 
-thread_local! {
+crate::gui::window_local::window_local! {
     /// The window's session. Slint callbacks and the editor run on one thread, so a
     /// thread-local needs no lock.
-    static SESSION: RefCell<Session> = RefCell::new(Session::default());
-}
-
-/// Forgets what a previous main window left behind: the handles (with the database), the plan
-/// and the watch timer. See `gui::window_release`.
-pub(super) fn release_window_state() {
-    let old = SESSION.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
-    drop(old);
-    // The rough's fit floor belongs to the screen that is gone.
-    crate::gui::render::fit_view::set_radius_floor(0.0);
-}
-
-/// Names this module's holder in `out` while it is still set. See
-/// `gui::window_release::live_holders`.
-#[cfg(feature = "ui-harness")]
-pub(super) fn note_holders(out: &mut Vec<&'static str>) {
-    if SESSION.with(|cell| cell.borrow().handles.is_some()) {
-        out.push("editor::cutting_mode SESSION (vault, editor state)");
-    }
+    static SESSION: Session, holds: |session| session.handles.is_some();
 }
 
 fn with_session<R>(f: impl FnOnce(&mut Session) -> R) -> R {
-    SESSION.with(|cell| f(&mut cell.borrow_mut()))
+    SESSION.with_mut(f)
 }
 
 fn handles() -> Option<EditorHandles> {
@@ -149,8 +172,24 @@ pub(super) fn setup_cutting_mode(
             state: Rc::clone(state),
             db: Arc::clone(db),
         });
+        session.picture = Some(picture::worker(ui.as_weak()));
     });
     let model = ui.global::<CuttingModeModel>();
+
+    let weak = ui.as_weak();
+    model.on_stone_resized(move |width, height| {
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
+        let high_contrast = crate::gui::preferences::high_contrast_enabled();
+        let new = with_session(|session| {
+            session.picture_size = Some((width, height));
+            picture::is_new(session.drawn_for, (width, height), high_contrast)
+        });
+        if new {
+            picture::ask(&ui);
+        }
+    });
 
     let weak = ui.as_weak();
     model.on_open_requested(move || {
@@ -189,34 +228,13 @@ pub(super) fn setup_cutting_mode(
     let weak = ui.as_weak();
     model.on_toggle_done(move || {
         if let Some(ui) = weak.upgrade() {
-            let before = done_count();
-            let stored = change_marks(&ui, |plan, progress, position| {
-                plan.steps
-                    .get(position)
-                    .map_or_else(Vec::new, |step| progress.toggle_done(step))
-            });
-            if stored {
-                show_current(&ui);
-                report_marked(&ui, before);
-            }
+            actions::press(&ui, Intent::ToggleDone);
         }
     });
     let weak = ui.as_weak();
     model.on_mark_done_and_next(move || {
         if let Some(ui) = weak.upgrade() {
-            let before = done_count();
-            let stored = change_marks(&ui, |plan, progress, position| {
-                plan.steps
-                    .get(position)
-                    .map_or_else(Vec::new, |step| progress.mark_done(step))
-            });
-            if stored {
-                if let Some(target) = next_step() {
-                    with_session(|session| session.position = target);
-                }
-                show_current(&ui);
-                report_marked(&ui, before);
-            }
+            actions::press(&ui, Intent::MarkDoneNext);
         }
     });
     let weak = ui.as_weak();
@@ -224,21 +242,12 @@ pub(super) fn setup_cutting_mode(
         let (Some(ui), Ok(chip)) = (weak.upgrade(), usize::try_from(chip)) else {
             return;
         };
-        let before = done_count();
-        let stored = change_marks(&ui, |plan, progress, position| {
-            plan.steps
-                .get(position)
-                .map_or_else(Vec::new, |step| progress.toggle_chip(step, chip))
-        });
-        if stored {
-            show_current(&ui);
-            report_marked(&ui, before);
-        }
+        actions::press(&ui, Intent::Chip(chip));
     });
     let weak = ui.as_weak();
     model.on_reset_confirmed(move || {
         if let Some(ui) = weak.upgrade() {
-            reset(&ui);
+            actions::press(&ui, Intent::Reset);
         }
     });
 }
@@ -277,18 +286,52 @@ fn snapshot(state: &RefCell<EditorState>) -> Snapshot {
     Snapshot::Ready(Box::new(st.design.clone()), watch)
 }
 
-/// What names the design now, or `None` while the editor state is in use or there is no
-/// identified design -- a tick of the watcher then simply waits for the next one.
-fn current_watch(state: &RefCell<EditorState>) -> Option<Watch> {
-    let st = state.try_borrow().ok()?;
+/// What the editor holds now: busy, no identified design (the UUID is absent), or the design's
+/// [`Watch`].
+fn observe(state: &RefCell<EditorState>) -> Observed {
+    let Ok(st) = state.try_borrow() else {
+        return Observed::Busy;
+    };
     if !st.has_design {
-        return None;
+        return Observed::Absent;
     }
-    Some(Watch {
-        uuid: normalize_design_uuid(st.design_uuid())?,
+    let Some(uuid) = normalize_design_uuid(st.design_uuid()) else {
+        return Observed::Absent;
+    };
+    Observed::Now(Watch {
+        uuid,
         generation: st.current_generation(),
         epoch: st.design_epoch.load(Ordering::Relaxed),
     })
+}
+
+/// Whether an action on the steps may run now: the open design must be exactly the one they
+/// were built from (UUID, epoch and revision). Says why not on the screen when it may not.
+fn action_allowed(ui: &MainWindow) -> bool {
+    let Some((state, _)) = handles() else {
+        return false;
+    };
+    let built_from = with_session(|session| session.watch.clone());
+    match judge(built_from.as_ref(), &observe(&state)) {
+        Verdict::Go => true,
+        Verdict::Stale => {
+            check_for_change(ui);
+            show_toast(
+                ui,
+                "The design changed, so these steps are being rebuilt. Nothing was changed; try again in a moment.",
+                MessageKind::Info,
+            );
+            false
+        }
+        Verdict::Unknown => {
+            show_toast(
+                ui,
+                "The editor is busy right now. Try again in a moment.",
+                MessageKind::Info,
+            );
+            false
+        }
+    }
 }
 
 /// Shows `message` on the screen in place of a page.
@@ -298,25 +341,72 @@ fn fail(ui: &MainWindow, message: &str) {
     model.set_busy(false);
 }
 
-/// The screen has just opened for a design that can be stepped through: take note of the
-/// viewport, then build the steps.
+/// The screen has just opened: apply what was typed, then build the steps.
 fn open(ui: &MainWindow) {
-    let Some((state, _)) = handles() else {
+    if handles().is_none() {
         fail(ui, "Cutting mode is not ready yet. Try again in a moment.");
         return;
-    };
-    if let Some(watch) = current_watch(&state) {
-        let saved = viewport::capture(ui);
-        with_session(|session| {
-            session.saved = Some((saved, watch.uuid, watch.epoch));
-            session.resume_key = None;
-            session.plan = None;
-            session.progress = Progress::default();
-            session.position = 0;
-            session.watch = None;
-        });
     }
+    if !crate::gui::editor::drain_pending_edits(ui) {
+        // The reason is marked on the field: the screen gives way to it.
+        ui.global::<CuttingModeModel>().invoke_close();
+        return;
+    }
+    with_session(|session| {
+        session.resume_key = None;
+        session.plan = None;
+        session.stone = None;
+        session.picture_size = None;
+        session.drawn_for = None;
+        session.progress = Progress::default();
+        session.position = 0;
+        session.watch = None;
+        session.actions.invalidate();
+    });
     prepare_steps(ui);
+}
+
+/// Takes the waiting retry out of the session and drops it once the borrow has ended.
+fn drop_retry() {
+    let retry = with_session(|session| session.retry.take());
+    drop(retry);
+}
+
+/// Starts a preparation: its ticket, and the flag that ends its solve. The one before is
+/// cancelled.
+fn begin_preparation(session: &mut Session) -> (u64, Arc<AtomicBool>) {
+    session.ticket += 1;
+    session.loading = None;
+    session.preparing = true;
+    session.retry = None;
+    let flag = CancelOnDrop::new();
+    let shared = flag.shared();
+    session.solving = Some(flag);
+    (session.ticket, shared)
+}
+
+/// Nobody waits for the steps any more: no ticket is current, and a solve in progress is
+/// cancelled.
+fn end_work(session: &mut Session) {
+    session.ticket += 1;
+    session.loading = None;
+    session.solving = None;
+    session.retry = None;
+    session.preparing = false;
+}
+
+/// Tries the same design once more after [`RETRY_AFTER`]: a failure that nothing reports the
+/// end of.
+fn try_again_soon(ui: &MainWindow) {
+    let weak = ui.as_weak();
+    let timer = Timer::default();
+    timer.start(TimerMode::SingleShot, RETRY_AFTER, move || {
+        if let Some(ui) = weak.upgrade() {
+            check_for_change(&ui);
+        }
+    });
+    let old = with_session(|session| session.retry.replace(timer));
+    drop(old);
 }
 
 /// Builds the steps of the design now open, on a worker thread, and shows the page when they
@@ -331,8 +421,9 @@ fn prepare_steps(ui: &MainWindow) {
         Snapshot::Busy => {
             fail(
                 ui,
-                "The editor is busy right now. Close this and try again in a moment.",
+                "The editor is busy right now. The steps follow in a moment.",
             );
+            try_again_soon(ui);
             return;
         }
         Snapshot::NoDesign => {
@@ -347,161 +438,85 @@ fn prepare_steps(ui: &MainWindow) {
             return;
         }
     };
-    let ticket = with_session(|session| {
-        session.ticket += 1;
-        session.preparing = true;
-        session.ticket
+    drop_retry();
+    let (ticket, cancel) = with_session(begin_preparation);
+    let work = move || prepare_from_library(&db, &design, &cancel);
+    run_in_background("cutting-mode-steps", ui, work, move |ui, answer| {
+        deliver::prepared(ui, ticket, watch, answer);
     });
-    let weak = ui.as_weak();
-    let spawned = std::thread::Builder::new()
-        .name("cutting-mode-steps".to_owned())
-        .spawn(move || {
-            // The library's custom materials, so a custom material's own default axis shows on
-            // the first step (the cutting sheet resolves it the same way).
-            // The material's stored default (read from its library row) rides along, so a
-            // default of tilt 0 shows too.
-            let outcome = catch_unwind(AssertUnwindSafe(|| {
-                prepare_with_default(
-                    &design,
-                    &load_custom_materials(&db),
-                    stored_default_orientation_of(&db, &design),
-                )
-            }))
-            .unwrap_or_else(|_| {
-                Err("Something went wrong while preparing the cutting steps.".to_owned())
-            });
-            // The window may be gone by now; then there is nobody to tell.
-            let _ = weak.upgrade_in_event_loop(move |ui| prepared(&ui, ticket, watch, outcome));
-        });
-    if spawned.is_err() {
-        with_session(|session| session.preparing = false);
-        fail(ui, "The cutting steps could not be prepared.");
+}
+
+/// The open design is another one now. Called by `design_moved` with no borrow held.
+pub(super) fn design_moved(ui: &MainWindow) {
+    check_for_change(ui);
+}
+
+/// What the steps, or the marks still being read, were built from, and the key of the step
+/// showing; `None` while a solve runs.
+fn standing(session: &Session) -> Option<(Option<Watch>, Option<String>)> {
+    if let Some(loading) = &session.loading {
+        return Some((Some(loading.watch.clone()), session.resume_key.clone()));
     }
-}
-
-/// Solves `design` and builds its steps. Runs on the worker thread: the solve is the slow part.
-/// `custom` is the library's custom materials, as for the cutting sheet.
-#[cfg(test)]
-fn prepare(design: &Design, custom: &[GemMaterial]) -> Result<CuttingPlan, String> {
-    prepare_with_default(design, custom, None)
-}
-
-/// [`prepare`] with the stored default orientation of the design's material, as the cutting
-/// sheet takes it.
-fn prepare_with_default(
-    design: &Design,
-    custom: &[GemMaterial],
-    stored_default: Option<CrystalOrientation>,
-) -> Result<CuttingPlan, String> {
-    let solved = design.solve().map_err(|err| {
-        format!(
-            "This design does not solve yet ({err}). Fix the problem shown in the status bar first."
-        )
-    })?;
-    build_plan_with_default(design, &solved, custom, stored_default)
-        .ok_or_else(|| "This design has no tiers to cut yet.".to_owned())
-}
-
-/// The worker's answer: shows the page, or why there is none.
-fn prepared(ui: &MainWindow, ticket: u64, watch: Watch, outcome: Result<CuttingPlan, String>) {
-    let current = with_session(|session| {
-        let current = session.ticket == ticket;
-        if current {
-            session.preparing = false;
-        }
-        current
-    });
-    if !current || !ui.global::<CuttingModeModel>().get_open() {
-        return;
+    if session.preparing {
+        return None;
     }
-    let plan = match outcome {
-        Ok(plan) => plan,
-        Err(message) => {
-            fail(ui, &message);
-            return;
-        }
-    };
-    let progress = handles().map_or_else(Progress::default, |(_, db)| {
-        store::load(&db, &watch.uuid).unwrap_or_else(|err| {
-            show_toast(
-                ui,
-                &format!("Could not read your cutting progress: {err}"),
-                "warning",
-            );
-            Progress::default()
-        })
-    });
-    with_session(|session| {
-        let kept = session
-            .resume_key
-            .take()
-            .and_then(|key| plan.steps.iter().position(|step| step.key == key));
-        session.position = kept.unwrap_or_else(|| progress.resume_position(&plan.steps));
-        session.plan = Some(plan);
-        session.progress = progress;
-        session.watch = Some(watch);
-    });
-    let model = ui.global::<CuttingModeModel>();
-    model.set_error("".into());
-    model.set_busy(false);
-    // Before the first page draws its stone: the camera fits the rough, so no step's picture
-    // is cut by the frame.
-    let rough = handles().and_then(|(state, _)| {
-        let st = state.try_borrow().ok()?;
-        viewport::rough_radius(&st.design.preform)
-    });
-    if let Some(radius) = rough {
-        viewport::fit_to_rough(ui, radius);
-    }
-    show_current(ui);
-    start_watcher(ui);
+    let key = session
+        .plan
+        .as_ref()
+        .and_then(|plan| plan.steps.get(session.position))
+        .map(|step| step.key.clone());
+    Some((session.watch.clone(), key))
 }
 
-/// Starts the timer that notices the design changing under the open screen, unless it runs.
-fn start_watcher(ui: &MainWindow) {
-    if with_session(|session| session.timer.is_some()) {
-        return;
-    }
-    let weak = ui.as_weak();
-    let timer = Timer::default();
-    timer.start(TimerMode::Repeated, WATCH_INTERVAL, move || {
-        if let Some(ui) = weak.upgrade() {
-            check_for_change(&ui);
-        }
-    });
-    with_session(|session| session.timer = Some(timer));
-}
-
-/// One tick of the watcher: when the design is not the one the steps were built from (an
-/// Undo, an Open, an edit), builds them again, staying on the same tier when it still exists.
+/// When the design is not the one the steps were built from (an Undo, an Open, an edit),
+/// builds them again, staying on the same tier when it still exists.
 fn check_for_change(ui: &MainWindow) {
     if !ui.global::<CuttingModeModel>().get_open() {
         return;
     }
-    let (preparing, built_from, key) = with_session(|session| {
-        (
-            session.preparing,
-            session.watch.clone(),
-            session
-                .plan
-                .as_ref()
-                .and_then(|plan| plan.steps.get(session.position))
-                .map(|step| step.key.clone()),
-        )
-    });
-    if preparing {
+    let Some((built_from, key)) = with_session(|session| standing(session)) else {
         return;
-    }
+    };
     let Some((state, _)) = handles() else {
         return;
     };
-    let Some(now) = current_watch(&state) else {
-        return;
-    };
-    if built_from.as_ref() != Some(&now) {
-        with_session(|session| session.resume_key = key);
-        prepare_steps(ui);
+    let seen = observe(&state);
+    match with_session(|session| tick(built_from.as_ref(), seen, &session.gate)) {
+        Tick::Nothing => {}
+        Tick::Later => try_again_soon(ui),
+        // The design went away (closed, or it has no identity now): its steps and marks
+        // describe nothing, so they are dropped instead of staying on screen.
+        Tick::Gone => invalidate(ui),
+        Tick::Rebuild(now) => {
+            with_session(|session| {
+                session.resume_key = resume_key_for(built_from.as_ref(), &now, key);
+            });
+            // No old controls while the new steps are built: marks are refused until they land.
+            ui.global::<CuttingModeModel>().set_busy(true);
+            prepare_steps(ui);
+        }
     }
+}
+
+/// Drops the steps, the marks and the page of a design that is no longer open, and says so.
+fn invalidate(ui: &MainWindow) {
+    drop_retry();
+    with_session(|session| {
+        end_work(session);
+        session.plan = None;
+        session.stone = None;
+        session.progress = Progress::default();
+        session.position = 0;
+        session.watch = None;
+        session.resume_key = None;
+        session.actions.invalidate();
+    });
+    ui.global::<CuttingModeModel>().set_saving(false);
+    push::clear_page(ui);
+    fail(
+        ui,
+        "The design these steps were built for is no longer open.",
+    );
 }
 
 // ---------------------------------------------------------------------------------------
@@ -547,198 +562,49 @@ fn go_to(ui: &MainWindow, target: Option<usize>) {
 /// Pushes the page of the step showing and draws its stone.
 fn show_current(ui: &MainWindow) {
     let name = ui.get_loaded_design_name();
-    SESSION.with(|cell| {
-        let session = cell.borrow();
+    SESSION.with(|session| {
         let Some(plan) = &session.plan else {
             return;
         };
         push::push_page(ui, plan, &session.progress, session.position, name.as_str());
-        if let Some(step) = plan.steps.get(session.position) {
-            viewport::show_step(ui, step, session.position, plan.steps.len());
-        }
     });
-}
-
-/// Stores the changes `decide` asks for -- given the steps, the marks and the step showing --
-/// and then applies them to the marks the page reads. Nothing changes on the page when
-/// the library refuses them. Returns whether they were stored (an empty list counts).
-fn change_marks(
-    ui: &MainWindow,
-    decide: impl FnOnce(&CuttingPlan, &Progress, usize) -> Vec<MarkChange>,
-) -> bool {
-    let Some((_, db)) = handles() else {
-        return false;
-    };
-    let planned = with_session(|session| {
-        let plan = session.plan.as_ref()?;
-        let uuid = session.watch.as_ref()?.uuid.clone();
-        Some((uuid, decide(plan, &session.progress, session.position)))
-    });
-    let Some((uuid, changes)) = planned else {
-        return false;
-    };
-    if changes.is_empty() {
-        return true;
-    }
-    if let Err(err) = store::save(&db, &uuid, &changes, store::unix_now()) {
-        show_toast(
-            ui,
-            &format!("Could not save your cutting progress: {err}"),
-            "error",
-        );
-        return false;
-    }
-    with_session(|session| session.progress.apply(&changes));
-    true
-}
-
-/// "Reset progress" confirmed: every mark of the design is removed and the page goes back to
-/// the first step.
-fn reset(ui: &MainWindow) {
-    let Some((_, db)) = handles() else {
-        return;
-    };
-    let Some(uuid) = with_session(|session| session.watch.as_ref().map(|w| w.uuid.clone())) else {
-        return;
-    };
-    if let Err(err) = store::clear(&db, &uuid) {
-        show_toast(
-            ui,
-            &format!("Could not reset your cutting progress: {err}"),
-            "error",
-        );
-        return;
-    }
-    with_session(|session| {
-        session.progress.clear();
-        session.position = 0;
-    });
-    show_current(ui);
-    show_toast(ui, "Every mark for this design was removed.", "info");
+    picture::ask(ui);
 }
 
 // ---------------------------------------------------------------------------------------
 // Closing.
 // ---------------------------------------------------------------------------------------
 
-/// The screen closed (Esc, the Close button, the menu): stops the watcher, drops the steps and
-/// puts the viewport back. A design that replaced the one cutting mode opened for comes back
-/// finished and unselected, because the old slider position means nothing for it.
+/// The screen closed (Esc, the Close button, the menu): ends the session's work and clears the
+/// page. The editor's viewport was never touched.
 fn closed(ui: &MainWindow) {
-    let (saved, state) = with_session(|session| {
-        session.ticket += 1;
-        session.preparing = false;
+    drop_retry();
+    with_session(|session| {
+        end_work(session);
         session.plan = None;
+        session.stone = None;
+        session.picture_size = None;
+        session.drawn_for = None;
         session.progress = Progress::default();
         session.position = 0;
         session.watch = None;
         session.resume_key = None;
-        if let Some(timer) = session.timer.take() {
-            timer.stop();
-        }
-        (
-            session.saved.take(),
-            session.handles.as_ref().map(|h| Rc::clone(&h.state)),
-        )
+        session.gate.reset();
+        session.actions.invalidate();
     });
     push::clear_page(ui);
     let model = ui.global::<CuttingModeModel>();
     model.set_error("".into());
     model.set_busy(false);
-    let lifted = viewport::lift_rough_floor();
-    let Some((saved, uuid, epoch)) = saved else {
-        if lifted {
-            viewport::release_rough(ui);
-        }
-        return;
-    };
-    let replaced = state
-        .and_then(|state| current_watch(&state))
-        .is_some_and(|now| now.uuid != uuid || now.epoch != epoch);
-    viewport::restore(
-        ui,
-        if replaced {
-            saved.after_replacement()
-        } else {
-            saved
-        },
-        lifted,
-    );
+    model.set_saving(false);
+}
+
+/// Ends the thread that reads and writes the marks, so the next job starts a new one.
+#[cfg(feature = "ui-harness")]
+pub fn harness_end_cutting_worker() {
+    let worker = with_session(|session| session.worker.take());
+    drop(worker);
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use pleochroma::geometry::meet_solver::MeetConstraint;
-    use pleochroma_cut_core::{ConstraintTier, PreformSpec, ScheduleMeta};
-
-    #[test]
-    fn a_solvable_design_is_prepared_into_its_steps() {
-        let design = Design::concave_fixture();
-        let plan = prepare(&design, &[]).expect("the fixture solves");
-        assert_eq!(plan.steps.len(), design.preview_step_count());
-        assert!(plan.steps.iter().all(|step| !step.key.is_empty()));
-    }
-
-    #[test]
-    fn a_design_that_does_not_solve_is_refused_with_a_reason() {
-        let design = Design::new(
-            PreformSpec::block(2.0, 1.0, 2.0),
-            ScheduleMeta::standard_round_brilliant(),
-            vec![ConstraintTier {
-                angle_deg: 30.0,
-                name: "C1".to_string(),
-                indices: vec![0.0],
-                constraint: MeetConstraint::MeetExisting,
-                imported_meet: None,
-                original_notes: None,
-                detached: Vec::new(),
-            }],
-        );
-        let message = prepare(&design, &[]).expect_err("nothing to meet");
-        assert!(
-            message.starts_with("This design does not solve yet"),
-            "{message}"
-        );
-        assert!(message.ends_with("status bar first."), "{message}");
-    }
-
-    #[test]
-    fn a_design_without_tiers_is_refused_with_a_reason() {
-        let design = Design::new(
-            PreformSpec::block(2.0, 1.0, 2.0),
-            ScheduleMeta::standard_round_brilliant(),
-            Vec::new(),
-        );
-        assert!(
-            prepare(&design, &[]).is_err(),
-            "there is nothing to step through"
-        );
-    }
-
-    #[test]
-    fn what_names_a_design_compares_part_by_part() {
-        let built_from = Watch {
-            uuid: "0b9e6a4e-5f1d-4c7a-9a52-1e3f7d8c2b10".to_owned(),
-            generation: 4,
-            epoch: 1,
-        };
-        assert_eq!(built_from, built_from.clone());
-        for changed in [
-            Watch {
-                generation: 5,
-                ..built_from.clone()
-            },
-            Watch {
-                epoch: 2,
-                ..built_from.clone()
-            },
-            Watch {
-                uuid: "7c3d2f19-8a64-4e0b-b1d5-9f2a6c4e8d73".to_owned(),
-                ..built_from.clone()
-            },
-        ] {
-            assert_ne!(built_from, changed);
-        }
-    }
-}
+mod tests;

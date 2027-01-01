@@ -27,12 +27,12 @@ mod solve;
 mod tests;
 
 pub use edit::{
-    EditOutcome, EditRefusal, Edited, QuickAdd, add_index, add_tier, adopt, adopt_all,
+    EditOutcome, EditRefusal, Edited, QuickAdd, TierRemovalUndo, add_index, add_tier, adopt, adopt_all,
     adopt_selected, apply_keeping_solve, can_redo, can_undo, clear_multi, complete_orbit,
     duplicate, mirror_indices, move_tier, nudge_angle, offset_multi, quick_add, redo, redo_hint,
     remove, remove_index, remove_multi, rotate_indices, select_all, select_tier,
-    set_angle_from_text, set_angle_value, set_indices_from_text, set_name, toggle_detach,
-    toggle_multi, undo, undo_hint,
+    set_angle_from_text, set_angle_value, set_indices_from_text, set_name,
+    set_printed_proportions, toggle_detach, toggle_multi, undo, undo_hint,
 };
 pub use keypad::{Key, KeypadState};
 pub use pleochroma_web_core::solve::SolveResponse;

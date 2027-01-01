@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 /// with the `gpu` feature; a CPU-only build has no GPU path to choose between, so the
 /// control stays hidden rather than offered and ignored.
 ///
-/// See `gpu_backend::accumulate_frame_samples` for how each variant changes per-frame
+/// See `accumulate_frame_samples_cancellable` for how each variant changes per-frame
 /// dispatch, and `GpuBackend` for the decline-and-fall-back policy [`Gpu`](Self::Gpu)
 /// relies on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]

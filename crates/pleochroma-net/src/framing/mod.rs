@@ -57,16 +57,28 @@ pub const MAX_CONTROL_FRAME_LEN: u32 = 1024 * 1024;
 /// heartbeat (`PING`) far more often, so only a dead or hostile peer ever reaches it.
 pub const IDLE_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(5);
 
+/// The fixed part of the time one payload may take to arrive, whatever its size.
+pub const PAYLOAD_TIME_BASE: Duration = Duration::from_secs(30);
+
+/// The slowest link (bytes per second) the time of a payload is sized for.
+pub const PAYLOAD_MIN_RATE: u64 = 256 * 1024;
+
+/// The total time a payload of `len` bytes may take to arrive.
+#[must_use]
+pub fn payload_time_budget(len: u32) -> Duration {
+    PAYLOAD_TIME_BASE + Duration::from_secs(u64::from(len).div_ceil(PAYLOAD_MIN_RATE))
+}
+
 /// Number of bytes in the length prefix itself.
 pub const LEN_PREFIX_BYTES: usize = 4;
 
 /// Payload capacity reserved up front; larger frames grow as bytes arrive.
-const INITIAL_PAYLOAD_CAPACITY: usize = 1024 * 1024;
+pub(crate) const INITIAL_PAYLOAD_CAPACITY: usize = 1024 * 1024;
 
 /// A payload buffer reserves the whole declared length once this fraction of it (one
 /// divided by this number) has arrived. A peer that lies about a length must send that share
 /// first, so the memory it can commit is bounded by this factor over what it sent.
-const RESERVE_SHARE_DIVISOR: usize = 8;
+pub(crate) const RESERVE_SHARE_DIVISOR: usize = 8;
 
 /// Payloads up to this length are written together with their length prefix in one call,
 /// so a TLS stream sends one record and a socket with `TCP_NODELAY` one segment.
@@ -91,8 +103,10 @@ pub enum FramingError {
     /// The length prefix (read or about to be written) exceeds the cap in force: a
     /// reader's `max` (at most [`MAX_FRAME_LEN`]) or, when writing, [`MAX_FRAME_LEN`].
     FrameTooLarge {
-        /// The declared or attempted payload length.
-        len: u32,
+        /// The declared or attempted payload length in bytes. It is wider than the length
+        /// prefix, so a payload that does not fit the prefix at all is reported with its
+        /// real length.
+        len: u64,
         /// The cap that was exceeded.
         max: u32,
     },
@@ -116,24 +130,32 @@ impl From<io::Error> for FramingError {
     }
 }
 
+/// The length prefix for a payload of `payload_len` bytes, or [`FramingError::FrameTooLarge`]
+/// naming the real length when it is above `max` -- also when it does not fit the 4-byte
+/// prefix at all.
+///
+/// # Errors
+///
+/// [`FramingError::FrameTooLarge`] as above.
+pub(crate) fn checked_frame_len(payload_len: usize, max: u32) -> Result<u32, FramingError> {
+    match u32::try_from(payload_len) {
+        Ok(len) if len <= max => Ok(len),
+        _ => Err(FramingError::FrameTooLarge {
+            len: u64::try_from(payload_len).unwrap_or(u64::MAX),
+            max,
+        }),
+    }
+}
+
 /// Writes one length-prefixed frame: a 4-byte little-endian length, then `payload`
 /// verbatim.
 ///
 /// # Errors
 ///
-/// Returns [`FramingError::FrameTooLarge`] if `payload` exceeds [`MAX_FRAME_LEN`] (or
-/// `u32::MAX`), and [`FramingError::Io`] if the underlying writer fails.
+/// Returns [`FramingError::FrameTooLarge`] (with the payload's real length) if `payload`
+/// exceeds [`MAX_FRAME_LEN`], and [`FramingError::Io`] if the underlying writer fails.
 pub fn write_frame<W: Write>(writer: &mut W, payload: &[u8]) -> Result<(), FramingError> {
-    let len = u32::try_from(payload.len()).map_err(|_| FramingError::FrameTooLarge {
-        len: u32::MAX,
-        max: MAX_FRAME_LEN,
-    })?;
-    if len > MAX_FRAME_LEN {
-        return Err(FramingError::FrameTooLarge {
-            len,
-            max: MAX_FRAME_LEN,
-        });
-    }
+    let len = checked_frame_len(payload.len(), MAX_FRAME_LEN)?;
     if payload.len() <= COALESCE_LIMIT {
         // One write for prefix and payload. The copy is wiped on drop because a payload may
         // be a secret.
@@ -179,9 +201,7 @@ pub fn read_frame<R: Read>(reader: &mut R) -> Result<Vec<u8>, FramingError> {
 /// [`FramingError::TruncatedFrame`] if it ends inside a frame.
 pub fn read_frame_bounded<R: Read>(reader: &mut R, max: u32) -> Result<Vec<u8>, FramingError> {
     let len = read_len_prefix(reader)?;
-    if len > max {
-        return Err(FramingError::FrameTooLarge { len, max });
-    }
+    check_prefix(len, max)?;
     read_payload(reader, len)
 }
 
@@ -200,9 +220,7 @@ pub fn read_frame_bounded_zeroizing<R: Read>(
     max: u32,
 ) -> Result<Zeroizing<Vec<u8>>, FramingError> {
     let len = read_len_prefix(reader)?;
-    if len > max {
-        return Err(FramingError::FrameTooLarge { len, max });
-    }
+    check_prefix(len, max)?;
     let mut payload = Zeroizing::new(Vec::new());
     read_payload_into(reader, len, &mut payload)?;
     Ok(payload)
@@ -220,9 +238,7 @@ pub fn read_frame_bounded_zeroizing<R: Read>(
 /// As [`read_frame_bounded`].
 pub fn skip_frame_bounded<R: Read>(reader: &mut R, max: u32) -> Result<u32, FramingError> {
     let len = read_len_prefix(reader)?;
-    if len > max {
-        return Err(FramingError::FrameTooLarge { len, max });
-    }
+    check_prefix(len, max)?;
     let skipped = io::copy(&mut reader.take(u64::from(len)), &mut io::sink())
         .map_err(truncated_if_unexpected_eof)?;
     if skipped != u64::from(len) {
@@ -259,9 +275,7 @@ pub fn read_frame_continuing<R: Read>(
     len_bytes[..already_read.len()].copy_from_slice(already_read);
     // With at least one prefix byte read, an end of stream is mid-frame, not a clean close.
     let len = complete_len_prefix(reader, len_bytes, already_read.len())?;
-    if len > max {
-        return Err(FramingError::FrameTooLarge { len, max });
-    }
+    check_prefix(len, max)?;
     read_payload(reader, len)
 }
 
@@ -312,8 +326,25 @@ pub fn poll_frame<R: Read>(
     read_frame_continuing(reader, &prefix[..read], max).map(Some)
 }
 
+/// Refuses a length prefix above `max` before any payload is read.
+fn check_prefix(len: u32, max: u32) -> Result<(), FramingError> {
+    if len > max {
+        return Err(FramingError::FrameTooLarge {
+            len: u64::from(len),
+            max,
+        });
+    }
+    Ok(())
+}
+
 /// Whether `error` is what an expired read timeout looks like on a socket or a TLS stream.
-fn is_read_timeout(error: &io::Error) -> bool {
+///
+/// That is `WouldBlock` or `TimedOut` (raw socket, by platform), or `WriteZero` (rustls reports
+/// that when the socket read or write under one `Stream::read` call times out). The one
+/// predicate every poll loop of the viewer and the worker uses to tell "nothing pending yet"
+/// from a protocol error.
+#[must_use]
+pub fn is_read_timeout(error: &io::Error) -> bool {
     matches!(
         error.kind(),
         io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::WriteZero
@@ -411,6 +442,14 @@ mod tests {
     use super::*;
     use std::io::Cursor;
 
+    /// The one rule for the time of a payload: the base plus one second per started step.
+    #[test]
+    fn the_time_of_a_payload_grows_with_its_length() {
+        for (len, secs) in [(0, 30), (1, 31), (262_144, 31), (262_145, 32), (2_621_440, 40)] {
+            assert_eq!(payload_time_budget(len), Duration::from_secs(secs), "{len}");
+        }
+    }
+
     #[test]
     fn round_trips_a_single_frame() {
         let mut buf = Vec::new();
@@ -418,6 +457,36 @@ mod tests {
         let mut cursor = Cursor::new(buf);
         let payload = read_frame(&mut cursor).unwrap();
         assert_eq!(payload, b"hello world");
+    }
+
+    /// a payload that does not fit the 4-byte prefix is reported with its
+    /// real length, not with `u32::MAX`; a length that fits is checked against the cap.
+    #[test]
+    fn frame_too_large_names_the_real_length_of_a_payload_beyond_the_prefix() {
+        let Ok(beyond) = usize::try_from(u64::from(u32::MAX) + 5) else {
+            writeln!(
+                std::io::stderr(),
+                "skipped: frame_too_large_names_the_real_length_of_a_payload_beyond_the_prefix: \
+                 usize is narrower than 33 bits on this target"
+            )
+            .expect("write the reported skip");
+            return;
+        };
+        let err = checked_frame_len(beyond, MAX_FRAME_LEN).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                FramingError::FrameTooLarge { len, max }
+                    if len == u64::from(u32::MAX) + 5 && max == MAX_FRAME_LEN
+            ),
+            "{err:?}"
+        );
+        let err = checked_frame_len(17, 16).unwrap_err();
+        assert!(
+            matches!(err, FramingError::FrameTooLarge { len: 17, max: 16 }),
+            "{err:?}"
+        );
+        assert_eq!(checked_frame_len(16, 16).unwrap(), 16);
     }
 
     #[test]
@@ -462,9 +531,43 @@ mod tests {
         let mut cursor = Cursor::new(buf);
         let err = read_frame_bounded(&mut cursor, max).unwrap_err();
         assert!(
-            matches!(err, FramingError::FrameTooLarge { len, max: m } if len == max + 1 && m == max),
+            matches!(err, FramingError::FrameTooLarge { len, max: m } if len == u64::from(max) + 1 && m == max),
             "{err:?}"
         );
+    }
+
+    /// the writer's refusal names the payload's real length, also for a payload
+    /// that does not fit the 4-byte prefix (no `u32::MAX` stand-in); a length one over the cap
+    /// is named exactly too, and a length at the cap is accepted.
+    #[test]
+    fn frame_too_large_names_the_real_payload_length() {
+        let over_cap = MAX_FRAME_LEN as usize + 1;
+        let err = checked_frame_len(over_cap, MAX_FRAME_LEN).unwrap_err();
+        assert!(
+            matches!(err, FramingError::FrameTooLarge { len, max }
+                if len == u64::from(MAX_FRAME_LEN) + 1 && max == MAX_FRAME_LEN),
+            "{err:?}"
+        );
+        assert_eq!(
+            checked_frame_len(MAX_FRAME_LEN as usize, MAX_FRAME_LEN).unwrap(),
+            MAX_FRAME_LEN
+        );
+        let beyond_prefix = u64::from(u32::MAX) + 1;
+        match usize::try_from(beyond_prefix) {
+            Ok(payload_len) => {
+                let err = checked_frame_len(payload_len, MAX_FRAME_LEN).unwrap_err();
+                assert!(
+                    matches!(err, FramingError::FrameTooLarge { len, .. } if len == beyond_prefix),
+                    "{err:?}"
+                );
+            }
+            Err(_) => writeln!(
+                std::io::stderr(),
+                "skipped: frame_too_large_names_the_real_payload_length: \
+                 a 32-bit usize cannot hold 2^32"
+            )
+            .expect("write the reported skip"),
+        }
     }
 
     #[test]
@@ -491,6 +594,8 @@ mod tests {
 
     /// EOF before the first byte of a prefix is a clean close at a frame boundary,
     /// reported as `Io(UnexpectedEof)` -- distinct from a truncated frame.
+    /// so a reader that takes `Io(UnexpectedEof)` as a clean end is right exactly
+    /// there, because the framing reports the same close inside a frame as `TruncatedFrame`.
     #[test]
     fn eof_at_a_frame_boundary_is_a_clean_close() {
         let mut buf = Vec::new();

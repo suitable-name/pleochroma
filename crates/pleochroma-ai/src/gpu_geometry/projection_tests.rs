@@ -1,6 +1,6 @@
 //! Hardware regressions for the complete cached CUDA projection. The pinned
 //! octahedron and deformation are adapted from cut-core meet_preservation/tests.rs.
-use super::{GpuGeometry, Projection};
+use super::{GpuGeometry, PrepareParams, Projection};
 use pleochroma::geometry::meet_solver::MeetConstraint;
 use pleochroma_cut_core::{
     Design, OptimizeOptions,
@@ -100,17 +100,17 @@ fn prepared(
         })
         .collect();
     options.angle_bounds = bounds.clone();
-    let projection = Projection::prepare(
-        design,
-        &free,
-        &anchors,
-        true,
-        None,
-        baseline.clone(),
-        PreservationPolicy::OPTIMIZE,
+    let projection = Projection::prepare(PrepareParams {
+        original: design,
+        free: &free,
+        anchors: &anchors,
+        vary_anchored: true,
+        only_tiers: None,
+        baseline: baseline.clone(),
+        policy: PreservationPolicy::OPTIMIZE,
         backend,
-        Some(&solved),
-    )
+        original_solved: Some(&solved),
+    })
     .expect("cached network supports the authoring program");
     (projection, baseline, options, bounds)
 }
@@ -371,4 +371,80 @@ fn latched_cuda_failure_stops_projection_before_gate_or_cpu_retry() {
     assert_eq!(diagnostics.cpu_residual_batches, 0);
     assert_eq!(diagnostics.cpu_projection_fallbacks, 0);
     assert_eq!(diagnostics.gate_refusals, 0);
+}
+
+#[test]
+#[ignore = "requires CUDA and NVRTC; compares identical search with proofs enabled and disabled"]
+fn complete_search_matches_an_unscreened_original_gate_control() {
+    for named in [false, true] {
+        let design = octahedron(named);
+        let seed = deformed(&design);
+        let fast_backend = GpuGeometry::new_cuda(0).expect("CUDA and NVRTC");
+        let control_backend = GpuGeometry::new_cuda(0).expect("CUDA and NVRTC");
+        let (fast, baseline, _, bounds) = prepared(&design, fast_backend.clone());
+        let (control, _, _, _) = prepared(&design, control_backend.clone());
+        fast.control.enable(false);
+        control.control.enable(true);
+
+        let expected = control
+            .project_classified(&seed, &bounds)
+            .expect("unscreened correction");
+        let actual = fast
+            .project_classified(&seed, &bounds)
+            .expect("proof-assisted correction");
+        assert!(super::certificate::same_state(&actual, &expected));
+        assert_eq!(exact_planes(&actual), exact_planes(&expected));
+        baseline
+            .validate(&actual, PreservationPolicy::OPTIMIZE)
+            .expect("independent original gate");
+        for (&tier, &(lo, hi)) in &bounds {
+            assert!((lo..=hi).contains(&actual.tiers[tier].angle_deg));
+        }
+        let fast_trace = fast.control.take_trace();
+        let control_trace = control.control.take_trace();
+        let fast_search: Vec<_> = fast_trace
+            .iter()
+            .filter(|trial| trial.phase != "deferred_trial")
+            .collect();
+        let control_search: Vec<_> = control_trace
+            .iter()
+            .filter(|trial| trial.phase != "deferred_trial")
+            .collect();
+        assert_eq!(fast_search.len(), control_search.len());
+        for (fast, control) in fast_search.into_iter().zip(control_search) {
+            assert_eq!(fast.phase, control.phase);
+            assert_eq!(
+                fast.requested_travel.to_bits(),
+                control.requested_travel.to_bits()
+            );
+            assert!(super::certificate::same_state(
+                &fast.candidate,
+                &control.candidate
+            ));
+            if fast.outcome == "interval_refuted" {
+                assert!(matches!(
+                    control.outcome,
+                    "original_gate_rejected" | "requested_limits_rejected"
+                ));
+            } else {
+                assert_eq!(fast.outcome, control.outcome);
+            }
+        }
+        for trace in [&fast_trace, &control_trace] {
+            let first_accepted = trace
+                .iter()
+                .find(|trial| trial.outcome == "accepted")
+                .unwrap();
+            assert!(super::certificate::same_state(
+                &first_accepted.candidate,
+                &actual
+            ));
+        }
+        let fast_stats = fast_backend.diagnostics();
+        let control_stats = control_backend.diagnostics();
+        assert!(fast_stats.cuda_probes > 1 && control_stats.cuda_probes > 1);
+        assert!(control_stats.cpu_gate_calls >= fast_stats.cpu_gate_calls);
+        assert_eq!(control_stats.gpu_prefilter_refusals, 0);
+        assert_eq!(control_stats.arrangement_probes, 0);
+    }
 }

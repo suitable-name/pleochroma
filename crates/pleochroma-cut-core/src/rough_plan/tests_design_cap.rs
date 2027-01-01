@@ -181,6 +181,8 @@ fn the_design_cap_chain_ends_in_a_group_whose_best_layout_is_within_the_cap() {
     assert_eq!(none, Vec::new());
 }
 
+/// With a design cap of two or more a second chain drops the second least contributing
+/// design first.
 #[test]
 fn the_second_branch_of_the_chain_starts_by_dropping_the_second_least_contributing_design() {
     let (rough, designs) = three_design_fixture();

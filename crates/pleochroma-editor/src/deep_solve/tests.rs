@@ -1,12 +1,14 @@
-//! Deep Solve availability gates, the status text and the per-tier row text.
+//! Deep Solve availability gates, the status text, the per-tier row text and the mast
+//! movements between a plain solve and Deep Solve.
 
 use super::*;
-use crate::EditorSession;
-use pleochroma::geometry::ToolPrimitive;
+use pleochroma::{
+    geometry::meet_solver::{SolveStrategy, VerificationScore, VerificationScores},
+    observation::{Observation, ObservationCoverage, ObservationStatus},
+};
 use pleochroma_cut_core::design::ConcaveTier;
-use std::time::Duration;
 
-const FLAT_HINT: &str = "Slow: runs locally off the UI thread and can be cancelled. \
+const FLAT_HINT: &str = "Slow. Runs in the background and can be cancelled. \
                          Verification never edits constraints.";
 
 fn printed() -> ExternalProportions {
@@ -31,8 +33,22 @@ fn flat_with_a_meet_tier() -> Design {
     design
 }
 
+/// A fully measured score: one proportion sample and one mast, both complete.
+fn measured_score(value: f64) -> VerificationScore {
+    let measured = ObservationCoverage::new(ObservationStatus::Measured, 1, 1);
+    VerificationScore {
+        proportions: Observation::new(Some(value), measured),
+        masts: measured,
+    }
+}
+
 fn report(accepted: bool) -> VerifiedSolveReport {
     VerifiedSolveReport {
+        scores: VerificationScores {
+            initial: measured_score(0.2),
+            calibrated: measured_score(0.1),
+            final_score: measured_score(0.01),
+        },
         initial_score: 0.2,
         score_after_calibration: 0.1,
         final_score: 0.01,
@@ -178,11 +194,108 @@ fn the_concave_note_comes_before_the_stale_note() {
     assert!(concave < stale, "{text}");
 }
 
+#[test]
+fn the_refused_report_keeps_its_diagnostics_when_stale() {
+    let report = report(false);
+    let fresh = format_deep_solve_report(&report, false);
+    assert_eq!(
+        fresh,
+        "Deep Solve: not accepted -- still deviates from the printed figures. \
+         combined deviation 0.2000 -> 0.0100 (1 vertex-level repair, \
+         0 anchor calibration moves, 7 pipeline runs)."
+    );
+    let stale = format_deep_solve_report(&report, true);
+    assert_eq!(
+        stale,
+        format!(
+            "{fresh} NOTE: the design changed while this ran -- re-run Deep Solve \
+             for a result that reflects the design as it is now."
+        )
+    );
+}
+
+#[test]
+fn the_report_counts_in_real_plurals() {
+    let text = format_deep_solve_report(&report(true), false);
+    assert!(
+        text.contains("(1 vertex-level repair, 0 anchor calibration moves, 7 pipeline runs)"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_report_without_measurable_overlap_is_unverifiable() {
+    let report = VerifiedSolveReport {
+        initial_score: f64::INFINITY,
+        ..report(false)
+    };
+    let text = format_deep_solve_report(&report, false);
+    assert!(text.starts_with("Deep Solve: not accepted"), "{text}");
+    assert!(text.contains("overlapped what could be measured"), "{text}");
+    assert!(text.ends_with("unverifiable."), "{text}");
+}
+
+#[test]
+fn a_report_with_no_measurable_figure_says_it_is_unverifiable() {
+    let report = VerifiedSolveReport {
+        initial_score: f64::NAN,
+        ..report(false)
+    };
+    assert_eq!(
+        format_deep_solve_report(&report, false),
+        "Deep Solve: not accepted -- still deviates from the printed figures. \
+         none of this design's printed figures overlapped what could be measured -- \
+         unverifiable."
+    );
+}
+
+// --- the printed figures and the caveat ---
+
+#[test]
+fn the_printed_figures_are_named_as_on_the_controls() {
+    let all = ExternalProportions {
+        vol_w3: Some(0.6013),
+        lw: Some(1.0),
+        cw: Some(0.1489),
+        pw: Some(0.431),
+        hw: Some(0.61),
+    };
+    assert_eq!(
+        format_verification_targets(&all, Some("RBC-445.asc")),
+        " Verified against the printed proportions (from \"RBC-445.asc\"): \
+         Vol/W\u{b3} 0.6013, L/W 1.0000, C/W 0.1489, P/W 0.4310, H/W 0.6100."
+    );
+    let some = ExternalProportions {
+        vol_w3: Some(0.6013),
+        cw: Some(0.1489),
+        ..ExternalProportions::default()
+    };
+    assert_eq!(
+        format_verification_targets(&some, None),
+        " Verified against the printed proportions: Vol/W\u{b3} 0.6013, C/W 0.1489."
+    );
+    assert_eq!(
+        format_verification_targets(&ExternalProportions::default(), Some("RBC-445.asc")),
+        ""
+    );
+}
+
+#[test]
+fn the_caveat_is_said_after_an_edit_only() {
+    assert_eq!(edited_since_load_caveat(false), "");
+    assert_eq!(
+        edited_since_load_caveat(true),
+        " Note: this design has been edited since it was loaded -- these targets may no \
+         longer describe the design you are holding."
+    );
+}
+
 // --- per-tier rows ---
 
 fn delta(tier_index: usize, before_mast: f64, after_mast: f64) -> TierMastDelta {
     TierMastDelta {
         tier_index,
+        tier_id: TierId(tier_index as u64),
         before_mast,
         after_mast,
     }
@@ -194,7 +307,7 @@ fn row_text_has_one_row_per_delta_with_the_shared_number_formats() {
     let rows = deep_solve_row_texts(&[delta(1, 1.0, 1.25), delta(2, 2.0, 1.9)], &design);
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0].tier_number, "#2");
-    assert_eq!(rows[0].name, tier_name_for_row(&design, 1));
+    assert_eq!(rows[0].name, crate::tier_label::shown_tier_name(&design, 1));
     assert_eq!(rows[0].before_mast, "1.0000");
     assert_eq!(rows[0].after_mast, "1.2500");
     assert_eq!(rows[0].delta, "+0.2500");
@@ -214,35 +327,116 @@ fn row_text_is_empty_for_no_deltas_and_blank_for_a_vanished_tier() {
     assert_eq!(rows[0].tier_number, "#100");
 }
 
-// --- Pin on a concave design ---
+#[test]
+fn the_disagreement_suffix_names_tiers_like_the_table() {
+    let design = flat_with_a_meet_tier();
+    let deltas = [delta(1, 1.0, 1.25), delta(99, 1.0, 0.9)];
+    assert_eq!(
+        format_tier_mast_deltas(&deltas, &design),
+        format!(
+            " Disagrees with the last solve on: {} (+0.2500), #100 (-0.1000).",
+            crate::tier_label::shown_tier_name(&design, 1)
+        )
+    );
+    assert_eq!(format_tier_mast_deltas(&[], &design), "");
+}
 
 #[test]
-fn pinning_a_flat_mast_of_a_concave_design_recomputes_its_tools() {
-    let mut session = EditorSession::fresh();
-    session.design = Design::concave_fixture();
-    let tier = session
-        .design
-        .tiers
-        .iter()
-        .position(|tier| (tier.angle_deg + 42.0).abs() < 1e-9)
-        .expect("the fixture has a -42 degree pavilion tier");
-    let solved = session.design.solve().expect("the fixture solves");
-    let (before, _) = session
-        .design
-        .concave_tools_from_solved(&solved)
-        .expect("the tools resolve");
-    assert_ne!(before, [] as [ToolPrimitive; 0]);
+fn a_positive_delta_is_a_mast_that_grew() {
+    assert_eq!(delta(0, 1.0, 1.25).delta(), 0.25);
+}
 
-    let pinned = session
-        .pin_tier_mast(tier, solved[tier].mast * 0.95, Duration::ZERO)
-        .expect("the pin applies");
-    assert!(pinned.is_some());
+#[test]
+fn availability_and_diagnostics_leave_the_schedule_and_masts_unchanged() {
+    let design = concave_with_a_meet_tier();
+    let before = design.clone();
+    assert!(availability(&design, Some(&printed())).0);
+    assert!(!availability(&design, None).0);
 
-    let solved_after = session.design.solve().expect("the pinned design solves");
-    let (after, _) = session
-        .design
-        .concave_tools_from_solved(&solved_after)
-        .expect("the tools resolve");
-    assert_eq!(after.len(), before.len());
-    assert_ne!(after, before, "the tools follow the moved flat stone");
+    let solved_tier = |mast| SolvedTier {
+        mast,
+        strategy: SolveStrategy::DependencyOrder,
+        detail: String::new(),
+    };
+    let current_masts = [1.0_f64, 2.0, 3.0];
+    let verified_masts = [1.000_000_1_f64, 2.25];
+    let current = current_masts.map(solved_tier);
+    let verified = verified_masts.map(solved_tier);
+    let deltas = tier_mast_deltas(&design, &current, &verified);
+    let expected = TierMastDelta {
+        tier_id: design.tier_id_at(1).expect("the fixture tier has an id"),
+        ..delta(1, 2.0, 2.25)
+    };
+    assert_eq!(deltas, [expected]);
+    assert_eq!(
+        format_tier_mast_deltas(&deltas, &design),
+        format!(
+            " Disagrees with the last solve on: {} (+0.2500).",
+            crate::tier_label::shown_tier_name(&design, 1)
+        )
+    );
+    let rows = deep_solve_row_texts(&deltas, &design);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].name, crate::tier_label::shown_tier_name(&design, 1));
+    assert_eq!(rows[0].delta, "+0.2500");
+
+    assert_eq!(design, before);
+    assert_eq!(
+        current.each_ref().map(|tier| tier.mast.to_bits()),
+        current_masts.map(f64::to_bits)
+    );
+    assert_eq!(
+        verified.each_ref().map(|tier| tier.mast.to_bits()),
+        verified_masts.map(f64::to_bits)
+    );
+}
+
+// --- Mast movements between a plain solve and Deep Solve ---
+
+fn dummy_solved_tier(mast: f64) -> SolvedTier {
+    SolvedTier {
+        mast,
+        strategy: SolveStrategy::DependencyOrder,
+        detail: String::new(),
+    }
+}
+
+#[test]
+fn tier_mast_deltas_reports_only_the_tiers_that_moved() {
+    let current = vec![
+        dummy_solved_tier(1.0),
+        dummy_solved_tier(2.0),
+        dummy_solved_tier(3.0),
+    ];
+    let verified = vec![
+        dummy_solved_tier(1.0),
+        dummy_solved_tier(2.5),
+        dummy_solved_tier(3.0),
+    ];
+    let deltas = tier_mast_deltas(&Design::concave_fixture(), &current, &verified);
+    assert_eq!(deltas.len(), 1);
+    assert_eq!(deltas[0].tier_index, 1);
+    assert_eq!(deltas[0].before_mast, 2.0);
+    assert_eq!(deltas[0].after_mast, 2.5);
+    assert!((deltas[0].delta() - 0.5).abs() < 1e-9);
+}
+
+#[test]
+fn tier_mast_deltas_is_empty_when_every_tier_matches() {
+    let masts = vec![dummy_solved_tier(1.0), dummy_solved_tier(2.0)];
+    let deltas = tier_mast_deltas(&Design::concave_fixture(), &masts, &masts.clone());
+    assert_eq!(
+        deltas.len(),
+        0,
+        "identical solves must report no disagreement"
+    );
+}
+
+#[test]
+fn tier_mast_deltas_stops_at_the_shorter_slice_instead_of_panicking() {
+    let current = vec![dummy_solved_tier(1.0), dummy_solved_tier(2.0)];
+    let verified = vec![dummy_solved_tier(9.0)];
+    let deltas = tier_mast_deltas(&Design::concave_fixture(), &current, &verified);
+    assert_eq!(deltas.len(), 1);
+    assert_eq!(deltas[0].tier_index, 0);
 }

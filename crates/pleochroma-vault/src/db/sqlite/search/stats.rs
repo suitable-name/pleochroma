@@ -3,7 +3,10 @@
 //! each range-filterable attribute.
 
 use super::super::Database;
-use crate::model::filter::AttributeRanges;
+use crate::model::{
+    damaged::{DamagedItem, DamagedRow},
+    filter::AttributeRanges,
+};
 use anyhow::{Context, Result};
 use tracing::warn;
 
@@ -42,8 +45,9 @@ impl Database {
     ///
     /// # Errors
     ///
-    /// Returns an error if preparing or running the underlying `SELECT` query fails. A
-    /// row whose value fails to decode as a `String` is silently skipped.
+    /// Returns an error if preparing or running the underlying `SELECT` query fails, or if a
+    /// row's value does not decode as a `String` (a damaged file is reported, not listed with
+    /// a hole in it).
     pub fn get_unique_shapes(&self) -> Result<Vec<String>> {
         let mut stmt = self.conn.prepare(
             "SELECT name FROM (
@@ -52,11 +56,10 @@ impl Database {
                  SELECT shape AS name FROM diagram_details WHERE shape IS NOT NULL AND shape != ''
              ) ORDER BY name ASC",
         )?;
-        let rows = stmt.query_map([], |r| r.get(0))?;
-        let mut shapes = Vec::new();
-        for s in rows.flatten() {
-            shapes.push(s);
-        }
+        let shapes = stmt
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<String>>>()
+            .context("Failed to read the shape list")?;
         Ok(shapes)
     }
 
@@ -68,16 +71,15 @@ impl Database {
     /// # Errors
     ///
     /// Returns an error if preparing or running the underlying `SELECT DISTINCT` query
-    /// fails. A row whose value fails to decode as a `String` is silently skipped.
+    /// fails, or if a row's value does not decode as a `String`.
     pub fn get_unique_gears(&self) -> Result<Vec<String>> {
         let mut stmt = self.conn.prepare(
             "SELECT DISTINCT CAST(index_gear AS TEXT) FROM diagram_details WHERE index_gear IS NOT NULL ORDER BY index_gear ASC",
         )?;
-        let rows = stmt.query_map([], |r| r.get(0))?;
-        let mut gears = Vec::new();
-        for g in rows.flatten() {
-            gears.push(g);
-        }
+        let gears = stmt
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<String>>>()
+            .context("Failed to read the gear list")?;
         Ok(gears)
     }
 
@@ -94,33 +96,78 @@ impl Database {
     ///
     /// Returns `(0.0, 0.0)` / `(0, 0)` for an attribute with no non-null values.
     ///
+    /// This is a browsing read: a value that does not decode as a number (a legacy TEXT entry
+    /// in a numeric column) does not fail it. The value is left out of the bounds and named in
+    /// [`AttributeRanges::left_out`], in row order, which marks the result as incomplete.
+    ///
     /// # Errors
     ///
     /// Returns an error if preparing or running the one scan of `diagram_details` fails.
-    /// A value that fails to decode as a number (a legacy TEXT entry in a numeric
-    /// column) is silently skipped.
     pub fn get_attribute_ranges(&self) -> Result<AttributeRanges> {
         // One scan of the four columns; the sorting is done here, once per column.
         let mut stmt = self.conn.prepare_cached(
-            "SELECT refractive_index, lw_ratio, volume, facets FROM diagram_details",
+            "SELECT entry_id, refractive_index, lw_ratio, volume, facets FROM diagram_details",
         )?;
         let mut ri = Vec::new();
         let mut lw_ratio = Vec::new();
         let mut volume = Vec::new();
         let mut facets = Vec::new();
+        let mut skipped = Vec::new();
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
-            ri.extend(row.get::<_, f64>(0).ok());
-            lw_ratio.extend(row.get::<_, f64>(1).ok());
-            volume.extend(row.get::<_, f64>(2).ok());
-            facets.extend(row.get::<_, i64>(3).ok());
+            let entry_id: i64 = row.get(0)?;
+            let mut sink = SkipSink {
+                entry_id,
+                skipped: &mut skipped,
+            };
+            sink.take(row, 1, "refractive_index", &mut ri);
+            sink.take(row, 2, "lw_ratio", &mut lw_ratio);
+            sink.take(row, 3, "volume", &mut volume);
+            sink.take(row, 4, "facets", &mut facets);
         }
-        Ok(AttributeRanges {
+        let ranges = AttributeRanges {
             ri: attribute_bounds_f64("refractive_index", ri),
             lw_ratio: attribute_bounds_f64("lw_ratio", lw_ratio),
             volume: attribute_bounds_f64("volume", volume),
             facets: attribute_bounds_i64("facets", facets),
-        })
+            left_out: skipped,
+        };
+        if let Some(first) = ranges.left_out.first() {
+            warn!(
+                "{} value(s) of diagram_details are not numbers and are left out of the \
+                 range-filter bounds; the first is {first}",
+                ranges.left_out.len()
+            );
+        }
+        Ok(ranges)
+    }
+}
+
+/// Collects the decoded values of one row's columns and the values that did not decode.
+struct SkipSink<'a> {
+    entry_id: i64,
+    skipped: &'a mut Vec<DamagedRow>,
+}
+
+impl SkipSink<'_> {
+    /// Pushes column `at` of `row` onto `values`: nothing for NULL (no value, not a damaged
+    /// one), a [`DamagedRow`] for a stored value that is not a number.
+    fn take<T: rusqlite::types::FromSql>(
+        &mut self,
+        row: &rusqlite::Row<'_>,
+        at: usize,
+        column: &'static str,
+        values: &mut Vec<T>,
+    ) {
+        match row.get::<_, Option<T>>(at) {
+            Ok(value) => values.extend(value),
+            Err(_) => self.skipped.push(DamagedRow {
+                entry_id: self.entry_id,
+                item: DamagedItem::Value {
+                    column: column.to_string(),
+                },
+            }),
+        }
     }
 }
 
@@ -150,14 +197,43 @@ fn attribute_bounds_i64(column: &str, mut values: Vec<i64>) -> (i64, i64) {
         return (0, 0);
     };
     let floats: Vec<f64> = values.iter().map(|&v| v as f64).collect();
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "a percentile of the stored i64 values lies between the smallest and the largest of them, so it fits i64"
-    )]
-    let bound_max = (percentile_of_sorted(&floats, RANGE_BOUND_PERCENTILE).ceil() as i64).max(min);
+    let bound_max =
+        integral_f64_to_i64(percentile_of_sorted(&floats, RANGE_BOUND_PERCENTILE).ceil()).max(min);
 
     warn_if_outlier(column, raw_max as f64, bound_max as f64);
     (min, bound_max)
+}
+
+/// `x` truncated toward zero as an `i64`, saturating at the ends of the range, with NaN as `0`:
+/// the result of `x as i64`, made from the bits of `x` so that no cast is involved.
+///
+/// This is the same helper as `saturating_i64` of `pleochroma-cut-core`'s rough-plan mesh
+/// geometry, which is private to that module. The vault does not depend on the cut core (the
+/// cut core depends on the vault only in its tests), and the vault's dependencies (`pleochroma-formats`
+/// and the dev-only crates) have no such helper; a new dependency for ten lines is not
+/// warranted, so the helper stays here.
+pub(super) fn integral_f64_to_i64(x: f64) -> i64 {
+    if x.is_nan() {
+        return 0;
+    }
+    let bits = x.to_bits();
+    let negative = bits >> 63 == 1;
+    let field = u16::try_from((bits >> 52) & 0x7ff).unwrap_or(0x7ff);
+    let exponent = i64::from(field) - 1023;
+    if exponent < 0 {
+        return 0;
+    }
+    if exponent >= 63 {
+        return if negative { i64::MIN } else { i64::MAX };
+    }
+    let mantissa = (bits & ((1_u64 << 52) - 1)) | (1_u64 << 52);
+    let magnitude = if exponent <= 52 {
+        mantissa >> (52 - exponent)
+    } else {
+        mantissa << (exponent - 52)
+    };
+    let value = i64::try_from(magnitude).unwrap_or(i64::MAX);
+    if negative { -value } else { value }
 }
 
 /// Linear-interpolation percentile (the same "linear" method `numpy.percentile`
@@ -170,12 +246,14 @@ pub(in crate::db::sqlite) fn percentile_of_sorted(values: &[f64], p: f64) -> f64
         return values[0];
     }
     let idx = (p / 100.0) * (n - 1) as f64;
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "idx lies in 0..=n-1 for a percentile in 0..=100, so the floor is a valid index"
-    )]
-    let lo = idx.floor() as usize;
+    // The floor of `idx`, exact and O(1): position 0 when `idx` is NaN or negative, the last
+    // position when `idx` is beyond it.
+    let floor = integral_f64_to_i64(idx.floor());
+    let lo = if floor <= 0 {
+        0
+    } else {
+        usize::try_from(floor).unwrap_or(n - 1).min(n - 1)
+    };
     let hi = (lo + 1).min(n - 1);
     let frac = idx - lo as f64;
     frac.mul_add(values[hi] - values[lo], values[lo])

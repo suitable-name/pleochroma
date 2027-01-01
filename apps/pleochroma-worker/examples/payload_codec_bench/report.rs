@@ -4,11 +4,12 @@ use crate::{
     link::{Model, Rank, best, recommend},
     measure::{Kind, Record},
 };
+use pleochroma_net::messages::DEFAULT_SERVER_PREFERENCE;
 use std::{
     error::Error,
     fmt::Write as _,
     fs::File,
-    io::{BufWriter, Write as _},
+    io::{self, BufWriter, Write},
     path::Path,
 };
 
@@ -129,20 +130,43 @@ fn print_best(records: &[Record], model: &Model) {
     }
 }
 
-/// Prints the per-link recommendation block over every frame-kind case.
-pub fn print_recommendations(records: &[Record], model: &Model) {
-    println!(
-        "\n=== recommendation (frame payloads; geometric mean of pipelined frame time over all cases) ==="
-    );
-    println!(
-        "compare with DEFAULT_SERVER_PREFERENCE = [ShuffleZstd {{ level: 1 }}, ShuffleLz4, Raw] \
+/// The header of the recommendation block: the frame time it ranks by.
+fn recommendation_header(rank: Rank) -> String {
+    format!(
+        "\n=== recommendation (frame payloads; geometric mean of {} frame time over all cases) ===",
+        rank.name()
+    )
+}
+
+/// The line that names the default the recommendation is compared with, printed from the
+/// constant itself.
+fn default_preference_line() -> String {
+    format!(
+        "compare with DEFAULT_SERVER_PREFERENCE = {DEFAULT_SERVER_PREFERENCE:?} \
          in crates/pleochroma-net/src/messages/encoding.rs"
-    );
+    )
+}
+
+/// Writes the per-link recommendation block over every frame-kind case, ranked under `rank`,
+/// to `out`.
+///
+/// # Errors
+///
+/// Any I/O error writing to `out`.
+pub fn print_recommendations(
+    out: &mut dyn Write,
+    records: &[Record],
+    model: &Model,
+    rank: Rank,
+) -> io::Result<()> {
+    writeln!(out, "{}", recommendation_header(rank))?;
+    writeln!(out, "{}", default_preference_line())?;
     for &l in &model.links {
-        let (list, verdict) = recommend(records, model, l);
-        println!("link {l} Mbit/s: {list}");
-        println!("    {verdict}");
+        let (list, verdict) = recommend(records, model, l, rank);
+        writeln!(out, "link {l} Mbit/s: {list}")?;
+        writeln!(out, "    {verdict}")?;
     }
+    Ok(())
 }
 
 /// Writes every measurement as CSV, columns in a fixed order, links in command-line order.
@@ -199,4 +223,29 @@ pub fn write_csv(path: &Path, records: &[Record], model: &Model) -> Result<(), B
     }
     out.flush()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The header says which frame time the block ranks by.
+    #[test]
+    fn the_recommendation_header_names_the_rank() {
+        assert!(recommendation_header(Rank::Serial).contains("geometric mean of serial frame"));
+        assert!(
+            recommendation_header(Rank::Pipelined).contains("geometric mean of pipelined frame")
+        );
+    }
+
+    /// The default is printed from the constant, so the line cannot go stale.
+    #[test]
+    fn the_default_preference_line_prints_the_constant() {
+        let line = default_preference_line();
+        assert!(
+            line.contains(&format!("{DEFAULT_SERVER_PREFERENCE:?}")),
+            "{line}"
+        );
+        assert!(!line.contains("{{"), "{line}");
+    }
 }

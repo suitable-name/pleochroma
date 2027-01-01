@@ -12,6 +12,7 @@
 /// grammar) since these are hand-typed free-text notes -- an instruction this module
 /// doesn't recognize lands in [`MeetInstruction::Other`] rather than erroring.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum MeetInstruction {
     /// `"Meet <name>[, <name>...]"` -- explicit facet-name references this tier is
     /// stated to close against (e.g. `"Meet P1, P2, G1"` -> `["P1", "P2", "G1"]`).
@@ -95,24 +96,32 @@ const MEET_VERBS: [&str; 5] = ["meet", "meets", "meeting", "meetpoint", "meetpoi
 /// The verb is the leading run of ASCII letters, so `Meetings`, `Meety` and `Meeting`
 /// are told apart from `Meet`. One legacy spelling is kept: `meet` glued to a facet
 /// name of one letter and digits (`MeetG1`, `Meet1` is covered by the word rule), which
-/// real files contain.
+/// real files contain. It is tried first: in `MeetS1` the leading word `meets` is a verb
+/// too, and taking it would turn the reference to `S1` into one to `1`.
 fn meet_verb_len(lower: &str) -> Option<usize> {
+    if lower
+        .strip_prefix("meet")
+        .is_some_and(starts_with_glued_name)
+    {
+        return Some(4);
+    }
     let word_len = lower
         .find(|c: char| !c.is_ascii_alphabetic())
         .unwrap_or(lower.len());
-    if MEET_VERBS.contains(&&lower[..word_len]) {
-        return Some(word_len);
-    }
-    let glued = lower.strip_prefix("meet")?;
-    let name_len = glued
+    MEET_VERBS.contains(&&lower[..word_len]).then_some(word_len)
+}
+
+/// Whether `text` starts with a facet name of one letter and one or more digits that ends at
+/// the first character that is neither.
+fn starts_with_glued_name(text: &str) -> bool {
+    let name_len = text
         .find(|c: char| !c.is_ascii_alphanumeric())
-        .unwrap_or(glued.len());
-    let name = &glued[..name_len];
+        .unwrap_or(text.len());
+    let name = &text[..name_len];
     let mut chars = name.chars();
-    let is_letter_and_digits = chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+    chars.next().is_some_and(|c| c.is_ascii_alphabetic())
         && name.len() > 1
-        && chars.all(|c| c.is_ascii_digit());
-    is_letter_and_digits.then_some(4)
+        && chars.all(|c| c.is_ascii_digit())
 }
 
 /// Extracts the facet-name list from a `"Meet ..."` instruction's text (original case
@@ -120,11 +129,11 @@ fn meet_verb_len(lower: &str) -> Option<usize> {
 /// lowercase form). Tolerant of both comma- and whitespace-separated lists, and strips
 /// stray leading/trailing punctuation from each name.
 ///
-/// Also drops lowercase English connector words ("Meet 2 and the culet" -> `["2", "culet"]`,
-/// "Meet at P1 with P2" -> `["P1", "P2"]`). A caller resolving a `Meet` instruction usually
-/// needs every listed name to resolve, so one stray "and" would fail the whole tier. Only
-/// multi-letter connectors are listed, since lowercase single-letter facet names are
-/// common; "a" and "an" are kept.
+/// Also drops English connector words in any letter case ("Meet 2 and the culet" ->
+/// `["2", "culet"]`, "MEET P1 AND P2" -> `["P1", "P2"]`). A caller resolving a `Meet`
+/// instruction usually needs every listed name to resolve, so one stray "and" would fail
+/// the whole tier. Only multi-letter connectors are listed, since single-letter facet names
+/// are common; "a", "A" and "an" are kept.
 fn extract_meet_names(text: &str, lower: &str) -> Option<Vec<String>> {
     // `lower` is the ASCII lowercase form of `text`, so a byte length found in one is a
     // char boundary in the other.
@@ -140,12 +149,15 @@ fn extract_meet_names(text: &str, lower: &str) -> Option<Vec<String>> {
     )
 }
 
-/// Lowercase English connector words that appear in hand-typed `"Meet ..."` prose but
-/// are never a facet name (see [`extract_meet_names`]). Case-sensitive, so capitalised
-/// words are kept.
+/// English connector words that appear in hand-typed `"Meet ..."` prose but are never a
+/// facet name (see [`extract_meet_names`]). Matched in any letter case, as the verb is, so
+/// `MEET P1 AND P2` drops the `AND`. A facet literally named like one of these words cannot
+/// be referenced by a meet note.
 fn is_connector_word(token: &str) -> bool {
-    matches!(
-        token,
-        "and" | "the" | "or" | "at" | "of" | "with" | "to" | "point" | "points"
-    )
+    const CONNECTORS: [&str; 9] = [
+        "and", "the", "or", "at", "of", "with", "to", "point", "points",
+    ];
+    CONNECTORS
+        .iter()
+        .any(|word| token.eq_ignore_ascii_case(word))
 }

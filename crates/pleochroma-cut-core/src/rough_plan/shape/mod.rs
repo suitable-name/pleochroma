@@ -17,6 +17,8 @@ pub mod sampling;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod tests_error_mapping;
+#[cfg(test)]
 mod tests_geometry;
 #[cfg(test)]
 mod tests_hull;
@@ -42,7 +44,9 @@ mod tests_validation;
 use std::{cmp::Ordering, fmt, sync::Arc};
 
 use glam::DVec3;
-use pleochroma::geometry::stone_metrics::measure_solid_with_vertices;
+use pleochroma::geometry::stone_metrics::{
+    SolidIncompleteReason, measure_solid_with_vertices_checked,
+};
 
 use crate::crystal_axis::CrystalOrientation;
 
@@ -51,13 +55,14 @@ pub use cuts::{BoxFace, RoughCut};
 pub use hull::{HullError, MAX_HULL_PLANES, import_hull, import_mesh};
 pub use inclusions::{InclusionFault, InclusionSet};
 pub use mesh::{
-    BoxState, ClippedSurface, MAX_MESH_TRIANGLES, MeshError, RayHit, RoughMesh, SurfaceCap,
+    BoxState, ClippedSurface, MAX_MESH_TRIANGLES, MeshError, MeshParts, RayHit, RoughMesh,
+    SurfaceCap,
 };
 pub use primitives::{PrimitivePose, PrimitiveShape, primitive_mesh};
 pub use sampling::{sphere_directions, unit_circle};
 
 /// The modelled rough: a starting base shape plus an ordered sequence of planar cuts.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RoughModel {
     /// The starting unworked base shape.
     pub base: RoughBase,
@@ -76,7 +81,7 @@ pub struct RoughModel {
 }
 
 /// Physical measurements of the modelled rough solid.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RoughMeasure {
     /// Total volume of the cut polytope in cubic millimetres. For a mesh rough with
     /// inclusions this is the GROSS volume, the rough as it is held (the inclusions
@@ -94,7 +99,7 @@ pub struct RoughMeasure {
     pub vertex_count: usize,
 }
 
-/// Reasons why a rough model is invalid or physically unusable.
+/// Why a rough model could not produce a usable solid.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ShapeError {
     /// A base length is less than or equal to 0 or not finite.
@@ -138,6 +143,8 @@ pub enum ShapeError {
     /// The cuts leave no remaining material, or only a sliver (less than a
     /// billionth of the base bounding box).
     NothingLeft,
+    /// Reconstruction stopped before the rough could be measured or meshed.
+    Incomplete(SolidIncompleteReason),
     /// The rough's outline is not available: an imported mesh whose hull is not registered, a
     /// pebble resolution without pinned offsets, or a face cut that was given no corners to
     /// measure from.
@@ -231,6 +238,9 @@ impl fmt::Display for ShapeError {
                 "Nothing is left of the rough: the cuts remove all material, or leave only a \
                  sliver."
             ),
+            Self::Incomplete(reason) => {
+                write!(f, "Rough reconstruction did not finish ({reason}).")
+            }
             Self::OutlineUnavailable => write!(f, "The outline of the rough is not available."),
             Self::BadInset { inset_mm } => write!(
                 f,
@@ -361,6 +371,16 @@ impl RoughModel {
         match self.base {
             RoughBase::Hull { id, .. } => hull::mesh(id),
             _ => self.mesh_checked().ok().flatten(),
+        }
+    }
+
+    /// Whether the rough has a mesh beside its convex outline: a scan that is not convex, or any
+    /// rough with inclusions. Nothing is built to answer, so a window may ask it in a click.
+    #[must_use]
+    pub fn has_mesh(&self) -> bool {
+        match self.base {
+            RoughBase::Hull { .. } => self.base.has_mesh(),
+            _ => !self.inclusions.is_empty(),
         }
     }
 
@@ -526,8 +546,9 @@ impl RoughModel {
         let c = self.base.bounding_box_centre();
         let trans_planes = centred_sorted(&planes, c);
 
-        let (metrics, trans_verts) =
-            measure_solid_with_vertices(&trans_planes).ok_or(ShapeError::NothingLeft)?;
+        let (metrics, trans_verts) = measure_solid_with_vertices_checked(&trans_planes)
+            .map_err(ShapeError::Incomplete)?
+            .ok_or(ShapeError::NothingLeft)?;
         if trans_verts.is_empty()
             || metrics.volume <= 0.0
             || !metrics.volume.is_finite()
@@ -604,7 +625,8 @@ impl RoughModel {
     ///
     /// # Errors
     ///
-    /// Returns [`ShapeError::NothingLeft`] if the solid is empty or a sliver.
+    /// Returns [`ShapeError::NothingLeft`] for an empty solid or sliver, and
+    /// [`ShapeError::Incomplete`] when reconstruction stops before measuring it.
     pub fn measure_with_halfspaces(
         &self,
         planes: &[(DVec3, f64)],

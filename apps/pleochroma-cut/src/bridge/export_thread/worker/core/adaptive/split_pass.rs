@@ -25,10 +25,18 @@
 //! engine of this computer to fall back on (`RemoteOnly`) the render fails instead.
 
 use super::{
-    super::super::types::AccumulationOutcome, assignment::TileAssignment, cpu_pass,
+    super::super::types::AccumulationOutcome,
+    assignment::TileAssignment,
+    cpu_pass::{self, CpuTables, PassEnd},
     remote_lane::RemoteLane,
 };
-use crate::bridge::export_thread::{batch::ExportCtx, remote::LivePassFailure};
+use crate::{
+    bridge::{
+        export_thread::{batch::ExportCtx, remote::LivePassFailure},
+        progress_note::ProgressNote,
+    },
+    gui::thread_start::{refusal_sentence, start_scoped},
+};
 use glam::Vec3;
 use pleochroma::renderer::{
     adaptive::{LiveTiles, Pass},
@@ -36,32 +44,54 @@ use pleochroma::renderer::{
 };
 use pleochroma_net::messages::scatter_live;
 use std::{
+    cell::OnceCell,
     sync::atomic::{AtomicBool, Ordering},
     thread,
 };
 
 /// Traces `pass` here: on the GPU while `gpu_usable`, otherwise (or once the GPU declines) on the
-/// CPU. Returns `true` when `cancel` ended it.
-pub(super) fn trace_here(
-    ctx: &ExportCtx<'_>,
+/// CPU, whose tables the first pass there puts into `tables`.
+pub(super) fn trace_here<'a>(
+    ctx: &'a ExportCtx<'_>,
+    tables: &OnceCell<CpuTables<'a>>,
     gpu_usable: &mut bool,
     pass: &Pass,
     sum: &mut [Vec3],
     half_b: &mut [Vec3],
     cancel: &AtomicBool,
-) -> bool {
+) -> PassEnd {
     if pass.live.is_empty() {
-        return false;
+        return PassEnd::Traced;
     }
     if *gpu_usable && !ctx.gpu_retired.load(Ordering::Relaxed) {
         match ctx.try_gpu_live(pass, sum, half_b, cancel) {
-            GpuAccumulate::Done => return false,
-            GpuAccumulate::Cancelled => return true,
-            GpuAccumulate::Declined => *gpu_usable = false,
+            GpuAccumulate::Done => return PassEnd::Traced,
+            GpuAccumulate::Cancelled => return PassEnd::Cancelled,
+            GpuAccumulate::Declined(reason) => {
+                tracing::debug!(reason, "GPU declined, the CPU renders this pass");
+                *gpu_usable = false;
+            }
+            GpuAccumulate::Refused(error) => {
+                tracing::warn!(%error, "GPU refused the pass, the CPU renders it");
+                *gpu_usable = false;
+            }
         }
     }
-    cpu_pass::trace_live_pass(ctx, pass, sum, half_b, cancel)
+    let tables = tables.get_or_init(|| CpuTables::of(ctx));
+    cpu_pass::trace_live_pass(ctx, tables, pass, sum, half_b, cancel)
 }
+
+/// The render's early end for a pass that was not traced.
+fn finished(end: PassEnd) -> Result<(), AccumulationOutcome> {
+    match end {
+        PassEnd::Traced => Ok(()),
+        PassEnd::Cancelled => Err(AccumulationOutcome::Cancelled),
+        PassEnd::Failed(why) => Err(AccumulationOutcome::Failed(why)),
+    }
+}
+
+/// What a worker answered: the tiles it was asked for and what it made of them.
+type Reply = (LiveTiles, Result<Vec<(Vec3, Vec3)>, LivePassFailure>);
 
 /// The engines of one adaptive render and who traces which tile.
 pub(super) struct PassEngines<'a, 'c, 'e> {
@@ -73,6 +103,8 @@ pub(super) struct PassEngines<'a, 'c, 'e> {
     local: bool,
     assignment: TileAssignment,
     lane: RemoteLane<'e>,
+    /// The tables of the CPU passes; empty while every pass ran on the graphics card.
+    tables: OnceCell<CpuTables<'a>>,
 }
 
 impl<'a, 'c, 'e> PassEngines<'a, 'c, 'e> {
@@ -95,6 +127,7 @@ impl<'a, 'c, 'e> PassEngines<'a, 'c, 'e> {
             local,
             assignment: TileAssignment::new(tiles, engines),
             lane,
+            tables: OnceCell::new(),
         }
     }
 
@@ -102,6 +135,12 @@ impl<'a, 'c, 'e> PassEngines<'a, 'c, 'e> {
     #[cfg(test)]
     pub(super) const fn assignment(&self) -> &TileAssignment {
         &self.assignment
+    }
+
+    /// The tables of the CPU passes as they stand (tests read them).
+    #[cfg(test)]
+    pub(super) const fn tables(&self) -> &OnceCell<CpuTables<'a>> {
+        &self.tables
     }
 
     /// Traces every live tile of `pass` and adds the result to `sum` and `half_b`.
@@ -117,7 +156,7 @@ impl<'a, 'c, 'e> PassEngines<'a, 'c, 'e> {
         pass: &Pass,
         sum: &mut [Vec3],
         half_b: &mut [Vec3],
-    ) -> Result<Option<String>, AccumulationOutcome> {
+    ) -> Result<Option<ProgressNote>, AccumulationOutcome> {
         let (width, height, tile) = (pass.live.width(), pass.live.height(), pass.live.tile());
         let share = |tiles: &[u32]| Pass {
             first_sample: pass.first_sample,
@@ -132,8 +171,9 @@ impl<'a, 'c, 'e> PassEngines<'a, 'c, 'e> {
         let assignment = &self.assignment;
         let gpu_usable = &mut self.gpu_usable;
         let engines = &mut self.lane.engines;
+        let tables = &self.tables;
 
-        let mut local_cancelled = false;
+        let mut here = PassEnd::Traced;
         let mut replies = Vec::new();
         thread::scope(|scope| {
             let mut running = Vec::new();
@@ -145,18 +185,25 @@ impl<'a, 'c, 'e> PassEngines<'a, 'c, 'e> {
                         continue;
                     }
                     let live = share(tiles).live;
-                    running.push((
-                        slot,
-                        scope.spawn(move || {
-                            let result = engine.trace(scene, samples, &live, cancel);
-                            (live, result)
-                        }),
-                    ));
+                    match start_scoped("export-remote-tiles", scope, move || {
+                        let result = engine.trace(scene, samples, &live, cancel);
+                        (live, result)
+                    }) {
+                        Ok(task) => running.push((slot, task)),
+                        Err(error) => {
+                            let why = refusal_sentence("The remote lane could not start", &error);
+                            replies.push((slot, (
+                                share(tiles).live,
+                                Err(LivePassFailure::Broken(why)),
+                            )));
+                        }
+                    }
                 }
             }
             // This computer's share runs here while the workers trace theirs.
             if local && let Some(tiles) = parts.first().filter(|tiles| !tiles.is_empty()) {
-                local_cancelled = trace_here(ctx, gpu_usable, &share(tiles), sum, half_b, cancel);
+                let mine = share(tiles);
+                here = trace_here(ctx, tables, gpu_usable, &mine, sum, half_b, cancel);
             }
             for (slot, handle) in running {
                 let reply = handle.join().unwrap_or_else(|_| {
@@ -171,28 +218,41 @@ impl<'a, 'c, 'e> PassEngines<'a, 'c, 'e> {
                 replies.push((slot, reply));
             }
         });
-        if local_cancelled {
-            return Err(AccumulationOutcome::Cancelled);
-        }
+        finished(here)?;
+        replies.sort_unstable_by_key(|(slot, _)| *slot);
+        self.merge(pass, replies, sum, half_b)
+    }
 
-        let mut note: Option<String> = None;
+    /// Adds the replies of the workers to `sum` and `half_b`; the tiles of a lost one are traced
+    /// here, and the note says so.
+    fn merge(
+        &mut self,
+        pass: &Pass,
+        replies: Vec<(usize, Reply)>,
+        sum: &mut [Vec3],
+        half_b: &mut [Vec3],
+    ) -> Result<Option<ProgressNote>, AccumulationOutcome> {
+        let first_remote = usize::from(self.local);
+        let mut note: Option<ProgressNote> = None;
         for (slot, (live, result)) in replies {
+            // Taken for every reply, so a failed one's losses are not told with a later pass.
+            let lost = self.lane.engines[slot - first_remote].take_lost();
             let merged = result.and_then(|pixels| {
                 if scatter_live(&live, &pixels, sum, half_b) {
                     Ok(())
                 } else {
                     Err(LivePassFailure::Broken(
-                        "the worker's pixels do not fit the tiles it was asked for".to_owned(),
+                        "the pixels it sent do not fit the tiles it was asked for".to_owned(),
                     ))
                 }
             });
             match merged {
-                Ok(()) => {}
+                Ok(()) => self.ctx.note_solve_failures(&lost),
                 Err(LivePassFailure::Cancelled) => return Err(AccumulationOutcome::Cancelled),
                 Err(failure) => {
                     if !self.local {
                         return Err(AccumulationOutcome::Failed(format!(
-                            "The remote worker failed: {failure}"
+                            "The coordinator failed: {failure}"
                         )));
                     }
                     let heir = self.assignment.fail(slot);
@@ -201,19 +261,22 @@ impl<'a, 'c, 'e> PassEngines<'a, 'c, 'e> {
                         spp: pass.spp,
                         live,
                     };
-                    if trace_here(ctx, &mut self.gpu_usable, &missing, sum, half_b, cancel) {
-                        return Err(AccumulationOutcome::Cancelled);
-                    }
+                    finished(trace_here(
+                        self.ctx,
+                        &self.tables,
+                        &mut self.gpu_usable,
+                        &missing,
+                        sum,
+                        half_b,
+                        self.cancel,
+                    ))?;
                     let who = if heir == Some(0) {
                         "this computer traces its tiles from here on"
                     } else {
-                        "its tiles move to the next worker"
+                        "its tiles move to the next computer"
                     };
-                    let said = format!("The remote worker stopped ({failure}); {who}.");
-                    note = Some(match note {
-                        Some(earlier) => format!("{earlier} {said}"),
-                        None => said,
-                    });
+                    let said = format!("The coordinator stopped ({failure}); {who}.");
+                    note = ProgressNote::joined(note, Some(ProgressNote::new(said)));
                 }
             }
         }

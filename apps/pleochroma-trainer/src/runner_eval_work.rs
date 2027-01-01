@@ -1,8 +1,6 @@
-//! Share spare validation capacity without changing the ordered teacher or step results.
+//! Schedule independent validation probes and teacher candidates.
 
-use pleochroma_ai::env::{
-    ContinuousTierAction, GemstoneObservation, Step, TeacherLabel, TeacherSearchSnapshot, TierProbe,
-};
+use pleochroma_ai::env::{TeacherLabel, TeacherSearchSnapshot, TierProbe};
 use rayon::prelude::*;
 
 use super::{EnvKind, pool};
@@ -59,22 +57,5 @@ pub(super) fn oracle_with_recovery(
         EnvKind::Retarget(env) => {
             env.teacher_label_with_recovery_adaptive(h_deg, scales, saved, &parallel, checkpoint)
         }
-    }
-}
-
-/// One validation step. Scales run in order (a smaller scale only after a rejection), and
-/// `tail` is checked before each unstarted scale, so spare workers only shorten the search.
-pub(super) fn step(
-    env: &mut EnvKind,
-    action: &ContinuousTierAction,
-    scales: &[f64],
-    tail: &pool::Tail,
-) -> Step<GemstoneObservation> {
-    if pool::pool_threads() == 1 {
-        return env.step_scaled(action, scales);
-    }
-    match env {
-        EnvKind::Optimizer(env) => env.step_scaled_adaptive(action, scales, &|| tail.is_active()),
-        EnvKind::Retarget(env) => env.step_scaled_adaptive(action, scales, &|| tail.is_active()),
     }
 }

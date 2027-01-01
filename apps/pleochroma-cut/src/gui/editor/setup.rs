@@ -1,210 +1,44 @@
-//! The editor group's smaller `setup_*` wirings: the solve-cancel button, the startup
-//! restore offer and the tier-cutoff slider's replan queue. Each registers its Slint
-//! callbacks on the `EditorModel`/`SolidPreviewModel` globals and is called once from
+//! The editor group's smaller `setup_*` wirings: the solve-cancel button and the tier-cutoff
+//! slider's replan queue. Each registers its Slint callbacks on the
+//! `EditorModel`/`SolidPreviewModel` globals and is called once from
 //! [`super::setup_editor_callbacks`].
 
-use super::{
-    auto_solve, edit_intent, landing::Landing, native_io, stall_guard, state::EditorState, view,
-};
+use super::{auto_solve, edit_intent, stall_guard, state::EditorState, view};
 use crate::{
     MainWindow,
     bridge::render_thread::RenderContext,
     gui::{
-        solid_preview::{cut_slider, preview_state::SolidPreviewState},
+        render::camera_lighting::resubmit_at_current_pose,
+        solid_preview::{
+            cut_slider::{self, MODEL_FINISHED},
+            preview_state::SolidPreviewState,
+        },
         tutorial_events::raise,
+        view_modes::EditViewMode,
     },
 };
 use pleochroma_editor::{
     edit_intent::DRAIN_INTERVAL,
     guide::viewing_events::{DIAGRAM_PANEL_ENLARGED, cut_slider_event},
 };
-use slint::{ComponentHandle as _, Model as _};
+use slint::ComponentHandle as _;
 use std::{
     cell::RefCell,
     rc::Rc,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, PoisonError},
 };
 
 /// Wires the Solve cancel button (`EditorModel.solve_cancel`).
 ///
-/// `auto_solve::cancel_in_flight_solve` drops the in-flight result and any queued dispatch,
-/// and sets the worker's cancel flag. The editor is returned on the same click. The design is
-/// unchanged, so it reads as "stale" and still needs a solve.
-///
-/// The worker stops within a sweep or pipeline run, because `dispatch_background_solve`
-/// passes a `SolveControl::with_cancel` into the solve. The design really stops solving, and
-/// does not just discard a result still running in the background.
+/// It hands the button's press to `auto_solve::cancel_solve`, which the chip on the status
+/// strip calls too.
 pub(super) fn setup_solve_cancel_callback(ui: &MainWindow) {
     let ui_weak = ui.as_weak();
     ui.global::<crate::EditorModel>().on_solve_cancel(move || {
         let Some(ui) = ui_weak.upgrade() else {
             return;
         };
-        auto_solve::cancel_in_flight_solve();
-        let model = ui.global::<crate::EditorModel>();
-        model.set_solve_running(false);
-        model.set_solve_state("stale".into());
-        model.set_status_text("Solve abandoned -- click Solve when you are ready.".into());
-        model.set_status_is_problem(true);
-    });
-}
-
-/// Offers the leftover autosave, or else the most recent recent file, at startup. Nothing
-/// opens by itself.
-///
-/// An offer, not a silent reopen: silently reopening would hide a crash-recovery file inside
-/// an ordinary-looking session, and a cutter could overwrite unsaved work unaware.
-///
-/// A leftover autosave outranks the recent-files list. It is on disk only because the last run
-/// did not shut down cleanly, and it holds work never saved. The next successful save deletes it.
-///
-/// The recent file offered is the most recent one still on disk, since a missing file could
-/// only fail to reopen. Discard removes it from the recent list only, and never deletes the file.
-///
-/// A design named on the command line (`pleochroma-cut <file>`) outranks both and opens at
-/// once. A leftover autosave stays on disk and is offered at the next start.
-///
-/// Accepting the offer shows the Design place once the design has landed. A design from the
-/// command line leaves the window as it is: the app starts on the Design place.
-pub(super) fn setup_startup_restore(
-    ui: &MainWindow,
-    state: &Rc<RefCell<EditorState>>,
-    render_ctx: &Arc<Mutex<RenderContext>>,
-    preview_state: &Arc<SolidPreviewState>,
-    solid_last_solved: &view::SolidLastSolved,
-) {
-    if let Some(path) = crate::gui::startup_file::take_requested_open() {
-        open_requested_design(
-            ui,
-            state,
-            render_ctx,
-            preview_state,
-            solid_last_solved,
-            path,
-        );
-        return;
-    }
-    let model = ui.global::<crate::EditorModel>();
-    let autosave = native_io::find_leftover_autosave();
-    let offer = autosave.clone().or_else(|| {
-        ui.get_recent_native_files()
-            .iter()
-            .map(|path| std::path::PathBuf::from(path.as_str()))
-            .find(|path| path.is_file())
-    });
-    let Some(offer) = offer else {
-        return;
-    };
-    model.set_startup_restore_is_autosave(autosave.is_some());
-    model.set_startup_restore_path(offer.display().to_string().into());
-
-    let state_accept = Rc::clone(state);
-    let render_ctx_accept = Arc::clone(render_ctx);
-    let preview_accept = Arc::clone(preview_state);
-    let solved_accept = Arc::clone(solid_last_solved);
-    let ui_weak = ui.as_weak();
-    ui.global::<crate::EditorModel>()
-        .on_startup_restore_accept(move || {
-            let Some(ui) = ui_weak.upgrade() else {
-                return;
-            };
-            // Cleared FIRST: the open below can itself toast or open the
-            // fingerprint-mismatch dialog, and this prompt must be gone by then
-            // rather than stacked underneath it.
-            let path = ui.global::<crate::EditorModel>().get_startup_restore_path();
-            ui.global::<crate::EditorModel>()
-                .set_startup_restore_path(String::new().into());
-            native_io::open_recent_native_path(
-                &ui,
-                &state_accept,
-                &render_ctx_accept,
-                &preview_accept,
-                &solved_accept,
-                std::path::PathBuf::from(path.as_str()),
-                // The cutter chose to go on with this design, so it shows the Design place on
-                // its Tiers tab when it lands.
-                Landing::ShowEditView,
-            );
-        });
-
-    let ui_weak_dismiss = ui.as_weak();
-    ui.global::<crate::EditorModel>()
-        .on_startup_restore_dismiss(move || {
-            let Some(ui) = ui_weak_dismiss.upgrade() else {
-                return;
-            };
-            // The file is left exactly where it is -- declining the offer is not a
-            // decision to throw work away. A leftover autosave is removed only by
-            // the next successful save (see `finish_save_native_success`).
-            ui.global::<crate::EditorModel>()
-                .set_startup_restore_path(String::new().into());
-        });
-
-    // "Delete": only shown for a leftover autosave (`EditorModel.startup_restore_is_autosave`,
-    // wired in `global_dialogs.slint`'s `tertiary_label`). It removes exactly the offered file,
-    // never another leftover that `find_leftover_autosave` did not pick (see
-    // `native_io::delete_leftover_autosave`).
-    let ui_weak_delete = ui.as_weak();
-    ui.global::<crate::EditorModel>()
-        .on_startup_restore_delete(move || {
-            let Some(ui) = ui_weak_delete.upgrade() else {
-                return;
-            };
-            let path = ui.global::<crate::EditorModel>().get_startup_restore_path();
-            ui.global::<crate::EditorModel>()
-                .set_startup_restore_path(String::new().into());
-            native_io::delete_leftover_autosave(std::path::Path::new(path.as_str()));
-        });
-
-    // "Discard": only ever shown for an ordinary recent file, the counterpart of the
-    // autosave's Delete. The file is the cutter's own save, so it stays on disk; only the
-    // offer goes, by removing the file from the recent list it was taken from.
-    let ui_weak_forget = ui.as_weak();
-    ui.global::<crate::EditorModel>()
-        .on_startup_restore_forget(move || {
-            let Some(ui) = ui_weak_forget.upgrade() else {
-                return;
-            };
-            let path = ui.global::<crate::EditorModel>().get_startup_restore_path();
-            ui.global::<crate::EditorModel>()
-                .set_startup_restore_path(String::new().into());
-            if !path.is_empty() {
-                native_io::forget_recent_native_file(&ui, path.as_str());
-            }
-        });
-}
-
-/// Opens the design named on the command line. Deferred to the first turns of the
-/// event loop: the editor is still being wired up when this is called, and opening
-/// pushes the design into panels and the viewport that are not all connected yet.
-fn open_requested_design(
-    ui: &MainWindow,
-    state: &Rc<RefCell<EditorState>>,
-    render_ctx: &Arc<Mutex<RenderContext>>,
-    preview_state: &Arc<SolidPreviewState>,
-    solid_last_solved: &view::SolidLastSolved,
-    path: std::path::PathBuf,
-) {
-    let ui_weak = ui.as_weak();
-    let state = Rc::clone(state);
-    let render_ctx = Arc::clone(render_ctx);
-    let preview_state = Arc::clone(preview_state);
-    let solid_last_solved = Arc::clone(solid_last_solved);
-    slint::Timer::single_shot(std::time::Duration::from_millis(150), move || {
-        let Some(ui) = ui_weak.upgrade() else {
-            return;
-        };
-        native_io::open_recent_native_path(
-            &ui,
-            &state,
-            &render_ctx,
-            &preview_state,
-            &solid_last_solved,
-            path,
-            // Start-up stays where it is: the design shows in the Design place, and nobody
-            // asked for the Tiers tab.
-            Landing::StayOnPage,
-        );
+        auto_solve::cancel_solve(&ui);
     });
 }
 
@@ -243,12 +77,39 @@ fn run_cut_replan(replan: &Rc<CutReplan>, retries_left: u8) {
     );
 }
 
+crate::gui::window_local::window_local! {
+    /// The Cut slider's replan, for [`replan_cut_for_view`]. Weak: the slider's queue owns it.
+    static VIEW_REPLAN: std::rc::Weak<CutReplan>, holds: |_| false;
+}
+
+/// Whether a switch to `view` must plan the cut again. The Diagram plans the finished stone
+/// whatever the slider says, so the stone held after an edit made there is not the cut.
+fn view_switch_needs_replan(view: EditViewMode, cutoff: i32, shows_editor_design: bool) -> bool {
+    view != EditViewMode::Diagram && cutoff != MODEL_FINISHED && shows_editor_design
+}
+
+/// The view mode changed: plans the Cut slider's cut again when the new view needs it
+/// ([`view_switch_needs_replan`]). Call it without holding the render context.
+pub(in crate::gui) fn replan_cut_for_view(ui: &MainWindow) {
+    let solid = ui.global::<crate::SolidPreviewModel>();
+    let view = EditViewMode::from_raw(solid.get_view_mode());
+    let shown = ui
+        .global::<crate::ViewportModel>()
+        .get_shows_editor_design();
+    if view_switch_needs_replan(view, solid.get_tier_cutoff(), shown)
+        && let Some(replan) = VIEW_REPLAN.peek(std::rc::Weak::upgrade)
+    {
+        run_cut_replan(&replan, cut_slider::REPLAN_RETRIES);
+    }
+}
+
 /// Redraws the Solid viewport when the high-contrast preference switches, so the diagram
 /// takes the other palette at once instead of at the next edit. The plan worker reads the
 /// flag itself, so this only asks for a replan of the committed design with an empty dirty
-/// set (the solve is reused). The sink's first call happens while it registers and is not a
-/// switch. It holds weak handles to the window and the editor state, and unregisters
-/// (returns `false`) once either is gone.
+/// set (the solve is reused). A picture of another stone (a library row, a render job) has no
+/// plan to make again: it is redrawn at its pose, and the render worker reads the flag too.
+/// The sink's first call happens while it registers and is not a switch. It holds weak handles
+/// to the window and the editor state, and unregisters (returns `false`) once either is gone.
 fn register_theme_replan(
     ui: &MainWindow,
     state: &Rc<RefCell<EditorState>>,
@@ -263,10 +124,16 @@ fn register_theme_replan(
     let solid_last_solved = Arc::clone(solid_last_solved);
     let registered = std::cell::Cell::new(false);
     crate::gui::preferences::register_theme_sink(move |_| {
-        let (Some(_), Some(state)) = (ui_weak.upgrade(), state_weak.upgrade()) else {
+        let (Some(ui), Some(state)) = (ui_weak.upgrade(), state_weak.upgrade()) else {
             return false;
         };
-        if registered.replace(true) {
+        if !registered.replace(true) {
+            return true;
+        }
+        if ui
+            .global::<crate::ViewportModel>()
+            .get_shows_editor_design()
+        {
             let replan = Rc::new(CutReplan {
                 ui_weak: ui_weak.clone(),
                 state,
@@ -275,15 +142,19 @@ fn register_theme_replan(
                 solid_last_solved: Arc::clone(&solid_last_solved),
             });
             run_cut_replan(&replan, cut_slider::REPLAN_RETRIES);
+        } else {
+            let ctx = render_ctx.lock().unwrap_or_else(PoisonError::into_inner);
+            resubmit_at_current_pose(&ui, &ctx, &preview_state);
         }
         true
     });
 }
 
 /// Redraws the preview when the tier-cutoff slider moves, and when the Diagram's enlarged
-/// panel changes (`on_diagram_enlarged_panel_changed`, same queue).
+/// panel changes (`on_diagram_enlarged_panel_changed`, same queue). A move by the program
+/// (`on_tier_cutoff_moved`) shares the queue but raises no lesson event.
 ///
-/// Only the slider's own `changed(value)` callback is wired here. It fires on a drag, a
+/// The slider's own `changed(value)` callback is the cutter's move. It fires on a drag, a
 /// keyboard nudge or a click, not when a tier push moves the bound value. Changing how much of
 /// the schedule is drawn leaves the design as it is, so the solve is reused and only the plane
 /// arrangement is rebuilt. That is an empty `dirty` set with `force_full_solve: false`.
@@ -311,6 +182,7 @@ pub(super) fn setup_tier_cutoff_callback(
         solid_last_solved: Arc::clone(solid_last_solved),
     });
     register_theme_replan(ui, state, render_ctx, preview_state, solid_last_solved);
+    VIEW_REPLAN.set(Rc::downgrade(&replan));
     let intent_queue = edit_intent::EditIntentQueue::new(move |_intent| {
         run_cut_replan(&replan, cut_slider::REPLAN_RETRIES);
     });
@@ -338,6 +210,19 @@ pub(super) fn setup_tier_cutoff_callback(
                 }
             });
         });
+    // A move by the program shares the queue and tells the lessons nothing.
+    let moved_queue = Rc::clone(&intent_queue);
+    let ui_weak_moved = ui.as_weak();
+    ui.global::<crate::SolidPreviewModel>()
+        .on_tier_cutoff_moved(move || {
+            stall_guard::stall_guard("on_tier_cutoff_moved", || {
+                let Some(ui) = ui_weak_moved.upgrade() else {
+                    return;
+                };
+                let count = ui.global::<crate::SolidPreviewModel>().get_tier_cutoff();
+                moved_queue.post(edit_intent::EditIntent::CutOff { count });
+            });
+        });
     let ui_weak = ui.as_weak();
     ui.global::<crate::SolidPreviewModel>()
         .on_tier_cutoff_changed(move || {
@@ -352,4 +237,216 @@ pub(super) fn setup_tier_cutoff_callback(
                 raise(&ui, cut_slider_event(count));
             });
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gui::solid_preview::preview_state::{LastSolved, PreviewFrame, PreviewSink};
+    use pleochroma_cut_core::{ConstraintTier, Design, History, PreformSpec, ScheduleMeta};
+    use pleochroma_cut_ui_units::{Calls, on_ui_thread, pump};
+    use pleochroma_editor::EditorSession;
+    use std::{sync::mpsc, time::Duration};
+
+    #[test]
+    fn a_view_switch_after_the_release_plans_nothing() {
+        use crate::bridge::render_thread::PlanesOwner;
+        use crate::gui::{
+            editor::finished_stone::push_viewport_owner,
+            window_local::{registered, release_all},
+        };
+
+        struct NullSink;
+        impl PreviewSink for NullSink {
+            fn apply(&self, _: PreviewFrame) {}
+        }
+
+        on_ui_thread(|| {
+            release_all();
+            let ui = MainWindow::new().expect("the window is built");
+            let replan = Rc::new(CutReplan {
+                ui_weak: ui.as_weak(),
+                state: Rc::new(RefCell::new(EditorState::fresh())),
+                render_ctx: Arc::default(),
+                preview_state: SolidPreviewState::new(Arc::new(NullSink)),
+                solid_last_solved: Arc::default(),
+            });
+            VIEW_REPLAN.set(Rc::downgrade(&replan));
+            assert!(registered().iter().any(|name| name.ends_with("setup VIEW_REPLAN")));
+            assert!(VIEW_REPLAN.peek(std::rc::Weak::upgrade).is_some());
+            assert_eq!(Rc::strong_count(&replan), 1);
+
+            let solid = ui.global::<crate::SolidPreviewModel>();
+            solid.set_view_mode(EditViewMode::Solid.raw());
+            solid.set_tier_cutoff(1);
+            push_viewport_owner(&ui, PlanesOwner::Editor { generation: 0 });
+            release_all();
+            assert_eq!(Rc::weak_count(&replan), 0);
+            replan_cut_for_view(&ui);
+            assert_eq!(registered(), [] as [&str; 0]);
+            assert_eq!(Rc::strong_count(&replan), 1);
+
+            VIEW_REPLAN.set(Rc::downgrade(&replan));
+            assert_eq!(Rc::strong_count(&replan), 1);
+            drop(replan);
+            assert!(VIEW_REPLAN.peek(std::rc::Weak::upgrade).is_none());
+            release_all();
+        });
+    }
+
+    /// Counts of both slider callbacks of `ui`, as `(moved, changed)`.
+    fn slider_calls(ui: &MainWindow) -> (Calls<()>, Calls<()>) {
+        let solid = ui.global::<crate::SolidPreviewModel>();
+        let (moved, changed) = (Calls::default(), Calls::default());
+        let sink = moved.sink();
+        solid.on_tier_cutoff_moved(move || sink(()));
+        let sink = changed.sink();
+        solid.on_tier_cutoff_changed(move || sink(()));
+        (moved, changed)
+    }
+
+    /// A sink that hands every frame to the test.
+    struct FrameSink(Mutex<mpsc::Sender<PreviewFrame>>);
+
+    impl PreviewSink for FrameSink {
+        fn apply(&self, frame: PreviewFrame) {
+            // A closed receiver means the test is over.
+            let _closed = self
+                .0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .send(frame);
+        }
+    }
+
+    /// Wires the slider of `ui` over the standard round brilliant with solved masts and
+    /// returns the frames it plans.
+    fn wire_slider_on_brilliant(ui: &MainWindow) -> mpsc::Receiver<PreviewFrame> {
+        ui.global::<crate::SolidPreviewModel>().set_viewport_width(640.0);
+        ui.global::<crate::SolidPreviewModel>().set_viewport_height(480.0);
+        ui.global::<crate::ViewportModel>().set_view_owner(1);
+        let mut design = Design::new(
+            PreformSpec::block(2.0, 1.0, 2.0),
+            ScheduleMeta::standard_round_brilliant(),
+            ConstraintTier::standard_round_brilliant(),
+        );
+        design.material.name = Some("Diamond".to_owned());
+        let session = EditorSession::with_history(design, History::new());
+        let state = Rc::new(RefCell::new(EditorState::fresh_from_session(session)));
+        let solved_last: view::SolidLastSolved = Arc::default();
+        {
+            let state = state.borrow();
+            let masts = state.design.solve().expect("every tier is pinned");
+            let held = LastSolved::for_design(
+                state.current_generation(),
+                masts,
+                Arc::new(state.design.clone()),
+            );
+            *solved_last.lock().unwrap_or_else(PoisonError::into_inner) = Some(held);
+        }
+        let render_ctx = Arc::new(Mutex::new(RenderContext {
+            width: 640,
+            height: 480,
+            material_name: "Diamond".to_owned(),
+            ..RenderContext::default()
+        }));
+        let (sender, frames) = mpsc::channel();
+        let preview_state = SolidPreviewState::new(Arc::new(FrameSink(Mutex::new(sender))));
+        setup_tier_cutoff_callback(ui, &state, &render_ctx, &preview_state, &solved_last);
+        frames
+    }
+
+    #[test]
+    fn a_move_by_the_program_replans_and_tells_no_lesson() {
+        on_ui_thread(|| {
+            let ui = MainWindow::new().expect("the window is built");
+            let frames = wire_slider_on_brilliant(&ui);
+
+            let guide = ui.global::<crate::GuideModel>();
+            guide.set_open(true);
+            let events: Calls<slint::SharedString> = Calls::default();
+            guide.on_event(events.sink());
+            // One frame is asked for per turn: it arrives, and no second planned one.
+            let one_frame = || {
+                pump(16);
+                let next_planned = |bound: Duration| loop {
+                    match frames.recv_timeout(bound) {
+                        Ok(frame) if frame.planned => break true,
+                        Ok(_) => {}
+                        Err(_) => break false,
+                    }
+                };
+                assert!(next_planned(Duration::from_secs(20)), "a frame arrives");
+                assert!(!next_planned(Duration::from_millis(300)), "only one frame");
+            };
+
+            let solid = ui.global::<crate::SolidPreviewModel>();
+            solid.set_tier_cutoff(3);
+            solid.invoke_tier_cutoff_moved();
+            one_frame();
+            assert_eq!(events.take(), [] as [slint::SharedString; 0]);
+
+            solid.invoke_tier_cutoff_changed();
+            one_frame();
+            let step = [slint::SharedString::from(cut_slider_event(3))];
+            assert_eq!(events.take(), step);
+
+            solid.invoke_tier_cutoff_moved();
+            solid.invoke_tier_cutoff_changed();
+            one_frame();
+            assert_eq!(events.take(), step);
+            crate::gui::window_local::release_all();
+        });
+    }
+
+    #[test]
+    fn the_diagram_puts_the_slider_on_finished_without_the_cutter() {
+        on_ui_thread(|| {
+            let ui = MainWindow::new().expect("the window is built");
+            let (moved, changed) = slider_calls(&ui);
+            let solid = ui.global::<crate::SolidPreviewModel>();
+            solid.set_cut_step_count(8);
+            pump(0);
+            // (cutoff, new view) -> (cutoff, handle, moved, changed)
+            for (row, (cutoff, view, after, handle, moves)) in [
+                (3, 3, -1, 8.0_f32, 1),
+                (-1, 3, -1, 2.0, 0),
+                (3, 1, 3, 2.0, 0),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                solid.set_view_mode(0);
+                pump(0);
+                solid.set_tier_cutoff(cutoff);
+                solid.set_cut_position(2.0);
+                let _ = (moved.take(), changed.take());
+                solid.set_view_mode(view);
+                pump(0);
+                assert_eq!(solid.get_tier_cutoff(), after, "row {row}");
+                assert_eq!(solid.get_cut_position().to_bits(), handle.to_bits(), "row {row}");
+                assert_eq!(moved.take().len(), moves, "row {row}");
+                assert!(changed.take().is_empty(), "row {row}");
+            }
+
+            // "Show finished" is a press by the cutter.
+            solid.set_view_mode(0);
+            pump(0);
+            solid.set_tier_cutoff(3);
+            let _ = (moved.take(), changed.take());
+            solid.invoke_show_finished();
+            assert_eq!(solid.get_tier_cutoff(), -1);
+            assert_eq!(changed.take().len(), 1);
+            assert_eq!(moved.take(), [] as [(); 0]);
+        });
+    }
+
+    #[test]
+    fn only_a_cut_stone_outside_the_diagram_is_planned_again_on_a_view_switch() {
+        let needs = view_switch_needs_replan;
+        assert!(needs(EditViewMode::Solid, 1, true));
+        assert!(!needs(EditViewMode::Diagram, 1, true));
+        assert!(!needs(EditViewMode::Solid, MODEL_FINISHED, true));
+        assert!(!needs(EditViewMode::Solid, 1, false));
+    }
 }

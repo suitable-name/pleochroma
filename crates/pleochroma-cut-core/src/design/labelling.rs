@@ -14,6 +14,11 @@
 //! A tier is the table or the culet by its angle alone, as it is for the cutting order; a
 //! facet that is only named "Table" or "Culet" is numbered like the others of its block.
 //!
+//! The tier table and picker show a single word or name ([`Design::shown_tier_name`]).
+//! Sentences identifying a tier by position put the number first, as in `tier 5 (Girdle)`
+//! or `tier 5 (G1)` ([`Design::flat_tier_in_sentence`]). Display codes never replace
+//! the stored names used to resolve meets.
+//!
 //! # Numbered in cutting order
 //!
 //! The codes are numbered per letter in the order the tiers are CUT
@@ -117,10 +122,13 @@ fn names_the_code(name: &str, code: &str) -> bool {
         && !name[code.len()..].starts_with(char::is_alphanumeric)
 }
 
-/// What a tier is shown as next to its `code`: the code alone when the tier is unnamed, has
-/// an old-style name or is named like its code, the name when it already starts with the
-/// code ([`names_the_code`]), else `"<code> (<name>)"`.
-fn display_name_for(code: &str, name: &str) -> String {
+/// What a tier is shown as next to its `code`.
+///
+/// The code alone when the tier is unnamed, has an old-style name or is named like its code,
+/// the name when it already starts with the code ([`names_the_code`]), else
+/// `"<code> (<name>)"`.
+#[must_use]
+pub fn display_name_for(code: &str, name: &str) -> String {
     if name.is_empty() || is_legacy_123_abc(name) || name.eq_ignore_ascii_case(code) {
         code.to_string()
     } else if names_the_code(name, code) {
@@ -223,7 +231,76 @@ pub fn compute_tier_labels(tiers: &[ConstraintTier]) -> Vec<TierLabelInfo> {
     label_flat_tiers(tiers, flat_cutting_order(tiers)).0
 }
 
+/// Whether a flat tier uses its code in the Name column.
+#[must_use]
+pub fn shows_code(tier: &ConstraintTier) -> bool {
+    tier.name.trim().is_empty() || is_legacy_123_abc(&tier.name)
+}
+
+/// A one-based tier number and its shown name. Only a missing tier lacks a name.
+#[must_use]
+pub fn tier_in_sentence(number: usize, shown: &str) -> String {
+    if shown.is_empty() {
+        format!("tier {number}")
+    } else {
+        format!("tier {number} ({shown})")
+    }
+}
+
 impl Design {
+    /// Borrow the flat tier's display name, if the tier and any required code are available.
+    #[must_use]
+    pub fn flat_name_with<'a>(
+        &'a self,
+        labels: &'a [TierLabelInfo],
+        index: usize,
+    ) -> Option<&'a str> {
+        let tier = self.tiers.get(index)?;
+        if shows_code(tier) {
+            Some(&labels.get(index)?.code)
+        } else {
+            Some(&tier.name)
+        }
+    }
+
+    /// The Name column with precomputed flat codes. Preserve an ordinary name verbatim.
+    /// A missing tier or missing required code falls back to its one-based position.
+    #[must_use]
+    pub fn shown_tier_name_in(&self, labels: &[TierLabelInfo], index: usize) -> String {
+        self.flat_name_with(labels, index).map_or_else(
+            || tier_in_sentence(index.saturating_add(1), ""),
+            str::to_owned,
+        )
+    }
+
+    /// The Name column of one flat tier. Use [`Self::shown_tier_names`] for a list.
+    #[must_use]
+    pub fn shown_tier_name(&self, index: usize) -> String {
+        self.shown_tier_name_in(&compute_tier_labels(&self.tiers), index)
+    }
+
+    /// The Name column in stored order, with codes computed once.
+    #[must_use]
+    pub fn shown_tier_names(&self) -> Vec<String> {
+        let labels = compute_tier_labels(&self.tiers);
+        (0..self.tiers.len())
+            .map(|index| self.shown_tier_name_in(&labels, index))
+            .collect()
+    }
+
+    /// A numbered flat tier in a sentence using an existing list of flat codes.
+    #[must_use]
+    pub fn flat_tier_in_sentence_with(&self, labels: &[TierLabelInfo], index: usize) -> String {
+        let shown = self.flat_name_with(labels, index).unwrap_or_default();
+        tier_in_sentence(index.saturating_add(1), shown)
+    }
+
+    /// A numbered flat tier, or just `tier N` if the design lacks the position.
+    #[must_use]
+    pub fn flat_tier_in_sentence(&self, index: usize) -> String {
+        self.flat_tier_in_sentence_with(&compute_tier_labels(&self.tiers), index)
+    }
+
     /// The code of every tier, flat and concave: the flat tiers as [`compute_tier_labels`]
     /// numbers them, then each concave tier continuing its letter (`P` for a pavilion-side
     /// tier, `C` for a crown-side one) in [`Self::cutting_order`].

@@ -25,12 +25,11 @@
 //! (the planner's bit-exact portability claim covers the unruled path, which never calls them).
 
 use glam::{DMat3, DVec3};
-use pleochroma::optics::materials::GemMaterial;
 
 use crate::{
     crystal_axis::{
-        CrystalAxis, CrystalOrientation, OrientationRule, OrientationRuleKind, PrincipalDirection,
-        RuleStrength, color_preset, principal_angle_to_table_deg,
+        ColorPreset, CrystalAxis, CrystalOrientation, OrientationRule, OrientationRuleKind,
+        PrincipalDirection, RuleStrength, preset_with_id, principal_angle_to_table_deg,
     },
     rough_plan::{
         fit::StonePose,
@@ -44,7 +43,7 @@ use crate::{
 const REQUIRED_SLACK_DEG: f64 = 1e-9;
 
 /// What a resolved rule asks for.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum RuleTarget {
     /// The Crystal Axis along the table normal.
     TableAcross,
@@ -63,7 +62,7 @@ pub enum RuleTarget {
 }
 
 /// How hard the rule holds.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum RuleHold {
     /// A penalty of `weight_per_deg` (a FRACTION: `0.005` is 0.5 percent) per degree beyond the
     /// tolerance.
@@ -79,7 +78,7 @@ pub enum RuleHold {
 ///
 /// Two designs with equal resolved rules are in the same rule class: the Pareto prune only lets
 /// designs of one class dominate each other.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ResolvedRule {
     /// What the rule asks for.
     pub target: RuleTarget,
@@ -104,11 +103,33 @@ impl ResolvedRule {
     ///
     /// The rule's Preferred weight is in percent per degree (`0.5`); the resolved one is the
     /// fraction (`0.005`).
+    #[cfg(test)]
     #[must_use]
-    pub fn from_rule(
+    pub(crate) fn from_rule(
         rule: &OrientationRule,
         orientation: CrystalOrientation,
-        material: &GemMaterial,
+        material: &pleochroma::optics::materials::GemMaterial,
+    ) -> Option<Self> {
+        let presets = match rule.kind {
+            OrientationRuleKind::FaceUp(_) => crate::crystal_axis::color_presets(material),
+            _ => Vec::new(),
+        };
+        Self::from_rule_with_presets(rule, orientation, &presets)
+    }
+
+    /// Resolves `rule` against the rough's `orientation`, with the material's color-named
+    /// presets already worked out (`color_presets(material)`; only a color-named rule reads
+    /// them).
+    ///
+    /// `None` when the rule is [`OrientationRuleKind::None`], when a color-named rule is one
+    /// the material does not have, or when the rule has no effect (a Preferred rule of weight
+    /// zero). The rule's Preferred weight is in percent per degree (`0.5`); the resolved one
+    /// is the fraction (`0.005`).
+    #[must_use]
+    pub fn from_rule_with_presets(
+        rule: &OrientationRule,
+        orientation: CrystalOrientation,
+        presets: &[ColorPreset],
     ) -> Option<Self> {
         let target = match rule.kind {
             OrientationRuleKind::None => return None,
@@ -122,7 +143,7 @@ impl ResolvedRule {
                 azimuth_deg: azimuth_deg.filter(|a| a.is_finite()),
             },
             OrientationRuleKind::FaceUp(id) => {
-                RuleTarget::Through(color_preset(material, id)?.through_table)
+                RuleTarget::Through(preset_with_id(presets, id)?.through_table)
             }
         };
         let hold = match rule.strength {

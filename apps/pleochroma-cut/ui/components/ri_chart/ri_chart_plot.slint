@@ -29,7 +29,6 @@ global RiChartStyle {
 
     // The label rows under the plot; a tick's label sits in one of them.
     out property <length> row_height: 13px;
-    out property <int> label_rows: 4;
 }
 
 // One line's entry above the plot: a color sample and the name. Not a toggle.
@@ -231,8 +230,13 @@ export component RiChartPlot inherits VerticalLayout {
             height: plot.height;
             background: Theme.text-primary;
         }
-        if RiChartModel.band_low_x >= 0: Text {
-            x: plot.width * RiChartModel.band_low_x / 100 + 5px;
+        low_label := Text {
+            visible: RiChartModel.band_low_x >= 0;
+            property <length> line: plot.width * RiChartModel.band_low_x / 100;
+            // Right of its line; left of it where the text would leave the plot.
+            x: self.line + 5px + self.width + 2px <= plot.width
+                ? self.line + 5px
+                : max(6px, self.line - 5px - self.width);
             y: 2px;
             text: RiChartModel.low_text;
             font-size: 9px;
@@ -240,10 +244,15 @@ export component RiChartPlot inherits VerticalLayout {
             color: Theme.success;
         }
         // The high end while it is not calibrated: the dashed line comes with `lines`; its label
-        // sits left of it and says so.
-        if RiChartModel.high_x >= 0: Text {
+        // sits left of it and says so. Where it would touch the low end's label it takes the
+        // line under "Current".
+        high_label := Text {
+            visible: RiChartModel.high_x >= 0;
             x: max(6px, plot.width * RiChartModel.high_x / 100 - 5px - self.width);
-            y: 2px;
+            property <bool> meets: low_label.visible
+                && self.x < low_label.x + low_label.width + 6px
+                && low_label.x < self.x + self.width + 6px;
+            y: self.meets ? 32px : 2px;
             text: RiChartModel.high_text;
             font-size: 9px;
             font-weight: 700;
@@ -254,7 +263,7 @@ export component RiChartPlot inherits VerticalLayout {
     // The built-in materials as ticks, names only, staggered over the label rows; a name that
     // would crowd another is left to the chips. A longer tick leads down to a lower row.
     ticks_strip := Rectangle {
-        height: RiChartStyle.label_rows * RiChartStyle.row_height + 8px;
+        height: RiChartModel.label_rows * RiChartStyle.row_height + 8px;
         vertical-stretch: 0;
         for tick in RiChartModel.ticks: Rectangle {
             x: ticks_strip.width * tick.x / 100 - 0.5px;
@@ -264,8 +273,15 @@ export component RiChartPlot inherits VerticalLayout {
             // The leader is faint: the name beside it carries the state.
             background: tick.state == 2 ? Theme.accent-cyan : Theme.text-disabled;
         }
-        for tick in RiChartModel.ticks: Text {
+        for tick[index] in RiChartModel.ticks: Text {
+            // Rust places the names by the widths they are drawn with.
+            property <length> drawn: self.preferred-width;
+            init => { RiChartModel.label_measured(index, self.drawn); }
+            changed drawn => { RiChartModel.label_measured(index, self.drawn); }
+
             visible: tick.row >= 0;
+            // The partner of `label_rows` in `gui/editor/ri_chart/layout.rs`, which gives the
+            // name its row by this start.
             x: min(ticks_strip.width * tick.x / 100 + 3px, ticks_strip.width - self.width);
             y: 4px + tick.row * RiChartStyle.row_height;
             text: tick.label;

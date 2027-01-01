@@ -9,35 +9,68 @@ use glam::{DVec2, DVec3};
 
 use super::{
     refract::{reflect, refract},
-    rig::{RigProfile, Rigid},
+    rig::{RigError, RigProfile, Rigid},
 };
 use crate::rough_plan::shape::RoughMesh;
 
 /// The mesh, the rig and the transform that puts the mesh in the rig.
 ///
-/// The rig must have passed [`RigProfile::validate`]: the ray functions work per ray and do
-/// not check it. The entry points that build a scene themselves (`locate_point`,
-/// `align_mesh_to_rig`, the calibration) validate once; a caller that builds one for
-/// [`trace_ray`] or `reproject` validates the rig first.
+/// A scene holds a rig that passed [`RigProfile::validate`]; it cannot be built from another
+/// ([`Scene::try_new`] is the only constructor), so the per-ray functions need no check.
 #[derive(Debug, Clone, Copy)]
 pub struct Scene<'a> {
     /// The rough, in its own frame.
-    pub mesh: &'a RoughMesh,
+    mesh: &'a RoughMesh,
     /// The cameras and the refractive indices.
-    pub rig: &'a RigProfile,
+    rig: &'a RigProfile,
     /// The transform from the mesh frame to the rig frame.
-    pub alignment: Rigid,
+    alignment: Rigid,
 }
 
 impl<'a> Scene<'a> {
     /// A scene from its three parts.
-    #[must_use]
-    pub const fn new(mesh: &'a RoughMesh, rig: &'a RigProfile, alignment: Rigid) -> Self {
-        Self {
+    ///
+    /// # Errors
+    ///
+    /// The [`RigError`] of [`RigProfile::validate`], and [`RigError::BadAlignment`] when the
+    /// alignment has a rotation or translation that is not finite.
+    pub fn try_new(
+        mesh: &'a RoughMesh,
+        rig: &'a RigProfile,
+        alignment: Rigid,
+    ) -> Result<Self, RigError> {
+        rig.validate()?;
+        let finite = alignment
+            .rotation
+            .iter()
+            .chain(&alignment.translation)
+            .all(|v| v.is_finite());
+        if !finite {
+            return Err(RigError::BadAlignment);
+        }
+        Ok(Self {
             mesh,
             rig,
             alignment,
-        }
+        })
+    }
+
+    /// The rough, in its own frame.
+    #[must_use]
+    pub const fn mesh(&self) -> &'a RoughMesh {
+        self.mesh
+    }
+
+    /// The cameras and the refractive indices.
+    #[must_use]
+    pub const fn rig(&self) -> &'a RigProfile {
+        self.rig
+    }
+
+    /// The transform from the mesh frame to the rig frame.
+    #[must_use]
+    pub const fn alignment(&self) -> Rigid {
+        self.alignment
     }
 
     /// The diagonal of the mesh's bounding box in mm, the scale all tolerances hang on.
@@ -154,7 +187,7 @@ pub fn trace_ray(
     bounces: u8,
 ) -> Result<Path, TraceError> {
     let (n_around, n_stone) = (scene.rig.surround_n, scene.rig.stone_n);
-    let eps = 1e-7 * scene.mesh_scale();
+    let eps = scene.mesh.ray_eps();
     let hit = scene
         .mesh
         .first_hit(origin, dir, eps)

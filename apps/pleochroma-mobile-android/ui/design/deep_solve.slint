@@ -34,7 +34,7 @@ component TargetField inherits VerticalLayout {
     in-out property <string> value;
     spacing: Theme.space-xs;
     FieldLabel { text: root.label; }
-    TextField { text <=> root.value; label: root.label; input-type: InputType.decimal; enabled: !DeepSolveModel.running; }
+    TextField { text <=> root.value; label: root.label; enabled: !DeepSolveModel.running; }
 }
 
 // The page's side margin for the texts and buttons that sit between the cards.

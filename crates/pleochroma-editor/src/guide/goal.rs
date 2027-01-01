@@ -2,30 +2,51 @@
 //!
 //! A [`Goal`] is plain data and [`goal_met`] is a pure function of it and a
 //! [`GoalContext`] (the design as it is now, the editor's solve verdict, the UI events
-//! since the step began, the view mode and inspector tab, the material). It never looks
+//! since the step began, the current UI reports, the material). It never looks
 //! at which button was clicked, so every route to a goal counts (quick add, inline edit,
 //! undo/redo, auto-solve), and a failed validation, which never changes the design, can
 //! never advance a step.
 
-use super::{ANGLE_TOLERANCE_DEG, rebuilt, same_index_set};
+use super::{
+    ANGLE_TOLERANCE_DEG, GuideFacts, InspectorTab, UiFact,
+    perform::{tier_is_called, tier_position},
+    rebuilt, same_index_set, valid_girdle_width, valid_view_mode,
+};
+use crate::depth_rule::{DepthSource, depth_source};
 use pleochroma::geometry::meet_solver::MeetConstraint;
-use pleochroma_cut_core::{ConstraintTier, Design};
+use pleochroma_cut_core::{Design, design::ConcaveTier};
 
 /// How a tier's "Meets" setting is stated in the tier form.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MeetKind {
-    /// "Unspecified vertex": the tier closes against whatever vertex the solver finds.
+    /// The "Vertex" segment: the tier closes against whatever vertex the solver finds.
     Unspecified,
-    /// "Named Facet(s)": the tier closes against the facets it names.
+    /// The "Facets" segment: the tier closes against the facets it names.
     Named,
-    /// "Exact Scale Value": the tier's depth is stated outright.
+    /// The "Scale" segment: a fixed depth stated as an exact scale value.
     ExactScale,
+    /// A millimeter or ratio target: the Depth, Girdle, Table or Center segment.
+    Target,
 }
 
 impl MeetKind {
-    /// The kind of a tier's [`MeetConstraint`].
+    /// The kind of tier `index` in `design`; `None` for an index past the end.
+    ///
+    /// A tier whose depth is fixed by a target reads [`Self::Target`], never
+    /// [`Self::ExactScale`], whatever meet constraint the tier stores beside the target.
     #[must_use]
-    pub const fn of(constraint: &MeetConstraint) -> Self {
+    pub fn of_tier(design: &Design, index: usize) -> Option<Self> {
+        let tier = design.tiers.get(index)?;
+        Some(match depth_source(design, index)? {
+            DepthSource::Target(_) => Self::Target,
+            DepthSource::Depth(_) => Self::ExactScale,
+            DepthSource::Meet => Self::of_constraint(&tier.constraint),
+        })
+    }
+
+    /// The kind of a tier's stored [`MeetConstraint`], read when no target or scale fixes
+    /// its depth.
+    const fn of_constraint(constraint: &MeetConstraint) -> Self {
         match constraint {
             MeetConstraint::MeetExisting => Self::Unspecified,
             MeetConstraint::MeetNamed(_) => Self::Named,
@@ -33,13 +54,41 @@ impl MeetKind {
         }
     }
 
-    /// The words the tier form uses for the kind.
+    /// The kind's full name: the accessible label of its segment in the tier form.
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
             Self::Unspecified => "Unspecified Vertex",
             Self::Named => "Named Facet(s)",
             Self::ExactScale => "Exact Scale Value",
+            Self::Target => "Target (Depth, Girdle, Table or Center)",
+        }
+    }
+
+    /// The text of the segment the tier form shows for the kind.
+    ///
+    /// `Vertex`, `Facets` or `Scale`. A target is set on the Depth, Girdle, Table or Center
+    /// segment, which this kind does not tell apart; it reads `Target`.
+    #[must_use]
+    pub const fn segment(self) -> &'static str {
+        match self {
+            Self::Unspecified => "Vertex",
+            Self::Named => "Facets",
+            Self::ExactScale => "Scale",
+            Self::Target => "Target",
+        }
+    }
+
+    /// The label of the field that takes the kind's value in the tier form.
+    ///
+    /// `Facet Names` for a named meet, `Scale Value` for an exact scale value. `None` for a
+    /// vertex, which takes no value, and for a target, whose field depends on its segment.
+    #[must_use]
+    pub const fn value_field(self) -> Option<&'static str> {
+        match self {
+            Self::Unspecified | Self::Target => None,
+            Self::Named => Some("Facet Names"),
+            Self::ExactScale => Some("Scale Value"),
         }
     }
 }
@@ -55,6 +104,9 @@ pub enum Goal {
     /// A tier called `name` exists at `angle_deg` (within `tol_deg`), and, when stated,
     /// with exactly these index positions (an empty list means "leave Indices blank")
     /// and this kind of "Meets" setting.
+    ///
+    /// `angle_deg` names a side of zero too: `-0.0` is the culet and `+0.0` the table, so a
+    /// table does not match a culet goal.
     TierMatches {
         /// The tier's name; case and surrounding spaces do not matter.
         name: String,
@@ -76,13 +128,15 @@ pub enum Goal {
     Material(String),
     /// The design solved to a closed solid (and has at least one tier).
     SolvedClosed,
-    /// The yield inputs were applied: the design has a girdle diameter.
+    /// The design has a positive, finite girdle width from the yield inputs.
     YieldApplied,
-    /// The Solid viewport is in this view mode: 0 Solid, 1 Path-Traced, 2 Solid + Path-Traced,
-    /// 3 Diagram, 4 Ray-Traced, 5 Solid + Ray-Traced.
+    /// The Solid viewport is in this view mode: 0 Solid, 1 Path-Traced, 2 Solid and Path-Traced,
+    /// 3 Diagram, 4 Ray-Traced, 5 Solid and Ray-Traced.
     ViewMode(i32),
-    /// The inspector shows this tab: 0 Tier, 1 Preform, 2 Optimize, 3 Schedule, 4 History.
-    InspectorTab(i32),
+    /// The inspector shows this tab.
+    InspectorTab(InspectorTab),
+    /// The UI currently reports this setting.
+    Ui(UiFact),
     /// The design is a fresh start for a rebuild: no tiers yet (flat or concave) and this
     /// gear, symmetry and mirror setting.
     FreshDesign {
@@ -93,15 +147,33 @@ pub enum Goal {
         /// Whether the schedule carries mirror symmetry.
         mirror: bool,
     },
-    /// The design has at least this many concave tiers.
-    ConcaveTiersAtLeast(usize),
-    /// The design is `target` rebuilt: the same gear and symmetry, every target tier cut
-    /// with its name, its angle (within `angle_tol_deg`) and its index positions, whatever
-    /// "Meets" settings the learner chose. When `target_masts` is not empty the design must
-    /// also have solved to a closed solid whose masts agree with `target_masts` (parallel to
-    /// `target.tiers`) within the fraction `mast_rel_tol`. The masts come from the UI's own
-    /// solve ([`GoalContext::solved_masts`]); this goal never solves, so a design that has
-    /// not been solved yet is not a match yet.
+    /// The design's gear index offset is this many teeth (within 1e-9).
+    GearIndexOffset(f64),
+    /// The tier called `tier` has this cheater offset in degrees, within 1e-9; a tier without
+    /// an offset has zero.
+    CheaterOffset {
+        /// The tier's name; case and surrounding spaces do not matter.
+        tier: String,
+        /// The cheater offset the step asks for, in degrees.
+        offset_deg: f64,
+    },
+    /// A concave tier matches `tier` by content: its name ignoring ASCII case, tool, motion
+    /// and angle (within `tol_deg` and on the same side of zero), its index positions, turn,
+    /// displacement, D/W and tool angle within 1e-6, and its trimmed instructions.
+    ConcaveTierMatches {
+        /// The concave tier the lesson teaches, with the name it gives it.
+        tier: Box<ConcaveTier>,
+        /// How far the tier's angle may sit from the taught one, in degrees.
+        tol_deg: f64,
+    },
+    /// The design is `target` rebuilt: the same gear, symmetry, mirror and gear index
+    /// offset, every target tier cut with its name, its angle (within `angle_tol_deg`), its
+    /// index positions and its cheater offset (within 1e-9), every target concave tier
+    /// matched by content, whatever "Meets" settings the learner chose. When `target_masts`
+    /// is not empty the design must also have solved to a closed solid whose masts agree
+    /// with `target_masts` (parallel to `target.tiers`) within the fraction `mast_rel_tol`.
+    /// The masts come from the UI's own solve ([`GoalContext::solved_masts`]); this goal
+    /// never solves, so a design that has not been solved yet is not a match yet.
     DesignRebuilt {
         /// The design to rebuild.
         target: Box<Design>,
@@ -129,6 +201,15 @@ pub enum Goal {
 }
 
 impl Goal {
+    /// Requests the inspector tab at a UI model index.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if no tab has this index.
+    pub fn inspector_tab(tab: i32) -> Result<Self, String> {
+        InspectorTab::try_from(tab).map(Self::InspectorTab)
+    }
+
     /// A [`Goal::TierMatches`] for tier `name` at `angle_deg` that accepts any indices and
     /// any "Meets" setting; narrow it with [`Self::with_indices`] and [`Self::with_meet`].
     #[must_use]
@@ -192,16 +273,38 @@ impl Goal {
         matches!(self, Self::Manual)
     }
 
-    /// Whether the goal reads the view mode or the inspector tab, which change without
-    /// the design changing, or the solved depths ([`Self::wants_solved_masts`]), which a
-    /// UI's solve delivers a moment after the design check that follows it: a UI then
-    /// re-checks the step on a timer while it is current.
+    /// Whether a UI should recheck the goal as reports change. Current settings can
+    /// change independently of the design, and solved depths ([`Self::wants_solved_masts`])
+    /// can arrive after the design check.
     #[must_use]
     pub fn watches_ui(&self) -> bool {
         match self {
-            Self::ViewMode(_) | Self::InspectorTab(_) => true,
+            Self::ViewMode(_) | Self::InspectorTab(_) | Self::Ui(_) => true,
             Self::DesignRebuilt { target_masts, .. } => !target_masts.is_empty(),
             Self::All(goals) | Self::Any(goals) => goals.iter().any(Self::watches_ui),
+            _ => false,
+        }
+    }
+
+    /// Whether the goal waits for a Solid viewport mode other than Solid itself: a step that
+    /// waits for a traced or diagram view starts from Solid. A step whose goal is Solid
+    /// (`ViewMode(0)`) needs no staging and is played from wherever the learner is.
+    #[must_use]
+    pub fn reads_view_mode(&self) -> bool {
+        match self {
+            Self::ViewMode(mode) => *mode != 0,
+            Self::All(goals) | Self::Any(goals) => goals.iter().any(Self::reads_view_mode),
+            _ => false,
+        }
+    }
+
+    /// Whether the goal waits for an inspector tab. The stage of such a step names the tab it
+    /// starts from, so a program must not ask for that tab while the step is open.
+    #[must_use]
+    pub fn reads_inspector_tab(&self) -> bool {
+        match self {
+            Self::InspectorTab(_) => true,
+            Self::All(goals) | Self::Any(goals) => goals.iter().any(Self::reads_inspector_tab),
             _ => false,
         }
     }
@@ -239,7 +342,11 @@ impl Goal {
             Self::Manual if !top_level => {
                 Some("a reading step cannot sit inside All or Any".into())
             }
-            Self::Manual | Self::SolvedClosed | Self::YieldApplied => None,
+            Self::Manual
+            | Self::SolvedClosed
+            | Self::YieldApplied
+            | Self::InspectorTab(_)
+            | Self::Ui(_) => None,
             Self::Event(name) => {
                 (!super::EVENTS.contains(&name.as_str())).then(|| format!("unknown event {name:?}"))
             }
@@ -267,10 +374,7 @@ impl Goal {
                 (*count == 0).then(|| "a tier count of zero is always met".into())
             }
             Self::ViewMode(mode) => {
-                (!(0..=5).contains(mode)).then(|| format!("view mode {mode} does not exist"))
-            }
-            Self::InspectorTab(tab) => {
-                (!(0..=4).contains(tab)).then(|| format!("inspector tab {tab} does not exist"))
+                (!valid_view_mode(*mode)).then(|| format!("view mode {mode} does not exist"))
             }
             Self::FreshDesign {
                 gear_teeth,
@@ -278,8 +382,37 @@ impl Goal {
                 ..
             } => (*gear_teeth == 0 || *symmetry_order == 0)
                 .then(|| "a fresh design needs a gear and a symmetry order".into()),
-            Self::ConcaveTiersAtLeast(count) => {
-                (*count == 0).then(|| "a concave tier count of zero is always met".into())
+            Self::GearIndexOffset(offset) => {
+                (!offset.is_finite()).then(|| "the index offset is not a number".to_owned())
+            }
+            Self::CheaterOffset { tier, offset_deg } => {
+                if tier.trim().is_empty() {
+                    Some("a cheater offset goal needs a tier name".into())
+                } else if !offset_deg.is_finite() {
+                    Some(format!(
+                        "tier {tier:?} has a cheater offset that is not a number"
+                    ))
+                } else {
+                    None
+                }
+            }
+            Self::ConcaveTierMatches { tier, tol_deg } => {
+                let values_finite = tier.angle_deg.is_finite()
+                    && tier.indices.iter().all(|index| index.is_finite())
+                    && tier.tool_azimuth_deg.is_finite()
+                    && tier.displacement.iter().all(|value| value.is_finite())
+                    && tier.diameter_ratio.is_finite()
+                    && tier.tool_angle_deg.is_none_or(f64::is_finite);
+                if tier.name.trim().is_empty() {
+                    Some("a concave tier goal needs a tier name".into())
+                } else if !tol_deg.is_finite() || *tol_deg < 0.0 || !values_finite {
+                    Some(format!(
+                        "concave tier {:?} has a value or tolerance that is not a number",
+                        tier.name
+                    ))
+                } else {
+                    None
+                }
             }
             Self::DesignRebuilt {
                 target,
@@ -301,6 +434,23 @@ impl Goal {
     }
 }
 
+/// A numeric report overrides just its own setting. An invalid index clears it,
+/// even if the snapshot contains a value.
+#[derive(Clone, Copy, Debug)]
+enum Report<T> {
+    FromFacts,
+    Explicit(Option<T>),
+}
+
+impl<T: Copy> Report<T> {
+    const fn resolve(self, from_facts: Option<T>) -> Option<T> {
+        match self {
+            Self::FromFacts => from_facts,
+            Self::Explicit(value) => value,
+        }
+    }
+}
+
 /// What a UI knows about the editor when it asks whether a goal is met.
 #[derive(Clone, Copy, Debug)]
 pub struct GoalContext<'a> {
@@ -310,10 +460,9 @@ pub struct GoalContext<'a> {
     pub solved_closed: bool,
     /// The UI events reported since the current step began.
     pub events: &'a [String],
-    /// The Solid viewport's view mode, if the UI can say.
-    pub view_mode: Option<i32>,
-    /// The inspector's tab, if the UI can say.
-    pub inspector_tab: Option<i32>,
+    facts: &'a GuideFacts,
+    view_mode: Report<i32>,
+    inspector_tab: Report<InspectorTab>,
     /// The material the user sees applied, when that is not simply the design's own.
     pub material: Option<&'a str>,
     /// The solved masts of `design`, parallel to its tiers, if the UI has them. A goal that
@@ -329,8 +478,9 @@ impl<'a> GoalContext<'a> {
             design,
             solved_closed: false,
             events: &[],
-            view_mode: None,
-            inspector_tab: None,
+            facts: &GuideFacts::UNKNOWN,
+            view_mode: Report::FromFacts,
+            inspector_tab: Report::FromFacts,
             material: None,
             solved_masts: None,
         }
@@ -350,18 +500,53 @@ impl<'a> GoalContext<'a> {
         self
     }
 
-    /// Sets the view mode.
+    /// Borrows current UI reports. Explicit numeric reports take precedence for
+    /// their own setting in either builder order.
     #[must_use]
-    pub const fn view_mode(mut self, mode: i32) -> Self {
-        self.view_mode = Some(mode);
+    pub const fn facts(mut self, reports: &'a GuideFacts) -> Self {
+        self.facts = reports;
         self
     }
 
-    /// Sets the inspector tab.
+    /// Whether exactly the two named tiers are ticked in the current design.
+    #[must_use]
+    pub fn selected_pair(&self, first: &str, second: &str) -> bool {
+        let Some(rows) = &self.facts.multi_selected else {
+            return false;
+        };
+        let [Some(a), Some(b)] = [first, second].map(|name| tier_position(self.design, name))
+        else {
+            return false;
+        };
+        a != b && rows.len() == 2 && rows.contains(&a) && rows.contains(&b)
+    }
+
+    /// Reports the view mode. An invalid number clears the report.
+    #[must_use]
+    pub const fn view_mode(mut self, mode: i32) -> Self {
+        self.view_mode = Report::Explicit(Some(mode));
+        self
+    }
+
+    /// Reports the inspector tab. An invalid index clears the report.
     #[must_use]
     pub const fn inspector_tab(mut self, tab: i32) -> Self {
-        self.inspector_tab = Some(tab);
+        self.inspector_tab = Report::Explicit(InspectorTab::from_index(tab));
         self
+    }
+
+    /// The reported view mode, if valid.
+    #[must_use]
+    pub fn reported_view_mode(&self) -> Option<i32> {
+        self.view_mode
+            .resolve(self.facts.view_mode)
+            .filter(|&mode| valid_view_mode(mode))
+    }
+
+    /// The reported inspector tab, if known.
+    #[must_use]
+    pub const fn reported_inspector_tab(&self) -> Option<InspectorTab> {
+        self.inspector_tab.resolve(self.facts.inspector_tab)
     }
 
     /// Sets the material the user sees applied.
@@ -393,16 +578,18 @@ pub fn goal_met(goal: &Goal, ctx: &GoalContext<'_>) -> bool {
             constraint_kind,
         } => {
             let gear = f64::from(ctx.design.meta.gear_teeth_abs());
-            ctx.design.tiers.iter().any(|tier| {
-                has_name(tier, name)
+            ctx.design.tiers.iter().enumerate().any(|(at, tier)| {
+                tier_is_called(tier, name)
                     && (tier.angle_deg - angle_deg).abs() <= *tol_deg
+                    && rebuilt::same_zero_side(tier.angle_deg, *angle_deg)
                     && indices
                         .as_deref()
                         .is_none_or(|wanted| same_index_set(&tier.indices, wanted, gear))
-                    && constraint_kind.is_none_or(|kind| MeetKind::of(&tier.constraint) == kind)
+                    && constraint_kind
+                        .is_none_or(|kind| MeetKind::of_tier(ctx.design, at) == Some(kind))
             })
         }
-        Goal::TierExists(name) => ctx.design.tiers.iter().any(|tier| has_name(tier, name)),
+        Goal::TierExists(name) => tier_position(ctx.design, name).is_some(),
         Goal::TierCountAtLeast(count) => ctx.design.tiers.len() >= *count,
         Goal::Material(name) => ctx
             .material
@@ -410,9 +597,13 @@ pub fn goal_met(goal: &Goal, ctx: &GoalContext<'_>) -> bool {
             .is_some_and(|current| current.trim().eq_ignore_ascii_case(name.trim())),
         // A zero-tier design "solves" to its bare preform -- not the stone a step asks for.
         Goal::SolvedClosed => ctx.solved_closed && !ctx.design.tiers.is_empty(),
-        Goal::YieldApplied => ctx.design.girdle_diameter_mm.is_some(),
-        Goal::ViewMode(mode) => ctx.view_mode == Some(*mode),
-        Goal::InspectorTab(tab) => ctx.inspector_tab == Some(*tab),
+        Goal::YieldApplied => ctx
+            .design
+            .girdle_diameter_mm
+            .is_some_and(valid_girdle_width),
+        Goal::ViewMode(mode) => ctx.reported_view_mode() == Some(*mode),
+        Goal::InspectorTab(tab) => ctx.reported_inspector_tab() == Some(*tab),
+        Goal::Ui(fact) => fact.holds(ctx.facts),
         Goal::FreshDesign {
             gear_teeth,
             symmetry_order,
@@ -425,7 +616,22 @@ pub fn goal_met(goal: &Goal, ctx: &GoalContext<'_>) -> bool {
                 && design.meta.symmetry_order == *symmetry_order
                 && design.meta.mirror == *mirror
         }
-        Goal::ConcaveTiersAtLeast(count) => ctx.design.concave_tiers.len() >= *count,
+        Goal::GearIndexOffset(wanted) => {
+            (ctx.design.meta.gear_index_offset - wanted).abs() <= rebuilt::SETTING_TOLERANCE
+        }
+        Goal::CheaterOffset { tier, offset_deg } => {
+            tier_position(ctx.design, tier).is_some_and(|at| {
+                (ctx.design.cheater_offset_deg(at).unwrap_or(0.0) - offset_deg).abs()
+                    <= rebuilt::SETTING_TOLERANCE
+            })
+        }
+        Goal::ConcaveTierMatches { tier, tol_deg } => {
+            let gear = f64::from(ctx.design.meta.gear_teeth_abs());
+            ctx.design
+                .concave_tiers
+                .iter()
+                .any(|cut| rebuilt::same_concave(cut, tier, gear, *tol_deg))
+        }
         Goal::DesignRebuilt {
             target,
             angle_tol_deg,
@@ -445,16 +651,5 @@ pub fn goal_met(goal: &Goal, ctx: &GoalContext<'_>) -> bool {
 /// never met.
 #[must_use]
 pub fn tier_has_meet_pick(design: &Design, name: &str) -> bool {
-    design
-        .tiers
-        .iter()
-        .position(|tier| has_name(tier, name))
-        .is_some_and(|at| design.tier_meet_pick(at).is_some())
-}
-
-/// Whether `tier` is known by `name` (case and surrounding spaces do not matter).
-fn has_name(tier: &ConstraintTier, name: &str) -> bool {
-    tier.names()
-        .into_iter()
-        .any(|known| known.trim().eq_ignore_ascii_case(name.trim()))
+    tier_position(design, name).is_some_and(|at| design.tier_meet_pick(at).is_some())
 }

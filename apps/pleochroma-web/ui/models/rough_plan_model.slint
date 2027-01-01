@@ -1,0 +1,381 @@
+// The Rough Planner ("Library > Plan Rough..."): given a rough block, cylinder, pebble or
+// imported mesh, with optional shape cuts, it ranks the layouts of the browser library's
+// designs that yield the most weight. The screen `ui/planner/rough_planner_screen.slint`
+// shows and edits this global; the page module `src/planner` owns the model beside it, the
+// step cards, the Plan run and the planner-lane jobs.
+//
+// The contract follows the desktop's `ui/models/rough_plan.slint`: the numeric inputs are
+// strings on purpose, since Rust parses them and an invalid value comes back as `error-text`
+// rather than being clamped silently. The photo members of the desktop model (`locate_possible`,
+// `locate_inclusion`, `axis_zones_possible`, `axis_from_zones`) and its window-only `open()`
+// callback have no browser counterpart; `open`, `focus-pulse`, `open-planner()` and
+// `close-planner()` take their place. The state stays until the tab reloads.
+//
+// Named in `app.slint`'s export block together with the structs here, which is what makes
+// them Rust types.
+
+import { Theme } from "../components/theme.slint";
+
+export struct RoughMetric {
+    label: string,
+    value: string,
+}
+
+// One design's share of a layout: `count` stones of the design `entry-id`.
+export struct RoughPlanStoneGroup {
+    entry-id: int,        // LibraryModel.select_diagram(entry-id) on click
+    name: string,         // design title
+    count: int,           // stones of this design in the layout
+    detail: string,       // e.g. "5.10 x 5.10 x 3.40 mm, 0.62 ct each"
+    swatch: color,        // palette color
+    thumbnail: image,     // library preview or placeholder
+    has-thumbnail: bool,
+    metrics: [RoughMetric],
+    status: string,       // "", "design deleted", "design changed since saved", "matched by title"
+    status-level: int,    // 0 none, 1 info, 2 warn, 3 error
+    linkable: bool,       // false for a deleted design; a link is live only when this holds
+    excluded: bool,       // display copy of "this design is excluded from the planner"; change it only by calling `toggle-exclude`
+    short-name: string,   // the legend's name of the design in the 3D view ("Oval")
+}
+
+// One line of the import report of a 3D scan (an OBJ, STL or PLY rough): what the import found
+// and did. `level` colors the line's icon; `has-place` says the finding sits at a place in the
+// scan, so the line offers Show, which turns the 3D view to it (`finding-show`).
+export struct RoughFinding {
+    level: int,           // 0 ok, 1 info, 2 repaired, 3 problem
+    text: string,         // the finding in one line ("Repaired: 3 small holes filled")
+    detail: string,       // what follows from it, "" for none
+    has-place: bool,      // the finding has a place in the scan that Show can turn the view to
+}
+
+// One ranked layout.
+export struct RoughPlanResult {
+    rank: int,            // 1-based
+    total-ct: string,     // "3.71 ct"
+    yield-pct: string,    // "41.2 %"
+    stone-count: int,
+    groups: [RoughPlanStoneGroup],
+    cut-plan: string,     // multi-line text, "\n"-separated
+    yield-weight-text: string, // "" when no weight entered
+    saw-text: string,     // "5 cuts · kerf loss <= 0.21 ct"
+    thumbnail: image,
+    has-thumbnail: bool,
+    label: string,        // "", or what an alternative layout is (Best Yield (Unrefined), Best Orientation (Unrefined), Balanced (Unrefined))
+    badge: string,        // the short form of `label` for the list row ("Best orientation"); `label` in full is its tooltip
+    yield-fraction: float, // 0..1, this layout's weight relative to the best layout: the length of the yield bar
+    keep: bool,           // display copy of the Rust-owned save tick (the star); change it only by calling `toggle-keep`
+}
+
+// One stone of the selected result and what the Crystal Axis says about it.
+export struct RoughStoneRow {
+    stone: int,           // the stone's place in its result
+    group: int,           // its design row in the result card
+    title: string,        // "Stone 2: Round Brilliant"
+    angle-text: string,   // "Axis 12° from the table normal"
+    status: string,       // the rule column: a check mark, "15° off", "overridden (reason)" or ""
+    status-level: int,    // 0 no rule, 1 followed, 2 off, 3 overridden
+    color-text: string,   // biaxial materials: the color direction's angle to the table, else ""
+    locked: bool,         // a re-plan cuts the rest of the rough around this stone
+    reason: string,       // the Reason given for the stone
+    pose: int,            // the box pose chosen, 0 = the planner's own
+    can-pose: bool,       // the four box poses are offered
+    can-refit: bool,      // Re-Fit This Piece is offered
+    can-free: bool,       // Free Orientation is offered (a single-stone fit)
+    note: string,         // the answer to the stone's buttons, or what is being done
+    note-level: int,      // 0 neutral, 1 good, 2 weak, 3 error
+    working: bool,        // the stone is still being worked on: its buttons are off
+}
+
+export struct RoughCutRow {
+    kind: int,            // 0 edge, 1 corner, 2 face
+    title: string,        // "Edge Top-Front"
+    hint: string,         // muted line under the title ("azimuth has no effect at elevation ±90" for a vertical face), "" for none
+    a: string,
+    b: string,
+    c: string,            // setbacks (edge: a,b; corner: a,b,c)
+    azimuth: string,
+    elevation: string,    // face direction in degrees (app converts with libm)
+    depth: string,        // face depth mm
+    removed-text: string, // "removes 84 mm³ (1.11 ct)" or ""
+    error: string,        // "" when valid
+    face-index: int,      // edge: index into edge-options; corner: index into corner-options; face: -1
+    revision: int,        // raised when the fields must show the row's texts again, although these did not change
+}
+
+export struct SavedRoughPlanRow {
+    id: int,
+    name: string,
+    summary: string,
+    date: string,
+}
+
+export global RoughPlanModel {
+    // Whether the screen is showing; set by Rust on Library > Plan Rough... and Close.
+    in-out property <bool> open: false;
+    // Bumped by `app.slint` when the last dialog above the screen closes or the library
+    // closes over it, so the screen takes the keyboard back.
+    in-out property <int> focus-pulse: 0;
+
+    // state
+    in property <bool> running: false;                // a plan is running: the model and the saved-plan actions are locked
+    in property <bool> mesh-busy: false;              // an OBJ file is being read or a mesh scaled in the background: the rough shapes, Fit to weight and Plan are locked
+    in property <string> mesh-busy-text: "";          // what that work is called ("Reading the OBJ file..."), "" when none runs
+
+    // layout and the four steps of the left column
+    in-out property <bool> narrow: false;             // the screen is under 1180 px wide: narrower columns; the screen sets it from its own width
+    in-out property <int> open-step: 0;               // the open step of the left column: 0 Rough, 1 Crystal Axis, 2 Shape Cuts, 3 Plan Settings, -1 none; the screen sets it on a header click
+    in property <[bool]> step-done: [false, false, false, false];   // a step is complete (its number turns into a check); Rust fills the four entries
+    in property <[string]> step-summary: ["", "", "", ""];          // the one-line summary of each closed step; Rust fills it
+    in property <[string]> step-error: ["", "", "", ""];            // the error line of a step, "" for none (a red dot marks the header); Rust fills it
+    in property <string> rough-subtitle: "";          // the header's line under the title ("Tourmaline block · 30 × 60 × 20 mm · 94.40 ct · 4 shape cuts")
+
+    // 3D scan (an imported OBJ, STL or PLY rough)
+    in property <bool> scan-card-shown: false;        // the rough is a scan, one is being read, or a refused file can be tried in another unit
+    in property <bool> scan-reading: false;           // a scan file is being read (not an inclusion, not a scaling)
+    in property <string> scan-file: "";               // the scan's file name
+    in property <bool> scan-can-reread: false;        // the shown scan's file bytes are held, so it can be read again (not so for a scan saved with a plan)
+    in property <string> scan-stats: "";              // "48,212 triangles · 1 cavity"
+    in property <string> scan-size-text: "";          // the bounding box in mm ("30.1 × 58.7 × 21.4 mm")
+    in property <int> scan-verdict: -1;               // -1 no scan, 0 planned on the scan itself, 1 planned on its convex outline
+    in property <string> scan-verdict-text: "";       // the words of the verdict badge
+    in property <string> scan-refusal-file: "";       // the name of the file that was not used
+    in property <string> scan-refusal-text: "";       // why the last file was not used, "" for none
+    callback dismiss-scan-refusal();                  // take the refused file's block away
+    in property <[RoughFinding]> scan-findings;       // the import report's lines
+    in property <float> scan-progress: -1;            // 0..1 while a mesh file is read, -1 when the parser cannot count
+    in-out property <bool> show-problems: true;       // the view colors the repaired and crossing places of the scan
+    in-out property <bool> show-outline: false;       // the view draws the outline the planner uses as a ghost
+    callback finding-show(int);                       // Show on a finding of `scan-findings`: turn the view to its place
+    callback rescan-units(int);                       // read the same scan file again in the unit at this index of the unit list (the order of `mesh-unit-index`)
+
+    // view tooltip (Rust fills it from the hover pick; positions are in the view area's coordinates)
+    in property <bool> hover-tip-visible: false;
+    in property <length> hover-tip-x: 0px;
+    in property <length> hover-tip-y: 0px;
+    in property <string> hover-tip-title: "";
+    in property <[string]> hover-tip-lines;
+    in property <color> hover-tip-color: Theme.text-muted;
+    in property <int> legend-selected: -1;            // the design row picked in the view legend, -1 for none
+    callback legend-picked(int);                      // a legend entry (design group) was clicked
+
+    // running, results tabs
+    in property <string> best-so-far-text: "";        // "6 layouts so far · best 29.43 ct · about 3 s left"
+    in-out property <int> results-tab: 0;             // the right column's tab: 0 Layouts, 1 Saved Plans
+    in property <bool> stopped-at-limit: false;       // the last plan stopped at the scan time limit
+    in property <int> more-time-secs: 0;              // the limit in seconds that Plan Again with More Time uses, 0 when there is no larger one
+    callback plan-more-time();                        // Plan Again with More Time: plan again with `more-time-secs`
+
+    // inputs (strings parsed in Rust; invalid input -> error-text)
+    in-out property <string> rough-x: "";
+    in-out property <string> rough-y: "";
+    in-out property <string> rough-z: "";
+    in-out property <int> max-designs: 1;           // SpinBox 1..=99: the most different designs a layout may use (the stones are capped by max-stones)
+    in-out property <int> max-stones: 0;            // SpinBox 0..=99: the most stones a layout may hold in all, 0 = no limit
+    in-out property <string> time-limit-secs: "120"; // "Scan plan time limit" in seconds, 0 = no limit; shown while `time-limit-applies`
+    in property <bool> time-limit-applies: false; // the next plan can be stopped by the Scan Plan Time Limit (a rough with a mesh, or a locked stone in the selected layout); Rust pushes it
+    in property <[string]> materials;               // filled by Rust when the screen opens
+    in-out property <int> material-index: 0;
+    in-out property <bool> losses-open: false;
+    in-out property <string> kerf-mm: "0.30";
+    in-out property <string> allowance-mm: "0.20";
+    in-out property <string> skin-mm: "0.00";
+    in-out property <string> min-width-mm: "1.00";
+    in-out property <bool> use-filter: true;        // true = current library filter, false = whole library
+    in property <int> filter-count: 0;              // designs in the current filter (set on open; -1 = still counting)
+    in property <int> library-count: 0;             // designs in the whole library (set on open; -1 = still counting)
+    in property <string> filter-count-text: "";     // `filter-count` with thousands separators ("1,234"); "counting..." while -1, "" before any count
+    in property <string> library-count-text: "";    // the same for `library-count`
+    in property <[int]> excluded-ids;               // entry ids of the designs the planner leaves out, in the order of `excluded-names`
+    in property <[string]> excluded-names;          // their titles, parallel to `excluded-ids`
+    in property <int> excluded-count: 0;            // how many designs are excluded; Rust pushes it with the two lists
+    in-out property <bool> excluded-open: false;    // the "Excluded designs" list under the candidate choice is open (UI-only)
+
+    // rough base & live model
+    in-out property <int> base-kind: 0;            // 0 block, 1 cylinder, 2 pebble, 3 imported mesh
+    in-out property <string> cyl-diameter: "";
+    in-out property <string> cyl-length: "";
+    in-out property <int> cyl-axis: 1;             // 0 x, 1 y, 2 z
+    in-out property <string> weighed-ct: "";
+    in property <[RoughCutRow]> cuts;
+    in-out property <int> selected-cut: -1;
+    in-out property <int> focus-cut-row: -1;       // a cut row that was just added: its first field takes the keyboard focus (and resets this to -1)
+    in property <bool> can-undo;
+    in property <bool> can-redo;
+    in property <string> model-text;               // "Model 257 mm³ · 3.40 ct (Quartz, SG 2.65)"
+    in property <string> weight-check-text;
+    in property <int> weight-check-level;          // 0 none, 1 ok, 2 close, 3 bad
+    in property <string> model-error;              // "" when the model is valid
+    in property <[string]> edge-options;           // 12 names, Rust-filled, fixed order
+    in property <[string]> corner-options;         // 8 names, Rust-filled, fixed order
+    in property <bool> links-enabled: true;        // false for a remote library: every library link is disabled
+    in-out property <bool> show-cut-faces: true;   // model mode: tint the cut faces
+    in property <int> keep-count;                  // results with `keep` set; Slint cannot count them, Rust pushes it with every keep change
+    in property <string> save-label: "Save All..."; // the footer's Save button text, drawn by Rust: "Save 2 Starred..." or "Save All...", pushed with `keep-count`
+
+    // 3D view
+    in property <image> view-image;
+    in-out property <int> view-mode: 0;            // 0 model, 1 selected result
+    in property <string> view-hint;
+    in-out property <bool> show-rough: true;
+    in-out property <bool> show-saw: true;
+    in-out property <bool> show-stones: true;
+    in-out property <bool> face-from-view-armed: false;
+    in-out property <int> selected-result: -1;
+    in-out property <int> selected-group: -1;
+
+    // progress
+    in property <float> progress-fraction: 0;       // 0..1
+    in property <string> stage: "";                 // "Measuring designs 120 / 3,299", "Planning: cut orders (3 of 6 finished)", "Refining"
+
+    // outcome
+    in property <string> error-text: "";            // input or run error, shown in red, empty = none
+    in property <[RoughPlanResult]> results;
+    in property <string> summary: "";               // e.g. "10 layouts from 2,431 designs -- 3.2 s"
+    in property <int> skipped-count: 0;             // angle-table + unbounded rows
+    in-out property <bool> results-unsaved: false;  // the results on screen are a fresh plan that has not been saved
+    in-out property <string> status-text: "";       // neutral one-line note ("Saved 3 layouts as ..."), empty = none
+    in-out property <int> status-level: 0;          // color of `status-text`: 0 neutral, 1 warning (for example a staleness note)
+    in-out property <bool> view-busy: false;        // the 3D view is being redrawn
+    in-out property <int> expanded-index: -1;       // which result's cut plan is open (UI-only)
+
+    // saved plans
+    in property <[SavedRoughPlanRow]> saved-plans;
+    in property <string> loaded-banner;            // "" when not showing a saved plan
+    in-out property <bool> save-name-open: false;
+    in-out property <string> save-name;
+    in property <bool> save-selected-only: false; // which button opened the name row: true = the starred results, false = all of them
+    in-out property <bool> confirm-replace-open: false; // asking whether to replace results that have not been saved
+    in-out property <int> confirm-replace-count: 0; // layouts that would be replaced
+    in-out property <bool> confirm-overwrite-open: false; // asking whether to replace the saved plan that already has the typed name
+    in-out property <string> confirm-overwrite-name: ""; // the name of that saved plan
+    in-out property <string> confirm-overwrite-detail: ""; // the whole question, built by the shared text
+
+    // Crystal Axis of the rough, the rule the stones are oriented by, and the stones' rows
+    in property <bool> axis-available: false;       // the material has a crystal axis (it is not isotropic)
+    in property <bool> axis-biaxial: false;         // the material is biaxial: the Second Axis field is shown
+    in property <bool> axis-set: false;             // the rough's crystal axis is set (not Unknown)
+    in-out property <string> axis-tilt: "";         // degrees from the rough's Y axis
+    in-out property <string> axis-azimuth: "";      // degrees around Y, from X toward Z
+    in-out property <string> axis-second: "";       // the Second Axis turn in degrees, "" = the material's own
+    in property <string> axis-sentence: "";         // the axis in words
+    in property <string> axis-note: "";             // the result of the last pick, fit or typed value
+    in property <int> axis-note-level: 0;           // 0 neutral, 1 good, 2 weak, 3 error
+    in property <int> axis-pick: 0;                 // 0 none, 1 a face is awaited, 2 the first end of an edge, 3 its second end
+    in property <string> axis-stale-text: "";       // "Rules changed since planning..." or ""
+    in property <string> rule-line: "";             // "Stones are oriented to the crystal axis: ..."
+    in property <[string]> rule-kind-names;         // the kinds of rule the material offers
+    in property <int> plan-rule-choice: 0;          // 0 material default, 1 ignore the axis, 2 own rule
+    in-out property <int> plan-rule-kind: 0;
+    in property <int> plan-rule-hold: 0;            // 0 Preferred, 1 Required
+    in-out property <string> plan-rule-tolerance: "";
+    in-out property <string> plan-rule-weight: "";
+    in-out property <string> plan-rule-tilt: "";
+    in-out property <string> plan-rule-azimuth: "";
+    in-out property <string> plan-rule-reason: "";
+    in property <int> design-rule-entry: -1;        // the selected design row's entry id, -1 for none
+    in property <string> design-rule-title: "";
+    in property <int> design-rule-choice: 0;        // 0 follow the plan, 1 ignore the axis, 2 own rule
+    in-out property <int> design-rule-kind: 0;
+    in property <int> design-rule-hold: 0;
+    in-out property <string> design-rule-tolerance: "";
+    in-out property <string> design-rule-weight: "";
+    in-out property <string> design-rule-tilt: "";
+    in-out property <string> design-rule-azimuth: "";
+    in-out property <string> design-rule-reason: "";
+    in property <string> design-rule-error: "";    // why the last typed value of this rule was refused
+    in property <[RoughStoneRow]> stone-rows;       // the stones of the selected result
+    in property <string> stone-rows-note: "";       // "The locked stone is cut first; ..." or ""
+    in property <int> free-stone: -1;               // the stone being turned by hand, -1 for none
+
+    // callbacks
+    callback open-planner();                        // Library > Plan Rough... -> Rust opens the screen
+    callback close-planner();                       // the header's Close -> Rust hides the screen; its state stays
+    callback plan();                                // Plan button
+    callback cancel();                              // Cancel while running
+    callback select-design(int);                    // entry-id -> Rust calls the LibraryModel select path
+
+    callback set-base(int);
+    in-out property <int> mesh-unit-index: 0;       // unit of a mesh file's numbers: 0 mm, 1 cm, 2 m, 3 inch, 4 um (the order of mesh_io::MeshUnit::ALL); kept for the session
+    in property <[string]> mesh-units: ["mm", "cm", "m", "inch", "\u{00B5}m"]; // the labels of the unit boxes, in the order of `mesh-unit-index` (mesh_io::MeshUnit::label; Rust never writes it)
+    callback import-obj();                          // pick an OBJ, STL or PLY file; a closed mesh (or else its convex outline) becomes the rough
+    in property <bool> inclusions-possible: false;  // every rough takes inclusions (a block, a cylinder and a pebble keep them beside their sizes); Rust pushes it with every model change
+    in property <[string]> inclusion-rows;          // one line per inclusion of the rough, its margin included, in the order added
+    in-out property <string> inclusion-margin: "0.3"; // the margin a new inclusion gets, in mm: stones keep this far from it ("" is the default, 0.3)
+    callback add-inclusion();                       // add an inclusion of the kind in `inclusion-kind-index`: a mesh file (a picker opens; the unit is `mesh-unit-index`) or a typed shape; the margin is `inclusion-margin`
+    callback remove-inclusion(int);                 // row of `inclusion-rows`
+    in property <bool> inclusion-placement-possible: false; // the rough is a block, a cylinder or a pebble: its inclusions are placed by typed numbers (kind box, X/Y/Z, sizes). False for an imported mesh, whose inclusion file shares the rough file's coordinates and is always a mesh file
+    in property <[string]> inclusion-kinds: ["Mesh File", "Sphere", "Ellipsoid", "Box"]; // the labels of the kind box, in the order of `inclusion-kind-index` (Rust never writes it)
+    in-out property <int> inclusion-kind-index: 0;  // 0 Mesh File, 1 Sphere, 2 Ellipsoid, 3 Box (the order of mesh_io::InclusionKind::ALL); ignored for an imported mesh
+    in-out property <string> inclusion-x-mm: "";    // position of the inclusion's centre in mm from the uncut rough's corner; an empty field is the rough's centre on that axis; a mesh file is placed by the centre of its bounding box
+    in-out property <string> inclusion-y-mm: "";
+    in-out property <string> inclusion-z-mm: "";
+    in property <string> inclusion-centre-text: ""; // the rough's centre as "15.0, 10.0, 5.0" (what an empty position means); Rust pushes it with every model change
+    in-out property <string> inclusion-size-x-mm: ""; // sizes in mm of a typed shape: Sphere reads only this one (its diameter); Ellipsoid the axis lengths x, y, z; Box the edge lengths x, y, z; no default, an empty field is refused
+    in-out property <string> inclusion-size-y-mm: "";
+    in-out property <string> inclusion-size-z-mm: "";
+    callback base-field-committed();               // any base/material/weight field committed
+    callback fit-to-weight();                       // Fit to weight: scales the model to the typed carat
+    callback add-cut(int);                         // kind
+    callback remove-cut(int);
+    callback cut-field-edited(int, int, string);   // row, field (0 a,1 b,2 c,3 azimuth,4 elevation,5 depth), text
+    callback cut-field-committed(int);
+    callback undo-shape();
+    callback redo-shape();
+    callback view-resized(length, length);
+    callback view-orbit(length, length);           // drag deltas
+    callback view-zoom(float);
+    callback view-drag-begin();
+    callback view-drag-end();
+    callback view-hover(length, length);
+    callback view-click(length, length);
+    callback view-double-click(length, length);
+    callback view-preset(int);                     // 0 front, 1 top, 2 side, 3 reset
+    // A pointer event of the 3D view picture: kind 0 press (left), 1 move (buttons 1 while the
+    // left button is held, 0 for a hover), 2 release or cancel, 3 wheel (buttons = delta in
+    // pixels), 4 double-click, 5 the pointer leaving the picture.
+    callback view-pointer(int, length, length, float);
+    callback select-result(int);
+    callback select-group(int, int);              // result, group
+    callback cut-plan-toggled(int);               // a result's Cut Plan was folded open (its row) or shut (-1); Rust only tells a running tutorial
+    callback show-result-in-library(int);
+    callback show-all-in-library();
+    callback open-in-editor(int, int);            // result, group: Rust opens the first stone's design in the editor with the piece of rough as its preform, at the stone's real size
+    callback begin-save(bool);                    // true = selected only
+    callback confirm-save();                      // uses save-name
+    callback confirm-replace(bool);               // answer to the replace question: true = replace, false = keep the results
+    callback confirm-overwrite(bool);             // answer to the replace-saved-plan question: true = replace it, false = cancel and keep the name row open
+    callback open-saved(int);                     // a saved plan's number
+    callback rename-saved(int, string);           // a saved plan's number and its new name
+    callback delete-saved(int);                   // a saved plan's number; the card has asked already
+    callback export-saved(int);                   // a saved plan's number
+    callback import-saved();
+    callback show-saved-plans();                  // the Saved Plans tab was selected (click or Ctrl+O): Rust refreshes the list
+    callback replan-loaded();
+    callback new-model();
+    callback cut-faces-changed(int, int);          // row, new face-index
+    callback toggle-keep(int);                     // result row: Rust flips `keep` and re-pushes the row
+    callback toggle-exclude(int);                  // entry-id: Rust flips the design's planner exclusion in the library and re-pushes the lists and the row flags
+    callback restore-excluded(int);                // entry-id: Rust clears the design's planner exclusion
+    callback restore-all-excluded();               // Rust clears every planner exclusion
+    callback open-help();                          // "?" button
+    callback cut-selected(int);                    // a cut row became the selected one: Rust asks for its figures
+    callback view-toggles-changed();               // A layer or Face from View was switched: Rust looks under the pointer again and redraws.
+    callback axis-make-set();                      // Unknown -> Set: the crystal axis along the rough's Y axis, one undo step
+    callback axis-unknown();                       // Set -> Unknown, one undo step
+    callback axis-edit(int, string);               // field (0 tilt, 1 azimuth, 2 Second Axis), text
+    callback axis-pick-start(int);                 // 0 cancel, 1 Align to Face, 2 Align to Edge
+    callback axis-fit-length();                    // Fit to Crystal Length
+    callback rule-edit(int, int, string);          // entry id (-1 the plan), field (0 choice, 1 kind, 2 hold, 3 tolerance, 4 weight, 5 tilt, 6 azimuth, 7 reason), text
+    callback stone-action(int, int, string);       // stone, action (0 box pose, 1 free orientation on/off, 2 re-fit, 3 lock/unlock, 4 reason), text
+    callback stone-reason-edited(int, string);     // stone, the text typed so far
+    callback settle-fields() -> bool;              // apply what is typed; false: a text could not be applied
+
+    // the field whose text could not be applied
+    in-out property <string> refused-field: "";     // its id, "" for none
+    in property <string> refused-text: "";          // why
+    public pure function problem(field: string) -> string {
+        return field != "" && self.refused-field == field ? self.refused-text : "";
+    }
+    // The Plan Settings form changed a cap or the candidate set: Rust refreshes the step cards.
+    callback settings-changed();
+}

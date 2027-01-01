@@ -1,5 +1,5 @@
 //! The zone suggestion on a stone shaped like a prismatic crystal (a hexagonal prism with a rough
-//! skin), the case of the review finding CN-4.
+//! skin).
 //!
 //! A stone with a prismatic skin and NO zones must not be offered zones. The photos alone cannot
 //! promise that: the prism's faces bend the backlight into regions of different brightness, and
@@ -8,7 +8,7 @@
 //! the evidence, and these tests go the same way: the photos are fitted as ONE color, and the
 //! suggestion reads the residual maps of that fit.
 //!
-//! The first test is the finding's confirmation on that path (uniform truth, RAW noise, the
+//! The first test covers that path (uniform truth, RAW noise, the
 //! eight-camera ring, default options): the fit sees no structure and nothing is offered. The
 //! second shows that the same mesh still gets its boundary suggested when the stone is really
 //! zoned. Both run at the size of the boundary tests, with the quick fit settings.
@@ -179,7 +179,7 @@ fn an_unzoned_hexagonal_prism_gets_no_zone_suggestion_after_its_fit() {
     }
 }
 
-/// The same mesh with a real zone, the bicolour stone (the half space `x >= 0` against the rest),
+/// The same mesh with a real zone, the bicolor stone (the half space `x >= 0` against the rest),
 /// still gets its boundary suggested. Its photos are fitted as ONE color (the records of the fit
 /// are traced without the zone), the fit's residual shows the two halves, and the suggestion
 /// reads them. The three cameras look along directions inside the boundary plane, the case the
@@ -200,7 +200,7 @@ fn a_bicolour_hexagonal_prism_gets_its_boundary_suggested_after_a_fit_of_one_col
         colour: ColourCase::UniformPale,
         ..spec
     });
-    let fit = fit_of(&setup.trace(), &photos, "the bicolour prism as one color");
+    let fit = fit_of(&setup.trace(), &photos, "the bicolor prism as one color");
     assert!(
         fit.suggest_zoning,
         "the fit of one color to the zoned stone sees no structure (structured score {}, residual \

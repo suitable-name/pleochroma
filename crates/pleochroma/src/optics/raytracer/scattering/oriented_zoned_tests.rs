@@ -5,17 +5,17 @@
 use super::{
     super::{
         NUM_CHANNELS,
-        absorption::channel_absorption_alphas_assigned,
+        absorption::channel_absorption_alphas_solved,
         camera::{Camera, Ray},
         environment::LightingPreset,
         refraction::{RayMaterialContext, build_ray_wavelength_cache},
         sampling::hash_u32,
-        transport::trace_spectral_ray,
+        transport::{TraceRay, trace_spectral_ray},
         zoned::optical_depths,
     },
     hg::{ZonedScatterParams, maybe_scatter_or_extinguish_zoned},
-    oriented::{OrientedMedium, maybe_scatter_oriented},
-    oriented_zoned::{maybe_scatter_oriented_zoned, zoned_hero_free_flight},
+    oriented::{OrientedMedium, OrientedSegment, maybe_scatter_oriented},
+    oriented_zoned::maybe_scatter_oriented_zoned,
 };
 use crate::{
     geometry::cuts::StandardGemCuts,
@@ -102,8 +102,8 @@ fn a_single_covering_zone_matches_the_homogeneous_oriented_estimator() {
     let cache_zoned = build_ray_wavelength_cache(&ctx_zoned);
     let zoned_cache = cache_zoned.zoned.as_ref().expect("zoned cache");
     let k_hat = Vec3::new(1.0, 0.2, 0.3).normalize();
-    let zone_alphas = zoned_cache.zone_alphas(&ctx_zoned, &cache_zoned, k_hat, false);
-    let alphas = channel_absorption_alphas_assigned(&ctx_plain, &cache_plain, k_hat, false);
+    let zone_alphas = zoned_cache.zone_alphas_solved(&ctx_zoned, &cache_zoned, k_hat, false, None);
+    let alphas = channel_absorption_alphas_solved(&ctx_plain, &cache_plain, k_hat, false, None);
     let medium = OrientedMedium {
         set: &set,
         sigma_hg_model: 0.1,
@@ -122,24 +122,18 @@ fn a_single_covering_zone_matches_the_homogeneous_oriented_estimator() {
     for rng_seed in 0..96_u32 {
         let (mut stokes_h, mut stokes_z) = (unit_stokes(), unit_stokes());
         let (mut pdf_h, mut pdf_z) = ([1.0_f32; NUM_CHANNELS], [1.0_f32; NUM_CHANNELS]);
-        let homogeneous = maybe_scatter_oriented(
-            &medium,
-            &alphas,
-            ray.dir,
-            hit_t,
-            rng_seed,
-            0,
-            &mut stokes_h,
-            &mut pdf_h,
-        );
-        let zoned = maybe_scatter_oriented_zoned(
-            &medium,
-            zoned_cache,
-            &zone_alphas,
+        let segment = OrientedSegment {
+            medium: &medium,
             ray,
             hit_t,
             rng_seed,
-            0,
+            bounce: 0,
+        };
+        let homogeneous = maybe_scatter_oriented(segment, &alphas, &mut stokes_h, &mut pdf_h);
+        let zoned = maybe_scatter_oriented_zoned(
+            segment,
+            zoned_cache,
+            &zone_alphas,
             &mut stokes_z,
             &mut pdf_z,
         );
@@ -186,13 +180,13 @@ fn a_single_covering_zone_matches_the_homogeneous_oriented_estimator() {
 }
 
 /// The two-zone haze host: the base zone absorbs red, the half space `x > 0` absorbs blue.
-fn bicolour_host(scale: f32) -> GemMaterial {
+fn bicolor_host(scale: f32) -> GemMaterial {
     let band = |centre: f32, width: f32, peak: f32| {
         ZoneAbsorption::per_mm(AbsorptionTensor::isotropic(vec![AbsorptionBand::new(
             centre, width, peak,
         )]))
     };
-    probe("bicolour haze host")
+    probe("bicolor haze host")
         .with_zoning(ZonedAbsorption {
             frame: ZoneFrame::IDENTITY,
             base: band(620.0, 50.0, 0.25),
@@ -216,7 +210,7 @@ fn bicolour_host(scale: f32) -> GemMaterial {
 #[test]
 fn zoned_haze_survival_is_unbiased_through_two_zones() {
     let scale = 3.0f32;
-    let host = bicolour_host(scale);
+    let host = bicolor_host(scale);
     let dir = Vec3::new(0.7, 0.1, 0.7).normalize();
     let origin = Vec3::new(-0.4, 0.1, -0.3);
     let length = 1.2f32;
@@ -224,7 +218,7 @@ fn zoned_haze_survival_is_unbiased_through_two_zones() {
     let ctx = context(&host);
     let cache = build_ray_wavelength_cache(&ctx);
     let zoned = cache.zoned.as_ref().expect("a zoned cache");
-    let zone_alphas = zoned.zone_alphas(&ctx, &cache, dir, false);
+    let zone_alphas = zoned.zone_alphas_solved(&ctx, &cache, dir, false, None);
     let lengths = zoned.lengths_mm(origin, dir, 0.0, length, scale);
     assert!(
         lengths[0] > 0.0 && lengths[1] > 0.0,
@@ -291,41 +285,12 @@ fn zoned_haze_survival_is_unbiased_through_two_zones() {
     }
 }
 
-/// The free-flight inversion at its edge: a target equal to the hero's total depth survives
-/// (`None`); one just below it scatters (`Some`) at a distance within the segment.
-#[test]
-fn zoned_hero_free_flight_edge_cases() {
-    let hit_t = 1.0f32;
-    // A linear depth of 2 per unit length: the total is exactly 2.
-    let depth_to = |t: f32| [2.0 * t; NUM_CHANNELS];
-    let depth_full = 2.0f32;
-    assert_eq!(
-        zoned_hero_free_flight(&depth_to, 0, hit_t, depth_full, depth_full),
-        None
-    );
-    assert_eq!(
-        zoned_hero_free_flight(&depth_to, 0, hit_t, depth_full + 1.0, depth_full),
-        None
-    );
-    let just_below = f32::from_bits(depth_full.to_bits() - 1);
-    let t_free = zoned_hero_free_flight(&depth_to, 0, hit_t, just_below, depth_full)
-        .expect("a target just below the total depth scatters");
-    assert!(
-        t_free <= hit_t && t_free > 0.99 * hit_t,
-        "t_free {t_free} must sit at the end of the segment"
-    );
-    // A zero target scatters at the very start.
-    let early = zoned_hero_free_flight(&depth_to, 0, hit_t, 0.0, depth_full)
-        .expect("a zero target scatters");
-    assert!((0.0..1e-6).contains(&early), "early {early}");
-}
-
 /// The mean of a grid of rays through the whole tracer (the studio rig has no NEE).
 fn mean_radiance(material: &GemMaterial) -> Vec3 {
     const GRID: usize = 10;
     const SAMPLES: u32 = 24;
     let planes = StandardGemCuts::standard_round_brilliant();
-    let camera = Camera::new(0.35, 0.28, 5.0, 18.0);
+    let camera = Camera::new(0.35, 0.28, 5.0, 18.0).expect("a fixed pose is a valid camera");
     let mut sum = Vec3::ZERO;
     for iy in 0..GRID {
         for ix in 0..GRID {
@@ -334,13 +299,15 @@ fn mean_radiance(material: &GemMaterial) -> Vec3 {
                 let pixel_id = u32::try_from(iy * GRID + ix).expect("a small grid");
                 let seed = hash_u32(pixel_id ^ hash_u32(s ^ 0x5CA7));
                 sum += trace_spectral_ray(
-                    ray,
+                    TraceRay {
+                        initial_ray: ray,
+                        max_bounces: 16,
+                        environment: LightingPreset::Daylight.studio(1.0, 0.4, 0.35),
+                        rng_seed: seed,
+                        hero_rand: crate::optics::raytracer::unit_from_u32(hash_u32(seed)),
+                    },
                     &planes,
                     material,
-                    16,
-                    LightingPreset::Daylight.studio(1.0, 0.4, 0.35),
-                    seed,
-                    (hash_u32(seed) as f32) / 4_294_967_295.0,
                     None,
                 );
             }

@@ -8,7 +8,7 @@ use super::super::{
     super::{
         camera::Ray, environment::LightingPreset, intersect::build_plane_soa, sampling::hash_u32,
     },
-    trace_spectral_ray_with_finish_soa,
+    TraceRay, trace_spectral_ray_with_finish_soa,
 };
 use crate::{geometry::cuts::StandardGemCuts, optics::materials::GemMaterial};
 use glam::Vec3;
@@ -33,17 +33,19 @@ fn samples_with_glare(glare: f32) -> Vec<Vec3> {
     (0..SAMPLES)
         .map(|i| {
             let seed = 4000 + i;
-            let hero_rand = (hash_u32(seed) as f32) / 4_294_967_295.0;
+            let hero_rand = crate::optics::raytracer::unit_from_u32(hash_u32(seed));
             trace_spectral_ray_with_finish_soa(
-                ray,
+                TraceRay {
+                    initial_ray: ray,
+                    max_bounces: 12,
+                    environment: env,
+                    rng_seed: seed,
+                    hero_rand,
+                },
                 &planes,
                 &plane_soa,
                 &[],
                 &diamond,
-                12,
-                env,
-                seed,
-                hero_rand,
                 None,
             )
         })
@@ -104,17 +106,19 @@ fn surface_glare_default_is_bit_identical() {
     let plain = LightingPreset::RingLights.studio(1.0, 0.85, 0.95);
     for (i, expected) in (0..SAMPLES).zip(&default_bits) {
         let seed = 4000 + i;
-        let hero_rand = (hash_u32(seed) as f32) / 4_294_967_295.0;
+        let hero_rand = crate::optics::raytracer::unit_from_u32(hash_u32(seed));
         let v = trace_spectral_ray_with_finish_soa(
-            ray,
+            TraceRay {
+                initial_ray: ray,
+                max_bounces: 12,
+                environment: plain,
+                rng_seed: seed,
+                hero_rand,
+            },
             &planes,
             &plane_soa,
             &[],
             &diamond,
-            12,
-            plain,
-            seed,
-            hero_rand,
             None,
         );
         assert_eq!(&v.to_array().map(f32::to_bits), expected, "sample {i}");

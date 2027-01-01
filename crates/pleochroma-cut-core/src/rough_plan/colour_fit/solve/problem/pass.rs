@@ -56,11 +56,11 @@ impl NormalPart {
 
     /// Adds `other` to `self`; called in chunk order.
     pub(super) fn merge(&mut self, other: &Self) {
-        for (a, b) in self.h.iter_mut().zip(&other.h) {
-            *a += b;
+        for (own, added) in self.h.iter_mut().zip(&other.h) {
+            *own += added;
         }
-        for (a, b) in self.g.iter_mut().zip(&other.g) {
-            *a += b;
+        for (own, added) in self.g.iter_mut().zip(&other.g) {
+            *own += added;
         }
         self.data_cost += other.data_cost;
         self.chi2 += other.chi2;
@@ -82,57 +82,71 @@ pub(in super::super) struct PixelPass<'a> {
 impl PixelPass<'_> {
     /// Adds the residuals of one pixel to `part`.
     pub(in super::super) fn add(&self, part: &mut NormalPart, px: &PixelJacobian<'_>) {
-        let (np, n, k) = (self.np, self.n, self.k);
+        let (np, unknowns, huber_k) = (self.np, self.n, self.k);
         let slot = px.view_slot;
         if !self.active[slot] {
             return;
         }
         let view = &self.views[slot];
-        let s = view.inv_sigma[px.pixel];
-        let o = view.obs[px.pixel];
+        let inv_sigma = view.inv_sigma[px.pixel];
+        let observed = view.obs[px.pixel];
         let gain = self.gains[slot];
-        let q = np + slot;
+        let gain_index = np + slot;
         let NormalPart {
-            h,
-            g,
+            h: hessian,
+            g: gradient,
             data_cost,
             chi2,
             chi2_robust,
             count,
             row,
         } = part;
-        for c in 0..3 {
-            let sc = f64::from(s[c]);
-            if sc == 0.0 {
+        for channel in 0..3 {
+            let sigma_weight = f64::from(inv_sigma[channel]);
+            if sigma_weight == 0.0 {
                 continue;
             }
-            let u = sc * (f64::from(o[c]) - gain * px.rgb[c]);
-            let a = u.abs();
-            let w = if a <= k { 1.0 } else { k / a };
-            *data_cost += if a <= k {
-                0.5 * u * u
+            let predicted = gain * px.rgb[channel];
+            let whitened = sigma_weight * (f64::from(observed[channel]) - predicted);
+            let magnitude = whitened.abs();
+            let huber_weight = if magnitude <= huber_k {
+                1.0
             } else {
-                k * a - 0.5 * k * k
+                huber_k / magnitude
             };
-            *chi2 += u * u;
-            *chi2_robust += w * u * u;
+            *data_cost += if magnitude <= huber_k {
+                0.5 * whitened * whitened
+            } else {
+                let linear = huber_k * magnitude;
+                let offset = 0.5 * huber_k * huber_k;
+                linear - offset
+            };
+            let square = whitened * whitened;
+            *chi2 += square;
+            let robust_square = huber_weight * whitened * whitened;
+            *chi2_robust += robust_square;
             *count += 1;
-            let factor = -sc * gain;
-            let jac = &px.jacobian[c * np..(c + 1) * np];
+            let factor = -sigma_weight * gain;
+            let jac = &px.jacobian[channel * np..(channel + 1) * np];
             for j in 0..np {
                 row[j] = factor * jac[j];
             }
-            let row_gain = factor * px.rgb[c];
+            let row_gain = factor * px.rgb[channel];
             for j in 0..np {
-                let wj = w * row[j];
-                g[j] += wj * u;
-                for l in j..np {
-                    h[j * n + l] += wj * row[l];
+                let weighted = huber_weight * row[j];
+                let gradient_term = weighted * whitened;
+                gradient[j] += gradient_term;
+                for second in j..np {
+                    let hessian_term = weighted * row[second];
+                    hessian[j * unknowns + second] += hessian_term;
                 }
-                h[j * n + q] += wj * row_gain;
+                let gain_term = weighted * row_gain;
+                hessian[j * unknowns + gain_index] += gain_term;
             }
-            g[q] += w * u * row_gain;
-            h[q * n + q] += w * row_gain * row_gain;
+            let gain_gradient = huber_weight * whitened * row_gain;
+            gradient[gain_index] += gain_gradient;
+            let gain_hessian = huber_weight * row_gain * row_gain;
+            hessian[gain_index * unknowns + gain_index] += gain_hessian;
         }
     }
 }

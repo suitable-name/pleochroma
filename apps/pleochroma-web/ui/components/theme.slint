@@ -1,42 +1,6 @@
-// Color and radius tokens of the web app: a subset of the desktop's
-// `crates/pleochroma-ui-kit/ui/theme.slint` with the same default values, so the two apps look alike.
-export global Theme {
-    out property <color> bg-darkest: #0f1117;
-    out property <color> bg-card: #1c202c;
-    out property <color> bg-card-hover: #252b3b;
-    out property <color> bg-input: #12141c;
-    out property <color> bg-elevated: #262c3d;
-    out property <color> border-subtle: #252b3b;
-    out property <color> border-medium: #333b50;
-    out property <color> primary-glow: #3b82f633;
-    out property <color> accent-cyan: #38bdf8;
-    out property <color> accent-cyan-surface: #164e63;
-    out property <color> accent-emerald: #10b981;
-    out property <color> accent-amber: #f59e0b;
-    out property <color> accent-ruby: #f43f5e;
-    out property <color> accent-purple: #a855f7;
-    out property <color> text-primary: #f1f5f9;
-    out property <color> text-secondary: #94a3b8;
-    out property <color> text-muted: #64748b;
-    out property <color> text-disabled: #475569;
-    out property <color> danger: #f87171;
-    out property <color> success: #34d399;
-    out property <color> overlay-backdrop: #00000088;
-    out property <color> overlay-hover: #ffffff22;
-    out property <color> toast-success-surface: #064e3bcc;
-    out property <color> toast-error-surface: #7f1d1dcc;
-    out property <color> toast-warning-surface: #78350fcc;
-    out property <color> toast-info-surface: #0f172acc;
-    out property <color> toast-shadow: #000000aa;
-    // The four zones of the Zones (ASET-style) bar. Data colors, mirrored from the desktop's
-    // `crates/pleochroma-ui-kit/ui/shared/palette.slint`: red, green and blue are the same in both palettes.
-    // `aset-dark` is the one Dark token: #56627a here, and the desktop's high-contrast value is
-    // #64748b (`aset-dark-high-contrast` below; the web has no high-contrast switch yet).
-    out property <color> aset-red: #ef4444;
-    out property <color> aset-green: #22c55e;
-    out property <color> aset-blue: #6f7dff;
-    out property <color> aset-dark: #56627a;
-    out property <color> aset-dark-high-contrast: #64748b;
-    out property <length> radius-sm: 4px;
-    out property <length> radius-md: 8px;
-}
+// The browser app's color and radius tokens: the shared kit's `Theme`
+// (`crates/pleochroma-ui-kit/ui/theme.slint`), the same tokens the desktop app uses, with the
+// High Contrast palette behind `Theme.high-contrast`. `build.rs` registers the kit as the
+// Slint library `@pleochroma-kit`. Every web component keeps importing `Theme` from here.
+// New code uses a token from the kit, never a hex literal, so the High Contrast switch reaches it.
+export { Theme } from "@pleochroma-kit/theme.slint";

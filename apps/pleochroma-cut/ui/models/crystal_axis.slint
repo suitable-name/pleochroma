@@ -91,10 +91,11 @@ export global CrystalAxisModel {
     // Handle under the pointer or being dragged: -1 none, 0 Crystal Axis, 1 Second Axis.
     in property <int> hovered: -1;
     // `true` from a granted `drag_begin` until `drag_end` / `drag_cancel`.
-    in-out property <bool> dragging: false;
-    // Rust recomputes the overlay (a frame landed, or an input changed).
+    in property <bool> dragging: false;
+    // Rust recomputes the Stone tab's section and the overlay: a control, the material, the
+    // toggle or the view changed.
     callback overlay_changed();
-    // Live image size/letterbox updates only; avoids rebuilding the Stone section per frame.
+    // Only the read-only lines: the size of the picture or the camera changed.
     callback live_overlay_changed();
     // Which handle tip lies under the pointer: -1 none, 0 the Crystal Axis, 1 the Second Axis.
     callback hit_test(length, length) -> int;

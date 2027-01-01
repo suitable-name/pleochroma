@@ -14,7 +14,8 @@ component DesignRow inherits Rectangle {
 
     private property <color> chip: root.split == "Train" ? TrainerTheme.accent-green
         : root.split == "Validation" ? TrainerTheme.accent-cyan
-        : root.split == "Test" ? TrainerTheme.accent-purple : TrainerTheme.text-muted;
+        : root.split == "Test" ? TrainerTheme.accent-purple
+        : root.split == "Shared smoke" ? TrainerTheme.accent-cyan : TrainerTheme.text-muted;
 
     height: 40px;
     border-radius: 4px;
@@ -101,7 +102,7 @@ export component DatasetSection inherits Section {
         }
         Button {
             text: "Browse…";
-            enabled: TrainingController.worker_alive && TrainingController.db_state != 0;
+            enabled: TrainingController.worker_alive && TrainingController.db_state != 0 && !TrainingController.file_pending;
             accessible-label: "Browse for the facet diagram database";
             clicked => { TrainingController.pick_database(); }
             Tooltip { text: @markdown("Choose a facet_diagrams.sqlite file. It is opened read-only."); }
@@ -147,7 +148,11 @@ export component DatasetSection inherits Section {
             enabled: UiState.can_command;
             accessible-label: "Corpus mode";
             toggled => { TrainingController.toggle_corpus_mode(); }
-            Tooltip { text: @markdown("On: cycle through the training split. Off: train on the selected design only. Rebuilds the environments."); }
+            Tooltip { text: @markdown("On: cycle through the training split. Off: use the last selected training design. Validation and test designs are available in the inspector."); }
+        }
+        if !TrainingController.is_corpus_mode && TrainingController.training_focus_title != "": InfoRow {
+            label: "Training Focus";
+            value: TrainingController.training_focus_title;
         }
         LineEdit {
             placeholder-text: "Filter Designs";

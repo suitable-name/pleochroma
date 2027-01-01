@@ -3,6 +3,8 @@
 //! Every change is atomic: when the environments cannot be rebuilt for the new setting, the
 //! setting, the model and the statistics are all as they were.
 
+#![cfg(any(feature = "gui", test))]
+
 use std::sync::Arc;
 
 use pleochroma_ai::{
@@ -12,10 +14,11 @@ use pleochroma_ai::{
 };
 
 use super::{
-    Algorithm, BuildArgs, CUDA_LABEL, DeviceChoice, Hyperparams, RunnerError, Slot, TrainingRunner,
-    build_trainer, device_of_label,
+    Algorithm, BuildArgs, CUDA_LABEL, DeviceChoice, Hyperparams, RunConfig, RunnerError, Slot,
+    TrainingRunner, build_trainer, device_of_label,
     envs::{EnvKind, build_env_from_episode, pick_target},
 };
+#[cfg(feature = "gui")]
 use crate::dataset::{find_spectrum_entry, resolve_material};
 
 struct DeviceMigration {
@@ -31,7 +34,7 @@ impl TrainingRunner {
     ///
     /// [`RunnerError`] when no environment can be built.
     pub fn reset(&mut self) -> Result<(), RunnerError> {
-        self.restart_run()
+        self.restart_run(self.cfg.clone())
     }
 
     /// Switches the task. The weights are kept, the statistics and the labelled aggregate start
@@ -41,11 +44,9 @@ impl TrainingRunner {
     ///
     /// [`RunnerError`] when no environment can be built (the mode is then unchanged).
     pub fn set_mode(&mut self, mode: TrainingMode) -> Result<(), RunnerError> {
-        let previous = self.cfg.mode;
-        self.cfg.mode = mode;
-        self.restart_run().inspect_err(|_| {
-            self.cfg.mode = previous;
-        })
+        let mut candidate = self.cfg.clone();
+        candidate.mode = mode;
+        self.restart_run(candidate)
     }
 
     /// Switches the model size: the model is re-initialised and the statistics and the labelled
@@ -55,41 +56,17 @@ impl TrainingRunner {
     ///
     /// [`RunnerError`] when the trainer cannot be built or no environment can be built; the model,
     /// backend and statistics are then all as they were.
+    #[cfg(feature = "gui")]
     pub fn set_tier(&mut self, tier: ModelTier) -> Result<(), RunnerError> {
-        self.sync_update()?;
-        let choice = device_of_label(self.device_label);
-        let net = tier.init_network(self.cfg.seed);
-        // The update thread builds the replacement trainer and holds it; the old one serves until
-        // the commit below.
-        let built = self.updater.stage(BuildArgs {
-            ppo: self.cfg.ppo.clone(),
-            tier,
-            max_tiers: self.split.max_tiers,
-            device: choice,
-            seed: self.cfg.seed,
-            net: net.clone(),
-        })?;
-        let rollout_trainer = match self.build_rollout_trainer(tier, &net, built.label) {
-            Ok(trainer) => trainer,
-            Err(error) => {
-                self.updater.discard();
-                return Err(error);
-            }
-        };
-        // Environments do not depend on the model, so restart on the old model first: a failure
-        // there leaves everything untouched, and nothing can fail after the swap.
-        if let Err(error) = self.restart_run() {
-            self.updater.discard();
-            return Err(error);
-        }
-        self.updater.commit();
-        self.rollout_trainer = rollout_trainer;
-        self.net = net;
-        self.rollout_model = self.rollout_trainer.rollout_model();
-        self.cfg.tier = tier;
-        self.device_label = built.label;
-        self.warnings.extend(built.warning);
-        Ok(())
+        let mut cfg = self.cfg.clone();
+        cfg.tier = tier;
+        let net = tier.init_network(cfg.seed);
+        self.replace_model(
+            cfg,
+            net,
+            crate::stats::HoldoutLineage::new(&self.split),
+            None,
+        )
     }
 
     /// A rollout trainer of model size `tier` on the device `label` names, loaded with `net`.
@@ -122,6 +99,7 @@ impl TrainingRunner {
     ///
     /// [`RunnerError`] when trainers, native services or staged episode reconstruction fail.
     pub fn set_device(&mut self, device: DeviceChoice) -> Result<&'static str, RunnerError> {
+        let generation = self.stats.telemetry.next_adam_generation()?;
         self.sync_update()?;
         let built = self.updater.stage(BuildArgs {
             ppo: self.cfg.ppo.clone(),
@@ -130,12 +108,14 @@ impl TrainingRunner {
             device,
             seed: self.cfg.seed,
             net: self.net.clone(),
-        })?;
+        });
+        let built = self.acknowledge_setting(built)?;
         let rollout_trainer =
             match self.build_rollout_trainer(self.cfg.tier, &self.net, built.label) {
                 Ok(trainer) => trainer,
                 Err(error) => {
-                    self.updater.discard();
+                    let discarded = self.updater.discard();
+                    self.acknowledge_setting(discarded)?;
                     return Err(error);
                 }
             };
@@ -145,13 +125,17 @@ impl TrainingRunner {
         } = match self.stage_device_environments(built.label) {
             Ok(staged) => staged,
             Err(error) => {
-                self.updater.discard();
+                let discarded = self.updater.discard();
+                self.acknowledge_setting(discarded)?;
                 return Err(error);
             }
         };
         // Every fallible operation completed against staged objects. Replacing
         // the live trainers, environments and progress handle below cannot fail.
-        self.updater.commit();
+        let committed = self.updater.commit();
+        self.acknowledge_setting(committed)?;
+        self.stats.telemetry.start_if_legacy();
+        self.stats.telemetry.adam_generation = generation;
         self.rollout_trainer = rollout_trainer;
         self.rollout_model = self.rollout_trainer.rollout_model();
         if let Some(environments) = environments {
@@ -178,7 +162,8 @@ impl TrainingRunner {
         let execution = if label == CUDA_LABEL {
             let runtime = match &self.execution {
                 Some(runtime) => Arc::clone(runtime),
-                None => EnvExecution::new_cuda(0).map_err(RunnerError::Data)?,
+                None => EnvExecution::new_cuda_scoped(0, Arc::clone(&self.cancellation))
+                    .map_err(RunnerError::Data)?,
             };
             runtime.check().map_err(RunnerError::Data)?;
             Some(runtime)
@@ -246,11 +231,9 @@ impl TrainingRunner {
     ///
     /// [`RunnerError`] when no environment can be built (the setting is then unchanged).
     pub fn set_corpus_mode(&mut self, on: bool) -> Result<(), RunnerError> {
-        let previous = self.cfg.corpus_mode;
-        self.cfg.corpus_mode = on;
-        self.rebuild_slots().inspect_err(|_| {
-            self.cfg.corpus_mode = previous;
-        })
+        let mut cfg = self.cfg.clone();
+        cfg.corpus_mode = on;
+        self.apply_environment_setting(cfg, self.focus_entry)
     }
 
     /// Sample the retarget target from the whole spectrum, or use the fixed material.
@@ -258,12 +241,11 @@ impl TrainingRunner {
     /// # Errors
     ///
     /// [`RunnerError`] when no environment can be built (the setting is then unchanged).
+    #[cfg(feature = "gui")]
     pub fn set_universal_spectrum(&mut self, on: bool) -> Result<(), RunnerError> {
-        let previous = self.cfg.universal_spectrum;
-        self.cfg.universal_spectrum = on;
-        self.rebuild_slots().inspect_err(|_| {
-            self.cfg.universal_spectrum = previous;
-        })
+        let mut cfg = self.cfg.clone();
+        cfg.universal_spectrum = on;
+        self.apply_environment_setting(cfg, self.focus_entry)
     }
 
     /// Sets the fixed retarget target by name (the UI labels are accepted).
@@ -272,44 +254,71 @@ impl TrainingRunner {
     ///
     /// [`RunnerError::Dataset`] for an unknown material, or [`RunnerError`] when the environments
     /// cannot be rebuilt for it (nothing changes then).
+    #[cfg(feature = "gui")]
     pub fn set_fixed_target(&mut self, name: &str) -> Result<(), RunnerError> {
         resolve_material(name)?;
-        let canonical = find_spectrum_entry(name)?.name.to_owned();
-        let previous = std::mem::replace(&mut self.cfg.fixed_target, canonical);
-        if self.cfg.mode == TrainingMode::Retarget
-            && !self.cfg.universal_spectrum
-            && let Err(error) = self.rebuild_slots()
-        {
-            self.cfg.fixed_target = previous;
-            return Err(error);
+        let mut cfg = self.cfg.clone();
+        find_spectrum_entry(name)?
+            .name
+            .clone_into(&mut cfg.fixed_target);
+        if cfg.mode == TrainingMode::Retarget && !cfg.universal_spectrum {
+            self.apply_environment_setting(cfg, self.focus_entry)?;
+        } else {
+            self.cfg = cfg;
         }
         Ok(())
     }
 
-    /// Selects the focus stone by index into the records the data set was built from. In
-    /// single-stone mode the workers switch to it at once.
+    /// Resolve an inspector record. A training record also becomes the single-stone focus.
     ///
     /// # Errors
     ///
-    /// [`RunnerError::Data`] when the record was skipped at load time or does not exist.
+    /// A skipped or unknown record, or a training focus that fails to build.
     pub fn select_record(&mut self, record: usize) -> Result<usize, RunnerError> {
-        let entry = match self.split.by_record.get(record) {
-            Some(Some(entry)) => *entry,
-            Some(None) => {
-                return Err(RunnerError::Data(
-                    "that design was skipped at load time and cannot be trained".into(),
-                ));
+        let entry = self
+            .split
+            .by_record
+            .get(record)
+            .copied()
+            .flatten()
+            .filter(|&entry| entry < self.split.entries.len())
+            .ok_or_else(|| RunnerError::Data(format!("design #{record} is unavailable")))?;
+        if self.split.is_training_entry(entry) && self.focus_entry != entry {
+            if self.cfg.corpus_mode {
+                self.focus_entry = entry;
+            } else {
+                self.apply_environment_setting(self.cfg.clone(), entry)?;
             }
-            None => return Err(RunnerError::Data(format!("no design with index {record}"))),
-        };
-        let previous = self.focus_entry;
-        self.focus_entry = entry;
-        if !self.cfg.corpus_mode {
-            self.rebuild_slots().inspect_err(|_| {
-                self.focus_entry = previous;
-            })?;
         }
         Ok(entry)
+    }
+
+    /// The training entry used when corpus cycling is disabled.
+    #[must_use]
+    pub const fn training_focus(&self) -> usize {
+        self.focus_entry
+    }
+
+    const fn acknowledge_setting<T>(
+        &mut self,
+        result: Result<T, RunnerError>,
+    ) -> Result<T, RunnerError> {
+        if matches!(&result, Err(RunnerError::UpdaterUnavailable(_))) {
+            self.recovery_safe = false;
+        }
+        result
+    }
+
+    fn apply_environment_setting(
+        &mut self,
+        cfg: RunConfig,
+        focus: usize,
+    ) -> Result<(), RunnerError> {
+        let staged = self.stage_slots(&cfg, focus)?;
+        self.cfg = cfg;
+        self.focus_entry = focus;
+        self.install_rebuilt_slots(staged);
+        Ok(())
     }
 
     /// Validates and applies new hyperparameters atomically. In imitation mode the learning
@@ -318,6 +327,7 @@ impl TrainingRunner {
     /// # Errors
     ///
     /// [`RunnerError`] naming the offending value; nothing changes then.
+    #[cfg(test)]
     pub fn set_hyperparams(&mut self, h: &Hyperparams) -> Result<(), RunnerError> {
         self.set_hyperparams_with_updates(h, None)
     }
@@ -357,16 +367,16 @@ impl TrainingRunner {
         candidate.ppo.clip_epsilon = h.clip_epsilon;
         candidate.ppo.gae_lambda = h.gae_lambda;
         candidate.validate()?;
-        let workers_changed = candidate.workers != self.cfg.workers;
-        let ppo = candidate.ppo.clone();
-        let previous = std::mem::replace(&mut self.cfg, candidate);
-        if workers_changed && let Err(e) = self.rebuild_slots() {
-            self.cfg = previous;
-            return Err(e);
+        let staged = (candidate.effective_workers() != self.slots.len())
+            .then(|| self.stage_slots(&candidate, self.focus_entry))
+            .transpose()?;
+        self.sync_update()?;
+        let acknowledged = self.updater.set_ppo_config(candidate.ppo.clone());
+        self.acknowledge_setting(acknowledged)?;
+        self.cfg = candidate;
+        if let Some(staged) = staged {
+            self.install_rebuilt_slots(staged);
         }
-        // Queued behind any update in flight, which keeps the configuration it started with. An
-        // imitation update takes its settings with the job; the PPO one reads the trainer's.
-        self.updater.set_ppo_config(ppo);
         Ok(())
     }
 }

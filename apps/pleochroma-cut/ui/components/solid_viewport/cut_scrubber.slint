@@ -3,6 +3,7 @@ import { Theme } from "../../theme.slint";
 import { SolidPreviewModel } from "../../models/solid_preview.slint";
 import { GuideModel } from "../../models/guide.slint";
 import { KitGlass } from "../kit/kit.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
 
 // The Cut To scrubber at the bottom of the viewport: how far through the cutting steps the
 // stone is drawn, so a cutter can see the rough after every tier. Position 0 is the rough, position
@@ -12,7 +13,7 @@ import { KitGlass } from "../kit/kit.slint";
 // the order of the groups. A tick and a label stand under every step; on a design with many steps the
 // labels thin out, keeping the first, the last and an even stride between them.
 //
-// The std `Slider` below does the dragging, the keys and the accessible slider ("Cut Step"); the
+// The std `Slider` below does the dragging, the keys and the accessible slider ("Cut To"); the
 // ticks and labels are drawn around it. `SolidPreviewModel.tier_cutoff`: `-1` finished, `-2` rough,
 // `n >= 0` after steps 0..=n. Rust reads it through `tier_cutoff_changed`.
 export component CutSlider inherits KitGlass {
@@ -39,8 +40,6 @@ export component CutSlider inherits KitGlass {
         return i == 0 || i == root.steps || (Math.mod(i, root.every) == 0 && root.steps - i >= root.every);
     }
 
-    Tooltip { text: @markdown("**\{SolidPreviewModel.cut_label}**. Drag to see the stone after each tier of the cutting steps, in cutting order. All the way left is the rough, all the way right is the finished design. The picture follows this slider; exports and tilt videos always show the finished stone."); }
-
     HorizontalLayout {
         padding-left: 14px;
         padding-right: 14px;
@@ -49,8 +48,10 @@ export component CutSlider inherits KitGlass {
             width: 84px;
             alignment: center;
             spacing: 1px;
-            Text { text: "CUT TO"; font-size: 9px; font-weight: 700; letter-spacing: 0.8px; color: Theme.text-muted; }
+            // The slider carries the name and the step, so these two are not read again.
+            Text { text: "CUT TO"; font-size: 9px; font-weight: 700; letter-spacing: 0.8px; color: Theme.text-muted; accessible-role: none; }
             Text {
+                accessible-role: none;
                 text: root.now;
                 font-size: 13px;
                 font-weight: 700;
@@ -84,7 +85,8 @@ export component CutSlider inherits KitGlass {
                 }
             }
             cut_slider := Slider {
-                accessible-label: "Cut Step";
+                accessible-label: "Cut To";
+                accessible-description: SolidPreviewModel.cut_label;
                 x: 0px;
                 y: 3px;
                 width: parent.width;
@@ -114,4 +116,5 @@ export component CutSlider inherits KitGlass {
             }
         }
     }
+    Tooltip { TooltipText { text: @markdown("**\{SolidPreviewModel.cut_label}**. Drag to see the stone after each tier of the cutting steps, in cutting order. All the way left is the rough, all the way right is the finished design. The picture follows this slider; exports and tilt videos always show the finished stone."); } }
 }

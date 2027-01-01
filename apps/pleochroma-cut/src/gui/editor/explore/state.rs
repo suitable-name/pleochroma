@@ -1,264 +1,69 @@
-//! The state of the Paths panel: the form read from the model, the progress of a run, the stored
-//! runs, the breadcrumb, the dismissed set and the selection.
+//! The state of the Paths panel: the progress of a run, the stored runs, the breadcrumb, the
+//! dismissed set and the selection.
 //!
-//! Everything in the first half is pure (no window, no thread) so the tests can drive it. The
-//! thread-local [`PanelState`] at the end is read and written on the UI thread only, as the
-//! Optimize panel keeps its stored run.
+//! The form, the progress of a run, the levels and their selection rules are the shared ones of
+//! `pleochroma_editor::explore_view`, which the browser uses too. This module keeps what only
+//! the desktop has: its shared pointers (the workers hold a run), its document epoch and the
+//! panel's own fields. Everything in the first half is pure (no window, no thread) so the tests
+//! can drive it. The window-local [`PanelState`] at the end is read and written on the UI thread
+//! only, as the Optimize panel keeps its stored run.
 
-use super::pictures::PictureLight;
-use pleochroma::{color::metrics::TiltWindow, optics::materials::GemMaterial};
-use pleochroma_cut_core::{
-    Design,
-    explore::{
-        ExploreConfig, ExploreOptions, ExploreProgress, ExploreResult, ExploreStage, MAX_STEPS,
-        MoveFamily, PathId, SenseResult,
+use super::{
+    detail::DetailJob,
+    pictures::PictureLight,
+    run::{Finished, Outcome, Tick},
+    shown::{RunRows, SenseRows},
+};
+use crate::{
+    PathsSection,
+    gui::{
+        background::CancelOnDrop,
+        latest_worker::LatestWorker,
+        long_jobs::{JobId, JobTicket},
+        window_local::window_local,
     },
 };
-use pleochroma_editor::explore_view::{
-    BlockChoice, RunForm, RunSize, SheetChangeRowView, TiltRating,
+use pleochroma::optics::materials::GemMaterial;
+use pleochroma_cut_core::{
+    Design,
+    explore::{ExploreConfig, ExploreOptions, ExploreResult, Path, SenseResult},
 };
-use std::{
-    cell::RefCell,
-    collections::{BTreeMap, BTreeSet},
-    sync::{Arc, Mutex, PoisonError},
+use pleochroma_editor::{
+    HistoryDesignId,
+    explore_view::{
+        self, CachedRun, RunProgress,
+        observations::{
+            base_observation_notice, has_measured_base, is_complete_run, was_cancelled,
+        },
+        text::{GONE_TEXT, RUN_FAILED_TEXT},
+    },
+};
+use std::sync::{
+    Arc, Mutex, PoisonError,
+    atomic::{AtomicU64, Ordering},
 };
 
-/// The most runs kept; the oldest goes first. A start value.
-pub(super) const MAX_STORED_RUNS: usize = 4;
+/// The sentence of a run whose document was replaced while it worked.
+pub(super) const RUN_REPLACED_TEXT: &str =
+    "The design was replaced while the run was working. The result was not kept.";
 
-/// The fewest seeds per move the run card takes.
-pub(super) const MIN_SEEDS: u32 = 1;
-/// The most seeds per move the run card takes. A start value.
-pub(super) const MAX_SEEDS: u32 = 200;
-/// The most refine evaluations the run card takes. A start value.
-pub(super) const MAX_REFINE: u32 = 1_000;
-/// The fewest steps per path the run card takes.
-pub(super) const MIN_STEPS: u32 = 1;
+/// What design a result was made for.
+pub(super) type Origin = explore_view::Origin;
 
-/// The separator of the breadcrumb.
-pub(super) const BREADCRUMB_SEPARATOR: &str = " \u{25b8} ";
+/// One level of "Explore Further" on the desktop.
+pub(super) type Level = explore_view::Level<Arc<StoredRun>>;
 
-// ---------------------------------------------------------------------------------------------
-// The form
-// ---------------------------------------------------------------------------------------------
-
-/// What the form of `PathsModel` holds, as plain values.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "the five switches of the form, one per row the user sees"
-)]
-pub(super) struct FormValues {
-    /// The size tile, 0 to 2.
-    pub size: i32,
-    /// "Rate Tilt Over", 0 or 1.
-    pub tilt_rating: i32,
-    /// "Add Facets".
-    pub add_facets: bool,
-    /// "Remove or Merge Tiers".
-    pub remove_or_merge: bool,
-    /// "Change the Table and Crown".
-    pub change_table_and_crown: bool,
-    /// "Keep the Outline".
-    pub keep_outline: bool,
-    /// "Keep Meet Points".
-    pub keep_meet_points: bool,
-    /// 0 whole, 1 pavilion, 2 crown.
-    pub block: i32,
-    /// "Paths to Show".
-    pub max_paths: i32,
-    /// The run card's seeds per move, as typed.
-    pub seeds_text: String,
-    /// The run card's refine evaluations, as typed.
-    pub refine_text: String,
-    /// The run card's steps per path, as typed.
-    pub steps_text: String,
-    /// The run card's seed, as typed.
-    pub seed_text: String,
-}
-
-/// A count typed into the run card: empty reads as `own`, anything else must be a whole number
-/// between `min` and `max`.
-///
-/// # Errors
-///
-/// The sentence for the toast, naming `name`.
-pub(super) fn parse_count(
-    text: &str,
-    own: u32,
-    min: u32,
-    max: u32,
-    name: &str,
-) -> Result<u32, String> {
-    let text = text.trim();
-    if text.is_empty() {
-        return Ok(own);
-    }
-    let Ok(value) = text.parse::<u32>() else {
-        return Err(format!("{name} must be a whole number."));
-    };
-    if !(min..=max).contains(&value) {
-        return Err(format!("{name} must be between {min} and {max}."));
-    }
-    Ok(value)
-}
-
-/// The run form of `values`.
-///
-/// # Errors
-///
-/// The sentence for the toast when one of the three text fields cannot be read.
-pub(super) fn form_from_values(values: &FormValues) -> Result<RunForm, String> {
-    let size = usize::try_from(values.size)
-        .ok()
-        .and_then(RunSize::from_index)
-        .unwrap_or_default();
-    let own = RunForm::new(size);
-    let seeds = parse_count(
-        &values.seeds_text,
-        own.seeds_per_family,
-        MIN_SEEDS,
-        MAX_SEEDS,
-        "Seeds per Move",
-    )?;
-    let refine = parse_count(
-        &values.refine_text,
-        own.refine_evaluations,
-        0,
-        MAX_REFINE,
-        "Refine Steps",
-    )?;
-    let steps = parse_count(
-        &values.steps_text,
-        own.steps,
-        MIN_STEPS,
-        u32::try_from(MAX_STEPS).unwrap_or(u32::MAX),
-        "Steps",
-    )?;
-    let seed = parse_count(&values.seed_text, 0, 0, u32::MAX, "Paths Seed")?;
-    Ok(RunForm {
-        size,
-        tilt_rating: if values.tilt_rating == 1 {
-            TiltRating::Wide
-        } else {
-            TiltRating::Narrow
-        },
-        add_facets: values.add_facets,
-        remove_or_merge: values.remove_or_merge,
-        change_table_and_crown: values.change_table_and_crown,
-        keep_outline: values.keep_outline,
-        keep_meet_points: values.keep_meet_points,
-        block: match values.block {
-            1 => BlockChoice::PavilionOnly,
-            2 => BlockChoice::CrownOnly,
-            _ => BlockChoice::Whole,
-        },
-        max_paths: u32::try_from(values.max_paths).unwrap_or(0),
-        seeds_per_family: seeds,
-        refine_evaluations: refine,
-        steps,
-        seed,
-    })
-}
-
-// ---------------------------------------------------------------------------------------------
-// Progress
-// ---------------------------------------------------------------------------------------------
-
-/// The stage code of `PathsModel.stage`: 1 looking, 2 trying, 3 refining, 4 scoring, 5 choosing.
-#[must_use]
-pub(super) const fn stage_code(stage: ExploreStage) -> i32 {
-    match stage {
-        ExploreStage::Sensing => 1,
-        ExploreStage::Trying => 2,
-        ExploreStage::Refining => 3,
-        ExploreStage::Scoring => 4,
-        ExploreStage::Choosing => 5,
-    }
-}
-
-/// How far a run is, kept from the events its lanes report.
-///
-/// The events come from several threads, so a count can arrive late: the largest count seen in a
-/// stage is kept. A total is taken from every event. The count starts again when the stage or the
-/// step changes, and when an event of the same stage and step opens at 0 after the count had
-/// advanced (the next carried design of a deep run). For scoring that last case is the fall back
-/// to this computer ([`Self::restarted`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct RunProgress {
-    /// The stage, `None` before the first event.
-    pub stage: Option<ExploreStage>,
-    /// The family the stage is at work on.
-    pub family: Option<MoveFamily>,
-    /// The count of the stage.
-    pub done: usize,
-    /// The total of the stage.
-    pub total: usize,
-    /// The scoring count started again.
-    pub restarted: bool,
-    /// The step the last event belongs to, from 1.
-    pub step: usize,
-    /// The steps the run goes up to, 1 for a run of single moves.
-    pub steps: usize,
-}
-
-impl Default for RunProgress {
-    fn default() -> Self {
-        Self {
-            stage: None,
-            family: None,
-            done: 0,
-            total: 0,
-            restarted: false,
-            step: 1,
-            steps: 1,
-        }
-    }
-}
-
-impl RunProgress {
-    /// Takes one event.
-    pub(super) fn apply(&mut self, event: ExploreProgress) {
-        let step = event.step.max(1);
-        if self.stage != Some(event.stage) || self.step != step {
-            self.stage = Some(event.stage);
-            self.done = event.done;
-        } else if event.done == 0 && self.done > 0 {
-            self.done = 0;
-            if event.stage == ExploreStage::Scoring {
-                self.restarted = true;
-            }
-        } else {
-            self.done = self.done.max(event.done);
-        }
-        self.step = step;
-        self.steps = event.steps.max(1);
-        self.family = event.family;
-        self.total = event.total;
-    }
-
-    /// The event the stage text is made from, `None` before the first.
-    #[must_use]
-    pub(super) fn as_event(&self) -> Option<ExploreProgress> {
-        Some(ExploreProgress {
-            stage: self.stage?,
-            family: self.family,
-            done: self.done,
-            total: self.total,
-            step: self.step,
-            steps: self.steps,
-        })
-    }
-}
-
-// ---------------------------------------------------------------------------------------------
-// Results, the cache, the breadcrumb
-// ---------------------------------------------------------------------------------------------
+/// The runs the desktop keeps in memory.
+pub(super) type RunCache = explore_view::RunCache<Arc<StoredRun>>;
 
 /// A finished run as the panel keeps it.
 #[derive(Debug)]
 pub(super) struct StoredRun {
-    /// The run cache key (blueprint 4.8).
+    /// The number of this run alone, from [`next_run_id`]: two runs of one request have one
+    /// key and their path ids name different paths.
+    pub id: u64,
+    /// The cache key for this design, material and density, request and options, scoring source,
+    /// and the preceding path for Explore Further.
     pub key: u64,
     /// What the run returned.
     pub result: Arc<ExploreResult>,
@@ -266,10 +71,20 @@ pub(super) struct StoredRun {
     pub design: Arc<Design>,
     /// The material the run rated in, sized as Optimize sizes it.
     pub material: Arc<GemMaterial>,
+    /// The material as the design named it, not sized.
+    pub gem: Arc<GemMaterial>,
+    /// The specific gravity the run weighed at.
+    pub specific_gravity: Option<f64>,
     /// The run size's word, for the summary line.
     pub size_label: &'static str,
     /// The light the pictures are made under (taken when the run started).
     pub light: Mutex<Option<PictureLight>>,
+}
+
+impl CachedRun for StoredRun {
+    fn cache_key(&self) -> u64 {
+        self.key
+    }
 }
 
 impl StoredRun {
@@ -286,149 +101,82 @@ impl StoredRun {
     pub(super) fn set_picture_light(&self, light: PictureLight) {
         *self.light.lock().unwrap_or_else(PoisonError::into_inner) = Some(light);
     }
-}
 
-/// The runs kept in memory, the newest last.
-#[derive(Debug, Default)]
-pub(super) struct RunCache {
-    runs: Vec<Arc<StoredRun>>,
-}
-
-impl RunCache {
-    /// Keeps `run`; a run with the same key is replaced, the oldest goes beyond
-    /// [`MAX_STORED_RUNS`].
-    pub(super) fn insert(&mut self, run: Arc<StoredRun>) {
-        self.runs.retain(|kept| kept.key != run.key);
-        self.runs.push(run);
-        while self.runs.len() > MAX_STORED_RUNS {
-            self.runs.remove(0);
-        }
-    }
-
-    /// The run stored under `key`.
+    /// Whether the run was asked in this stone.
     #[must_use]
-    pub(super) fn get(&self, key: u64) -> Option<Arc<StoredRun>> {
-        self.runs.iter().find(|run| run.key == key).cloned()
-    }
-
-    /// How many runs are kept.
-    #[cfg(test)]
-    #[must_use]
-    pub(super) const fn len(&self) -> usize {
-        self.runs.len()
+    pub(super) fn rates(&self, gem: &GemMaterial, specific_gravity: Option<f64>) -> bool {
+        *self.gem == *gem && self.specific_gravity == specific_gravity
     }
 }
 
-/// One level of "Explore Further": the run, and the path it was started from.
-#[derive(Debug, Clone)]
-pub(super) struct Level {
-    /// The run of this level.
-    pub run: Arc<StoredRun>,
-    /// The move type of the path this level was explored from; empty for the first level.
-    pub from: String,
-    /// The paths the user dismissed at this level.
-    pub dismissed: BTreeSet<u32>,
-    /// The selected card of this level.
-    pub selected: i32,
+/// A problem the inspector shows, and what it is about.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Status {
+    /// The sentence.
+    pub text: String,
+    /// What it is about; the sentence goes with it.
+    pub about: About,
 }
 
-impl Level {
-    /// A level of `run`.
-    #[must_use]
-    pub(super) fn new(run: Arc<StoredRun>, from: &str) -> Self {
-        Self {
-            run,
-            from: from.to_owned(),
-            dismissed: BTreeSet::new(),
-            selected: -1,
-        }
-    }
-}
-
-/// The titles joined as the breadcrumb prints them.
-#[must_use]
-pub(super) fn join_titles<'a>(titles: impl Iterator<Item = &'a str>) -> String {
-    titles.collect::<Vec<_>>().join(BREADCRUMB_SEPARATOR)
-}
-
-/// The breadcrumb text after "Start": the move types explored from, joined; empty for one level.
-#[must_use]
-pub(super) fn breadcrumb_text(levels: &[Level]) -> String {
-    join_titles(levels.iter().skip(1).map(|level| level.from.as_str()))
-}
-
-/// The positions of the ids that are not dismissed, in the order given.
-#[must_use]
-pub(super) fn unhidden_positions(
-    ids: impl Iterator<Item = u32>,
-    dismissed: &BTreeSet<u32>,
-) -> Vec<usize> {
-    ids.enumerate()
-        .filter(|(_, id)| !dismissed.contains(id))
-        .map(|(position, _)| position)
-        .collect()
-}
-
-/// The indices into `result.paths` of the paths that are not dismissed, in the order shown.
-#[must_use]
-pub(super) fn visible_indices(result: &ExploreResult, dismissed: &BTreeSet<u32>) -> Vec<usize> {
-    unhidden_positions(result.paths.iter().map(|path| path.id.0), dismissed)
-}
-
-/// The selection after a step: `-1` for none, else kept inside `0..count`. A step from none lands
-/// on the first card going forward and on the last going back.
-#[must_use]
-pub(super) fn move_selection(current: i32, count: usize, step: i32) -> i32 {
-    let Ok(count) = i32::try_from(count) else {
-        return -1;
-    };
-    if count == 0 {
-        return -1;
-    }
-    if current < 0 {
-        return if step >= 0 { 0 } else { count - 1 };
-    }
-    (current + step).clamp(0, count - 1)
+/// What a [`Status`] is about.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum About {
+    /// The design that was open; it goes with the first change of it.
+    Design(HistoryDesignId),
+    /// The traced pictures; it goes when they are made again.
+    Pictures,
 }
 
 // ---------------------------------------------------------------------------------------------
 // The panel
 // ---------------------------------------------------------------------------------------------
 
+/// The number of the next run or look. It never repeats, so a late answer of an older one, of
+/// an earlier window too, matches nothing.
+static NEXT_RUN: AtomicU64 = AtomicU64::new(1);
+
+/// A number for a new run or look.
+pub(super) fn next_run() -> u64 {
+    NEXT_RUN.fetch_add(1, Ordering::Relaxed)
+}
+
+/// The number of the next [`StoredRun`]. It never repeats.
+static NEXT_RUN_ID: AtomicU64 = AtomicU64::new(1);
+
+/// The id of a new [`StoredRun`].
+pub(super) fn next_run_id() -> u64 {
+    NEXT_RUN_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+/// What the end of a run means for the panel.
+pub(super) enum Landing {
+    /// The result goes on screen.
+    Show(Box<Finished>),
+    /// The cutter stopped the run before its base was measured: nothing to say.
+    Cancelled,
+    /// The run ended in a problem: its sentence, also kept as the status.
+    Problem(String),
+}
+
 /// A sensing result kept for the design of one generation.
 #[derive(Debug, Clone)]
 pub(super) struct StoredSense {
     /// The design generation it describes.
     pub generation: u64,
+    /// The result and the stone it was made of.
+    pub base: SensedBase,
+}
+
+/// A sensing with the stone it was made of.
+#[derive(Debug, Clone)]
+pub(super) struct SensedBase {
     /// The result.
     pub sense: Arc<SenseResult>,
+    /// The measured stone's name as the live figures give it.
+    pub stone: String,
 }
 
-/// What the detail page needed a worker for, for one path.
-#[derive(Debug, Clone)]
-pub(super) struct PathExtra {
-    /// The rows of "What changes on the sheet".
-    pub sheet: Vec<SheetChangeRowView>,
-    /// The path's maps, 256 px RGBA: Static When Rocked, then Viewer's Reflection.
-    pub maps: [Vec<u8>; 2],
-    /// The path's tilt profile traced to 90 degrees, when the display range needed it.
-    pub wide: Option<Arc<TiltWindow>>,
-}
-
-/// What the detail pages of the shown run have had traced, kept for the session of the result.
-#[derive(Debug, Default)]
-pub(super) struct DetailCache {
-    /// The run these belong to.
-    pub run_key: u64,
-    /// The base design's two maps, once.
-    pub base_maps: Option<[Vec<u8>; 2]>,
-    /// The base design's tilt profile to 90 degrees, once.
-    pub base_wide: Option<Arc<TiltWindow>>,
-    /// The paths', by path id.
-    pub paths: BTreeMap<u32, PathExtra>,
-    /// The path ids a worker was started for.
-    pub asked: BTreeSet<u32>,
-}
+pub(super) use super::detail_cache::{Asks, DetailCache, MapPair, Next};
 
 /// A run that has started and not ended: what its result is filed under.
 #[derive(Debug, Clone)]
@@ -437,73 +185,146 @@ pub(super) struct PendingRun {
     pub design: Arc<Design>,
     /// The material as the design names it (not sized), for the cache key.
     pub gem: Arc<GemMaterial>,
+    /// The specific gravity the run weighs at, for the cache key.
+    pub specific_gravity: Option<f64>,
     /// The request.
     pub config: ExploreConfig,
     /// What may change.
     pub options: ExploreOptions,
     /// The run size's word.
     pub size_label: &'static str,
-    /// The design generation the run started at.
-    pub generation: u64,
+    /// The document and generation the run started at.
+    pub origin: Origin,
     /// The move type of that path, for the breadcrumb.
     pub from_title: String,
     /// The run is the first level of a chain.
     pub first_level: bool,
+    /// The path an Explore Further goes on from, `None` for a run from a design: it belongs to
+    /// the cache key.
+    pub further_from: Option<Box<Path>>,
 }
 
-/// What the panel keeps between callbacks, UI thread only.
-#[derive(Default)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "independent flags of the run in flight and the shown result, each read by its own row"
-)]
-pub(super) struct PanelState {
-    /// Counts runs; a result for another number is dropped.
-    pub epoch: u64,
-    /// The cancel flag of the run in flight.
-    pub cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
-    /// The registry id of the run's activity.
-    pub activity: Option<u64>,
+/// The run in flight's controls: a sensing alone is in flight, and "Cancel" was pressed and
+/// the run has not stopped yet.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct InFlightFlags {
     /// A sensing alone ("Look at This Design") is in flight.
     pub looking: bool,
     /// "Cancel" was pressed and the run has not stopped yet.
     pub cancelling: bool,
-    /// The status box of the inspector, empty hides it.
-    pub status: String,
-    /// 0 in progress, 1 good, 2 problem.
-    pub status_tone: i32,
-    /// The progress of the run in flight.
-    pub progress: RunProgress,
+}
+
+/// Where the run in flight scores and whether its server failed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct ServerFlags {
     /// The render server failed during this run.
     pub fell_back: bool,
     /// The run in flight scores on a render server.
     pub scoring_on_server: bool,
-    /// The stored runs.
+}
+
+/// What is open on the gallery and its page, the same in both windows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct PageState {
+    /// The segment of the rock maps.
+    pub map_layer: i32,
+    open: [bool; 6],
+}
+
+impl Default for PageState {
+    /// Every section open, the list of the move types closed, the first map layer.
+    fn default() -> Self {
+        let mut page = Self {
+            map_layer: 0,
+            open: [true; 6],
+        };
+        page.set_open(PathsSection::Tried, false);
+        page
+    }
+}
+
+impl PageState {
+    /// The place of `section` in `open`.
+    const fn index(section: PathsSection) -> usize {
+        match section {
+            PathsSection::Steps => 0,
+            PathsSection::Figures => 1,
+            PathsSection::Regions => 2,
+            PathsSection::Maps => 3,
+            PathsSection::Sheet => 4,
+            PathsSection::Tried => 5,
+        }
+    }
+
+    /// Whether `section` is open.
+    #[must_use]
+    pub(super) const fn is_open(&self, section: PathsSection) -> bool {
+        self.open[Self::index(section)]
+    }
+
+    /// Folds an open section and opens a folded one.
+    pub(super) const fn toggle(&mut self, section: PathsSection) {
+        let open = self.is_open(section);
+        self.set_open(section, !open);
+    }
+
+    /// Opens or folds `section`.
+    pub(super) const fn set_open(&mut self, section: PathsSection, open: bool) {
+        self.open[Self::index(section)] = open;
+    }
+}
+
+/// What the panel keeps between callbacks, UI thread only.
+#[derive(Default)]
+pub(super) struct PanelState {
+    /// The number of the newest run or look; a result for another number is dropped.
+    pub epoch: u64,
+    /// The cancel flag of the run in flight; dropping it stops the run.
+    pub cancel: Option<CancelOnDrop>,
+    /// The job of the run or look in flight: it holds the chip, the busy flag and the render
+    /// hold.
+    pub ticket: Option<JobTicket>,
+    /// The in-flight controls: a sensing alone, and a cancel asked for.
+    pub in_flight: InFlightFlags,
+    /// The problem the inspector's status box shows.
+    pub status: Option<Status>,
+    /// The design's material is another one than the shown run was asked in.
+    pub stone_changed: bool,
+    /// The progress of the run in flight.
+    pub progress: RunProgress,
+    /// Where the run in flight scores and whether the render server failed.
+    pub server: ServerFlags,
+    /// The complete runs, kept for the same request.
     pub cache: RunCache,
+    /// What is open on the gallery and its page. A fold is the cutter's choice for the
+    /// session, so it outlives the result.
+    pub page: PageState,
     /// The breadcrumb chain; the last level is shown.
     pub levels: Vec<Level>,
     /// The sensing result of the open design.
     pub sense: Option<StoredSense>,
-    /// The design generation the shown result is current for.
-    pub generation: u64,
     /// The base sensing of the run in flight, shown from the end of stage 1.
-    pub run_base: Option<Arc<SenseResult>>,
+    pub run_base: Option<SensedBase>,
     /// The viewport's light taken when the run in flight started.
     pub run_light: Option<PictureLight>,
     /// Whether the viewport's light differs from the light the shown pictures were made under.
     pub can_refresh_pictures: bool,
     /// The measured rate, in units per second.
     pub rate: Option<f64>,
-    /// The previewed path.
-    pub previewed: Option<PathId>,
     /// What the detail pages have had traced.
     pub detail: DetailCache,
+    /// The one worker of the detail pages, made at the first request.
+    pub detail_worker: Option<LatestWorker<DetailJob>>,
+    /// The finished rows of the shown run.
+    pub run_rows: Option<RunRows>,
+    /// The finished rows of the look without a result.
+    pub sense_rows: Option<SenseRows>,
+    /// The detail page is open, in whichever window shows the gallery.
+    pub detail_open: bool,
     /// The run in flight.
     pub pending: Option<PendingRun>,
-    /// The design generation last seen, to notice an edit.
-    pub seen_generation: u64,
-    /// The layer to switch on when the layers' own look has landed (1 or 2).
-    pub pending_layer: Option<i32>,
+    /// The document last seen, to notice that it was replaced.
+    pub seen_document: Option<HistoryDesignId>,
 }
 
 impl PanelState {
@@ -521,25 +342,178 @@ impl PanelState {
     /// Whether a run or a sensing is in flight.
     #[must_use]
     pub(super) const fn busy(&self) -> bool {
-        self.cancel.is_some() || self.looking
+        self.cancel.is_some() || self.in_flight.looking
+    }
+
+    /// Keeps `run` for the same request, when every part of it was evaluated.
+    pub(super) fn keep_run(&mut self, run: &Arc<StoredRun>) {
+        if is_complete_run(&run.result) {
+            self.cache.insert(Arc::clone(run));
+        }
+    }
+
+    /// Takes a ticker's report and returns the run's fraction and job, when there is
+    /// a total. A tick of another run, or one that arrives after its run ended (no pending
+    /// run), changes nothing.
+    pub(super) fn apply_tick(&mut self, epoch: u64, tick: Tick) -> Option<(f32, Option<JobId>)> {
+        if self.epoch != epoch || self.pending.is_none() {
+            return None;
+        }
+        self.progress = tick.progress;
+        if tick.gave_up || tick.progress.restarted {
+            self.server.fell_back = true;
+        }
+        if let Some(base) = tick.base {
+            self.run_base = Some(base);
+        }
+        (tick.progress.total > 0).then(|| {
+            let job = self.ticket.as_ref().map(JobTicket::id);
+            (tick.progress.fraction(), job)
+        })
+    }
+
+    /// Judges the end of a run before anything of it can enter the cache or the gallery. A
+    /// problem is kept as the status of the design the run was about.
+    pub(super) fn land(&mut self, outcome: Outcome, about: &Origin) -> Landing {
+        let text = match outcome {
+            Outcome::Finished(mut finished) => {
+                if has_measured_base(&finished.result) {
+                    // A run shorter than one tick delivers its base here.
+                    if let Some(base) = finished.base.take() {
+                        self.run_base.get_or_insert(base);
+                    }
+                    return Landing::Show(finished);
+                }
+                let status = finished.result.observations.base;
+                if was_cancelled(status) {
+                    self.forget_run();
+                    return Landing::Cancelled;
+                }
+                base_observation_notice(status)
+            }
+            Outcome::PathGone => GONE_TEXT.to_owned(),
+            Outcome::Failed { problem } => problem.unwrap_or_else(|| RUN_FAILED_TEXT.to_owned()),
+        };
+        self.status = Some(Status {
+            text: text.clone(),
+            about: About::Design(about.design.clone()),
+        });
+        self.forget_run();
+        Landing::Problem(text)
+    }
+
+    /// Drops what the run in flight held for its result.
+    fn forget_run(&mut self) {
+        self.progress = RunProgress::default();
+        self.run_base = None;
+        self.run_light = None;
+    }
+
+    /// Takes the open document; `true` when it is another document than the one seen before.
+    pub(super) fn note_document(&mut self, now: &HistoryDesignId) -> bool {
+        let replaced = self
+            .seen_document
+            .as_ref()
+            .is_some_and(|seen| !seen.same_document(now));
+        self.seen_document = Some(now.clone());
+        replaced
+    }
+
+    /// A run whose document was replaced: says so under the document that is open now and keeps
+    /// nothing of the run.
+    pub(super) fn discard_replaced_run(&mut self, now: &Origin) {
+        self.status = Some(Status {
+            text: RUN_REPLACED_TEXT.to_owned(),
+            about: About::Design(now.design.clone()),
+        });
+        self.forget_run();
+    }
+
+    /// The sentence of the status box, empty when there is none.
+    #[must_use]
+    pub(super) fn status_text(&self) -> String {
+        self.status
+            .as_ref()
+            .map_or_else(String::new, |status| status.text.clone())
+    }
+
+    /// The open design is `now`: drops a status about another design.
+    pub(super) fn design_moved_to(&mut self, now: &HistoryDesignId) {
+        if matches!(
+            &self.status,
+            Some(Status { about: About::Design(design), .. }) if design != now
+        ) {
+            self.status = None;
+        }
+    }
+
+    /// The pictures are made again or gone: drops a status about them.
+    pub(super) fn pictures_replaced(&mut self) {
+        if matches!(
+            &self.status,
+            Some(Status {
+                about: About::Pictures,
+                ..
+            })
+        ) {
+            self.status = None;
+        }
+    }
+
+    /// Whether the detail page shows: it is open and the shown level has a selected path.
+    #[must_use]
+    pub(super) fn page_shown(&self) -> bool {
+        self.detail_open && self.level().is_some_and(|level| level.selected >= 0)
+    }
+
+    /// The shown cards or the selection changed: `true` when the open page must be filled
+    /// again. A page without a selected path is closed.
+    pub(super) fn page_follows(&mut self) -> bool {
+        if !self.detail_open {
+            return false;
+        }
+        let names_a_card = self.level().is_some_and(|level| {
+            usize::try_from(level.selected).is_ok_and(|card| {
+                card < explore_view::visible_indices(&level.run.result, &level.dismissed).len()
+            })
+        });
+        self.detail_open = names_a_card;
+        names_a_card
     }
 
     /// Forgets the result shown and everything bound to it (the cache stays).
     pub(super) fn drop_result(&mut self) {
         self.levels.clear();
-        self.previewed = None;
-        self.detail = DetailCache::default();
+        self.reset_detail(DetailCache::default());
+        self.run_rows = None;
+        self.sense_rows = None;
+        self.detail_open = false;
         self.run_base = None;
         self.can_refresh_pictures = false;
+        self.stone_changed = false;
+        self.pictures_replaced();
+    }
+
+    /// Stops the detail page's job and drops what waits for it.
+    pub(super) fn cancel_detail(&self) {
+        if let Some(worker) = &self.detail_worker {
+            let _ = worker.cancel();
+        }
+    }
+
+    /// Puts another detail cache in place; the job asked for the old one stops.
+    pub(super) fn reset_detail(&mut self, cache: DetailCache) {
+        self.cancel_detail();
+        self.detail = cache;
     }
 }
 
-thread_local! {
+window_local! {
     /// The panel's state; every reader and writer runs on the UI thread.
-    pub(super) static PANEL: RefCell<PanelState> = RefCell::new(PanelState::default());
+    pub(super) static PANEL: PanelState, holds: |_| false;
 }
 
 /// Runs `f` on the panel state.
 pub(super) fn with_panel<R>(f: impl FnOnce(&mut PanelState) -> R) -> R {
-    PANEL.with(|cell| f(&mut cell.borrow_mut()))
+    PANEL.with_mut(f)
 }

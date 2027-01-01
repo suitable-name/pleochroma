@@ -1,42 +1,43 @@
 //! The scan in the planner's window: the card, the import report, the layers drawn for it,
 //! the camera turn of a finding's Show, and the hover tooltip.
 //!
-//! The report and the geometry come from `mesh_io`, which builds them on its worker thread.
-//! This module keeps them in the view's state for as long as the rough is that scan, pushes
-//! them into the window, and draws them into every finished frame of the rough view like the
-//! Crystal Axis does. The layers are the repaired triangles, the places where the mesh crosses
-//! itself and the outline the grid uses. They are in the rough's frame at the size of the
-//! import; Fit to Weight scales the rough about its origin, so they follow by one factor.
+//! The report and the geometry come from `pleochroma_cut_core::rough_plan::mesh_io`, which reads the file on its worker thread;
+//! a rough from a saved plan gets its report from the scan thread. The view's state (`state`)
+//! keeps them for every scan read this session, and the rough decides which one this module
+//! pushes into the window; a refused file is told beside it. A snapshot goes to the render
+//! thread, which draws the layers into every finished frame of the rough view. The layers are
+//! the repaired triangles, the places where the mesh crosses itself and the outline the grid
+//! uses. They are in the rough's frame at the size of the import; Fit to Weight scales the
+//! rough about its origin, so they follow by one factor.
 
-use super::{
-    ViewState,
-    interaction::Picked,
-    render::{Pixels, camera_for},
-    request_render,
-    scene::{SceneKind, WorldFrame},
-    showing_result,
-};
+mod state;
+
+pub(super) use self::state::ScanState;
+pub(super) use super::scan_overlay::OUTLINE_COLOUR;
+use super::scan_overlay::key_colors;
+use super::{request_render, scene::WorldFrame, showing_result, workers};
 use crate::{
     RoughFinding, RoughPlanModel,
-    gui::{
-        rough_colour::handles::{Marker, Overlay, Segment, ViewMap, draw_overlay as draw_handles},
-        rough_plan::{
-            format::{group_thousands, to_i32},
-            host::{Host, on_host, on_idle_host},
-            mesh_task,
-            metrics::PALETTE,
-        },
-    },
-    mesh_io::{
-        ImportReport, LEVEL_OK, LEVEL_PROBLEM, LEVEL_REPAIRED, MeshUnit, ReadProgress, ScanLayers,
-        ScanVerdict,
+    gui::rough_plan::{
+        format::to_i32,
+        host::{Host, on_host, on_idle_host},
+        mesh_task,
     },
 };
 use glam::{DVec3, Vec3};
-use pleochroma::optics::raytracer::Camera;
-use pleochroma_cut_core::rough_plan::{RoughBase, RoughLayout, shape::hull};
+use pleochroma_cut_core::rough_plan::{
+    RoughBase,
+    mesh_io::{
+        ImportReport, LEVEL_OK, LEVEL_PROBLEM, LEVEL_REPAIRED, MeshUnit, ReadProgress, ScanLayers,
+    },
+    shape::hull,
+};
+use pleochroma_editor::rough_planner::{
+    scan_reports::{ScanRecord, switches_of},
+    texts::group_thousands,
+};
 use pleochroma_solid::preview::CameraPose;
-use slint::{ComponentHandle, Model, ModelRc, SharedString, Timer, TimerMode, VecModel};
+use slint::{ComponentHandle, ModelRc, SharedString, TimerMode, VecModel};
 use std::{
     fmt::Write as _,
     path::{Path, PathBuf},
@@ -47,50 +48,6 @@ use std::{
 
 /// How often the progress of a read is looked at.
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(120);
-
-/// The color of the repaired triangles: amber.
-const REPAIRED_COLOUR: [u8; 3] = [245, 158, 11];
-
-/// The color of the places where the mesh crosses itself: red.
-const CROSSING_COLOUR: [u8; 3] = [239, 68, 68];
-
-/// The color of the outline ghost and of the ring a finding's Show leaves: the accent cyan.
-const OUTLINE_COLOUR: [u8; 3] = [56, 189, 248];
-
-/// How opaque the repaired triangles are drawn.
-const REPAIRED_ALPHA: f32 = 0.7;
-
-/// The most repaired triangles drawn.
-const MAX_REPAIRED_DRAWN: usize = 5000;
-
-/// The radius, in logical pixels, of the ring round a crossing.
-const CROSSING_RING_PX: f32 = 12.0;
-
-/// The radius, in logical pixels, of the ring a finding's Show leaves.
-const FOCUS_RING_PX: f32 = 20.0;
-
-/// How far from the pointer the tooltip's corner is, in logical pixels.
-const TIP_OFFSET: (f32, f32) = (14.0, 18.0);
-
-/// What the view knows about the scan the rough was imported from.
-#[derive(Default)]
-pub(super) struct ScanState {
-    /// The file the scan was read from, for reading it again in another unit.
-    pub(super) path: Option<PathBuf>,
-    /// What the import said; `None` when the rough is not a scan.
-    report: Option<ImportReport>,
-    /// What the view draws.
-    pub(super) layers: Option<ScanLayers>,
-    /// The place a finding's Show turned to, in the rough's frame at the import's size.
-    focus: Option<DVec3>,
-    /// The rough the model had when a file was refused: the refusal stays until the rough is
-    /// edited.
-    refused_from: Option<RoughBase>,
-    /// The progress of the read under way.
-    progress: Option<Arc<ReadProgress>>,
-    /// Looks at that progress while the read runs.
-    timer: Timer,
-}
 
 /// The position of `unit` in the window's unit box.
 #[must_use]
@@ -141,16 +98,25 @@ fn file_name(path: &Path) -> String {
 /// Registers the callbacks of the scan card.
 pub(super) fn wire(host: &Rc<Host>) {
     let model = host.window.global::<RoughPlanModel>();
+    let [repaired, crossing, outline] = key_colors();
+    model.set_scan_repaired_color(repaired);
+    model.set_scan_crossing_color(crossing);
+    model.set_scan_outline_color(outline);
     model.on_finding_show(|index| on_host(|host| finding_show(host, index)));
     model.on_rescan_units(|unit| {
         on_idle_host(move |host| crate::gui::rough_plan::obj_import::rescan(host, unit));
     });
+    model.on_dismiss_scan_refusal(|| {
+        on_host(|host| {
+            host.session.borrow_mut().view.scan.dismiss();
+            sync(host);
+        });
+    });
 }
 
-/// A scan was imported: its report and layers are what the card and the view show.
+/// A scan was imported: its report and layers are kept for it, with the file and the unit.
 ///
-/// Its file is remembered, and the layer switches take their defaults: Problems when something
-/// was repaired or found, Outline when the convex outline stands in for the mesh.
+/// The card and the view follow once the scan is the rough ([`sync`]).
 pub(in crate::gui::rough_plan) fn scan_installed(
     host: &Host,
     path: PathBuf,
@@ -158,27 +124,14 @@ pub(in crate::gui::rough_plan) fn scan_installed(
     report: ImportReport,
     layers: ScanLayers,
 ) {
-    let problems = report.highest_level() >= LEVEL_REPAIRED;
-    let outline = report.verdict == ScanVerdict::ConvexOutline;
-    {
-        let mut session = host.session.borrow_mut();
-        let scan = &mut session.view.scan;
-        scan.timer.stop();
-        scan.progress = None;
-        scan.path = Some(path);
-        scan.report = Some(report);
-        scan.layers = Some(layers);
-        scan.focus = None;
-        scan.refused_from = None;
-    }
-    let model = host.window.global::<RoughPlanModel>();
-    model.set_show_problems(problems);
-    model.set_show_outline(outline);
-    model.set_mesh_unit_index(unit_position(unit));
+    let mut session = host.session.borrow_mut();
+    let scan = &mut session.view.scan;
+    scan.timer.stop();
+    scan.install(path, unit, report, layers);
 }
 
-/// A file was refused: the card says so, with the reason, and keeps the file so that another
-/// unit can be tried. The rough itself is not changed.
+/// A file was refused: a block of its own says so, with the reason, and keeps the file so that
+/// another unit can be tried. The rough and the reports are not changed.
 pub(in crate::gui::rough_plan) fn scan_refused(
     host: &Host,
     path: PathBuf,
@@ -186,21 +139,18 @@ pub(in crate::gui::rough_plan) fn scan_refused(
     message: &str,
 ) {
     {
-        let mut session = host.session.borrow_mut();
-        let base = session.model.base;
+        let mut guard = host.session.borrow_mut();
+        let session = &mut *guard;
         let scan = &mut session.view.scan;
         scan.timer.stop();
-        scan.progress = None;
-        scan.path = Some(path);
-        scan.report = Some(ImportReport::refused(message));
-        scan.layers = None;
-        scan.focus = None;
-        scan.refused_from = Some(base);
+        scan.refuse(
+            path,
+            unit,
+            message.to_owned(),
+            session.history.model.clone(),
+        );
     }
-    host.window
-        .global::<RoughPlanModel>()
-        .set_mesh_unit_index(unit_position(unit));
-    scan_push(host);
+    sync(host);
 }
 
 /// A read started: the triangles it has counted are looked at every moment until the mesh job is
@@ -209,13 +159,39 @@ pub(in crate::gui::rough_plan) fn scan_read_started(host: &Host, progress: Arc<R
     host.window
         .global::<RoughPlanModel>()
         .set_scan_progress(-1.0);
-    let mut session = host.session.borrow_mut();
-    let scan = &mut session.view.scan;
-    scan.progress = Some(progress);
-    scan.timer
-        .start(TimerMode::Repeated, PROGRESS_INTERVAL, || {
-            on_host(poll_progress);
-        });
+    {
+        let mut session = host.session.borrow_mut();
+        let scan = &mut session.view.scan;
+        scan.progress = Some(progress);
+        scan.timer
+            .start(TimerMode::Repeated, PROGRESS_INTERVAL, || {
+                on_host(poll_progress);
+            });
+    }
+    push_state(host);
+}
+
+/// Tells the window whether a scan file is being read, whether the scan card is shown and
+/// whether there is a file to read again.
+fn push_state(host: &Host) {
+    // Asked first, because it borrows the session itself; and asked at all, because a read that
+    // was given up keeps its progress until the timer looks again.
+    let busy = mesh_task::is_busy(host);
+    let (reading, shown, can_reread) = {
+        let session = host.session.borrow();
+        let scan = &session.view.scan;
+        let base = session.history.model.base;
+        let reading = busy && scan.is_reading();
+        (
+            reading,
+            scan.card_shown(&base, reading),
+            scan.file(&base).is_some(),
+        )
+    };
+    let model = host.window.global::<RoughPlanModel>();
+    model.set_scan_reading(reading);
+    model.set_scan_card_shown(shown);
+    model.set_scan_can_reread(can_reread);
 }
 
 /// Shows how far the read is, or stops looking when no mesh job runs any more.
@@ -234,6 +210,7 @@ fn poll_progress(host: &Rc<Host>) {
         session.view.scan.timer.stop();
         session.view.scan.progress = None;
     }
+    push_state(host);
     host.window
         .global::<RoughPlanModel>()
         .set_scan_progress(if busy { fraction.unwrap_or(-1.0) } else { -1.0 });
@@ -259,33 +236,33 @@ fn weight_finding(model: &RoughPlanModel<'_>) -> Option<RoughFinding> {
     })
 }
 
-/// Pushes the scan card's fields into the window: the file, the figures, the verdict and the
-/// findings (the weight check last).
+/// Pushes the scan card's fields into the window: the refused file, then the file, the figures,
+/// the verdict and the findings (the weight check last) of the record of the rough.
 pub(in crate::gui::rough_plan) fn scan_push(host: &Host) {
+    push_state(host);
     let model = host.window.global::<RoughPlanModel>();
-    let shown = {
+    let (refused_file, refused_text, shown) = {
         let session = host.session.borrow();
         let scan = &session.view.scan;
-        scan.report.as_ref().map(|report| {
-            let refused = report.verdict == ScanVerdict::Refused;
-            let (stats, size) = if refused {
-                (String::new(), String::new())
-            } else {
-                (
-                    stats_text(report.triangles, report.cavities),
-                    size_text(session.model.base.bounding_box_extents()),
-                )
-            };
+        let base = session.history.model.base;
+        let (refused_file, refused_text) = scan
+            .refusal()
+            .map_or_default(|(path, reason)| (file_name(path), reason.to_owned()));
+        let shown = scan.record_of(&base).map(|record| {
+            let report = &record.report;
             (
-                scan.path.as_deref().map_or_default(file_name),
-                stats,
-                size,
+                record.file.as_deref().map_or_default(file_name),
+                stats_text(report.triangles, report.cavities),
+                size_text(base.bounding_box_extents()),
                 report.verdict.index(),
                 report.verdict_text.clone(),
                 report.findings.clone(),
             )
-        })
+        });
+        (refused_file, refused_text, shown)
     };
+    model.set_scan_refusal_file(refused_file.into());
+    model.set_scan_refusal_text(refused_text.into());
     let Some((file, stats, size, verdict, verdict_text, findings)) = shown else {
         model.set_scan_file(SharedString::default());
         model.set_scan_stats(SharedString::default());
@@ -304,9 +281,7 @@ pub(in crate::gui::rough_plan) fn scan_push(host: &Host) {
             has_place: finding.place.is_some(),
         })
         .collect();
-    if verdict != ScanVerdict::Refused.index() {
-        rows.extend(weight_finding(&model));
-    }
+    rows.extend(weight_finding(&model));
     model.set_scan_file(file.into());
     model.set_scan_stats(stats.into());
     model.set_scan_size_text(size.into());
@@ -315,87 +290,105 @@ pub(in crate::gui::rough_plan) fn scan_push(host: &Host) {
     model.set_scan_findings(ModelRc::new(VecModel::from(rows)));
 }
 
-/// The rough changed (the shape worker stored a new mesh): the scan state follows it.
+/// The rough, or what is known of its scan, changed: the card follows.
 ///
-/// A rough that is no scan has none. A scan the state does not know (a saved plan was opened,
-/// or an undo went to another mesh) gets a report that says it came from a saved plan. The same
-/// scan at another size (Fit to Weight) keeps its report. A refused file's card stays until the
-/// rough is edited.
+/// The rough decides which record is shown, found by the scan identity the registry gives every
+/// hull derived from a scan (Fit to Weight, inclusion edits), not by proportional bounds. A scan
+/// without a record (a saved plan was opened) gets a report that says it came from a saved plan.
+/// A refused file's block stays until Dismiss, a successful import or a change of the rough.
+/// The layer switches are set when another scan is shown, the unit box when another file is.
 pub(super) fn sync(host: &Host) {
-    let (base, kept, has_report, sticky_refusal) = {
-        let session = host.session.borrow();
-        let scan = &session.view.scan;
-        let base = session.model.base;
-        let refused = scan
-            .report
-            .as_ref()
-            .is_some_and(|report| report.verdict == ScanVerdict::Refused);
-        let kept = scan
-            .layers
-            .as_ref()
-            .is_some_and(|layers| layers.scale_for(base.bounding_box_extents()).is_some());
+    let (followed, (problems, outline), unit, base) = {
+        let mut guard = host.session.borrow_mut();
+        let session = &mut *guard;
+        let base = session.history.model.base;
+        let scan = &mut session.view.scan;
+        let followed = scan.follow(&session.history.model);
         (
+            followed,
+            switches_of(scan.record_of(&base)),
+            scan.unit_shown(&base),
             base,
-            kept,
-            scan.report.is_some(),
-            refused && scan.refused_from == Some(base),
         )
     };
-    if sticky_refusal {
-        return;
+    let model = host.window.global::<RoughPlanModel>();
+    if followed.scan {
+        model.set_show_problems(problems);
+        model.set_show_outline(outline);
     }
-    match base {
-        RoughBase::Hull { id, .. } => {
-            if !kept {
-                synthesise(host, base, id);
-            }
-            scan_push(host);
-        }
-        _ => {
-            if has_report {
-                {
-                    let mut session = host.session.borrow_mut();
-                    let scan = &mut session.view.scan;
-                    scan.report = None;
-                    scan.layers = None;
-                    scan.path = None;
-                    scan.focus = None;
-                    scan.refused_from = None;
-                }
-                let model = host.window.global::<RoughPlanModel>();
-                model.set_show_problems(false);
-                model.set_show_outline(false);
-                scan_push(host);
-            }
-        }
+    if followed.file
+        && let Some(unit) = unit
+    {
+        model.set_mesh_unit_index(unit_position(unit));
     }
+    if let RoughBase::Hull { id, .. } = base {
+        request_report(host, base, id);
+    }
+    scan_push(host);
 }
 
-/// Gives a hull rough that no import report belongs to (it came from a saved plan) a report that
-/// says so, with its figures read from the rough and nothing drawn but its outline.
-fn synthesise(host: &Host, base: RoughBase, id: u64) {
+/// The saved-plan report and the layers of hull `id` in `base`.
+///
+/// The hull's mesh (built again from its recipe when no one holds it) gives the triangle and
+/// cavity counts. Runs on the scan thread, never on the event loop.
+#[must_use]
+pub(super) fn saved_report(base: RoughBase, id: u64) -> (ImportReport, ScanLayers) {
     let mesh = hull::mesh(id);
     let planes = base.to_halfspaces(false).map_or(0, |planes| planes.len());
     let (triangles, cavities) = mesh.as_ref().map_or((0, 0), |mesh| {
         (
             mesh.triangles().len(),
-            crate::mesh_io::count_cavities(mesh.vertices(), mesh.triangles()),
+            pleochroma_cut_core::rough_plan::mesh_io::count_cavities(
+                mesh.vertices(),
+                mesh.triangles(),
+            ),
         )
     });
-    let report = ImportReport::saved(mesh.is_some(), planes, triangles, cavities);
-    let layers = ScanLayers::outline_only(&base);
-    {
-        let mut session = host.session.borrow_mut();
-        let scan = &mut session.view.scan;
-        scan.report = Some(report);
-        scan.layers = Some(layers);
-        scan.path = None;
-        scan.focus = None;
-        scan.refused_from = None;
+    (
+        ImportReport::saved(mesh.is_some(), planes, triangles, cavities),
+        ScanLayers::outline_only(&base),
+    )
+}
+
+/// Asks the scan thread for the saved-plan report of `base`, when there is something to ask.
+///
+/// The answer is taken by [`report_ready`].
+fn request_report(host: &Host, base: RoughBase, id: u64) {
+    let mut session = host.session.borrow_mut();
+    let Some(ticket) = session.view.scan.ask_report(&base) else {
+        return;
+    };
+    let submitted = session.view.runtime.as_ref().is_some_and(|runtime| {
+        runtime
+            .scans
+            .submit(workers::ScanBuild { ticket, base, id })
+            .is_ok()
+    });
+    if !submitted {
+        session.view.scan.report_failed(ticket);
     }
-    let model = host.window.global::<RoughPlanModel>();
-    model.set_show_problems(false);
-    model.set_show_outline(false);
+}
+
+/// The scan thread built the saved-plan report for build `ticket`.
+///
+/// It is kept for its scan whatever the rough is now, and the card follows.
+pub(super) fn report_ready(host: &Host, ticket: u64, report: ImportReport, layers: ScanLayers) {
+    host.session.borrow_mut().view.scan.report_arrived(
+        ticket,
+        ScanRecord {
+            file: None,
+            unit: MeshUnit::Millimetre,
+            report,
+            layers: Arc::new(layers),
+        },
+    );
+    sync(host);
+}
+
+/// The scan thread panicked on saved-plan report `ticket`: the wait
+/// for that report ends so a later sync asks for the hull's report again.
+pub(super) fn report_failed(host: &Host, ticket: u64) {
+    host.session.borrow_mut().view.scan.report_failed(ticket);
 }
 
 /// The camera pose that looks at the centre from the side of `direction` (a direction from the
@@ -417,14 +410,17 @@ fn pose_toward(pose: CameraPose, direction: Vec3) -> CameraPose {
 /// Show on finding `index`: the rough is shown (not a result), the Problems layer is on, and the
 /// camera turns to the finding's place, which gets a ring.
 fn finding_show(host: &Rc<Host>, index: i32) {
-    let place = {
+    let found = {
         let session = host.session.borrow();
-        let scan = &session.view.scan;
-        usize::try_from(index)
-            .ok()
-            .and_then(|i| scan.report.as_ref()?.findings.get(i)?.place)
+        let base = session.history.model.base;
+        session.view.scan.record_of(&base).and_then(|record| {
+            let row = usize::try_from(index).ok()?;
+            let place = record.report.findings.get(row)?.place?;
+            let factor = record.layers.scale_for(&base).unwrap_or(1.0);
+            Some((place, record.layers.scan, factor))
+        })
     };
-    let Some(place) = place else {
+    let Some((place, scan, factor)) = found else {
         return;
     };
     if showing_result(host) {
@@ -435,369 +431,34 @@ fn finding_show(host: &Rc<Host>, index: i32) {
         .set_show_problems(true);
     {
         let mut session = host.session.borrow_mut();
-        let base = session.model.base;
-        let factor = session
-            .view
-            .scan
-            .layers
-            .as_ref()
-            .and_then(|layers| layers.scale_for(base.bounding_box_extents()))
-            .unwrap_or(1.0);
+        let base = session.history.model.base;
         let at = DVec3::from_array(place);
-        session.view.scan.focus = Some(at);
+        session.view.scan.focus = Some((scan, at));
         let world = WorldFrame::for_base(&base).point(at * factor);
         session.view.pose = pose_toward(session.view.pose, world.as_vec3());
     }
     request_render(host);
 }
 
-/// The size of the view in logical pixels, rounded.
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "the view size is a positive logical pixel count; the saturating cast bounds it"
-)]
-const fn pixel_size(size: (f32, f32)) -> (u32, u32) {
-    (size.0.round() as u32, size.1.round() as u32)
-}
-
-/// Adds a ring of radius `radius` round `at` to `overlay`.
-fn add_ring(overlay: &mut Overlay, at: (f32, f32), radius: f32) {
-    const SIDES: usize = 20;
-    let point = |k: usize| {
-        let angle = std::f32::consts::TAU * k as f32 / SIDES as f32;
-        (
-            radius.mul_add(angle.cos(), at.0),
-            radius.mul_add(angle.sin(), at.1),
-        )
-    };
-    for k in 0..SIDES {
-        overlay.segments.push(Segment {
-            from: point(k),
-            to: point(k + 1),
-        });
-    }
-}
-
-/// The twice-the-area edge function of the point `q` against the edge `a`-`b`.
-fn edge_function(a: (f32, f32), b: (f32, f32), q: (f32, f32)) -> f32 {
-    (q.0 - a.0).mul_add(b.1 - a.1, -((q.1 - a.1) * (b.0 - a.0)))
-}
-
-/// Blends `colour` at `alpha` over the pixels of the triangle `p` (in pixels of the buffer).
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "the pixel bounds are clamped to the buffer before they become indices, and a blend of two bytes stays a byte"
-)]
-fn fill_triangle(
-    rgba: &mut [u8],
-    width: u32,
-    height: u32,
-    p: [(f32, f32); 3],
-    colour: [u8; 3],
-    alpha: f32,
-) {
-    let low = |pick: fn(&(f32, f32)) -> f32| p.iter().map(pick).fold(f32::INFINITY, f32::min);
-    let high = |pick: fn(&(f32, f32)) -> f32| p.iter().map(pick).fold(f32::NEG_INFINITY, f32::max);
-    let min_x = low(|q| q.0).floor().max(0.0);
-    let min_y = low(|q| q.1).floor().max(0.0);
-    let max_x = high(|q| q.0).ceil().min(width as f32 - 1.0);
-    let max_y = high(|q| q.1).ceil().min(height as f32 - 1.0);
-    let area = edge_function(p[0], p[1], p[2]);
-    if min_x > max_x || min_y > max_y || area.abs() < 1e-6 {
-        return;
-    }
-    for y in (min_y as usize)..=(max_y as usize) {
-        for x in (min_x as usize)..=(max_x as usize) {
-            let q = (x as f32 + 0.5, y as f32 + 0.5);
-            let w = [
-                edge_function(p[1], p[2], q),
-                edge_function(p[2], p[0], q),
-                edge_function(p[0], p[1], q),
-            ];
-            let inside = if area > 0.0 {
-                w.iter().all(|&v| v >= 0.0)
-            } else {
-                w.iter().all(|&v| v <= 0.0)
-            };
-            if !inside {
-                continue;
-            }
-            let at = (y * width as usize + x) * 4;
-            if let Some(pixel) = rgba.get_mut(at..at + 4) {
-                for (byte, &c) in pixel.iter_mut().zip(&colour) {
-                    *byte = f32::from(*byte)
-                        .mul_add(1.0 - alpha, f32::from(c) * alpha)
-                        .round() as u8;
-                }
-                pixel[3] = 0xff;
-            }
-        }
-    }
-}
-
-/// Draws the repaired triangles that face the camera, as amber fills with their edges on top.
-///
-/// `factor` carries the layers to the rough's present size, `scale` the view's logical pixels
-/// to the frame's physical ones.
-fn draw_repaired(
-    pixels: &mut Pixels,
-    map: &ViewMap,
-    camera: &Camera,
-    layers: &ScanLayers,
-    factor: f64,
-    scale: f32,
-) {
-    let (width, height) = (pixels.width(), pixels.height());
-    let mut edges = Overlay::default();
-    for &[a, b, c] in layers.repaired.iter().take(MAX_REPAIRED_DRAWN) {
-        let corners = [a, b, c].map(|p| p * factor);
-        let world = corners.map(|p| map.world(p));
-        let normal = (world[1] - world[0]).cross(world[2] - world[0]);
-        if normal.dot(camera.origin - world[0]) <= 0.0 {
-            continue;
-        }
-        let [Some(sa), Some(sb), Some(sc)] = corners.map(|p| map.screen(p)) else {
-            continue;
-        };
-        let physical = [sa, sb, sc].map(|(x, y)| (x * scale, y * scale));
-        fill_triangle(
-            pixels.make_mut_bytes(),
-            width,
-            height,
-            physical,
-            REPAIRED_COLOUR,
-            REPAIRED_ALPHA,
-        );
-        for (from, to) in [(sa, sb), (sb, sc), (sc, sa)] {
-            edges.segments.push(Segment { from, to });
-        }
-    }
-    draw_handles(
-        pixels.make_mut_bytes(),
-        width,
-        height,
-        &edges,
-        REPAIRED_COLOUR,
-        scale,
-    );
-}
-
-/// Draws the scan's layers into a finished frame of the rough view.
-///
-/// With Outline on, the outline the grid uses is drawn as a cyan ghost. With Problems on, the
-/// repaired triangles are drawn in amber, with a red ring at every crossing and the ring a
-/// finding's Show left. Nothing is drawn over a result, or for a rough that is no scan.
-pub(super) fn draw_overlay(host: &Host, pixels: &mut Pixels) {
-    let model = host.window.global::<RoughPlanModel>();
-    let (problems, outline) = (model.get_show_problems(), model.get_show_outline());
-    if !problems && !outline {
-        return;
-    }
-    let session = host.session.borrow();
-    let view: &ViewState = &session.view;
-    if !matches!(
-        view.scene.as_deref().map(|scene| &scene.kind),
-        Some(SceneKind::Model(_))
-    ) || view.view_size.0 <= 0.0
-        || view.view_size.1 <= 0.0
-    {
-        return;
-    }
-    let Some(layers) = view.scan.layers.as_ref() else {
-        return;
-    };
-    let base = session.model.base;
-    let Some(factor) = layers.scale_for(base.bounding_box_extents()) else {
-        return;
-    };
-    let frame = WorldFrame::for_base(&base);
-    let camera = camera_for(view.pose);
-    let map = ViewMap {
-        camera: &camera,
-        size: pixel_size(view.view_size),
-        centre: frame.centre,
-        scale: frame.scale,
-    };
-    let (width, height) = (pixels.width(), pixels.height());
-    let scale = width as f32 / view.view_size.0;
-    if outline {
-        let mut ghost = Overlay::default();
-        for &[a, b] in &layers.outline {
-            if let (Some(from), Some(to)) = (map.screen(a * factor), map.screen(b * factor)) {
-                ghost.segments.push(Segment { from, to });
-            }
-        }
-        draw_handles(
-            pixels.make_mut_bytes(),
-            width,
-            height,
-            &ghost,
-            OUTLINE_COLOUR,
-            scale,
-        );
-    }
-    if !problems {
-        return;
-    }
-    draw_repaired(pixels, &map, &camera, layers, factor, scale);
-    let mut crossings = Overlay::default();
-    for &place in &layers.crossings {
-        if let Some(at) = map.screen(place * factor) {
-            add_ring(&mut crossings, at, CROSSING_RING_PX);
-            crossings.markers.push(Marker { at, lit: true });
-        }
-    }
-    draw_handles(
-        pixels.make_mut_bytes(),
-        width,
-        height,
-        &crossings,
-        CROSSING_COLOUR,
-        scale,
-    );
-    if let Some(at) = view.scan.focus.and_then(|place| map.screen(place * factor)) {
-        let mut ring = Overlay::default();
-        add_ring(&mut ring, at, FOCUS_RING_PX);
-        draw_handles(
-            pixels.make_mut_bytes(),
-            width,
-            height,
-            &ring,
-            OUTLINE_COLOUR,
-            scale,
-        );
-    }
-}
-
-/// What the hover tooltip of the view says.
-#[derive(Debug, Clone, PartialEq)]
-pub(super) struct Tip {
-    /// The bold first line.
-    title: String,
-    /// The lines under it.
-    lines: Vec<String>,
-    /// The dot's color: the design's in a result, the accent otherwise.
-    color: [u8; 3],
-    /// The stone the tip is about, whose axis line is read from the window's stone rows.
-    stone: Option<usize>,
-}
-
-/// "Click to cut the edge Top-Right" for the hint "Click to cut edge Top-Right".
-#[must_use]
-fn box_tip_title(hint: &str) -> String {
-    hint.replacen("cut edge ", "cut the edge ", 1)
-        .replacen("cut corner ", "cut the corner ", 1)
-}
-
-/// The tooltip for what is under the pointer: a stone of the result shown (its design, weight,
-/// size and place in the cut plan), or the hint of an edge, a corner, a face or a cut.
-#[must_use]
-pub(super) fn tip_for(
-    view: &ViewState,
-    layouts: &[RoughLayout],
-    picked: Picked,
-    hint: &str,
-) -> Option<Tip> {
-    let accent = OUTLINE_COLOUR;
-    match picked {
-        Picked::Nothing => None,
-        Picked::Stone(stone) => {
-            let SceneKind::Fit(fit) = &view.scene.as_deref()?.kind else {
-                return None;
-            };
-            let info = fit.info.get(stone)?;
-            let mut lines = Vec::new();
-            let size = view
-                .fit_result
-                .and_then(|result| layouts.get(result))
-                .and_then(|layout| layout.stones.get(stone))
-                .map(|placed| placed.stone_size_mm);
-            lines.push(size.map_or_else(
-                || format!("{:.2} ct", info.carat),
-                |s| {
-                    format!(
-                        "{:.2} ct \u{b7} {:.1} \u{d7} {:.1} \u{d7} {:.1} mm",
-                        info.carat, s[0], s[1], s[2]
-                    )
-                },
-            ));
-            if let Some(position) = info.position {
-                lines.push(format!(
-                    "slab {}, bar {}, piece {}",
-                    position.slab, position.bar, position.piece
-                ));
-            }
-            if !info.note.is_empty() {
-                lines.push(info.note.clone());
-            }
-            let group = fit.stone_group.get(stone).copied().unwrap_or(0);
-            Some(Tip {
-                title: format!("Stone {} \u{b7} {}", stone + 1, info.title),
-                lines,
-                color: PALETTE[group % PALETTE.len()],
-                stone: Some(stone),
-            })
-        }
-        Picked::Box(_) => (!hint.is_empty()).then(|| Tip {
-            title: box_tip_title(hint),
-            lines: Vec::new(),
-            color: accent,
-            stone: None,
-        }),
-        Picked::Facet(_) | Picked::Cut(_) => (!hint.is_empty()).then(|| Tip {
-            title: hint.to_string(),
-            lines: Vec::new(),
-            color: accent,
-            stone: None,
-        }),
-    }
-}
-
-/// Shows `tip` beside the pointer at `at` (view coordinates), or hides the tooltip. A stone's tip
-/// gets the axis line of its row in the result card ("Axis 12° from the table normal · 15° off").
-pub(super) fn show_tip(host: &Host, tip: Option<&Tip>, at: (f32, f32)) {
-    let model = host.window.global::<RoughPlanModel>();
-    let Some(tip) = tip else {
-        if model.get_hover_tip_visible() {
-            model.set_hover_tip_visible(false);
-        }
-        return;
-    };
-    if model.get_hover_tip_title().as_str() != tip.title || !model.get_hover_tip_visible() {
-        let mut lines = tip.lines.clone();
-        if let Some(stone) = tip.stone
-            && let Some(row) = model
-                .get_stone_rows()
-                .iter()
-                .find(|row| usize::try_from(row.stone).is_ok_and(|s| s == stone))
-        {
-            let mut axis = row.angle_text.to_string();
-            if !row.status.is_empty() {
-                let _ = write!(axis, " \u{b7} {}", row.status);
-            }
-            if !axis.is_empty() {
-                lines.push(axis);
-            }
-        }
-        let rows: Vec<SharedString> = lines.into_iter().map(SharedString::from).collect();
-        model.set_hover_tip_title(tip.title.clone().into());
-        model.set_hover_tip_lines(ModelRc::new(VecModel::from(rows)));
-        model.set_hover_tip_color(slint::Color::from_rgb_u8(
-            tip.color[0],
-            tip.color[1],
-            tip.color[2],
-        ));
-    }
-    model.set_hover_tip_x(at.0 + TIP_OFFSET.0);
-    model.set_hover_tip_y(at.1 + TIP_OFFSET.1);
-    model.set_hover_tip_visible(true);
-}
+#[cfg(test)]
+mod card_tests;
+#[cfg(test)]
+mod identity_tests;
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{identity_tests::deeper_notch, *};
+    use crate::{
+        MainWindow,
+        gui::rough_plan::{
+            editor_link::tests::memory_db,
+            host::{close_planner_window, host_for_test},
+            obj_import::{C_SHAPE_OBJ, mesh_base_of, scan_from_file},
+        },
+        harness_support::refuse_next_thread,
+    };
+    use pleochroma_cut_core::rough_plan::mesh_io::ScanImport;
+    use pleochroma_cut_ui_units::on_ui_thread;
 
     #[test]
     fn the_stats_line_counts_triangles_and_names_cavities_only_when_there_are_some() {
@@ -849,42 +510,155 @@ mod tests {
         assert_eq!((centre.yaw, centre.pitch), (pose.yaw, pose.pitch));
     }
 
-    #[test]
-    fn a_box_hint_becomes_the_tooltip_sentence() {
-        assert_eq!(
-            box_tip_title("Click to cut edge Top-Right"),
-            "Click to cut the edge Top-Right"
-        );
-        assert_eq!(
-            box_tip_title("Click to cut corner Top-Front-Left"),
-            "Click to cut the corner Top-Front-Left"
-        );
+    /// A planner whose window is built but not shown, and its host.
+    fn bench() -> (MainWindow, Rc<Host>) {
+        host_for_test(&memory_db())
+    }
+
+    /// Makes `base` the rough, as the landing of an edit does, and follows it.
+    fn make_rough(host: &Host, base: RoughBase) {
+        host.session.borrow_mut().history.model.base = base;
+        sync(host);
+    }
+
+    fn scan_of_c_shape() -> ScanImport {
+        let folder = tempfile::tempdir().expect("a folder");
+        let path = folder.path().join("first.obj");
+        std::fs::write(&path, C_SHAPE_OBJ).expect("written");
+        scan_from_file(&path, MeshUnit::Millimetre, &ReadProgress::default())
+            .expect("the scan imports")
     }
 
     #[test]
-    fn a_triangle_is_filled_in_amber_inside_and_not_outside() {
-        let mut pixels = vec![0_u8; 10 * 10 * 4];
-        fill_triangle(
-            &mut pixels,
-            10,
-            10,
-            [(1.0, 1.0), (9.0, 1.0), (1.0, 9.0)],
-            [200, 100, 0],
-            1.0,
+    fn the_card_shows_the_scan_and_the_refusal_beside_each_other() {
+        on_ui_thread(|| {
+            let (_main, host) = bench();
+            let model = host.window.global::<RoughPlanModel>();
+            let scan = scan_of_c_shape();
+            scan_installed(
+                &host,
+                "first.obj".into(),
+                MeshUnit::Millimetre,
+                scan.report.clone(),
+                scan.layers.clone(),
+            );
+            make_rough(&host, scan.base);
+            let shown = |model: &RoughPlanModel<'_>| {
+                (
+                    model.get_scan_file().to_string(),
+                    model.get_scan_verdict(),
+                    model.get_scan_stats().starts_with("28 triangles"),
+                )
+            };
+            let first = ("first.obj".to_owned(), 0, true);
+            assert_eq!(shown(&model), first);
+            assert_eq!(model.get_scan_refusal_text(), "");
+            model.set_show_outline(true);
+
+            scan_refused(
+                &host,
+                "b.obj".into(),
+                MeshUnit::Inch,
+                "The file is too large.",
+            );
+            assert_eq!(shown(&model), first);
+            assert_eq!(model.get_scan_refusal_file(), "b.obj");
+            assert_eq!(model.get_scan_refusal_text(), "The file is too large.");
+            assert_eq!(model.get_mesh_unit_index(), 3);
+            assert!(model.get_show_outline());
+
+            model.invoke_dismiss_scan_refusal();
+            assert_eq!(model.get_scan_refusal_file(), "");
+            assert_eq!(model.get_scan_refusal_text(), "");
+            assert_eq!(model.get_mesh_unit_index(), 0);
+            assert_eq!(model.get_scan_file(), "first.obj");
+            assert!(model.get_show_outline());
+
+            check_show_of_a_finding(&host, &scan);
+
+            make_rough(
+                &host,
+                RoughBase::Block {
+                    x_mm: 10.0,
+                    y_mm: 8.0,
+                    z_mm: 6.0,
+                },
+            );
+            assert_eq!(model.get_scan_verdict(), -1);
+            assert_eq!(model.get_scan_file(), "");
+            assert!(!model.get_show_problems() && !model.get_show_outline());
+            close_planner_window();
+        });
+    }
+
+    #[test]
+    fn a_report_thread_that_cannot_start_ends_the_wait() {
+        on_ui_thread(|| {
+            let (_main, host) = bench();
+            let fault = refuse_next_thread("rough-view-scan");
+            make_rough(&host, mesh_base_of(C_SHAPE_OBJ));
+            assert!(fault.reached());
+            assert!(host.session.borrow().view.scan.pending.is_none());
+            sync(&host);
+            assert!(host.session.borrow().view.scan.pending.is_some());
+            close_planner_window();
+        });
+    }
+
+    /// Show on a finding with a place turns to it; a row without one, or no row, changes nothing.
+    fn check_show_of_a_finding(host: &Host, scan: &ScanImport) {
+        let model = host.window.global::<RoughPlanModel>();
+        let mut report = scan.report.clone();
+        let without_place = ImportReport::saved(false, 6, 0, 0).findings.remove(0);
+        let mut placed = without_place.clone();
+        placed.place = Some([1.0, 2.0, 3.0]);
+        report.findings.insert(0, without_place);
+        report.findings.insert(0, placed);
+        scan_installed(
+            host,
+            "first.obj".into(),
+            MeshUnit::Millimetre,
+            report,
+            scan.layers.clone(),
         );
-        let at = |x: usize, y: usize| &pixels[(y * 10 + x) * 4..(y * 10 + x) * 4 + 4];
-        assert_eq!(at(2, 2), [200, 100, 0, 255]);
-        assert_eq!(at(8, 8), [0, 0, 0, 0], "outside the hypotenuse");
-        // The same triangle wound the other way fills the same pixels.
-        let mut turned = vec![0_u8; 10 * 10 * 4];
-        fill_triangle(
-            &mut turned,
-            10,
-            10,
-            [(1.0, 1.0), (1.0, 9.0), (9.0, 1.0)],
-            [200, 100, 0],
-            1.0,
-        );
-        assert_eq!(pixels, turned);
+        make_rough(host, scan.base);
+        let expected = Some((scan.layers.scan, DVec3::new(1.0, 2.0, 3.0)));
+        model.invoke_finding_show(0);
+        assert_eq!(host.session.borrow().view.scan.focus, expected);
+        assert!(model.get_show_problems());
+        model.invoke_finding_show(1);
+        model.invoke_finding_show(99);
+        model.invoke_finding_show(-1);
+        assert_eq!(host.session.borrow().view.scan.focus, expected);
+    }
+
+    #[test]
+    fn a_late_report_fills_the_card_when_the_rough_comes_back() {
+        on_ui_thread(|| {
+            let (_main, host) = bench();
+            let model = host.window.global::<RoughPlanModel>();
+            let first = mesh_base_of(C_SHAPE_OBJ);
+            let second = mesh_base_of(&deeper_notch());
+            make_rough(&host, first);
+            let ticket = host
+                .session
+                .borrow()
+                .view
+                .scan
+                .pending
+                .map(|(ticket, _)| ticket)
+                .expect("asked for");
+            host.session.borrow_mut().history.model.base = second;
+            let RoughBase::Hull { id, .. } = first else {
+                panic!("a mesh rough");
+            };
+            let (report, layers) = saved_report(first, id);
+            report_ready(&host, ticket, report, layers);
+            assert_eq!(model.get_scan_verdict(), -1, "the other rough's report is asked for");
+            make_rough(&host, first);
+            assert_eq!(model.get_scan_verdict(), 0);
+            assert!(model.get_scan_stats().starts_with("28 triangles"));
+            close_planner_window();
+        });
     }
 }

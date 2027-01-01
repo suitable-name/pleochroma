@@ -1,3 +1,21 @@
+/// Beer–Lambert transmittance for a homogeneous body-color path.
+///
+/// Coefficient and length use reciprocal units (normally mm⁻¹ and mm). Unknown values
+/// propagate as NaN. A non-positive coefficient or path is clear, including the case of
+/// positive infinity over zero length. Positive infinite optical depth is opaque.
+#[inline]
+pub(crate) fn body_transmittance(alpha: f64, path: f64) -> f64 {
+    #[cfg(test)]
+    crate::color::body_color::work::record(crate::color::body_color::work::Work::Exponential);
+    if alpha.is_nan() || path.is_nan() {
+        return f64::NAN;
+    }
+    if alpha <= 0.0 || path <= 0.0 {
+        return 1.0;
+    }
+    (-alpha * path).exp()
+}
+
 /// Domain in which an [`AbsorptionBand`] is Gaussian.
 ///
 /// Chromophore bands are broadened by vibronic coupling and sit closer to Gaussian in
@@ -32,6 +50,12 @@ pub struct AbsorptionBand {
     /// Gaussian width (standard deviation): nanometers for
     /// [`BandShape::GaussianWavelength`], cm^-1 for [`BandShape::GaussianEnergy`] -- see
     /// [`BandShape`]'s own doc comment.
+    ///
+    /// The name is historical: for an energy band the value is a standard deviation in
+    /// wavenumbers, never a full width at half maximum and never nanometers. [`Self::energy`]
+    /// takes the FWHM (the form papers publish) and stores `fwhm / 2.35482` here; stored band
+    /// rows (`width_nm` in the color-variant files) and the GPU band encoding hold this same
+    /// sigma, so the field keeps its name to keep both formats.
     pub width_nm: f32,
     /// Peak absorption coefficient at `center_nm`.
     pub peak: f32,
@@ -97,7 +121,7 @@ impl AbsorptionBand {
     /// Precondition: `width_nm` is finite and above 0 (enforced by material validation in
     /// `materials/variants/validate.rs`); 0 gives NaN at the centre.
     #[must_use]
-    pub fn exponent(&self, lambda_nm: f32) -> f32 {
+    pub const fn exponent(&self, lambda_nm: f32) -> f32 {
         match self.shape {
             BandShape::GaussianWavelength => {
                 let t = (lambda_nm - self.center_nm) / self.width_nm;
@@ -187,6 +211,29 @@ mod band_shape_tests {
         );
     }
 
+    /// An energy band stores a wavenumber sigma, `fwhm / 2.35482`, and the stored
+    /// row of the verdelite variant (`width_nm = 928.3` at 711.4 nm) is that sigma of the
+    /// built-in Tourmaline's FWHM of 2186 cm^-1, so the convention is applied once, not twice.
+    /// The half-maximum point lies half a FWHM from the centre in wavenumber.
+    #[test]
+    fn an_energy_band_stores_the_sigma_of_its_fwhm_once() {
+        /// Half the FWHM of 2186 cm^-1, exactly.
+        const HALF_FWHM_CM_INV: f32 = 1_093.0;
+        let band = AbsorptionBand::energy(711.4, 2_186.0, 1.0);
+        assert!(
+            (band.width_nm - 928.3).abs() < 0.05,
+            "sigma {}",
+            band.width_nm
+        );
+        let nu0 = 1.0e7 / 711.4;
+        let half_maximum_nm = 1.0e7 / (nu0 + HALF_FWHM_CM_INV);
+        assert!(
+            (band.evaluate(half_maximum_nm) - 0.5).abs() < 2e-3,
+            "half maximum {}",
+            band.evaluate(half_maximum_nm)
+        );
+    }
+
     /// The sign of the width does not matter: `t * t` is the same for `+w` and `-w`.
     #[test]
     fn a_negative_width_evaluates_like_the_positive_one() {
@@ -211,10 +258,17 @@ mod band_shape_tests {
         }
     }
 
-    /// The exponent is the Gaussian argument of each shape, written out here, and `evaluate` is
-    /// `peak * exp(exponent)`, both bit for bit.
+    /// The exponent of an energy band at its own center, evaluated at compile time
+    /// (`exponent` is a `const fn`).
+    const EXPONENT_AT_CENTER: f32 = AbsorptionBand::energy(620.0, 1_500.0, 0.7).exponent(620.0);
+
+    /// The exponent is the Gaussian argument of each shape, written out
+    /// here, and `evaluate` is `peak * exp(argument)` with the argument taken from this test's own
+    /// expression (the WGSL-shaped reference), not from `exponent`; both bit for bit. `exponent`
+    /// is a `const fn`, which `EXPONENT_AT_CENTER` checks at compile time.
     #[test]
     fn the_band_exponent_reproduces_evaluate() {
+        assert_eq!(EXPONENT_AT_CENTER.to_bits(), (-0.0_f32).to_bits());
         let wavelength_band = AbsorptionBand::new(550.0, 20.0, 2.0);
         let energy_band = AbsorptionBand::energy(620.0, 1_500.0, 0.7);
         assert_eq!(wavelength_band.shape, BandShape::GaussianWavelength);
@@ -224,25 +278,29 @@ mod band_shape_tests {
         for step in 0..=400u16 {
             let lambda = f32::from(step) + 380.0;
             let t = (lambda - 550.0) / 20.0;
+            let wavelength_argument = -0.5 * t * t;
             assert_eq!(
                 wavelength_band.exponent(lambda).to_bits(),
-                (-0.5 * t * t).to_bits(),
+                wavelength_argument.to_bits(),
                 "wavelength band at {lambda} nm"
             );
+            assert_eq!(
+                wavelength_band.evaluate(lambda).to_bits(),
+                (2.0_f32 * wavelength_argument.exp()).to_bits(),
+                "wavelength band evaluate at {lambda} nm"
+            );
             let t = (1.0e7 * (620.0 - lambda) / (lambda * 620.0)) / sigma_cm_inv;
+            let energy_argument = -0.5 * t * t;
             assert_eq!(
                 energy_band.exponent(lambda).to_bits(),
-                (-0.5 * t * t).to_bits(),
+                energy_argument.to_bits(),
                 "energy band at {lambda} nm"
             );
-            for band in [wavelength_band, energy_band] {
-                assert_eq!(
-                    band.evaluate(lambda).to_bits(),
-                    (band.peak * band.exponent(lambda).exp()).to_bits(),
-                    "{:?} at {lambda} nm",
-                    band.shape
-                );
-            }
+            assert_eq!(
+                energy_band.evaluate(lambda).to_bits(),
+                (0.7_f32 * energy_argument.exp()).to_bits(),
+                "energy band evaluate at {lambda} nm"
+            );
         }
     }
 
@@ -307,10 +365,12 @@ pub struct AbsorptionTensor {
     /// The third, `n_beta`, principal direction's absorption bands, for a genuinely
     /// biaxial (trichroic) material; `None` for uniaxial/isotropic materials and for
     /// biaxial materials still using the two-set approximation. See [`Self::biaxial`].
+    /// A `beta_ray` is read only on a biaxial host (`biaxial_delta_beta_alpha`);
+    /// `GemMaterial::validate` refuses it on any other.
     pub beta_ray: Option<Vec<AbsorptionBand>>,
-    /// Whether the two eigenmodes use different band sets. `true` for every tensor whose sets
-    /// differ or that has a `beta_ray`; a tensor made with [`Self::uniaxial`] or
-    /// [`Self::biaxial`] from equal sets keeps `true` (it is evaluated by the pleochroic path).
+    /// The stored bit. `true` marks a tensor that is treated per axis even while its band sets
+    /// are equal (made with [`Self::uniaxial`] or [`Self::biaxial`]). Read it only through
+    /// [`Self::pleochroic`]; the bit alone can disagree with the band sets.
     pub is_pleochroic: bool,
 }
 
@@ -349,6 +409,24 @@ impl AbsorptionTensor {
             beta_ray,
             is_pleochroic,
         }
+    }
+
+    /// Whether the eigenmodes absorb differently: the stored `is_pleochroic` bit, or band sets
+    /// that differ, or a `beta_ray`. Every consumer asks this, never the field.
+    #[must_use]
+    pub fn pleochroic(&self) -> bool {
+        self.is_pleochroic || self.beta_ray.is_some() || self.o_ray != self.e_ray
+    }
+
+    /// Whether any principal axis has a band, including a band with zero peak.
+    #[must_use]
+    pub fn has_bands(&self) -> bool {
+        !self.o_ray.is_empty()
+            || !self.e_ray.is_empty()
+            || self
+                .beta_ray
+                .as_ref()
+                .is_some_and(|bands| !bands.is_empty())
     }
 
     /// A non-pleochroic material: the same band set applies to both eigenmodes (also
@@ -457,7 +535,7 @@ pub const BODY_COLOR_BASIS_NM: [(f32, f32); 7] = [
 /// absorption coefficient per millimetre of each basis band).
 ///
 /// Bands whose amplitude is zero (or negative / not finite) are left out, so an all-zero set
-/// is the empty set: it renders exactly like a colourless stone.
+/// is the empty set: it renders exactly like a colorless stone.
 #[must_use]
 pub fn body_color_bands(amplitudes_per_mm: [f32; 7]) -> Vec<AbsorptionBand> {
     BODY_COLOR_BASIS_NM
@@ -475,6 +553,37 @@ pub fn body_color_bands(amplitudes_per_mm: [f32; 7]) -> Vec<AbsorptionBand> {
             }
         })
         .collect()
+}
+
+/// The stored row of an explicit clear ray: `[centre_nm, width_nm, amplitude_per_mm]` with an
+/// amplitude of exactly zero.
+///
+/// A pleochroic stone with one clear direction stores that direction as this one row, so no band
+/// set of the tensor is empty while another is not (`VariantProblem::Empty`) and the clear ray
+/// is exactly zero absorption, not a faint stand-in band. It is the only zero-amplitude row a
+/// row reader accepts (`usable_row`, `GemMaterial::with_body_color_bands`): every other row of
+/// amplitude zero is still dropped, and older files that wrote a faint stand-in band
+/// (`1e-4` per millimetre) keep loading as the ordinary band they are.
+pub const CLEAR_RAY_ROW: [f32; 3] = [550.0, 1000.0, 0.0];
+
+/// Whether `row` is the explicit clear ray row [`CLEAR_RAY_ROW`] (bit for bit).
+#[must_use]
+pub fn is_clear_ray_row(row: &[f32; 3]) -> bool {
+    row.iter()
+        .zip(CLEAR_RAY_ROW)
+        .all(|(a, b)| a.to_bits() == b.to_bits())
+}
+
+/// The band of the explicit clear ray row: zero absorption, an energy band so it round-trips
+/// through the row form (`width > 500`).
+#[must_use]
+pub const fn clear_ray_band() -> AbsorptionBand {
+    AbsorptionBand {
+        center_nm: CLEAR_RAY_ROW[0],
+        width_nm: CLEAR_RAY_ROW[1],
+        peak: CLEAR_RAY_ROW[2],
+        shape: BandShape::GaussianEnergy,
+    }
 }
 
 #[cfg(test)]
@@ -538,19 +647,35 @@ mod scaled_tensor_tests {
             AbsorptionTensor::uniaxial(vec![band(500.0, 1.0)], vec![band(500.0, 1.0)]);
         assert!(read(&equal_but_pleochroic).is_pleochroic);
     }
+
+    /// `pleochroic()` follows the data, whatever the stored bit says.
+    #[test]
+    fn pleochroic_follows_the_data_whatever_the_stored_bit_says() {
+        let band = |c: f32, p: f32| AbsorptionBand::energy(c, 2_000.0, p);
+        let mut odd = AbsorptionTensor::isotropic(vec![band(500.0, 1.0)]);
+        odd.e_ray = vec![band(600.0, 2.0)];
+        assert!(!odd.is_pleochroic, "the stored bit is stale");
+        assert!(odd.pleochroic());
+        let mut beta = AbsorptionTensor::isotropic(vec![band(500.0, 1.0)]);
+        beta.beta_ray = Some(vec![band(500.0, 1.0)]);
+        assert!(beta.pleochroic());
+        assert!(!AbsorptionTensor::isotropic(vec![band(500.0, 1.0)]).pleochroic());
+        let per_axis = AbsorptionTensor::uniaxial(vec![band(500.0, 1.0)], vec![band(500.0, 1.0)]);
+        assert!(per_axis.pleochroic());
+    }
 }
 
 #[cfg(test)]
 mod body_color_basis_tests {
     use super::*;
-    use crate::color::body_color::{Illuminant, body_color};
+    use crate::{
+        cast::f64_to_f32,
+        color::body_color::{Illuminant, body_color},
+    };
 
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "AbsorptionBand::evaluate takes f32 nm; wavelengths are 380..=780"
-    )]
+    /// `AbsorptionBand::evaluate` takes f32 nm; wavelengths are 380..=780.
     fn alpha(bands: &[AbsorptionBand]) -> impl Fn(f64) -> f64 + '_ {
-        move |l| f64::from(bands.iter().map(|b| b.evaluate(l as f32)).sum::<f32>())
+        move |l| f64::from(bands.iter().map(|b| b.evaluate(f64_to_f32(l))).sum::<f32>())
     }
 
     #[test]

@@ -31,54 +31,46 @@ pub(crate) fn azimuth2_in_frame(dir: Vec3, s_axis: Vec3, p_axis: Vec3) -> (f32, 
 /// `j = [[j_ss, j_sp], [j_ps, j_pp]]` maps incident `(E_s, E_p)` to outgoing `(E_s',
 /// E_p')`.
 #[must_use]
-#[expect(
-    clippy::similar_names,
-    reason = "j_ss/j_sp/j_ps/j_pp and the m_/a_/b_/c_ products are the established Jones and Mueller element names"
-)]
-pub(crate) fn jones_to_mueller(j_ss: Cplx, j_sp: Cplx, j_ps: Cplx, j_pp: Cplx) -> Mat4 {
+pub(crate) fn jones_to_mueller(j_ss: Cplx, j_cross_sp: Cplx, j_cross_ps: Cplx, j_pp: Cplx) -> Mat4 {
     let m_ss = j_ss.norm_sqr();
-    let m_sp = j_sp.norm_sqr();
-    let m_ps = j_ps.norm_sqr();
+    let pow_sp = j_cross_sp.norm_sqr();
+    let pow_ps = j_cross_ps.norm_sqr();
     let m_pp = j_pp.norm_sqr();
 
-    let a_ssp = j_ss.mul(j_sp.conj());
-    let a_pep = j_ps.mul(j_pp.conj());
+    let a_ssp = j_ss.mul(j_cross_sp.conj());
+    let a_pep = j_cross_ps.mul(j_pp.conj());
     let a_ssp_plus = a_ssp.add(a_pep);
     let a_ssp_minus = a_ssp.sub(a_pep);
 
-    let b_sp = j_ss.mul(j_ps.conj());
-    let b_pp = j_sp.mul(j_pp.conj());
+    let b_ss_ps = j_ss.mul(j_cross_ps.conj());
+    let b_sp_pp = j_cross_sp.mul(j_pp.conj());
 
     let c_sspp = j_ss.mul(j_pp.conj());
-    let c_spps = j_sp.mul(j_ps.conj());
+    let c_spps = j_cross_sp.mul(j_cross_ps.conj());
 
-    // Row I
-    let i_i = 0.5 * (m_ss + m_ps + m_sp + m_pp);
-    let i_q = 0.5 * (m_ss + m_ps - m_sp - m_pp);
-    let i_u = a_ssp_plus.re;
-    let i_v = a_ssp_plus.im;
-    // Row Q
-    let q_i = 0.5 * (m_ss - m_ps + m_sp - m_pp);
-    let q_q = f32::midpoint(m_ss - m_ps - m_sp, m_pp);
-    let q_u = a_ssp_minus.re;
-    let q_v = a_ssp_minus.im;
-    // Row U
-    let u_i = b_sp.re + b_pp.re;
-    let u_q = b_sp.re - b_pp.re;
-    let u_u = c_sspp.re + c_spps.re;
-    let u_v = c_sspp.im - c_spps.im;
-    // Row V
-    let v_i = -(b_sp.im + b_pp.im);
-    let v_q = -(b_sp.im) + b_pp.im;
-    let v_u = -(c_sspp.im + c_spps.im);
-    let v_v = c_sspp.re - c_spps.re;
-
-    // glam::Mat4::from_cols_array reads COLUMN-major.
+    // glam::Mat4::from_cols_array reads COLUMN-major: column `c` holds the contributions of
+    // input Stokes component `c` to the output rows I, Q, U, V.
     Mat4::from_cols_array(&[
-        i_i, q_i, u_i, v_i, // column 0 (contributions from input I)
-        i_q, q_q, u_q, v_q, // column 1 (input Q)
-        i_u, q_u, u_u, v_u, // column 2 (input U)
-        i_v, q_v, u_v, v_v, // column 3 (input V)
+        // column 0 (input I)
+        0.5 * (m_ss + pow_ps + pow_sp + m_pp),
+        0.5 * (m_ss - pow_ps + pow_sp - m_pp),
+        b_ss_ps.re + b_sp_pp.re,
+        -(b_ss_ps.im + b_sp_pp.im),
+        // column 1 (input Q)
+        0.5 * (m_ss + pow_ps - pow_sp - m_pp),
+        f32::midpoint(m_ss - pow_ps - pow_sp, m_pp),
+        b_ss_ps.re - b_sp_pp.re,
+        -(b_ss_ps.im) + b_sp_pp.im,
+        // column 2 (input U)
+        a_ssp_plus.re,
+        a_ssp_minus.re,
+        c_sspp.re + c_spps.re,
+        -(c_sspp.im + c_spps.im),
+        // column 3 (input V)
+        a_ssp_plus.im,
+        a_ssp_minus.im,
+        c_sspp.im - c_spps.im,
+        c_sspp.re - c_spps.re,
     ])
 }
 

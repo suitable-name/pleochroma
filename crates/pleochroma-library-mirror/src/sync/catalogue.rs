@@ -1,6 +1,6 @@
 //! Walks the remote catalogue's own paginated listing to exhaustion.
 
-use crate::{options::MirrorOutcome, transport::LibraryTransport};
+use crate::transport::LibraryTransport;
 use pleochroma_net::library::{DesignSummary, LibraryRequest, LibraryResponse, RangeFilterWire};
 
 /// The most designs one walk collects. A worker that keeps every paging rule and still never
@@ -20,12 +20,12 @@ const MAX_CATALOGUE_ROWS: usize = 500_000;
 /// strictly, and `next_cursor`, when there is one, is the last id of the page. A page that breaks
 /// a rule, or a walk that collects more than [`MAX_CATALOGUE_ROWS`] designs, ends the sync.
 ///
-/// Returns `Err(MirrorOutcome::Failed(..))` on the first request that fails, replies with
-/// anything other than [`LibraryResponse::SearchResultsPage`], or breaks a paging rule. Nothing
-/// is written locally here, so the database is left unchanged.
+/// The error is the reason the sync failed: a request that failed, a reply other than
+/// [`LibraryResponse::SearchResultsPage`], or a broken paging rule. Nothing is written locally
+/// here, so the database is left unchanged.
 pub(super) fn enumerate_remote_catalogue<T: LibraryTransport>(
     transport: &T,
-) -> Result<Vec<DesignSummary>, MirrorOutcome> {
+) -> Result<Vec<DesignSummary>, String> {
     walk_catalogue(transport, MAX_CATALOGUE_ROWS)
 }
 
@@ -33,7 +33,7 @@ pub(super) fn enumerate_remote_catalogue<T: LibraryTransport>(
 fn walk_catalogue<T: LibraryTransport>(
     transport: &T,
     row_cap: usize,
-) -> Result<Vec<DesignSummary>, MirrorOutcome> {
+) -> Result<Vec<DesignSummary>, String> {
     let mut summaries: Vec<DesignSummary> = Vec::new();
     let mut cursor: Option<i64> = None;
     loop {
@@ -53,14 +53,12 @@ fn walk_catalogue<T: LibraryTransport>(
                 excluded_for_missing_curves: _,
             }) => {
                 if let Err(rule) = check_page(&results, next_cursor, cursor) {
-                    return Err(MirrorOutcome::Failed(format!(
-                        "remote worker sent a bad catalogue page: {rule}"
-                    )));
+                    return Err(format!("remote worker sent a bad catalogue page: {rule}"));
                 }
                 if summaries.len().saturating_add(results.len()) > row_cap {
-                    return Err(MirrorOutcome::Failed(format!(
+                    return Err(format!(
                         "remote worker's catalogue is larger than the {row_cap} designs a sync collects"
-                    )));
+                    ));
                 }
                 summaries.extend(results);
                 match next_cursor {
@@ -69,14 +67,12 @@ fn walk_catalogue<T: LibraryTransport>(
                 }
             }
             Ok(other) => {
-                return Err(MirrorOutcome::Failed(format!(
+                return Err(format!(
                     "remote worker replied to SearchPage with an unexpected message: {other:?}"
-                )));
+                ));
             }
             Err(e) => {
-                return Err(MirrorOutcome::Failed(format!(
-                    "could not list the remote library: {e}"
-                )));
+                return Err(format!("could not list the remote library: {e}"));
             }
         }
     }
@@ -112,7 +108,7 @@ fn check_page(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::design_summary;
+    use crate::{testing::design_summary, transport::Failure};
     use std::{cell::RefCell, collections::VecDeque};
 
     /// A transport that answers every `SearchPage` with the next scripted reply (and records the
@@ -133,6 +129,10 @@ mod tests {
 
     impl LibraryTransport for Pages {
         type Error = String;
+
+        fn failure(_error: &String) -> Failure {
+            Failure::Request
+        }
 
         fn request(&self, req: &LibraryRequest) -> Result<LibraryResponse, String> {
             if let LibraryRequest::SearchPage { cursor, .. } = req {
@@ -158,13 +158,11 @@ mod tests {
         }
     }
 
-    fn failure(outcome: Result<Vec<DesignSummary>, MirrorOutcome>) -> String {
-        match outcome {
-            Err(MirrorOutcome::Failed(message)) => message,
-            other => panic!("expected a failed walk, got {other:?}"),
-        }
+    fn failure(outcome: Result<Vec<DesignSummary>, String>) -> String {
+        outcome.expect_err("expected a failed walk")
     }
 
+    /// a server that keeps every paging rule still gets all its pages walked.
     #[test]
     fn a_walk_that_keeps_the_rules_collects_every_page() {
         let transport = Pages::new(vec![
@@ -178,6 +176,7 @@ mod tests {
         assert_eq!(*transport.cursors.borrow(), [None, Some(2), Some(9)]);
     }
 
+    /// a server that answers every request with the same full page fails the walk.
     #[test]
     fn a_transport_that_repeats_a_page_fails_the_walk() {
         // The same full page forever: the second reply holds ids that are not above the cursor.
@@ -195,6 +194,7 @@ mod tests {
         );
     }
 
+    /// ids that do not ascend, or are not above the cursor, fail the walk.
     #[test]
     fn ids_that_do_not_ascend_fail_the_walk() {
         let message = failure(walk_catalogue(&Pages::new(vec![page(&[3, 2], None)]), 100));
@@ -207,6 +207,7 @@ mod tests {
         assert!(message.contains("above the cursor"), "{message}");
     }
 
+    /// a `next_cursor` that is not the last id of its page fails the walk.
     #[test]
     fn a_next_cursor_that_is_not_the_last_id_fails_the_walk() {
         let message = failure(walk_catalogue(
@@ -221,6 +222,7 @@ mod tests {
         assert!(message.contains("next cursor"), "{message}");
     }
 
+    /// an empty page that still names a `next_cursor` fails the walk (no progress).
     #[test]
     fn an_empty_page_with_a_next_cursor_fails_the_walk() {
         let transport = Pages::new(vec![page(&[1, 2], Some(2)), page(&[], Some(2))]);
@@ -231,6 +233,59 @@ mod tests {
         assert_eq!(walk_catalogue(&transport, 100).unwrap().len(), 2);
     }
 
+    /// every page request of the walk is the unfiltered listing. The worker
+    /// reads "All" (shape and gear), an empty query and no tag as no filter at all (the vault's
+    /// `filter_text` maps "All" and empty text to `None`; that half is held by the vault lane), so
+    /// the walk collects the whole catalogue and not a filtered part of it.
+    #[test]
+    fn every_page_request_asks_for_the_unfiltered_listing() {
+        /// The query, shape, gear and tag filter of one page request.
+        type Filters = (String, String, String, Option<String>);
+        struct Recorder(RefCell<Vec<Filters>>);
+        impl LibraryTransport for Recorder {
+            type Error = String;
+
+            fn failure(_error: &String) -> Failure {
+                Failure::Request
+            }
+
+            fn request(&self, req: &LibraryRequest) -> Result<LibraryResponse, String> {
+                let LibraryRequest::SearchPage {
+                    query,
+                    shape_filter,
+                    gear_filter,
+                    tag_filter,
+                    cursor,
+                    ..
+                } = req
+                else {
+                    return Err("only SearchPage is expected".to_owned());
+                };
+                self.0.borrow_mut().push((
+                    query.clone(),
+                    shape_filter.clone(),
+                    gear_filter.clone(),
+                    tag_filter.clone(),
+                ));
+                Ok(match cursor {
+                    None => page(&[1], Some(1)),
+                    Some(_) => page(&[2], None),
+                })
+            }
+        }
+        let recorder = Recorder(RefCell::new(Vec::new()));
+        assert_eq!(walk_catalogue(&recorder, 10).unwrap().len(), 2);
+        let seen = recorder.0.borrow();
+        assert_eq!(seen.len(), 2, "both pages were asked for");
+        for (query, shape, gear, tag) in seen.iter() {
+            assert_eq!(query, "");
+            assert_eq!(shape, "All");
+            assert_eq!(gear, "All");
+            assert_eq!(*tag, None);
+        }
+    }
+
+    /// a walk that keeps the rules but never ends is stopped by the row cap.
     #[test]
     fn a_walk_that_never_ends_is_stopped_by_the_row_cap() {
         let transport = Pages::new(vec![

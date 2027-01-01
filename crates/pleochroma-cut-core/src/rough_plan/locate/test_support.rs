@@ -137,7 +137,7 @@ pub fn marks_for(
     sigma: f64,
 ) -> Vec<Mark> {
     let mut marks = Vec::new();
-    for view in 0..scene.rig.views.len() {
+    for view in 0..scene.rig().views.len() {
         let Some(image) = reproject(scene, view, target, None) else {
             continue;
         };

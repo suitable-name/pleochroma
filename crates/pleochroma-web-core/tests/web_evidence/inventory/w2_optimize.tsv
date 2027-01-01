@@ -1,0 +1,113 @@
+56893caf6b450420	W2.optimize	WEB-40	one-tier-sweep-logic	required	The One Tier sweep dialog logic is shared
+56893caf6b450420	W2.optimize	WEB-40	library-file-name-rule	required	The desktop library file name is the editor rule
+571e2be564e3062c	W2.optimize	WEB-41	two-tier-logic-and-map	required	Two Tiers logic, pair text and heat map are shared
+571e2be564e3062c	W2.optimize	WEB-41	refine-grid	required	The refine grid is finer by the shared factor
+50ae3d872979a9bb	W2.optimize	WEB-42	sweep-messages-cross-wire	required	A sweep plan and outcome cross the wire unchanged
+50ae3d872979a9bb	W2.optimize	WEB-42	worker-sweeps-one-and-two	required	The Worker sweeps one tier
+50ae3d872979a9bb	W2.optimize	WEB-42	worker-answers-two-tier-grid	required	The Worker answers the two tier grid
+50ae3d872979a9bb	W2.optimize	WEB-42	sweep-cancel-and-progress	required	A cancelled sweep keeps its finished rows
+50ae3d872979a9bb	W2.optimize	WEB-42	sweep-progress-streams	required	A sweep streams its count
+50ae3d872979a9bb	W2.optimize	WEB-42	plan-no-longer-fits-refused	required	A plan for a tier the design no longer has is refused
+fd1c3d9ed6141314	W2.optimize	WEB-43	sweep-dialog-mirrors	required	The Angle Sweep dialog carries the desktop controls
+fd1c3d9ed6141314	W2.optimize	WEB-43	sweep-run-and-apply	required	The browser dialog runs a sweep and applies the chosen angle
+fd1c3d9ed6141314	W2.optimize	WEB-43	sweep-menu-opens	required	Edit, Angle Sweep... opens the dialog
+fd1c3d9ed6141314	W2.optimize	WEB-43	sweep-cancel-keeps-rows	required	Cancel stops the sweep and the finished rows stay
+fd1c3d9ed6141314	W2.optimize	WEB-43	sweep-late-answers-dropped	required	An answer for a closed or older sweep changes nothing
+fd1c3d9ed6141314	W2.optimize	WEB-43	sweep-moved-on-refused	required	Use is refused after the design changed
+fd1c3d9ed6141314	W2.optimize	WEB-43	sweep-csv-copy-and-save	required	Copy CSV and Save CSV... hand out the table
+fd1c3d9ed6141314	W2.optimize	WEB-43	sweep-escape-stops-and-closes	required	Escape stops a running sweep and closes the dialog
+fd1c3d9ed6141314	W2.optimize	WEB-43	sweep-refused-while-worker-held	required	A sweep is refused by name while Design Paths holds the Worker
+85385fc3e963ca5f	W2.optimize	WEB-44	two-tier-mode	required	The Two Tiers mode carries the desktop controls
+85385fc3e963ca5f	W2.optimize	WEB-44	two-tier-use-pair	required	Refine and Use act on the swept pair as one undo step
+85385fc3e963ca5f	W2.optimize	WEB-44	two-tier-stale-refused	required	A map is not applied after its tiers moved or went
+85385fc3e963ca5f	W2.optimize	WEB-44	two-tier-tilt-question	required	A long tilt sweep asks Run Anyway or Cancel first
+85385fc3e963ca5f	W2.optimize	WEB-44	two-tier-keyboard	required	The arrow keys move the pair on the map and Enter uses it
+85385fc3e963ca5f	W2.optimize	WEB-44	two-tier-csv	required	Copy CSV and Save CSV... hand out every pair
+d5f5edc6d6cdaf76	W2.optimize	WEB-45	sweep-lesson-offered	required	The Angle Sweep lesson is offered and runs as the desktop says it
+d5f5edc6d6cdaf76	W2.optimize	WEB-45	palette-finds-sweep	required	The palette finds Angle Sweep
+d5f5edc6d6cdaf76	W2.optimize	WEB-45	sweep-lesson-goals	required	The sweep lesson's goals are met by the browser
+ceeac5f18b7df2de	W2.optimize	WEB-46	two-tier-lesson-offered	required	The Sweep Two Tiers lesson is offered
+ceeac5f18b7df2de	W2.optimize	WEB-46	two-tier-lesson-goals	required	Its goals are met by the browser
+ceeac5f18b7df2de	W2.optimize	WEB-46	two-tier-lesson-events	required	A run and a used pair raise the lesson's events at their actions
+ceeac5f18b7df2de	W2.optimize	WEB-46	two-tier-lesson-targets	required	Every target of an offered lesson is drawn by the browser
+d2c3d49b4405d3c6	W2.optimize	WEB-47	optimize-views-fact-and-recipe	required	Lessons see the Search, Tune or Paths view
+d2c3d49b4405d3c6	W2.optimize	WEB-47	optimize-views-drawn	required	The Optimize tab draws the three views with the desktop words
+d2c3d49b4405d3c6	W2.optimize	WEB-47	optimize-views-switch	required	The segments and the Simple button switch the view
+d2c3d49b4405d3c6	W2.optimize	WEB-47	optimize-views-lesson-stage	required	A lesson step stages Search and Next opens the Tune view
+007bc9ef2df30edc	W2.optimize	WEB-48	tune-order	required	Tune takes the tiers in the desktop's order
+007bc9ef2df30edc	W2.optimize	WEB-48	tune-skips-accepted	required	Next Tier keeps the cutter's order and passes over accepted tiers
+007bc9ef2df30edc	W2.optimize	WEB-48	tune-driven-never-offered	required	A driven tier is listed but never offered for tuning
+007bc9ef2df30edc	W2.optimize	WEB-48	tune-texts-shared	required	Accept, sweep plan and readout texts are shared
+07fa3588de89b2d1	W2.optimize	WEB-49	tune-view-mirrors	required	The browser Tune view carries the desktop controls
+07fa3588de89b2d1	W2.optimize	WEB-49	tune-accept-and-next	required	Accept and Next act on the browser Tune view
+07fa3588de89b2d1	W2.optimize	WEB-49	tune-nudge-and-baseline	required	A nudge tells the lesson and Revert returns to the set Baseline
+07fa3588de89b2d1	W2.optimize	WEB-49	tune-stale-list-refused	required	Actions of a list behind the design are refused
+07fa3588de89b2d1	W2.optimize	WEB-49	tune-refused-trial	required	A refused trial accepts nothing
+07fa3588de89b2d1	W2.optimize	WEB-49	tune-small-sweep-and-jump	required	The small sweep draws and Jump to Best takes its brightest row
+07fa3588de89b2d1	W2.optimize	WEB-49	tune-pair-with	required	Pair With opens Two Tiers with the tier across and its partner down
+eb25d07f721b1c3b	W2.optimize	WEB-50	tune-lesson	required	The Tune by Hand lesson's goals are met by the browser
+eb25d07f721b1c3b	W2.optimize	WEB-50	tune-lesson-offered	required	The Tune by Hand lesson is offered and runs as the desktop says it
+42e5d65a8d7e8363	W2.optimize	WEB-51	paths-results-serde	required	Design Paths results cross the wire
+42e5d65a8d7e8363	W2.optimize	WEB-51	paths-view-logic-shared	required	The Paths view logic and progress fraction are shared
+c3a3641bcf29b0a4	W2.optimize	WEB-52	worker-senses-and-runs	required	A quick run in the Worker answers paths with their masts
+c3a3641bcf29b0a4	W2.optimize	WEB-52	worker-senses-design	required	The Worker senses a design
+c3a3641bcf29b0a4	W2.optimize	WEB-52	paths-cancel-and-wire	required	A cancelled run stops early
+c3a3641bcf29b0a4	W2.optimize	WEB-52	explore-messages-round-trip	required	The explore messages round trip
+ecc80edfa03520b1	W2.optimize	WEB-53	paths-view-mirrors	required	The browser Paths view carries the desktop controls
+ecc80edfa03520b1	W2.optimize	WEB-53	paths-look-and-explore	required	Look at This Design and Explore Paths run from the view
+ecc80edfa03520b1	W2.optimize	WEB-53	paths-stale-and-cache	required	A stopped run is computed again and a finished one reused
+ecc80edfa03520b1	W2.optimize	WEB-53	paths-refused-while-worker-held	required	Design Paths is refused by name while the Angle Sweep holds the Worker
+6864aedaa5d8f2ec	W2.optimize	WEB-54	gallery-mirrors	required	Gallery, cards and detail page carry the desktop controls
+6864aedaa5d8f2ec	W2.optimize	WEB-54	preview-on-stone	required	Preview draws a path on the stone from masts it was not solved with
+6864aedaa5d8f2ec	W2.optimize	WEB-54	paths-apply-one-undo-and-stale	required	Apply is one undo step with trials and refuses a stale run
+6864aedaa5d8f2ec	W2.optimize	WEB-54	paths-apply-up-to-here	required	Apply up to Here takes the design of that step
+6864aedaa5d8f2ec	W2.optimize	WEB-54	paths-keep-and-dismiss	required	Keep as Trial and Dismiss act on their card only
+6864aedaa5d8f2ec	W2.optimize	WEB-54	paths-detail-page	required	The detail page shows the steps of the path's own run
+6afdcf12ce828d4b	W2.optimize	WEB-55	still-keeps-light-own-pose	required	A card picture keeps the live light and takes its own pose and size
+6afdcf12ce828d4b	W2.optimize	WEB-55	picture-numbers-shared	required	Picture sizes and samples are the shared numbers
+6afdcf12ce828d4b	W2.optimize	WEB-55	traced-pictures-shown	required	The cards and detail page show traced pictures
+6afdcf12ce828d4b	W2.optimize	WEB-55	stills-settle-and-retry	required	A refused or short picture settles its tile and can be tried again
+6afdcf12ce828d4b	W2.optimize	WEB-55	stills-yield-to-export	required	An export takes the Workers and the pictures resume after it
+77c12137c94769f1	W2.optimize	WEB-56	paths-lesson	required	The Explore Paths lesson's events are raised and its targets drawn
+77c12137c94769f1	W2.optimize	WEB-56	paths-lesson-offered	required	The Explore Paths lesson is offered with the tier table
+77c12137c94769f1	W2.optimize	WEB-56	paths-lesson-goals	required	The Explore Paths lesson's goals are met by the browser
+65430fbc199d8b13	W2.history	WEB-60	trials-view-mirrors	required	The browser Trials view carries the desktop controls
+65430fbc199d8b13	W2.history	WEB-60	keep-as-trial	required	Keep as Trial adds a trial that can be opened and deleted
+773941450751bf50	W2.history	WEB-61	trials-logic-shared	required	The trial book logic is shared
+d136896dd4caff4e	W2.history	WEB-62	trial-store-records	required	The browser stores trials where the desktop records them
+d136896dd4caff4e	W2.history	WEB-62	trials-model-mirrors	required	The browser trials model mirrors the desktop
+8065de72a5f9b92a	W2.history	WEB-63	baseline-logic-shared	required	Baseline ages, labels, cells and averaging are shared
+0249f9de06090dc6	W2.history	WEB-64	figures-jobs	required	ScoreDesign and MeasurePattern run on the figures Worker, queued
+1e68f9ab73688b75	W2.history	WEB-65	baseline-set-like-desktop	required	The baseline is set where the desktop sets it, with its figures and origin
+6c0434fb3ac60e6c	W2.history	WEB-66	baseline-menu-and-panel	required	The Baseline menu and Compare to Baseline panel mirror the desktop
+6c0434fb3ac60e6c	W2.history	WEB-66	baseline-commands-and-words	required	Palette rows and lessons say Baseline as the desktop does
+52271eabecbf7da0	W2.history	WEB-67	figures-card-mirrors	required	The figures card on the Solid view mirrors the desktop
+52271eabecbf7da0	W2.history	WEB-67	keep-trial-step-view	required	A step outlining Keep as Trial wants the Solid view
+28a8c022c4934724	W2.history	WEB-68	history-views	required	The History tab shows Steps, Trials or Variants and reports the view
+28a8c022c4934724	W2.history	WEB-68	history-view-recipe	required	A lesson recipe can switch the History view
+28a8c022c4934724	W2.history	WEB-68	history-lesson-steps-line	required	The history lesson keeps its Steps line
+e1386424a4ab8210	W2.history	WEB-69	variants-logic-shared	required	The variants logic is shared
+b1a6ae08dedff3fc	W2.history	WEB-70	design-gets-id-once	required	A design without an id gets one and keeps it
+b1a6ae08dedff3fc	W2.history	WEB-70	variants-view	required	Save, open, rename, note, delete and compare variants as the desktop does
+e4c2d0b3725b47ba	W2.history	WEB-71	compare-logic-shared	required	The compare window logic is shared
+668f6736011a92c3	W2.history	WEB-72	compare-view-mirrors	required	The browser compare window mirrors the desktop compare view
+668f6736011a92c3	W2.history	WEB-72	table-up-measure-wire	required	A table-up measure crosses the wire unchanged
+668f6736011a92c3	W2.history	WEB-72	snapshot-lesson-complete	required	The snapshot lesson keeps all its steps in the browser
+6c4a105fc400a6b2	W2.history	WEB-73	compare-keep-after	required	Compare with Keep After and Discard goes through the apply handler
+9f3db0b0c5651033	W2.history	WEB-74	raw-text-logic-shared	required	The Edit as Text logic is shared and compares both file kinds
+04acaca98056940d	W2.history	WEB-75	raw-text-dialog-mirrors	required	Edit as Text in the browser mirrors the desktop and raises its diff event
+04acaca98056940d	W2.history	WEB-75	saved-file-follows	required	The compared saved file follows open and save
+483fe63d28798141	W2.history	WEB-76	trials-lesson	required	The Keep Trials lesson is offered and its goals work
+b4b0465585eac791	W2.history	WEB-77	variants-lesson	required	The Variants lesson waits for the library and its goals work
+ac573ca0493363f1	W2.history	WEB-78	raw-text-lesson	required	The Edit as Text lesson is offered, found by the palette, and judged
+65430fbc199d8b13	W2.history	WEB-60	keep-as-trial-three-ways	required	The view's button, the current step's flag and Ctrl+Shift+K keep a trial, and Simple offers none
+65430fbc199d8b13	W2.history	WEB-60	selected-trial-previewed	required	Picking a row shows that trial on the stone and a failed preview says why
+65430fbc199d8b13	W2.history	WEB-60	trial-actions	required	Restore, Compare to Current, Set as Baseline and Save as Variant act on the picked trial
+65430fbc199d8b13	W2.history	WEB-60	trial-note-and-star	required	The picked trial takes a note and a star
+d136896dd4caff4e	W2.history	WEB-62	record-every-change	required	Record Every Change keeps one trial for a later edit and none for an apply's own
+d136896dd4caff4e	W2.history	WEB-62	trials-cleared-on-new-design	required	Another design empties the list and late figures fill nothing
+0249f9de06090dc6	W2.history	WEB-64	figures-wire	required	The score and pattern jobs and their answers cross the wire unchanged
+0249f9de06090dc6	W2.history	WEB-64	worker-scores-like-editor	required	The Worker's score equals the editor's bit for bit
+52271eabecbf7da0	W2.history	WEB-67	figures-card-states	required	The card keeps a trial in Advanced and reads FACE-UP without it in Simple
+668f6736011a92c3	W2.history	WEB-72	compare-entry-points	required	Compare and Compare Visually open from the Baseline menu and complete their lesson steps
+04acaca98056940d	W2.history	WEB-75	raw-text-revert-and-discard	required	Close and Revert ask before edits are lost

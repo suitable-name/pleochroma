@@ -1,6 +1,7 @@
 import { SettingsModel } from "../../models/settings.slint";
 import { KitFillSegments } from "../kit/kit.slint";
 import { KitRowName } from "../kit/r2r.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
 
 // Local Compute: the "Engines" row of the Compute card, which engine(s) the LOCAL (non-remote)
 // render loop uses. Only shown by the caller on a GPU-capable build (`SettingsModel.gpu_build`),
@@ -27,6 +28,6 @@ export component LocalComputePicker inherits HorizontalLayout {
                 SettingsModel.local_compute_target_changed(idx);
             }
         }
-        Tooltip { text: @markdown("CPU traces the live picture on the processor, CPU + GPU on the processor and the\ngraphics card together, GPU Only on the graphics card. A scene the card cannot take\n(no adapter, or too large) falls back to the processor, so nothing fails to render."); }
+        Tooltip { TooltipText { text: @markdown("CPU traces the live picture on the processor, CPU + GPU on the processor and the\ngraphics card together, GPU Only on the graphics card. A scene the card cannot take\n(no adapter, or too large) falls back to the processor, so nothing fails to render."); } }
     }
 }

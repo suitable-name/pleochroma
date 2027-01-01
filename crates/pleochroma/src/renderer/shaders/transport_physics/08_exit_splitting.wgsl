@@ -6,7 +6,7 @@
 //
 // The two `compute_*` functions are private to `refraction.rs`, and `narrow_compat` is
 // `pub(super)`, so code outside `optics::raytracer` cannot call them. The CPU reference in
-// `renderer::gpu::transport_check::p6_exit_splitting` therefore holds verbatim copies of them
+// `renderer::gpu::transport_check::exit_splitting` therefore holds verbatim copies of them
 // instead of calling the CPU code.
 // ---------------------------------------------------------------------------------
 
@@ -89,35 +89,38 @@ fn directions_match(a: vec3<f32>, b: vec3<f32>) -> bool {
     return dot(d, d) <= DIRECTION_MATCH_DISTANCE_SQ;
 }
 
-// optics::raytracer::refraction::narrow_compat. `compat[c]` bit `j` set means channels
+// optics::raytracer::refraction::narrow_compat, narrowing `RAY_COMPAT` in place. `RAY_COMPAT[c]` bit `j` set means channels
 // `c`/`j` have refracted within the direction-match tolerance of each other at every
 // interior dispersive event so far -- see `ExitSplitCtx::compat`'s own CPU-side doc
 // comment. Hero is always channel 0 in this kernel's convention (`path_pdf[0]`
 // throughout `spectral_transport.wgsl`), so this is specialized to that fixed hero
 // index rather than taking one as a parameter, unlike the CPU function's `hero: usize`.
+// The refracted directions are the private table `EXIT_DIRS` (declared in the prelude), written by
+// the caller for every channel whose bit is set in `dirs_valid`; the other slots are not read.
 // `dirs_valid` and `hero_match` are channel bit masks: bit `k` of `dirs_valid` clear stands in
 // for the CPU `dirs[k]: Option<Vec3> == None` case, and bit `k` of `hero_match` is the CPU
 // `hero_match[k]`. Masks, not `array<bool, 8>` values, so no bool array is copied into function
 // memory at the call.
 fn narrow_compat(
-    compat: ptr<function, array<u32, 8>>,
-    dirs: array<vec3<f32>, 8>,
     dirs_valid: u32,
     hero_match: u32,
 ) {
     for (var a: u32 = 0u; a < 8u; a = a + 1u) {
-        for (var b: u32 = a + 1u; b < 8u; b = b + 1u) {
-            var matches_ab: bool = true;
-            if (a == 0u) {
-                matches_ab = ((hero_match >> b) & 1u) != 0u;
-            } else if (((dirs_valid >> a) & (dirs_valid >> b) & 1u) != 0u) {
-                matches_ab = directions_match(dirs[a], dirs[b]);
-            } else {
-                matches_ab = true;
-            }
-            if (!matches_ab) {
-                (*compat)[a] = (*compat)[a] & ~(1u << b);
-                (*compat)[b] = (*compat)[b] & ~(1u << a);
+        // Constant loop bounds (array rule (c)); the pairs with b > a, in the same order.
+        for (var b: u32 = 0u; b < 8u; b = b + 1u) {
+            if (b > a) {
+                var matches_ab: bool = true;
+                if (a == 0u) {
+                    matches_ab = ((hero_match >> b) & 1u) != 0u;
+                } else if (((dirs_valid >> a) & (dirs_valid >> b) & 1u) != 0u) {
+                    matches_ab = directions_match(EXIT_DIRS[a], EXIT_DIRS[b]);
+                } else {
+                    matches_ab = true;
+                }
+                if (!matches_ab) {
+                    RAY_COMPAT[a] = RAY_COMPAT[a] & ~(1u << b);
+                    RAY_COMPAT[b] = RAY_COMPAT[b] & ~(1u << a);
+                }
             }
         }
     }
@@ -125,11 +128,11 @@ fn narrow_compat(
 
 // optics::raytracer::refraction::exit_split::leaf_mis_weight with the hero in channel 0: the
 // spectral-MIS weight of a collected leaf of a channel whose family is `compat_c`.
-// `8 * path_pdf[0] / sum of path_pdf over (compat_c & producers)`; zero when the hero is not in
-// that family or the family carries no density. `producers` is the bit mask of the techniques
-// that produce the leaf: the channels that are not totally reflected at an interior event,
-// 0xFF at an entry.
-fn collect_leaf_weight(compat_c: u32, path_pdf: array<f32, 8>, producers: u32) -> f32 {
+// `8 * RAY_PATH_PDF[0] / sum of RAY_PATH_PDF over (compat_c & producers)`; zero when the hero is
+// not in that family or the family carries no density. `producers` is the bit mask of the
+// techniques that produce the leaf: the channels that are not totally reflected at an interior
+// event, 0xFF at an entry.
+fn collect_leaf_weight(compat_c: u32, producers: u32) -> f32 {
     let family = compat_c & producers;
     if ((family & 1u) == 0u) {
         return 0.0;
@@ -137,12 +140,12 @@ fn collect_leaf_weight(compat_c: u32, path_pdf: array<f32, 8>, producers: u32) -
     var family_pdf: f32 = 0.0;
     for (var j: u32 = 0u; j < 8u; j = j + 1u) {
         if ((family & (1u << j)) != 0u) {
-            family_pdf = family_pdf + path_pdf[j];
+            family_pdf = family_pdf + RAY_PATH_PDF[j];
         }
     }
     if (family_pdf <= 1e-12) {
         return 0.0;
     }
-    return 8.0 * path_pdf[0] / family_pdf;
+    return 8.0 * RAY_PATH_PDF[0] / family_pdf;
 }
 

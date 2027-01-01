@@ -5,12 +5,13 @@
 
 use pleochroma::geometry::{
     meet_solver::SolvedTier,
-    stone_metrics::{SolidStatus, build_solid_mesh},
+    stone_metrics::{SolidStatus, build_solid_mesh_owned},
 };
-use pleochroma_cut_core::Design;
+use pleochroma_cut_core::{AlignedMasts, Design};
 use pleochroma_solid::{
     diagram2d::{self, DiagramConfig, DiagramFrame, DiagramStyle},
     facet_map::FacetMap,
+    mesh_cache::CachedMesh,
 };
 
 use super::{NotSolved, plan};
@@ -25,9 +26,21 @@ pub struct DiagramJob {
     tier: Option<usize>,
     width: u32,
     height: u32,
+    /// The display scale factor the picture is shown at (`1.0`: one device pixel per logical
+    /// pixel); every text of the diagram is sized for it.
+    display_scale: f32,
 }
 
 impl DiagramJob {
+    /// This job drawing its text for a display of scale factor `display_scale` (the density
+    /// of the screen the picture is shown on). A value that is not a positive number counts
+    /// as `1.0`.
+    #[must_use]
+    pub const fn with_display_scale(mut self, display_scale: f32) -> Self {
+        self.display_scale = display_scale;
+        self
+    }
+
     /// Draws the diagram. `None` when the design does not close to a solid.
     #[must_use]
     pub fn render(&self) -> Option<DiagramFrame> {
@@ -35,8 +48,8 @@ impl DiagramJob {
             &self.design,
             &self.solved,
             self.tier,
-            self.width,
-            self.height,
+            (self.width, self.height),
+            self.display_scale,
         )
     }
 }
@@ -63,46 +76,46 @@ pub fn diagram_job(
         tier,
         width,
         height,
+        display_scale: 1.0,
     })
 }
 
-/// Draws `design`'s three-panel diagram at `width` x `height` with the facets of flat tier
-/// `tier` highlighted (and the radial line to the tier's index on the wheel).
+/// Draws `design`'s three-panel diagram with the facets of flat tier `tier` highlighted.
+///
+/// The radial line to the tier's index on the wheel is drawn too, and the texts are sized
+/// for the display scale factor `display_scale`. `size` is `(width, height)` in pixels.
 ///
 /// `None` when `solved` does not have one entry per tier, or the design does not close to
 /// a solid.
 #[must_use]
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "the gear's reference angle is a small number of degrees; the diagram works in f32"
-)]
 pub fn render_highlighted(
     design: &Design,
     solved: &[SolvedTier],
     tier: Option<usize>,
-    width: u32,
-    height: u32,
+    (width, height): (u32, u32),
+    display_scale: f32,
 ) -> Option<DiagramFrame> {
-    if solved.len() != design.tiers.len() {
-        return None;
-    }
-    let planes = design.planes_from_solved(solved);
-    let SolidStatus::Closed(mesh) = build_solid_mesh(&planes) else {
+    let masts = AlignedMasts::new(design, solved)?;
+    let planes = design.planes_from_aligned(&masts);
+    // A cut plane in a preform wall owns that face, as the facet map reads it.
+    let SolidStatus::Closed(mesh) = build_solid_mesh_owned(&planes, design.preform.plane_count())
+    else {
         return None;
     };
     let config = DiagramConfig {
         width,
         height,
         gear_teeth: design.meta.gear_teeth_abs(),
-        gear_reference_angle: design.meta.gear_reference_angle as f32,
+        gear_index_offset: design.meta.gear_index_offset,
         symmetry_order: design.meta.symmetry_order,
         mirror: design.meta.mirror,
     };
-    let map = FacetMap::from_design(design, solved);
+    let map = FacetMap::from_design(design, &masts);
     let mut style = DiagramStyle {
         facet_labels: (0..map.facet_count())
             .map(|id| map.facet_label(id))
             .collect(),
+        display_scale,
         ..DiagramStyle::default()
     };
     if let Some(tier) = tier {
@@ -119,5 +132,6 @@ pub fn render_highlighted(
             .map(|id| map.index_on_gear(id))
             .collect();
     }
-    Some(diagram2d::render_diagram(&mesh, &config, &style))
+    // The mesh moves into its cache: no clone of it.
+    diagram2d::try_render_diagram_prepared(&CachedMesh::from_mesh(mesh).ok()?, &config, &style).ok()
 }

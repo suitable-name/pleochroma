@@ -1,18 +1,15 @@
-//! Turning a remote accumulator's running sum into a displayable, denoised RGBA byte
-//! buffer -- [`render_merged_frame`], and the two `Copy` bundles it takes. See this
-//! group's own `mod.rs` doc comment.
+//! Turning a remote accumulator's running sum into a denoised RGBA byte buffer:
+//! [`render_merged_frame`] and the sum it takes. See this group's own `mod.rs` doc comment.
 
 use crate::bridge::{
-    frame_cache::guide_pass::GuideCache,
-    render_thread::{
-        DenoiseScratch, FirstHitSnapshot, denoise_and_tonemap_frame, tonemap_running_average,
-    },
+    frame_cache::guide_pass::GuideBuffers,
+    render_thread::{DenoiseScratch, FirstHitSnapshot},
 };
 use glam::Vec3;
-use pleochroma::geometry::{
-    plane::GpuFacetPlane,
-    tool::{StoneGeometry, ToolPrimitive},
+use pleochroma::renderer::{
+    denoise::AtrousParams, frame_denoise::denoise_and_tonemap_frame_with_params_into_cancellable,
 };
+use std::sync::atomic::AtomicBool;
 
 /// The remote accumulator's current running sum, as [`render_merged_frame`] receives it:
 /// dimensions, sample count, and the merged radiance itself. `Copy` -- every field is a
@@ -26,79 +23,33 @@ pub(super) struct AccumSnapshot<'a> {
     pub(super) buffer: &'a [Vec3],
 }
 
-/// The pose (`yaw`/`pitch`/`distance`, roll and pan) and geometry [`render_merged_frame`]
-/// needs to key and, on a cache miss, regenerate the guide-buffer prepass -- see
-/// [`GuideCache::ensure`]. `Copy` for the same reason as [`AccumSnapshot`].
-#[derive(Clone, Copy)]
-pub(super) struct PoseAndGeometry<'a> {
-    pub(super) yaw: f32,
-    pub(super) camera_roll: f32,
-    /// The pan the remote image was traced with (`SceneState::camera_pan`).
-    pub(super) camera_pan: [f32; 2],
-    pub(super) pitch: f32,
-    pub(super) distance: f32,
-    pub(super) planes: &'a [GpuFacetPlane],
-    /// The concave tools cut out of `planes` (empty for a planar stone): the guides must
-    /// see the notches the image shows, or the denoiser would smooth across their edges.
-    pub(super) tools: &'a [ToolPrimitive],
-    /// The material's `n_d` (`0.0` = none): part of the guide key, since the path
-    /// signature refracts at it.
-    pub(super) n_d: f32,
-}
-
-/// Turns a remote accumulator's running sum into a displayable RGBA byte buffer.
+/// Turns a remote accumulator's running sum into a denoised RGBA byte buffer.
 ///
 /// The denoise is the same single À-Trous pass the local path runs on its readback. It
 /// runs once on the whole merged buffer, never per contribution, because denoising is
 /// nonlinear and `buffer` already holds the sum of every `FRAME` received so far.
 ///
-/// The depth, normal and facet-id guides come from `guide_cache`. A remote payload does not
-/// carry them, so they are built locally by a primary-ray prepass over the current pose and
-/// geometry. Caching on pose and geometry keeps repeated `FRAME` events cheap (see
+/// The depth, normal and facet-id guides are the finished ones of this picture. A remote
+/// payload does not carry them, so they are built locally by a primary-ray prepass (see
 /// `bridge::frame_cache::guide_pass`).
 ///
 /// No Slint types, so the unit tests run without a window, socket or worker. The full
-/// denoise takes seconds at 4K, so only `super::generation`'s background thread calls this,
-/// never the UI thread. That thread seeds a throwaway [`GuideCache`] via [`GuideCache::adopt`]
-/// so the internal `ensure` is a cache hit rather than a synchronous regenerate.
+/// denoise takes seconds at 4K, so only `super::denoise_worker` calls this, never the UI
+/// thread.
+///
+/// `None` means `cancel` was raised.
 pub(super) fn render_merged_frame(
     accum: AccumSnapshot<'_>,
-    denoise_enabled: bool,
-    pose: PoseAndGeometry<'_>,
-    guide_cache: &mut GuideCache,
+    guides: &GuideBuffers,
     scratch: &mut DenoiseScratch<'_>,
-) -> Vec<u8> {
-    if !denoise_enabled {
-        return tonemap_running_average(
-            accum.width,
-            accum.height,
-            accum.samples_done,
-            accum.buffer,
-        );
-    }
-    let camera = pleochroma::optics::raytracer::Camera::new(
-        pose.yaw,
-        pose.pitch,
-        pose.distance,
-        pleochroma::optics::raytracer::DEFAULT_FOV_DEG,
-    )
-    .with_roll(pose.camera_roll)
-    .with_pan(pose.camera_pan);
-    let stone = StoneGeometry {
-        planes: pose.planes,
-        tools: pose.tools,
-    };
-    let key = GuideCache::key_for_camera(accum.width, accum.height, &camera, stone, pose.n_d);
-    let never_cancel = std::sync::atomic::AtomicBool::new(false);
-    let Some(guides) = guide_cache.ensure_geom_cancellable(key, stone, &never_cancel) else {
-        return tonemap_running_average(
-            accum.width,
-            accum.height,
-            accum.samples_done,
-            accum.buffer,
-        );
-    };
-    denoise_and_tonemap_frame(
+    cancel: &AtomicBool,
+) -> Option<Vec<u8>> {
+    let len = (accum.width as usize)
+        .checked_mul(accum.height as usize)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .unwrap_or(0);
+    let mut rgba = vec![0_u8; len];
+    denoise_and_tonemap_frame_with_params_into_cancellable(
         FirstHitSnapshot {
             width: accum.width,
             height: accum.height,
@@ -110,17 +61,23 @@ pub(super) fn render_merged_frame(
             first_hit_path_sig: &guides.path_sig,
         },
         scratch,
+        &AtrousParams::default(),
+        &mut rgba,
+        cancel,
     )
+    .then_some(rgba)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bridge::frame_cache::guide_pass::generate_guide_buffers;
+    use crate::bridge::{
+        frame_cache::guide_pass::generate_guide_buffers, render_thread::tonemap_running_average,
+    };
     use pleochroma::{
         geometry::cuts::StandardGemCuts,
         optics::raytracer::{Camera, DEFAULT_FOV_DEG},
-        renderer::denoise::AtrousDenoiser,
+        renderer::{denoise::AtrousDenoiser, frame_denoise::denoise_and_tonemap_frame},
     };
 
     /// A deliberately non-uniform synthetic accumulation buffer (mirrors
@@ -136,181 +93,15 @@ mod tests {
     }
 
     #[test]
-    fn render_merged_frame_skips_denoising_when_disabled() {
+    fn a_cancelled_merged_frame_is_none_and_an_unset_flag_changes_no_byte() {
         let planes = StandardGemCuts::standard_round_brilliant();
         let (width, height) = (6u32, 5u32);
         let buffer = synthetic_noisy_buffer(width, height);
-        let mut guide_cache = GuideCache::new();
-        let mut denoiser = AtrousDenoiser::new();
-        let mut avg = Vec::new();
-        let mut filtered = Vec::new();
-
-        let bytes = render_merged_frame(
-            AccumSnapshot {
-                width,
-                height,
-                samples_done: 4,
-                buffer: &buffer,
-            },
-            false,
-            PoseAndGeometry {
-                yaw: 0.60,
-                camera_roll: 0.0,
-                camera_pan: [0.0, 0.0],
-                pitch: 0.45,
-                distance: 2.4,
-                planes: &planes,
-                tools: &[],
-                n_d: 0.0,
-            },
-            &mut guide_cache,
-            &mut DenoiseScratch {
-                denoiser: &mut denoiser,
-                avg_color_buf: &mut avg,
-                filtered_buf: &mut filtered,
-            },
-        );
-
-        assert_eq!(bytes, tonemap_running_average(width, height, 4, &buffer));
-        assert_eq!(
-            guide_cache.generation(),
-            0,
-            "denoising disabled must never trigger the guide prepass at all -- the \
-             user's toggle governs whether the (cheap, but not free) prepass runs, \
-             exactly like it already governs the local path"
-        );
-    }
-
-    #[test]
-    fn render_merged_frame_reuses_guides_across_repeated_calls_with_an_unchanged_pose() {
-        let planes = StandardGemCuts::standard_round_brilliant();
-        let (width, height) = (6u32, 5u32);
-        let buffer = synthetic_noisy_buffer(width, height);
-        let mut guide_cache = GuideCache::new();
-        let mut denoiser = AtrousDenoiser::new();
-        let mut avg = Vec::new();
-        let mut filtered = Vec::new();
-
-        // Three redraws, as if three `FRAME` events arrived from the same
-        // in-progress remote render at an unchanged camera pose.
-        for samples in [1u32, 2, 3] {
-            render_merged_frame(
-                AccumSnapshot {
-                    width,
-                    height,
-                    samples_done: samples,
-                    buffer: &buffer,
-                },
-                true,
-                PoseAndGeometry {
-                    yaw: 0.60,
-                    camera_roll: 0.0,
-                    camera_pan: [0.0, 0.0],
-                    pitch: 0.45,
-                    distance: 2.4,
-                    planes: &planes,
-                    tools: &[],
-                    n_d: 0.0,
-                },
-                &mut guide_cache,
-                &mut DenoiseScratch {
-                    denoiser: &mut denoiser,
-                    avg_color_buf: &mut avg,
-                    filtered_buf: &mut filtered,
-                },
-            );
-        }
-
-        assert_eq!(
-            guide_cache.generation(),
-            1,
-            "repeated redraws of the same in-progress remote render at an unchanged \
-             pose must reuse the cached guide buffers, not regenerate them per frame"
-        );
-    }
-
-    #[test]
-    fn render_merged_frame_regenerates_guides_when_the_pose_changes() {
-        let planes = StandardGemCuts::standard_round_brilliant();
-        let (width, height) = (6u32, 5u32);
-        let buffer = synthetic_noisy_buffer(width, height);
-        let mut guide_cache = GuideCache::new();
-        let mut denoiser = AtrousDenoiser::new();
-        let mut avg = Vec::new();
-        let mut filtered = Vec::new();
-
-        render_merged_frame(
-            AccumSnapshot {
-                width,
-                height,
-                samples_done: 1,
-                buffer: &buffer,
-            },
-            true,
-            PoseAndGeometry {
-                yaw: 0.60,
-                camera_roll: 0.0,
-                camera_pan: [0.0, 0.0],
-                pitch: 0.45,
-                distance: 2.4,
-                planes: &planes,
-                tools: &[],
-                n_d: 0.0,
-            },
-            &mut guide_cache,
-            &mut DenoiseScratch {
-                denoiser: &mut denoiser,
-                avg_color_buf: &mut avg,
-                filtered_buf: &mut filtered,
-            },
-        );
-        render_merged_frame(
-            AccumSnapshot {
-                width,
-                height,
-                samples_done: 1,
-                buffer: &buffer,
-            },
-            true,
-            PoseAndGeometry {
-                yaw: 0.90,
-                camera_roll: 0.0,
-                camera_pan: [0.0, 0.0],
-                pitch: 0.45,
-                distance: 2.4,
-                planes: &planes,
-                tools: &[],
-                n_d: 0.0,
-            },
-            &mut guide_cache,
-            &mut DenoiseScratch {
-                denoiser: &mut denoiser,
-                avg_color_buf: &mut avg,
-                filtered_buf: &mut filtered,
-            },
-        );
-
-        assert_eq!(
-            guide_cache.generation(),
-            2,
-            "a camera-pose change (a fresh drag settling into a new remote request) \
-             must invalidate the cached guides -- reusing a stale pose's guides would \
-             misalign depth/normal/facet-id against the new image's geometry"
-        );
-    }
-
-    /// A pan moves the stone in the picture, so the guides of the centred frame do not fit it.
-    #[test]
-    fn render_merged_frame_regenerates_guides_when_only_the_pan_changes() {
-        let planes = StandardGemCuts::standard_round_brilliant();
-        let (width, height) = (6u32, 5u32);
-        let buffer = synthetic_noisy_buffer(width, height);
-        let mut guide_cache = GuideCache::new();
-        let mut denoiser = AtrousDenoiser::new();
-        let mut avg = Vec::new();
-        let mut filtered = Vec::new();
-
-        for camera_pan in [[0.0, 0.0], [0.4, -0.3], [0.4, -0.3]] {
+        let camera = Camera::new(0.60, 0.45, 2.4, DEFAULT_FOV_DEG).expect("a valid camera");
+        let guides = generate_guide_buffers(width, height, &camera, &planes);
+        let render = |cancelled: bool| {
+            let mut denoiser = AtrousDenoiser::new();
+            let (mut avg, mut filtered) = (Vec::new(), Vec::new());
             render_merged_frame(
                 AccumSnapshot {
                     width,
@@ -318,31 +109,37 @@ mod tests {
                     samples_done: 1,
                     buffer: &buffer,
                 },
-                true,
-                PoseAndGeometry {
-                    yaw: 0.60,
-                    camera_roll: 0.0,
-                    camera_pan,
-                    pitch: 0.45,
-                    distance: 2.4,
-                    planes: &planes,
-                    tools: &[],
-                    n_d: 0.0,
-                },
-                &mut guide_cache,
+                &guides,
                 &mut DenoiseScratch {
                     denoiser: &mut denoiser,
                     avg_color_buf: &mut avg,
                     filtered_buf: &mut filtered,
                 },
-            );
-        }
-
-        assert_eq!(
-            guide_cache.generation(),
-            2,
-            "the pan is part of the guide key, and an unchanged pan reuses the guides"
+                &AtomicBool::new(cancelled),
+            )
+        };
+        let mut denoiser = AtrousDenoiser::new();
+        let (mut avg, mut filtered) = (Vec::new(), Vec::new());
+        let expected = denoise_and_tonemap_frame(
+            FirstHitSnapshot {
+                width,
+                height,
+                current_sample_count: 1,
+                accum_buffer: &buffer,
+                first_hit_depth: &guides.depth,
+                first_hit_normal: &guides.normal,
+                first_hit_facet_id: &guides.facet_id,
+                first_hit_path_sig: &guides.path_sig,
+            },
+            &mut DenoiseScratch {
+                denoiser: &mut denoiser,
+                avg_color_buf: &mut avg,
+                filtered_buf: &mut filtered,
+            },
         );
+
+        assert_eq!(render(true), None);
+        assert_eq!(render(false), Some(expected));
     }
 
     /// `render_merged_frame` takes one buffer and its true merged `samples_done`, which
@@ -356,8 +153,9 @@ mod tests {
         let planes = StandardGemCuts::standard_round_brilliant();
         let (width, height) = (6u32, 5u32);
         let buffer = synthetic_noisy_buffer(width, height);
+        let camera = Camera::new(0.60, 0.45, 2.4, DEFAULT_FOV_DEG).expect("a valid camera");
+        let guides = generate_guide_buffers(width, height, &camera, &planes);
 
-        let mut guide_cache = GuideCache::new();
         let mut denoiser = AtrousDenoiser::new();
         let mut avg = Vec::new();
         let mut filtered = Vec::new();
@@ -368,24 +166,15 @@ mod tests {
                 samples_done: HIGH_SAMPLE_COUNT,
                 buffer: &buffer,
             },
-            true,
-            PoseAndGeometry {
-                yaw: 0.60,
-                camera_roll: 0.0,
-                camera_pan: [0.0, 0.0],
-                pitch: 0.45,
-                distance: 2.4,
-                planes: &planes,
-                tools: &[],
-                n_d: 0.0,
-            },
-            &mut guide_cache,
+            &guides,
             &mut DenoiseScratch {
                 denoiser: &mut denoiser,
                 avg_color_buf: &mut avg,
                 filtered_buf: &mut filtered,
             },
-        );
+            &AtomicBool::new(false),
+        )
+        .expect("an unset flag");
 
         assert_eq!(
             high_total_bytes,
@@ -407,7 +196,9 @@ mod tests {
         let buffer = synthetic_noisy_buffer(width, height);
         let (yaw, pitch, distance) = (0.60, 0.45, 2.4);
         let samples_done = 1;
-        let mut guide_cache = GuideCache::new();
+        let camera = Camera::new(yaw, pitch, distance, DEFAULT_FOV_DEG)
+            .expect("the test pose is a valid camera");
+        let guides = generate_guide_buffers(width, height, &camera, &planes);
         let mut denoiser = AtrousDenoiser::new();
         let mut avg = Vec::new();
         let mut filtered = Vec::new();
@@ -418,30 +209,19 @@ mod tests {
                 samples_done,
                 buffer: &buffer,
             },
-            true,
-            PoseAndGeometry {
-                yaw,
-                camera_roll: 0.0,
-                camera_pan: [0.0, 0.0],
-                pitch,
-                distance,
-                planes: &planes,
-                tools: &[],
-                n_d: 0.0,
-            },
-            &mut guide_cache,
+            &guides,
             &mut DenoiseScratch {
                 denoiser: &mut denoiser,
                 avg_color_buf: &mut avg,
                 filtered_buf: &mut filtered,
             },
-        );
+            &AtomicBool::new(false),
+        )
+        .expect("an unset flag");
 
         // Independently reproduce what `render_merged_frame` should have done: generate
         // the guides for the same pose/geometry and denoise directly, with fresh
         // scratch state so nothing is shared with the call above.
-        let camera = Camera::new(yaw, pitch, distance, DEFAULT_FOV_DEG);
-        let guides = generate_guide_buffers(width, height, &camera, &planes);
         let mut expected_denoiser = AtrousDenoiser::new();
         let mut expected_avg = Vec::new();
         let mut expected_filtered = Vec::new();

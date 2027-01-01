@@ -11,10 +11,15 @@ mod scene_state;
 #[cfg(test)]
 mod tests;
 
-pub(in crate::bridge::export_thread) use lane::{RemoteLaneOutcome, run_remote_lane};
+pub(in crate::bridge::export_thread) use lane::{
+    RemoteLaneJob, RemoteLaneOutcome, outcome_of_join, run_remote_lane,
+};
+pub(in crate::bridge::export_thread::remote) use lane::{
+    REMOTE_ONLY_ATTEMPTS, pause_remote_lane, remote_retry_backoff, retry_note,
+};
 pub(in crate::bridge::export_thread) use progress::RemoteProgress;
 pub(in crate::bridge::export_thread) use run_batch::{
-    CANCEL_WAIT_TIMEOUT, liveness_deadline, run_remote_batch,
+    BatchEnd, RemoteBatchOutcome, run_remote_batch,
 };
 pub(in crate::bridge::export_thread) use scene_state::{
     scene_state_from_snapshot, scene_state_from_snapshot_with,

@@ -27,20 +27,18 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = { workspace = true }
+same-file = "1.0"
+sha2 = { workspace = true }
+tempfile = { workspace = true }
 bytemuck = { workspace = true }
 pleochroma-vault = { workspace = true }
 # The design-library mirror sync and remote browsing, shared with the Android app.
 pleochroma-library-mirror = { workspace = true }
 # The new-version check (GitHub releases): consent record, due rule, blocking `check`.
 pleochroma-update = { workspace = true }
-# `hdr` (Radiance `.hdr` decoding, for `EnvironmentMap::from_hdr_file`) is enabled
-# unconditionally rather than behind a feature of this crate's own. It was briefly a
-# feature, but `bridge::render_thread::load_env_map` calls `from_hdr_file` with no
-# `#[cfg]`, so `--no-default-features` did not compile -- a feature that cannot be
-# switched off is a lie in the manifest. It is also genuinely cheap: `image` is already
-# a direct dependency below with `features = ["png"]`, and cargo unifies the two feature
-# lists into one build, so this adds a format decoder rather than a dependency tree.
-# Contrast `gpu` below, which stays opt-in because `wgpu`/`pollster` really is one.
+# `hdr` decodes the Radiance maps that `bridge::render_thread::load_env_map` reads. The app
+# always needs it, so it is no feature of this crate.
+# Contrast `gpu` below, which stays opt-in because it brings the `wgpu`/`pollster` tree.
 pleochroma = { workspace = true, features = ["hdr", "path-cache-disk", "stone-shadow"] }
 # Remote rendering -- the client protocol driver
 # (`pleochroma_net::client`), settings model types (`TransferMode`/`StreamConfig`/
@@ -60,7 +58,7 @@ pleochroma-dispatch = { workspace = true }
 # color wizard calls (`rough_plan::photometry::decode_file` and its siblings).
 pleochroma-cut-core = { workspace = true, features = ["photo-decode"] }
 # The pure-CPU solid rasterizer and 2D faceting diagram (`raster`, `diagram2d`,
-# `facet_map`, `mesh_cache`, `edges_layer`, `pixel_font`, the pure `live_update`
+# `facet_map`, `mesh_cache`, `edges_layer`, `text`, the pure `live_update`
 # replan planner) -- `gui::solid_preview` re-exports every module here at its old
 # paths and keeps only the Slint-facing/threaded half locally; see that module's
 # own doc comment and `pleochroma-solid`'s README.
@@ -74,9 +72,11 @@ pleochroma-editor = { workspace = true }
 # The render job file, state machine and progress types (`gui::render_jobs`): shared with
 # `pleochroma-cli render` / `tilt-video`, which run the same executor.
 pleochroma-render-jobs = { workspace = true }
+# The list helpers of the windows and the reader of what holds the keyboard.
+pleochroma-ui-kit = { workspace = true, features = ["rows", "keyboard"] }
 glam = { workspace = true }
-# "gif" added alongside the pre-existing "png" for `gui::tilt::video_export::encode`'s
-# animated-GIF fallback when no `ffmpeg` executable is found on PATH to mux an MP4.
+# `gif` is for the animated GIF that `gui::tilt::video_export::encode` writes when no `ffmpeg`
+# is on PATH.
 # "jpeg" for the photos of "Locate inclusion from photos" (`gui::rough_plan::locate::photo`):
 # the decoder (`zune-jpeg`) is already in the lock file through Slint's own image loading.
 image = { workspace = true, features = ["png", "gif", "jpeg"] }
@@ -84,43 +84,27 @@ image = { workspace = true, features = ["png", "gif", "jpeg"] }
 # the user's own `.asc` files.
 pleochroma-formats = { workspace = true }
 postcard = { workspace = true }
-# Native OS file/folder picker dialogs for every path input in this crate's GUI
-# (import .asc, HDR environment map, remote-worker cert-dir, high-res PNG export, and
-# attachment export -- see each call site's own comment).
-#
-# `rfd::FileDialog` is constructed in exactly one place, `gui::pickers` -- every
-# dialog runs on a background thread (`std::thread::spawn`, never
-# `slint::spawn_local`: nothing here needs an async runtime, only a thread that is
-# not the UI/event-loop one) and hands its result back via
-# `Weak::upgrade_in_event_loop`, so the native modal (which pumps its own message
-# loop while up, same as any other native Win32/Cocoa/GTK modal dialog) never
-# blocks Slint's own event loop. The single exception is
-# `gui::render::camera_lighting`'s HDR-map picker, which a Slint callback still
-# calls synchronously because it RETURNS its result directly into a property
-# binding (the Lighting & Environment tab's HDR section, `ui/components/settings_dialog/environment_map_section.slint`) -- Slint has no way to await a
-# value-returning callback, so making that one async too needs a `.slint`-side
-# change (see `gui::pickers`'s own module doc comment for why).
+# Native file and folder dialogs. `rfd::FileDialog` is built in one place, `gui::pickers`:
+# each dialog runs on a thread of its own and hands its answer to the window's event loop, so
+# no dialog blocks the window.
 rfd = { workspace = true }
-# Remote rendering -- `bridge::remote_render` owns the actual
+# Remote rendering -- `bridge::remote::remote_render` owns the actual
 # mutual-TLS `TcpStream` to a configured worker (`rustls::ClientConnection`/
 # `StreamOwned`, built from `pleochroma_net::tls::client_config`) and postcard-decodes
 # `StreamEvent` headers itself so it can apply a short read timeout between frames --
 # see that module's doc comment for why (interleaving a `CANCEL` write without a
 # second thread touching the same TLS connection).
 rustls = { workspace = true }
+# Revision-checked color variant edits use one SQLite write transaction for on-disk vaults.
+rusqlite = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-# Connection-liveness-only dependency: connect/handshake/write
-# deadlines and TCP keepalive tuning for `bridge::remote::remote_render::connection`.
-# `std::net::TcpStream` has no API to tune keepalive probe timing at all -- only
-# `set_nodelay`/`set_read_timeout`/`set_write_timeout`/`connect_timeout` are std, so this
-# is the one piece that genuinely needs an external crate. Not added to
-# `[workspace.dependencies]` -- deliberately scoped to this crate alone, since nothing
-# else in this workspace needs it.
-socket2 = "0.6.5"
-# slint 1.17.1's own `default` set, named verbatim because the workspace root sets
-# `default-features = false` on `slint` (see the root manifest's comment on why that
-# override must live there and not in a member).
+# TCP keepalive and deadlines of `bridge::remote::remote_render::connection`;
+# `std::net::TcpStream` cannot tune keepalive probes.
+socket2 = { workspace = true }
+# Slint's own `default` features, named one by one, because the workspace entry sets
+# `default-features = false` (the root manifest says why). Compare the list with Slint's
+# manifest at every Slint update.
 slint = { workspace = true, features = [
     "std",
     "backend-default",
@@ -135,11 +119,15 @@ slint = { workspace = true, features = [
     # additive on top of `backend-default` above (it also implies `backend-winit`,
     # already what `backend-default` resolves to on desktop).
     "unstable-winit-030",
+    # `gui::pickers` hands the window's handle to the native file dialogs, so they open in
+    # front of it.
+    "raw-window-handle-06",
 ] }
 # Settings-persistence-only dependency. Also used by
 # `pleochroma_cut_core::native` for its on-disk design-file format, so this is pulled through the
 # workspace table rather than pinned here alone.
 toml = { workspace = true }
+toml_edit = "0.25.22"
 tracing = { workspace = true }
 # Diagnostics: `main::install_tracing_subscriber` installs a subscriber so every
 # `tracing::warn!`/`error!`/`debug!` call in this crate -- including the GPU
@@ -151,46 +139,37 @@ tracing-subscriber = { workspace = true }
 # Test-only seams (file dialogs, clipboard, opener) behind the `ui-harness` feature; see
 # `harness_support`.
 uiprobe-hooks = { workspace = true, optional = true }
+# The engine of the UI harness (element queries, sweep, smoke, coverage, profile) that
+# `harness_kit` wraps; the dev-dependency below adds the screenshot and recording features the
+# test targets need.
+uiprobe = { workspace = true, optional = true }
 
 [features]
 default = []
 # Opt-in headless latency harness around the desktop live-render implementation.
 render-bench = []
-# The Edit tab is always wired up: `pleochroma-cut-core` is a plain dependency
-# above, and `MainWindow`'s `EditorModel.enabled` is unconditionally `true`
-# (`gui::mod::build_main_window`).
-#
 # Routes the viewport's progressive accumulation through `pleochroma`'s verified GPU
 # megakernel (`pleochroma::renderer::gpu::frame`), falling back to the CPU tracer per frame
 # whenever the GPU declines -- no adapter on this machine, or a scene the megakernel has
 # no `env_mode` for. Off by default: the CPU path is the reference implementation and
 # needs no `wgpu`/`pollster` dependency tree, so an ordinary build stays exactly as lean
-# as it was. See `bridge::render_thread::GpuBackend`.
+# as it was. See `bridge::render_thread::gpu_backend`.
 gpu = ["pleochroma/gpu"]
-# Beam tracing of faceted stones: the export dialog's and the tilt video's "Beam Tracing (Faceted
-# Stones)" boxes, the two beam switches in Preferences, the export's beam lane (local and remote beam
-# tiles) and the viewport's beam jobs (`bridge::render_thread::{still_beams, ray_beams}`,
-# `bridge::export_thread::worker::core::beam`, `bridge::export_thread::remote::beam_tiles`).
-# Off by default and in every shipped build; the code compiles with this feature. Without it
-# the controls are hidden (`SettingsModel.beam_build`), the settings keys are
-# still read and written back unchanged, and a job that asks for beams renders without them with the
-# note "Beam tracing off: this build has no beam tracer.". Its tests compile only with
-# `RUSTFLAGS="--cfg beam_tests"` (scripts/run_beam_tests.sh). Beam tracing runs its residual as an
-# adaptive loop and talks to the worker through the live-pass client, so it implies
-# `adaptive-sampling`.
-beam = ["adaptive-sampling", "pleochroma/beam"]
-# Adaptive sampling of the export: the export dialog's and the tilt video's "Adaptive Sampling"
-# boxes, the export worker's adaptive loop (`bridge::export_thread::worker::core::adaptive`: CPU,
-# GPU, GPU-resident and remote live passes) and its client of protocol v37's live passes
-# (`bridge::export_thread::remote::live_pass`). Off by default and in every shipped build; the
-# code compiles with this feature. Without it the
-# controls are hidden (`SettingsModel.adaptive_sampling_build`), the settings keys are still read
-# and written back unchanged, and a job that asks for adaptive sampling renders at its own samples
-# per pixel with the note "Adaptive sampling off: this build has no adaptive sampling.".
+# Adaptive sampling of the export and of the viewport: the export dialog's and the tilt video's
+# "Adaptive Sampling" boxes, the export worker's adaptive loop
+# (`bridge::export_thread::worker::core::adaptive`: CPU, GPU, GPU-resident and remote live
+# passes) and its client of the live passes
+# (`bridge::export_thread::remote::live_pass`), and the viewport's run over a still view
+# (`bridge::render_thread::adaptive_view`, the switch "Adaptive Sampling in the Viewport" in
+# Preferences). Both share `bridge::adaptive_tiles`. Off by default and in every shipped build;
+# the code compiles with this feature and in every unit test build. Without it the controls are hidden (`SettingsModel.adaptive_sampling_build`), the
+# viewport refines as usual, the settings keys are still read and written back unchanged, and a
+# job that asks for adaptive sampling renders at its own samples per pixel with the note
+# "Adaptive sampling off: this build has no adaptive sampling.".
 adaptive-sampling = []
 # Shows the physics-based color editor in the Gem Material Editor: the "Color Mode:
 # Fantasy | Physics" toggle and the whole host-crystal / element-recipe section
-# (`ChromophorePicker`), plus the "color changed by an older version" question and the
+# (`ChromophorePicker`), plus the "Which Color Should Stay?" question and the
 # "color data updated" badge. UI only: the data layer is compiled and active in EVERY
 # build -- a material's stored color mode and recipe (vault `color_recipe_json`, the
 # design file's `color_recipe`) are kept byte-for-byte and still render as before. Off by
@@ -198,18 +177,18 @@ adaptive-sampling = []
 # out of focus; see `gui::optics::physics_state::PHYSICS_COLOR_UI`.
 physical-color = []
 # Experimental features bundle: every feature that is off in shipped builds -- the physical
-# color editor, beam tracing and adaptive sampling (`beam` implies `adaptive-sampling`; both are
-# named so the list reads complete). The PGO scripts' experimental switch (`scripts/pgo-build.ps1
+# color editor and adaptive sampling. The PGO scripts' experimental switch (`scripts/pgo-build.ps1
 # -Experimental`, `scripts/pgo-bolt-build.sh --experimental`) turns it on, together with the
 # worker's and the CLI's bundles of the same name. (Rough color and color zoning from rig photos
 # are always built and shown.)
-experimental = ["physical-color", "beam", "adaptive-sampling"]
+experimental = ["physical-color", "adaptive-sampling"]
 
 # Test-only UI harness (`tests/ui_harness`): compiles `crate::harness_support` (forwards to
 # `uiprobe-hooks`: the file-picker answer queue that replaces the native `rfd` dialog,
 # the clipboard and opener captures, plus the paths the harness asserts are inside its
-# throw-away profile). Never part of a shipped build.
-ui-harness = ["dep:uiprobe-hooks"]
+# throw-away profile) and `crate::harness_kit` (the glue around `uiprobe`; its fixtures read the
+# design library through the vault's `test-designs`). Never part of a shipped build.
+ui-harness = ["dep:uiprobe-hooks", "dep:uiprobe", "pleochroma-vault/test-designs", "pleochroma-vault/library-copy", "pleochroma-net/test-support"]
 
 [build-dependencies]
 slint-build = { workspace = true }
@@ -227,17 +206,39 @@ winresource = { workspace = true }
 # `ui_screens`; the other targets keep the mock renderer. `recording` adds the video recorder
 # (cursor, ripples, ffmpeg sink, captions) for `tutorial_videos`.
 uiprobe = { workspace = true, features = ["screenshots", "recording"] }
+# The fault seam of the solve-report tests (`InjectedFieldSolveFailure`).
+pleochroma = { workspace = true, features = ["field-solve-injection"] }
 # `Design::concave_fixture`, for the tests of this crate.
 pleochroma-cut-core = { workspace = true, features = ["test-fixtures"] }
-# The old-layout import test opens a raw SQLite file.
-rusqlite = { workspace = true }
-# Published designs the tests read from the design library (skipped when it is missing).
-pleochroma-vault = { workspace = true, features = ["test-designs"] }
+# `asc::hostile_inputs`, the hostile `.asc` texts the import tests write.
+pleochroma-formats = { workspace = true, features = ["test-fixtures"] }
+# `EditorSession::from_template` for the tests' fixed designs.
+pleochroma-editor = { workspace = true, features = ["test-fixtures"] }
+# Published designs the tests read from the design library (skipped when it is missing), and the
+# writer of the legacy render-job zone rows the tests of the job queue start from.
+pleochroma-vault = { workspace = true, features = ["test-designs", "test-legacy-rows"] }
+# `tls::test_pki::loopback_mtls`: certificates for the tests of the connect path.
+pleochroma-net = { workspace = true, features = ["test-support"] }
+# `testing::FakeTransport`: a scripted remote library.
+pleochroma-library-mirror = { workspace = true, features = ["test-support"] }
+# `preview::test_pins`: the frame pins the desktop's own frame path is checked against.
+pleochroma-solid = { workspace = true, features = ["test-support"] }
+# Tests only: `hooks` lets the UI harness commit to a library while its copy runs
+# (`scenarios/harness_infra/snapshot.rs`); no new crate, a feature of the dependency above.
+rusqlite = { workspace = true, features = ["hooks"] }
+# The source-tree rules under `tests/rules/` scan the app and its Slint files.
+pleochroma-rules = { workspace = true }
+# App source and Markdown readers, and the pure helpers of the tutorial video harness,
+# shared by several test targets (it has no dependency on this crate).
+pleochroma-cut-test-support = { path = "test-support" }
+# Small windows around individual components and helpers for the unit tests in tests/ui_units and src.
+pleochroma-cut-ui-units = { path = "test-support/ui-units" }
 
-# The three UI targets run only on command, like the GPU equivalence harness: `test = false`
-# keeps them out of `cargo test` / `--tests` / `--all-targets` (so also out of a workspace
-# clippy run); naming one with `--test` runs it. Aliases in `.cargo/config.toml`:
-# `cargo ui-harness`, `cargo ui-static`, `cargo ui-screens`, `cargo ui-clippy`.
+# `ui_harness`, `ui_screens` and `tutorial_videos` run only on command, like the
+# GPU equivalence harness: `test = false` keeps them out of `cargo test` / `--tests` /
+# `--all-targets` (so also out of a workspace clippy run); naming one with `--test` runs it.
+# Aliases in `.cargo/config.toml`: `cargo ui-harness`, `cargo ui-static`, `cargo ui-screens`,
+# `cargo ui-clippy`, `cargo tutorial-videos`, `cargo tutorial-series`.
 #
 # `harness = false`: Slint's testing backend may be initialised once per process and wants the
 # main thread, so the harness has its own `main`.
@@ -248,12 +249,6 @@ harness = false
 test = false
 required-features = ["ui-harness"]
 
-# The static scan of the `.slint` sources (callbacks wired, labels, spelling); plain `#[test]`s.
-[[test]]
-name = "ui_static"
-path = "tests/ui_static.rs"
-test = false
-
 # Rewrites the UI screenshots in the workspace's `assets/` folder (software renderer, isolated
 # profile, a copy of the library named by `PLEOCHROMA_HARNESS_LIBRARY`).
 [[test]]
@@ -263,6 +258,19 @@ harness = false
 test = false
 required-features = ["ui-harness"]
 
+# The UI scale on a real winit window (the testing backend never reads `SLINT_SCALE_FACTOR`).
+# `harness = false`: winit wants the main thread. Reports a skip without a display.
+[[test]]
+name = "startup_scale"
+path = "tests/startup_scale.rs"
+harness = false
+
+# The capture workspace tests: a normal test target (a top-level file of `tests`, so the rules
+# scan reaches it); the capture files it tests live in `pleochroma-cut-test-support`.
+[[test]]
+name = "tutorial_capture_workspace"
+path = "tests/tutorial_capture_workspace.rs"
+
 # Plays every built-in tutorial in the real app and writes one video per tutorial (MP4, captions,
 # chapters) into the workspace's `videos/` folder. Needs ffmpeg on PATH (or `UIPROBE_FFMPEG`).
 [[test]]
@@ -271,6 +279,36 @@ path = "tests/tutorial_videos/main.rs"
 harness = false
 test = false
 required-features = ["ui-harness"]
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_System_Console",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+# The versions Slint's macOS backend uses; winit itself still has older ones.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+    "std",
+    "NSApplication",
+    "NSResponder",
+] }
+objc2-foundation = { version = "0.3", default-features = false, features = [
+    "std",
+    "NSArray",
+    "NSDictionary",
+    "NSObject",
+    "NSString",
+    "NSURL",
+    "NSUserDefaults",
+] }
 
 [lints]
 workspace = true

@@ -1,10 +1,10 @@
 import { Theme } from "../../theme.slint";
+import { TipBox } from "../tip_box.slint";
 import { CheckBox } from "std-widgets.slint";
 import { Zoning } from "../../models/zoning.slint";
 import { GuideModel } from "../../models/guide.slint";
 import { ActionButton } from "../chip_toggle.slint";
 import { PatternSwatch } from "../color_pattern/parts.slint";
-import { LchEditor } from "lch_editor.slint";
 
 // The Color Pattern section of the Gem Material Editor: the strip of zone colors, a one-line
 // summary and the buttons that open the Color Pattern window. Its
@@ -67,21 +67,21 @@ export component ColorPatternSection inherits VerticalLayout {
         wrap: word-wrap;
     }
 
-    if Zoning.pattern_state == 0 || Zoning.pattern_state == 1: HorizontalLayout {
+    if Zoning.pattern_can_add || Zoning.pattern_can_edit || Zoning.pattern_can_remove: HorizontalLayout {
         spacing: 8px;
         alignment: start;
-        if Zoning.pattern_state == 0: Rectangle {
+        if Zoning.pattern_can_add: Rectangle {
             width: 120px;
             height: 26px;
             ActionButton {
                 width: parent.width;
                 height: parent.height;
-                text: "Add Pattern\u{2026}";
+                text: "Add Pattern...";
                 hint: "Open the Color Pattern editor to give this material zones of\ndifferent colors, such as a watermelon tourmaline.";
                 fill: Theme.surface-raised;
                 hover_fill: Theme.surface-control-hover;
                 font_size: 10px;
-                enabled: !Zoning.pattern_editor_open;
+                enabled: !Zoning.pattern_editor_open && !Zoning.pattern_opening;
                 clicked => { Zoning.add_pattern(); }
             }
             // The guide's Watermelon Tourmaline lesson outlines this button.
@@ -91,26 +91,26 @@ export component ColorPatternSection inherits VerticalLayout {
                 border-radius: Theme.radius-sm;
             }
         }
-        if Zoning.pattern_state == 1: ActionButton {
-            width: 120px;
+        if Zoning.pattern_can_edit: ActionButton {
+            width: max(120px, self.natural_width);
             height: 26px;
-            text: "Edit Pattern\u{2026}";
+            text: "Edit Pattern...";
             hint: "Open the Color Pattern editor for this material.";
             fill: Theme.surface-raised;
             hover_fill: Theme.surface-control-hover;
             font_size: 10px;
-            enabled: !Zoning.pattern_editor_open;
+            enabled: !Zoning.pattern_editor_open && !Zoning.pattern_opening;
             clicked => { Zoning.edit_pattern(); }
         }
-        if Zoning.pattern_state == 1: ActionButton {
-            width: 120px;
+        if Zoning.pattern_can_remove: ActionButton {
+            width: max(120px, self.natural_width);
             height: 26px;
             text: "Remove Pattern";
             hint: "Take the zones away. The material keeps its base color.";
             fill: Theme.surface-raised;
             hover_fill: Theme.surface-control-hover;
             font_size: 10px;
-            enabled: !Zoning.pattern_editor_open;
+            enabled: !Zoning.pattern_editor_open && !Zoning.pattern_opening;
             clicked => { Zoning.remove_pattern(); }
         }
     }
@@ -122,21 +122,18 @@ export component ColorPatternSection inherits VerticalLayout {
         wrap: word-wrap;
     }
 
-    // The color editor for a zone color of the pattern window (its "Pick..." buttons).
-    if Zoning.pattern_pick_open: LchEditor {
-        apply_hint: "Use this color for the zone in the Color Pattern window.";
-        applied => { Zoning.pattern_pick_open = false; }
-        cancelled => { Zoning.pattern_pick_open = false; }
-    }
-
     if Zoning.show_relative_to_stone: VerticalLayout {
         spacing: 4px;
-        CheckBox {
-            text: "Zone Geometry Relative to Stone Size";
-            checked <=> Zoning.material_relative_to_stone;
+        size_tip := TipBox {
+            hint: "Scale the zones with the girdle width. Clear this to keep their size in millimeters.";
+            CheckBox {
+                text: "Zone Geometry Relative to Stone Size";
+                checked <=> Zoning.material_relative_to_stone;
+                accessible-description: size_tip.said;
+            }
         }
         Text {
-            text: "Ticked, the zones grow and shrink with the stone width setting. Unticked, they keep their size in millimeters.";
+            text: "Ticked, the zones grow and shrink with the girdle width. Unticked, they keep their size in millimeters.";
             font-size: 10px;
             color: Theme.text-muted;
             wrap: word-wrap;
@@ -144,7 +141,7 @@ export component ColorPatternSection inherits VerticalLayout {
     }
 
     if Zoning.pattern_state != 3: Text {
-        text: "Patterns show in Path-Traced views. Ray-Traced shows the base color.";
+        text: "Patterns show in the Path-Traced and Ray-Traced views.";
         font-size: 10px;
         color: Theme.text-muted;
         wrap: word-wrap;

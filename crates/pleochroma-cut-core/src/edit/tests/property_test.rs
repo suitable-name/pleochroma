@@ -9,9 +9,12 @@
 
 use super::fixtures::{fresh_design, tier};
 use crate::{
+    CrystalAxisPlan, PlanRuleOrigin, StoneRenderEffects, SurfaceFinish, SurfaceGrade, TierSurface,
     design::{ConstraintTier, Design, PickedFacet, TierFrosting, TierMeetPick, TierTarget},
     edit::{Edit, History, RemapRounding, ScheduleState},
     material::MaterialSelection,
+    native::RiRangeChoice,
+    preform::PreformSpec,
 };
 use pleochroma::geometry::meet_solver::MeetConstraint;
 
@@ -195,11 +198,78 @@ fn a_pick_a_remap_a_schedule_and_a_retarget_invert_exactly_over_generated_tier_l
 fn generated_edit(design: &Design, rng: &mut Rng, serial: usize) -> Edit {
     let count = design.tiers.len();
     // With no tier to name, only an add can be drawn.
-    let kind = if count == 0 { 0 } else { rng.below(20) };
+    let kind = if count == 0 { 0 } else { rng.below(26) };
     let index = rng.below(count);
     match kind {
         0..=5 | 19 => tier_list_edit(rng, serial, (kind, index), count),
+        20..=25 => finish_edit(design, rng, serial, (kind, index)),
         _ => settings_edit(design, rng, serial, (kind, index)),
+    }
+}
+
+/// The edits of [`generated_edit`] that change the preform, the render and axis settings, the
+/// RI range, and the per-tier surface and picked corner: `kind` and `index` as drawn there.
+/// (The generator draws every vocabulary entry a design without concave tiers takes.)
+fn finish_edit(
+    design: &Design,
+    rng: &mut Rng,
+    serial: usize,
+    (kind, index): (usize, usize),
+) -> Edit {
+    match kind {
+        20 => Edit::SetPreform {
+            preform: PreformSpec::block(
+                rng.unit().mul_add(2.0, 1.0),
+                rng.unit().mul_add(1.5, 0.5),
+                rng.unit().mul_add(2.0, 1.0),
+            ),
+        },
+        21 => Edit::SetRenderEffects {
+            effects: StoneRenderEffects {
+                inclusion_sigma_s: rng.unit().mul_add(0.9, 0.1),
+                girdle_frosted: rng.coin(),
+                ..StoneRenderEffects::default()
+            },
+        },
+        22 => Edit::SetCrystalAxisPlan {
+            plan: rng.coin().then(|| CrystalAxisPlan {
+                rule: None,
+                origin: PlanRuleOrigin::Design,
+                reason: format!("reason {serial}"),
+            }),
+        },
+        23 => Edit::SetTierSurface {
+            index,
+            surface: rng
+                .coin()
+                .then(|| TierSurface::of_tier(SurfaceFinish::of_grade(SurfaceGrade::Commercial))),
+        },
+        24 => {
+            let facet = |position: usize| PickedFacet {
+                tier: design.tier_id_at(position).expect("every tier has an id"),
+                index: design.tiers[position].indices[0],
+            };
+            let other = (index + 1) % design.tiers.len();
+            Edit::SetTierMeetPick {
+                index,
+                pick: rng.coin().then(|| TierMeetPick {
+                    facets: [facet(other), facet(other), facet(index)],
+                }),
+            }
+        }
+        _ => {
+            let low = rng.unit().mul_add(0.5, 1.4);
+            Edit::SetRiRangeChoice {
+                choice: [
+                    RiRangeChoice::Designer {
+                        low,
+                        high: Some(low + 0.1),
+                    },
+                    RiRangeChoice::Designer { low, high: None },
+                    RiRangeChoice::Estimate,
+                ][rng.below(3)],
+            }
+        }
     }
 }
 
@@ -241,7 +311,8 @@ fn tier_list_edit(
         },
         _ => Edit::SetIndices {
             index,
-            indices: vec![rng.below(96) as f64, rng.below(96) as f64],
+            // One whole position and one fractional one, and a detached position.
+            indices: vec![rng.below(96) as f64, rng.below(96) as f64 + 0.5],
             detached: vec![rng.below(96) as f64],
         },
     }
@@ -262,11 +333,18 @@ fn settings_edit(
         7 => Edit::SetGirdleDiameterMm {
             girdle_diameter_mm: Some(rng.unit().mul_add(9.0, 3.0)),
         },
-        8 => Edit::SetMeta {
-            headers: vec![format!("Header {serial}")],
-            footnotes: vec![format!("Footnote {serial}")],
-            gear_reference_angle: rng.unit() * 10.0,
-        },
+        8 => {
+            if rng.coin() {
+                Edit::SetDesignText {
+                    headers: vec![format!("Header {serial}")],
+                    footnotes: vec![format!("Footnote {serial}")],
+                }
+            } else {
+                Edit::SetGearIndexOffset {
+                    teeth: rng.unit() * 10.0,
+                }
+            }
+        }
         9 => Edit::SetCheaterOffset {
             index,
             offset_deg: rng.coin().then(|| rng.unit() * 4.0),

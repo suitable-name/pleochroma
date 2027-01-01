@@ -81,7 +81,7 @@ export component MaterialSection inherits Section {
     InfoRow {
         label: "Source";
         value: TrainingController.source_material == "" ? "—"
-            : TrainingController.source_material + " (n " + TrainingController.source_ri.to-fixed(3) + ")";
+            : TrainingController.source_material + (TrainingController.source_ri == "" ? "" : " (n " + TrainingController.source_ri + ")");
     }
     Switch {
         text: "Universal Spectrum";
@@ -102,7 +102,7 @@ export component MaterialSection inherits Section {
             ? "Optimizer mode scores the stone in its own material."
             : TrainingController.is_universal_spectrum
             ? "The target varies per episode. Turn the universal spectrum off to fix one."
-            : "Target: " + TrainingController.target_material + " (n " + TrainingController.target_ri.to-fixed(3) + ")";
+            : "Target: " + TrainingController.target_material + (TrainingController.target_ri == "" ? "" : " (n " + TrainingController.target_ri + ")");
         color: TrainerTheme.text-secondary;
         font-size: 12px;
         wrap: word-wrap;

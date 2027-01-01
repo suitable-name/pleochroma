@@ -5,7 +5,7 @@ use pleochroma_ai::env::material_features::material_scope_notes;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use super::{DatasetSplit, connected_design_groups, normalized_geometry_key};
+use super::{DatasetData, DatasetSplit};
 
 /// Counts for retained files, not assertions of model competence or measured accuracy.
 #[derive(Debug, Clone, Serialize)]
@@ -37,21 +37,24 @@ impl DatasetSplit {
     /// Counts connected source/geometry families represented by these entry indices.
     #[must_use]
     pub fn distinct_families(&self, indices: &[usize]) -> usize {
-        let selected: std::collections::BTreeSet<_> = indices.iter().copied().collect();
-        let keys: Vec<_> = self
-            .entries
+        indices
             .iter()
-            .map(|entry| normalized_geometry_key(&entry.design))
-            .collect();
-        connected_design_groups(&self.entries, &keys)
-            .into_iter()
-            .filter(|(_, members)| members.iter().any(|index| selected.contains(index)))
-            .count()
+            .filter_map(|&index| self.family_by_entry().get(index))
+            .collect::<BTreeSet<_>>()
+            .len()
     }
 
     /// Describe actual retained training data and limitations of its analytical labels.
     #[must_use]
-    pub fn coverage(&self) -> super::DatasetCoverage {
+    pub fn coverage(&self) -> DatasetCoverage {
+        self.0
+            .index
+            .coverage
+            .get_or_init(|| self.build_coverage())
+            .clone()
+    }
+
+    fn build_coverage(&self) -> DatasetCoverage {
         let mut result = DatasetCoverage {
             asc: 0,
             native: 0,
@@ -64,7 +67,7 @@ impl DatasetSplit {
             augmented_physical_size: 0,
             augmented_source_materials: 0,
             authored_axis: 0,
-            geometric_families: 0,
+            geometric_families: self.0.index.family_count,
             tier_bands: BTreeMap::new(),
             native_materials: BTreeMap::new(),
             analytical_scope_notes: Vec::new(),
@@ -111,12 +114,6 @@ impl DatasetSplit {
             }
         }
         result.analytical_scope_notes = notes.into_iter().map(str::to_owned).collect();
-        let keys: Vec<_> = self
-            .entries
-            .iter()
-            .map(|e| normalized_geometry_key(&e.design))
-            .collect();
-        result.geometric_families = connected_design_groups(&self.entries, &keys).len();
         result
     }
 
@@ -141,8 +138,7 @@ impl DatasetSplit {
                 ("authored_source_materials".to_owned(), 0),
                 ("augmented_source_materials".to_owned(), 0),
             ]);
-            for &index in indices {
-                let entry = &self.entries[index];
+            for entry in indices.iter().filter_map(|&index| self.entries.get(index)) {
                 let design = &entry.design;
                 for (key, present) in [
                     ("native", entry.is_native()),
@@ -186,59 +182,52 @@ impl DatasetSplit {
     /// this intentionally is not a population-unbiased random estimate.
     #[must_use]
     pub fn validation_cohort(&self, limit: usize) -> Vec<usize> {
-        let mut strata = BTreeMap::<_, VecDeque<usize>>::new();
-        for &index in &self.val {
-            let entry = &self.entries[index];
-            let d = &entry.design;
-            let key = (
-                entry.is_native(),
-                tier_band(d.tiers.len()),
-                !d.concave_tiers.is_empty(),
-                !d.tier_relations.is_empty(),
-            );
-            strata.entry(key).or_default().push_back(index);
-        }
-        let mut result = Vec::with_capacity(limit.min(self.val.len()));
-        while strata.values().any(|v| !v.is_empty()) {
-            for queue in strata.values_mut() {
-                if let Some(index) = queue.pop_front() {
-                    result.push(index);
-                }
-            }
-        }
-        // Pick one representative per leakage-resistant family before revisiting any family.
-        // Preserve the stratum order within both passes so the cohort stays deterministic.
-        let keys: Vec<_> = self
-            .entries
-            .iter()
-            .map(|entry| normalized_geometry_key(&entry.design))
-            .collect();
-        let mut family_by_entry = vec![0; self.entries.len()];
-        for (family, (_, members)) in connected_design_groups(&self.entries, &keys)
-            .into_iter()
-            .enumerate()
-        {
-            for index in members {
-                family_by_entry[index] = family;
-            }
-        }
-        let mut seen = BTreeSet::new();
-        let mut unique = Vec::new();
-        let mut repeated = Vec::new();
-        for index in result {
-            if seen.insert(family_by_entry[index]) {
-                unique.push(index);
-            } else {
-                repeated.push(index);
-            }
-        }
-        unique.extend(repeated);
-        unique.truncate(limit);
-        unique
+        self.validation_prefix(limit).to_vec()
+    }
+
+    pub(crate) fn validation_prefix(&self, limit: usize) -> &[usize] {
+        let order = &self.0.index.validation_order;
+        &order[..limit.min(order.len())]
     }
 }
 
-fn tier_band(tiers: usize) -> &'static str {
+pub(super) fn validation_order(data: &DatasetData, family_by_entry: &[i64]) -> Vec<usize> {
+    let mut strata = BTreeMap::<_, VecDeque<usize>>::new();
+    for &index in &data.val {
+        let Some(entry) = data.entries.get(index) else {
+            // Invalid indices are diagnosed by dataset admission.
+            continue;
+        };
+        let design = &entry.design;
+        let key = (
+            entry.is_native(),
+            tier_band(design.tiers.len()),
+            !design.concave_tiers.is_empty(),
+            !design.tier_relations.is_empty(),
+        );
+        strata.entry(key).or_default().push_back(index);
+    }
+    // Pick one representative per family before revisiting any family. Preserve the
+    // stratum order within both passes so every prefix is a reproducible cohort.
+    let mut seen = BTreeSet::new();
+    let mut unique = Vec::with_capacity(data.val.len());
+    let mut repeated = Vec::new();
+    while strata.values().any(|queue| !queue.is_empty()) {
+        for queue in strata.values_mut() {
+            if let Some(index) = queue.pop_front() {
+                if seen.insert(family_by_entry[index]) {
+                    unique.push(index);
+                } else {
+                    repeated.push(index);
+                }
+            }
+        }
+    }
+    unique.extend(repeated);
+    unique
+}
+
+const fn tier_band(tiers: usize) -> &'static str {
     match tiers {
         0..=8 => "1-8",
         9..=16 => "9-16",
@@ -254,7 +243,7 @@ mod tests {
 
     #[test]
     fn native_format_and_augmentation_coverage_are_independent_of_authored_material() {
-        let mut split = DatasetSplit::fixture();
+        let split = DatasetSplit::fixture();
         let mut authored = split.entries[0].clone();
         authored.filename = "authored.PSDD".to_owned();
         authored.design.girdle_diameter_mm = Some(9.25);
@@ -268,10 +257,14 @@ mod tests {
         unknown_native.physical_size_augmented = true;
         let mut asc = unknown_native.clone();
         asc.filename = "legacy.asc".to_owned();
-        split.entries = vec![authored, unknown_native, asc];
-        split.train = vec![0, 1];
-        split.val = vec![2];
-        split.test.clear();
+        asc.id = 42;
+        asc.design.tiers[2].angle_deg += 1.0;
+        let split = split.with_test_changes(|data| {
+            data.entries = vec![authored, unknown_native, asc].into();
+            data.train = vec![0, 1];
+            data.val = vec![2];
+            data.test.clear();
+        });
 
         let coverage = split.coverage();
         assert_eq!((coverage.native, coverage.asc), (2, 1));
@@ -300,7 +293,7 @@ mod tests {
 
     #[test]
     fn native_material_presence_does_not_create_another_format_stratum() {
-        let mut split = DatasetSplit::fixture();
+        let split = DatasetSplit::fixture();
         let mut authored = split.entries[0].clone();
         authored.filename = "authored.psdd".to_owned();
         authored.authored_material =
@@ -308,10 +301,12 @@ mod tests {
         let mut unknown = authored.clone();
         unknown.filename = "unknown.psdd".to_owned();
         unknown.authored_material = None;
-        split.entries = vec![authored.clone(), unknown, authored];
-        split.train.clear();
-        split.val = vec![0, 1, 2];
-        split.test.clear();
+        let split = split.with_test_changes(|data| {
+            data.entries = vec![authored.clone(), unknown, authored].into();
+            data.train.clear();
+            data.val = vec![0, 1, 2];
+            data.test.clear();
+        });
 
         // All three share one geometry family and one native-format stratum, so source
         // material provenance must not reorder their existing validation order.
@@ -321,58 +316,37 @@ mod tests {
     #[test]
     fn validation_cohort_never_borrows_from_training_and_is_repeatable() {
         let split = DatasetSplit::fixture();
-        assert!(split.validation_cohort(0).is_empty());
+        assert_eq!(split.validation_cohort(0), [] as [usize; 0]);
         let mut all = split.validation_cohort(10);
         all.sort_unstable();
         let mut expected = split.val.clone();
         expected.sort_unstable();
         assert_eq!(all, expected);
         assert_eq!(split.validation_cohort(1), split.validation_cohort(1));
-        let mut empty = split;
-        empty.val.clear();
-        assert!(empty.validation_cohort(8).is_empty());
+        let empty = split.with_test_changes(|data| data.val.clear());
+        assert_eq!(empty.validation_cohort(8), [] as [usize; 0]);
     }
 
     #[test]
     fn cohort_prefers_distinct_connected_families_before_contexts() {
-        let mut split = DatasetSplit::fixture();
-        let first = split.val[0];
-        let mut duplicate = split.entries[first].clone();
-        duplicate.id = split.entries[first].id;
-        split.entries.push(duplicate);
-        split.val.insert(1, split.entries.len() - 1);
-        let keys: Vec<_> = split
-            .entries
-            .iter()
-            .map(|e| normalized_geometry_key(&e.design))
-            .collect();
-        let groups = connected_design_groups(&split.entries, &keys);
-        let cohort = split.validation_cohort(split.val.len());
-        let families: Vec<_> = cohort
-            .iter()
-            .map(|index| {
-                groups
-                    .iter()
-                    .find(|(_, members)| members.contains(index))
-                    .unwrap()
-                    .0
-            })
-            .collect();
-        let distinct = families.iter().copied().collect::<BTreeSet<_>>().len();
-        assert_eq!(
-            families[..distinct]
-                .iter()
-                .copied()
-                .collect::<BTreeSet<_>>()
-                .len(),
-            distinct
-        );
+        let split = DatasetSplit::fixture().with_test_changes(|data| {
+            let first = data.entries[0].clone();
+            let mut independent = first.clone();
+            independent.id = 31;
+            independent.design.tiers[2].angle_deg += 1.0;
+            data.entries = vec![first.clone(), first, independent].into();
+            data.train.clear();
+            data.val = vec![0, 1, 2];
+            data.test.clear();
+        });
+        assert_eq!(split.validation_cohort(3), [0, 2, 1]);
+        assert_eq!(split.validation_cohort(2), [0, 2]);
+        assert_eq!(split.distinct_families(&[0, 1, 2]), 2);
     }
 
     #[test]
     fn capability_report_distinguishes_training_from_held_out_support() {
-        let mut split = DatasetSplit::fixture();
-        split.train.clear();
+        let split = DatasetSplit::fixture().with_test_changes(|data| data.train.clear());
         let coverage = split.coverage();
         assert_eq!(coverage.split_capabilities["train"]["designs"], 0);
         assert_eq!(coverage.split_capabilities["train"]["concave"], 0);

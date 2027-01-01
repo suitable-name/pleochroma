@@ -26,7 +26,7 @@ export global RenderEffectsModel {
     // needs a Second Axis).
     in property <[bool]> inclusion_preset_blocked: [];
     // The design's preset; "" is none (the plain render).
-    in-out property <string> inclusion_preset: "";
+    in property <string> inclusion_preset: "";
     // 0 to 1; 0.35 is the catalogue strength.
     in-out property <float> inclusion_density: 0.35;
     // The Silk Turn: off follows the stored Second Axis, on takes `inclusion_turn_deg` (0 to 180).
@@ -55,6 +55,11 @@ export global RenderEffectsModel {
     in-out property <bool> structure_on: false;
     // 0 Pinfire, 1 Harlequin, 2 Broad Flash.
     in-out property <int> structure_pattern: 1;
+    // The pattern pills' labels and the notes of the Ray-Traced view (for the group and for a
+    // material's own structure), the shared card texts.
+    in property <[string]> structure_pattern_labels;
+    in property <string> structure_ray_traced_note;
+    in property <string> structure_own_ray_traced_note;
     // On follows the pattern's own cell size.
     in-out property <bool> structure_size_auto: true;
     in-out property <float> structure_size: 0.2;
@@ -63,7 +68,7 @@ export global RenderEffectsModel {
     in-out property <float> structure_purity: 0.05;
     in-out property <float> structure_coverage: 0.8;
     // The design's seed, as decimal digits ("12345").
-    in-out property <string> structure_seed: "12345";
+    in property <string> structure_seed: "12345";
     // A custom material's own play-of-color structure (authored in the Material Editor) and its
     // read-only line. Not editable here.
     in property <bool> structure_own: false;

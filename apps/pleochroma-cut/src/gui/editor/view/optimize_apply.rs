@@ -1,36 +1,19 @@
-//! The Optimize result table and the ghost preview of a candidate design.
+//! The Optimize result table and the offers beside it. The preview of a candidate is
+//! `gui::editor::stone_preview`.
 //!
-//! The ghost is a candidate drawn in the solid viewport in place of the real design. It is
-//! solved on a worker, so a Retarget slider drag or the Optimize "Preview" toggle never blocks
-//! the UI thread. The status text, the candidate builders and the weight parser live in
+//! The status text, the candidate builders and the weight parser live in
 //! `pleochroma_editor::optimize_view`, which the web app shares. The per-tier tables are in
 //! [`super::solve_results`].
 
-use super::viewport::planned_frame_size;
 use crate::{
-    MainWindow, OptimizeModel, OptimizeResultRow,
-    bridge::render_thread::RenderContext,
-    gui::{
-        editor::{
-            optimize_panel,
-            solve_service::{
-                SolveHandle, SolveKind, SolveOutcome, SolveRequest, SolveResult, SolveService,
-            },
-        },
-        render::pose_camera::solid_camera,
-        solid_preview::{cut_slider, preview_state::SolidPreviewState},
-    },
+    MainWindow, OptimizeModel, OptimizeResultRow, gui::editor::optimize_panel,
 };
-use pleochroma::{color::metrics::PatternFigures, geometry::meet_solver::SolvedTier};
+use pleochroma::color::metrics::PatternFigures;
 use pleochroma_cut_core::{Design, OptimizeOutcome, OptimizeResult};
-#[cfg(test)]
-use pleochroma_editor::optimize_view::build_candidate_preview_design;
-use pleochroma_editor::optimize_view::{PATTERN_ROWS_NOTE, explore_paths_offer};
-use slint::ComponentHandle;
-use std::{
-    cell::RefCell,
-    sync::{Arc, Mutex},
+use pleochroma_editor::optimize_view::{
+    PATTERN_ROWS_NOTE, build_candidate_preview_design, explore_paths_offer,
 };
+use slint::ComponentHandle;
 
 // Test-only paths to these helpers.
 #[cfg(test)]
@@ -38,35 +21,26 @@ pub(in crate::gui::editor) use pleochroma_editor::optimize_view::{
     optimize_status_text, parse_optimize_weights,
 };
 
-/// The design `outcome` would give: the preview, the compare window and the ghost column
+/// The design `outcome` would give: the preview, the compare window and the proposed angles
 /// all show this.
 ///
 /// A candidate of the last Optimize run (found by [`optimize_panel::candidate_for_outcome`])
 /// is built with its masts and with the tiers that follow a relation moved along
 /// ([`build_candidate_preview_design`]); any other outcome falls back to
 /// [`pleochroma_editor::optimize_view::build_optimize_preview_design`], which moves the
-/// complete certified geometry, including mast changes. Uncertified input is refused.
-#[cfg(test)]
-pub(in crate::gui::editor) fn build_optimize_preview_design(
+/// complete certified geometry, including mast changes.
+///
+/// # Errors
+///
+/// An outcome without a certificate, or one that no longer fits `design`, is refused with a
+/// sentence for the cutter.
+pub(in crate::gui::editor) fn try_build_optimize_preview_design(
     design: &Design,
     outcome: &OptimizeOutcome,
 ) -> Result<Design, String> {
     optimize_panel::candidate_for_outcome(outcome).map_or_else(
         || pleochroma_editor::optimize_view::build_optimize_preview_design(design, outcome),
         |candidate| build_candidate_preview_design(design, &candidate),
-    )
-}
-
-/// Fallible production path; failed candidate construction is shown to the cutter.
-pub(in crate::gui::editor) fn try_build_optimize_preview_design(
-    design: &Design,
-    outcome: &OptimizeOutcome,
-) -> Result<Design, String> {
-    optimize_panel::candidate_for_outcome(outcome).map_or_else(
-        || pleochroma_editor::optimize_view::try_build_optimize_preview_design(design, outcome),
-        |candidate| {
-            pleochroma_editor::optimize_view::try_build_candidate_preview_design(design, &candidate)
-        },
     )
 }
 
@@ -150,251 +124,9 @@ pub(in crate::gui::editor) fn setup_explore_paths_offer(ui: &MainWindow) {
         let ui_weak = ui.as_weak();
         move || {
             if let Some(ui) = ui_weak.upgrade() {
-                crate::gui::editor::explore::open_paths_from_optimize(&ui);
+                crate::gui::editor::explore::open_paths(&ui);
             }
         }
     });
 }
 
-/// What a landing ghost result needs to reach the viewport: the candidate design
-/// (to turn its solved masts into planes) and the two handles that draw them.
-struct PendingGhost {
-    design: Arc<Design>,
-    render_ctx: Arc<Mutex<RenderContext>>,
-    preview_state: Arc<SolidPreviewState>,
-}
-
-/// Bookkeeping for the newest ghost request: at most one is wanted at a time, and
-/// a result is applied only if it answers exactly that one.
-///
-/// Generic over the pending payload so the staleness rules are testable without a
-/// window.
-struct GhostTracker<P> {
-    /// Generation of the newest request, or of the last invalidation.
-    latest: u64,
-    /// The payload of the request `latest` names, until it lands or is invalidated.
-    pending: Option<P>,
-}
-
-impl<P> GhostTracker<P> {
-    const fn new() -> Self {
-        Self {
-            latest: 0,
-            pending: None,
-        }
-    }
-
-    /// Records a new request, superseding any earlier one, and returns the
-    /// generation to stamp it with.
-    fn begin(&mut self, pending: P) -> u64 {
-        self.latest = self.latest.wrapping_add(1);
-        self.pending = Some(pending);
-        self.latest
-    }
-
-    /// Drops the wanted request: no result already in flight will be applied.
-    fn invalidate(&mut self) {
-        self.latest = self.latest.wrapping_add(1);
-        self.pending = None;
-    }
-
-    /// The payload for a result of `generation`, exactly once -- `None` when the
-    /// service reports it `superseded`, when a newer request or an invalidation
-    /// has moved `latest` on, or when it was already taken.
-    const fn take_if_current(&mut self, generation: u64, superseded: bool) -> Option<P> {
-        if superseded || generation != self.latest {
-            return None;
-        }
-        self.pending.take()
-    }
-}
-
-/// The ghost preview's state. Thread-local because every reader and writer runs on
-/// the Slint event-loop thread, including the result handler (delivered through
-/// `Weak::upgrade_in_event_loop`).
-struct GhostState {
-    /// The worker, created on first use. A service of its own: its mailbox is
-    /// last-wins, so sharing one with a save or export would supersede that solve.
-    service: Option<SolveService>,
-    /// Cancels the solve of the newest request, which may still be running.
-    handle: Option<SolveHandle>,
-    tracker: GhostTracker<PendingGhost>,
-}
-
-impl GhostState {
-    const fn new() -> Self {
-        Self {
-            service: None,
-            handle: None,
-            tracker: GhostTracker::new(),
-        }
-    }
-
-    /// Stops wanting whatever is in flight and asks its solve to stop.
-    fn cancel(&mut self) {
-        if let Some(handle) = self.handle.take() {
-            handle.cancel();
-        }
-        self.tracker.invalidate();
-    }
-}
-
-thread_local! {
-    static GHOST: RefCell<GhostState> = const { RefCell::new(GhostState::new()) };
-}
-
-/// Drops any ghost still being solved, so it cannot land over what the viewport is
-/// about to show. Called by every path that puts the REAL design into the viewport
-/// (`super::viewport::submit_preview_replan_chained`, the synchronous refresh).
-pub(super) fn cancel_ghost_preview() {
-    GHOST.with(|cell| cell.borrow_mut().cancel());
-}
-
-/// Queues `design`, a candidate rather than the real design, to be solved on a worker and
-/// drawn in the solid viewport at the camera pose of the moment it lands, cut to the Cut
-/// slider's position.
-///
-/// The ghost is drawn with a direct geometry redraw, not through
-/// [`super::viewport::submit_preview_replan`]. That path would store the candidate's masts as
-/// the baseline of the next real edit (`solid_last_solved`), and the live tier table would then
-/// show the candidate's numbers.
-///
-/// Never blocks: a newer call supersedes an older one whose solve has not landed, and the
-/// running solve is cancelled. A later real-design replan cancels it through
-/// [`cancel_ghost_preview`].
-///
-/// Returns whether the request was queued. `true` means the ghost will appear when its solve
-/// lands, so the caller must not submit the real design over it. A candidate that does not
-/// solve leaves the viewport as it was.
-///
-/// Used by Optimize's "Preview" toggle (via [`try_build_optimize_preview_design`]) and by
-/// Retarget's live ghost overlay (`callbacks::retarget_actions`).
-#[must_use]
-pub(in crate::gui::editor) fn submit_design_ghost_preview(
-    ui: &MainWindow,
-    render_ctx: &Arc<Mutex<RenderContext>>,
-    preview_state: &Arc<SolidPreviewState>,
-    design: &Design,
-) -> bool {
-    GHOST.with(|cell| {
-        let mut ghost = cell.borrow_mut();
-        let state = &mut *ghost;
-        let service = state.service.get_or_insert_with(|| {
-            SolveService::new(ui.as_weak(), |_ui, _progress| {}, apply_ghost_result)
-        });
-        if let Some(previous) = state.handle.take() {
-            previous.cancel();
-        }
-        let design = Arc::new(design.clone());
-        let generation = state.tracker.begin(PendingGhost {
-            design: Arc::clone(&design),
-            render_ctx: Arc::clone(render_ctx),
-            preview_state: Arc::clone(preview_state),
-        });
-        state.handle = Some(service.submit(SolveRequest {
-            design,
-            generation,
-            kind: SolveKind::GhostPreview,
-        }));
-        true
-    })
-}
-
-/// The ghost worker's result handler, on the UI thread: draws the planes of the
-/// newest request's solve, drops everything else.
-fn apply_ghost_result(ui: &MainWindow, result: SolveResult) {
-    let pending = GHOST.with(|cell| {
-        cell.borrow_mut()
-            .tracker
-            .take_if_current(result.generation, result.superseded)
-    });
-    let Some(pending) = pending else {
-        return;
-    };
-    if let SolveOutcome::Solved(Ok(solved)) = result.outcome {
-        draw_ghost(ui, &pending, &solved);
-    }
-}
-
-/// Redraws the solid viewport with `pending`'s design at the CURRENT Solid camera, cut
-/// back to wherever the Cut slider stands: a candidate previewed with the slider on the
-/// rough or on step three shows the candidate's rough or first three tiers, not its
-/// finished stone. The candidate's concave tools ride along.
-fn draw_ghost(ui: &MainWindow, pending: &PendingGhost, solved: &[SolvedTier]) {
-    let steps = cut_slider::current_steps(ui, &pending.design);
-    let stone = cut_slider::cut_geometry(&pending.design, Some(solved), steps);
-    let ctx = pending
-        .render_ctx
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    // The camera the Solid raster draws with: a Stone Pose turns it (`pose_camera`).
-    let camera = solid_camera(&ctx);
-    let design_gear = ctx.design_gear;
-    let view_mode = crate::gui::render::camera_lighting::view_mode_index(
-        ui.global::<crate::SolidPreviewModel>().get_view_mode(),
-    );
-    let size = planned_frame_size(ui, view_mode, (ctx.width, ctx.height));
-    drop(ctx);
-    pending
-        .preview_state
-        .request_redraw_geometry(stone, camera, size, view_mode, design_gear);
-}
-
-#[cfg(test)]
-mod tests {
-    use super::GhostTracker;
-
-    #[test]
-    fn the_newest_request_is_applied_exactly_once() {
-        let mut tracker = GhostTracker::new();
-        let generation = tracker.begin("candidate");
-        assert_eq!(
-            tracker.take_if_current(generation, false),
-            Some("candidate")
-        );
-        assert_eq!(
-            tracker.take_if_current(generation, false),
-            None,
-            "a result is applied once"
-        );
-    }
-
-    #[test]
-    fn a_result_for_an_older_request_is_dropped_and_keeps_the_newer_one_wanted() {
-        let mut tracker = GhostTracker::new();
-        let first = tracker.begin("first");
-        let second = tracker.begin("second");
-        assert_ne!(first, second);
-        assert_eq!(tracker.take_if_current(first, false), None);
-        assert_eq!(
-            tracker.take_if_current(second, false),
-            Some("second"),
-            "the stale result must not consume the newer request"
-        );
-    }
-
-    #[test]
-    fn a_superseded_result_is_dropped_even_for_the_newest_generation() {
-        let mut tracker = GhostTracker::new();
-        let generation = tracker.begin("candidate");
-        assert_eq!(tracker.take_if_current(generation, true), None);
-    }
-
-    #[test]
-    fn an_invalidation_drops_the_result_still_in_flight() {
-        let mut tracker = GhostTracker::new();
-        let generation = tracker.begin("candidate");
-        tracker.invalidate();
-        assert_eq!(tracker.take_if_current(generation, false), None);
-    }
-
-    #[test]
-    fn a_request_after_an_invalidation_is_wanted_again() {
-        let mut tracker = GhostTracker::new();
-        let stale = tracker.begin("stale");
-        tracker.invalidate();
-        let fresh = tracker.begin("fresh");
-        assert_eq!(tracker.take_if_current(stale, false), None);
-        assert_eq!(tracker.take_if_current(fresh, false), Some("fresh"));
-    }
-}

@@ -15,10 +15,14 @@
 
 use super::{
     Database,
-    preview_axis::{DesignFileTables, tolerate_missing_table},
+    frosting::write_diagram_frosting,
+    preview_axis::{DesignFileTables, for_each_design_file, tolerate_missing_table},
 };
-use crate::model::surface_finish::{
-    StoredEdgeAbrasion, StoredSurfaceFinish, StoredSurfaceGrade, StoredTierSurface,
+use crate::model::{
+    frosting::StoredTierFrosting,
+    surface_finish::{
+        StoredEdgeAbrasion, StoredSurfaceFinish, StoredSurfaceGrade, StoredTierSurface,
+    },
 };
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -54,9 +58,34 @@ pub(super) const SURFACE_FINISH_TABLES_SQL: &str = "
     );
 ";
 
+/// The name of the gear-twin repair in `library_repairs`.
+const GEAR_TWIN_REPAIR: &str = "gear_twin_facets";
+
+#[cfg(test)]
+thread_local! {
+    /// How many times the gear-twin repair scanned the stored design files on this thread (a
+    /// probe for the tests: a library that has the repair recorded is not scanned).
+    pub(super) static GEAR_TWIN_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// One stored grade row: `(entry_id, tier, slot, grade)`.
 type GradeRow = (i64, i64, i64, StoredSurfaceGrade);
 
+/// What [`Database::migrate_gear_twin_facets`] rewrites for one design: the finish and/or the
+/// frosting its design file states now.
+struct GearTwinRepair {
+    entry_id: i64,
+    finish: Option<StoredSurfaceFinish>,
+    frosting: Option<Vec<StoredTierFrosting>>,
+}
+
+/// Whether `bytes` mention a per-facet position at all: a file without one maps the same way
+/// under both wheel rules, so it is not parsed.
+fn names_single_facets(bytes: &[u8]) -> bool {
+    [b"surface_facets".as_slice(), b"frosted_facets".as_slice()]
+        .iter()
+        .any(|key| bytes.windows(key.len()).any(|window| window == *key))
+}
 impl Database {
     /// Creates `diagram_surface_finish` and `diagram_edge_abrasion` for a database created
     /// before a library design could keep the surface finish its design file states. Adds
@@ -77,6 +106,86 @@ impl Database {
             finish: true,
             effects: false,
         })
+    }
+
+    /// Repairs the finish and frosting rows of designs whose file names a facet by the gear twin
+    /// of an index (`96` for the zero tooth on a 96 gear).
+    ///
+    /// An older build compared positions without the gear and dropped such an entry when it
+    /// mapped the file to slots.
+    ///
+    /// For the first design file of every entry the rows are mapped both ways, with the old
+    /// comparison (`legacy`) and the current one (`fixed`). Where they differ and the stored
+    /// rows are still exactly `legacy` (nothing has edited them since the import), the `fixed`
+    /// rows are written, for the finish and the frosting separately; any other rows are left,
+    /// because an edit made since is the user's. Does not move `updated_at` (the design's own
+    /// document is unchanged). All in one transaction and idempotent: afterwards the stored
+    /// rows are `fixed`, which is not `legacy`.
+    ///
+    /// Runs once per library, on a writable open after [`Self::migrate_inclusion_effects_text`]:
+    /// it is recorded in `library_repairs` in the same transaction (also for a library with
+    /// nothing to repair), and a later open reads no design file. The files are read to look
+    /// for the keys of single facets and parsed only when they hold one.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the transaction cannot start or commit, or a read or write fails
+    /// for a reason other than one unreadable file.
+    pub(super) fn migrate_gear_twin_facets(&self) -> Result<()> {
+        // Recorded in `library_repairs` with its work: every open after the first returns here,
+        // before the write lock and before any design file is read.
+        if Self::repair_done(&self.conn, GEAR_TWIN_REPAIR)? {
+            return Ok(());
+        }
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .context("Failed to start the gear-twin facet repair")?;
+        // Read again under the lock: another process may have repaired the rows meanwhile.
+        if Self::repair_done(&tx, GEAR_TWIN_REPAIR)? {
+            return Ok(());
+        }
+        for repair in self.gear_twin_repairs()? {
+            if let Some(finish) = &repair.finish {
+                write_surface_finish(&tx, repair.entry_id, finish)?;
+            }
+            if let Some(frosting) = &repair.frosting {
+                write_diagram_frosting(&tx, repair.entry_id, frosting)?;
+            }
+        }
+        Self::mark_repair_done(&tx, GEAR_TWIN_REPAIR)?;
+        tx.commit()
+            .context("Failed to commit the gear-twin facet repair")
+    }
+
+    /// The repairs [`Self::migrate_gear_twin_facets`] would write now.
+    fn gear_twin_repairs(&self) -> Result<Vec<GearTwinRepair>> {
+        #[cfg(test)]
+        GEAR_TWIN_SCANS.with(|scans| scans.set(scans.get() + 1));
+        let mut repairs = Vec::new();
+        for_each_design_file(&self.conn, "", |entry_id, content| {
+            if !names_single_facets(content) {
+                return Ok(());
+            }
+            let Some(rows) = crate::local::gear_twin_rows(content) else {
+                return Ok(());
+            };
+            let finish = (rows.legacy_finish != rows.fixed_finish
+                && self.diagram_surface_finish(entry_id)? == rows.legacy_finish)
+                .then_some(rows.fixed_finish);
+            let frosting = (rows.legacy_frosting != rows.fixed_frosting
+                && self.diagram_frosting(entry_id)? == rows.legacy_frosting)
+                .then_some(rows.fixed_frosting);
+            if finish.is_some() || frosting.is_some() {
+                repairs.push(GearTwinRepair {
+                    entry_id,
+                    finish,
+                    frosting,
+                });
+            }
+            Ok(())
+        })?;
+        Ok(repairs)
     }
 
     /// Replaces the surface finish of design `entry_id` with `finish`; an empty finish makes

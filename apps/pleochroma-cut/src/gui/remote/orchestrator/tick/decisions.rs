@@ -12,9 +12,9 @@ use std::time::Duration;
 /// orchestrator's remote dispatch/continue/resume gates calls).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct LiveRemoteAllowedInputs {
-    /// The rendered image is visible somewhere -- see `RenderContext::tab_visible`.
+    /// The rendered image is visible somewhere -- see `RenderContext::suspend.tab_visible`.
     pub(super) tab_visible: bool,
-    /// The user paused live rendering -- see `RenderContext::paused`.
+    /// The user paused live rendering -- see `RenderContext::suspend.paused`.
     pub(super) paused: bool,
     /// A high-resolution export/batch job is running -- see
     /// `RenderContext::export_active`.
@@ -47,35 +47,65 @@ pub(super) const fn wants_display_only(
         && !refused_on_this_connection
 }
 
-/// Everything [`should_redispatch`] looks at, as plain booleans read by the poll tick.
+/// One of the conditions [`should_redispatch`] looks at, read by the poll tick.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "plain predicate inputs read by the poll tick; fields are independent switches"
-)]
-pub(super) struct RedispatchInputs {
+pub(super) enum RedispatchCondition {
     /// The handoff machine is `Idle`: no drag, no settle or epoch in progress.
-    pub(super) handoff_idle: bool,
+    HandoffIdle,
     /// The rendered image is visible somewhere (never spend worker time otherwise).
-    pub(super) tab_visible: bool,
+    TabVisible,
     /// An epoch is still live (in `RenderContext` or as the orchestrator's lane) --
     /// finished, gave up or not, it owns the image; nothing to re-dispatch.
-    pub(super) epoch_live: bool,
+    EpochLive,
     /// The scene generation has been unchanged for the settle debounce, so a burst of
     /// edits (a slider drag) does not dispatch and cancel an epoch per tick.
-    pub(super) scene_stable: bool,
-    /// The last epoch for exactly this scene and compute target gave up after
-    /// repeated remote failures -- no retry until the scene or mode changes.
-    pub(super) gave_up_for_this_scene: bool,
+    SceneStable,
+    /// This scene was refused or given up for this endpoint and compute target: it renders on
+    /// this computer, with no retry until one of the three changes.
+    StaysLocal,
     /// Live rendering is paused or a high-resolution export/batch job is running -- the
-    /// two conditions [`live_remote_may_run`] adds on top of `tab_visible`. Kept separate
-    /// from `tab_visible`, so a scene change while paused does not redispatch even when
+    /// two conditions [`live_remote_may_run`] adds on top of `TabVisible`. Kept separate
+    /// from `TabVisible`, so a scene change while paused does not redispatch even when
     /// the tab is visible (see [`LiveRemoteAllowedInputs`]).
-    pub(super) suspended: bool,
+    Suspended,
     /// A mouse button is held for an orbit or light drag, as given by
     /// [`drag_held_effective`] (a stale flag past the watchdog does not count). A
     /// redispatch now would be cancelled by the very next move.
-    pub(super) drag_held: bool,
+    DragHeld,
+}
+
+impl RedispatchCondition {
+    /// The bit of this condition inside [`RedispatchInputs`].
+    const fn bit(self) -> u8 {
+        1 << self as u8
+    }
+}
+
+/// Everything [`should_redispatch`] looks at: a set over [`RedispatchCondition`], so the poll
+/// tick passes one value instead of seven loose flags.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct RedispatchInputs(u8);
+
+impl RedispatchInputs {
+    /// No condition met.
+    pub(super) const NONE: Self = Self(0);
+
+    /// Whether `condition` is met.
+    #[must_use]
+    pub(super) const fn is_met(self, condition: RedispatchCondition) -> bool {
+        self.0 & condition.bit() != 0
+    }
+
+    /// These inputs with `condition` met or not met.
+    #[must_use]
+    pub(super) const fn with(mut self, condition: RedispatchCondition, met: bool) -> Self {
+        if met {
+            self.0 |= condition.bit();
+        } else {
+            self.0 &= !condition.bit();
+        }
+        self
+    }
 }
 
 /// Whether a held mouse button still counts as held: a flag with no pose change for
@@ -105,18 +135,18 @@ pub(super) fn pose_settle_due(
 /// view is settled, visible, not suspended (paused or exporting), its previous epoch
 /// was released by something other than a drag (a scene or settings change, a
 /// compute-target change, or the render loop's scene-identity check), the scene is
-/// stable, and the remote lane did not already give up on this very scene. Whether
+/// stable, and this very scene was not already refused or given up. Whether
 /// remote is ALLOWED at all (compute target, configured worker, HDR guard) is decided
-/// afterwards by `bridge::remote::live_remote_dispatch`, exactly as for a settle.
+/// afterwards by `bridge::remote::guard::live_remote_dispatch`, exactly as for a settle.
 #[must_use]
 pub(super) const fn should_redispatch(inputs: RedispatchInputs) -> bool {
-    inputs.handoff_idle
-        && inputs.tab_visible
-        && !inputs.suspended
-        && !inputs.drag_held
-        && !inputs.epoch_live
-        && inputs.scene_stable
-        && !inputs.gave_up_for_this_scene
+    inputs.is_met(RedispatchCondition::HandoffIdle)
+        && inputs.is_met(RedispatchCondition::TabVisible)
+        && !inputs.is_met(RedispatchCondition::Suspended)
+        && !inputs.is_met(RedispatchCondition::DragHeld)
+        && !inputs.is_met(RedispatchCondition::EpochLive)
+        && inputs.is_met(RedispatchCondition::SceneStable)
+        && !inputs.is_met(RedispatchCondition::StaysLocal)
 }
 
 /// What the "served by" indicator should name, `None` meaning "rendered locally".
@@ -152,15 +182,10 @@ pub(super) fn served_by_label(
 mod tests {
     use super::*;
 
-    const READY: RedispatchInputs = RedispatchInputs {
-        handoff_idle: true,
-        tab_visible: true,
-        epoch_live: false,
-        scene_stable: true,
-        gave_up_for_this_scene: false,
-        suspended: false,
-        drag_held: false,
-    };
+    const READY: RedispatchInputs = RedispatchInputs::NONE
+        .with(RedispatchCondition::HandoffIdle, true)
+        .with(RedispatchCondition::TabVisible, true)
+        .with(RedispatchCondition::SceneStable, true);
 
     #[test]
     fn a_settled_visible_view_with_a_released_epoch_redispatches() {
@@ -170,34 +195,13 @@ mod tests {
     #[test]
     fn each_blocking_condition_alone_prevents_a_redispatch() {
         let blocked = [
-            RedispatchInputs {
-                handoff_idle: false,
-                ..READY
-            },
-            RedispatchInputs {
-                tab_visible: false,
-                ..READY
-            },
-            RedispatchInputs {
-                epoch_live: true,
-                ..READY
-            },
-            RedispatchInputs {
-                scene_stable: false,
-                ..READY
-            },
-            RedispatchInputs {
-                gave_up_for_this_scene: true,
-                ..READY
-            },
-            RedispatchInputs {
-                suspended: true,
-                ..READY
-            },
-            RedispatchInputs {
-                drag_held: true,
-                ..READY
-            },
+            READY.with(RedispatchCondition::HandoffIdle, false),
+            READY.with(RedispatchCondition::TabVisible, false),
+            READY.with(RedispatchCondition::EpochLive, true),
+            READY.with(RedispatchCondition::SceneStable, false),
+            READY.with(RedispatchCondition::StaysLocal, true),
+            READY.with(RedispatchCondition::Suspended, true),
+            READY.with(RedispatchCondition::DragHeld, true),
         ];
         for inputs in blocked {
             assert!(!should_redispatch(inputs), "{inputs:?}");
@@ -251,15 +255,11 @@ mod tests {
     /// scene (a new epoch) may.
     #[test]
     fn a_given_up_scene_is_not_retried_but_a_new_scene_is() {
-        let same_scene = RedispatchInputs {
-            gave_up_for_this_scene: true,
-            ..READY
-        };
+        let same_scene = READY.with(RedispatchCondition::StaysLocal, true);
         assert!(!should_redispatch(same_scene));
-        assert!(should_redispatch(RedispatchInputs {
-            gave_up_for_this_scene: false,
-            ..same_scene
-        }));
+        assert!(should_redispatch(
+            same_scene.with(RedispatchCondition::StaysLocal, false)
+        ));
     }
 
     /// The scenario `suspended` exists for: the scene changes (a new epoch releases the
@@ -267,15 +267,11 @@ mod tests {
     /// must not fire just because `tab_visible` alone would have allowed one.
     #[test]
     fn a_scene_change_while_suspended_does_not_redispatch_until_unsuspended() {
-        let while_suspended = RedispatchInputs {
-            suspended: true,
-            ..READY
-        };
+        let while_suspended = READY.with(RedispatchCondition::Suspended, true);
         assert!(!should_redispatch(while_suspended));
-        assert!(should_redispatch(RedispatchInputs {
-            suspended: false,
-            ..while_suspended
-        }));
+        assert!(should_redispatch(
+            while_suspended.with(RedispatchCondition::Suspended, false)
+        ));
     }
 
     // ---- live_remote_may_run: the single remote-transmission gate -------------------

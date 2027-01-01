@@ -71,13 +71,20 @@
 //! # Cancellation leaves the database consistent
 //!
 //! `cancel` is checked once per design, strictly before that design's network calls or
-//! local write begin, never mid-design. Once a design starts, it always runs to
-//! completion (attachments fetched first, then one transactional `save_design` write
-//! of entry and detail together) before the next check.
+//! local write begin, never mid-design. A cancel also ends the request that is running when
+//! the transport looks at the same flag; that design is then neither written nor counted.
+//! Otherwise a design that starts runs to completion (attachments fetched first, then one
+//! transactional write of the design and its mirror record together) before the next check.
 //! **Invariant:** at any interruption point, the local database reflects some prefix of
 //! fully-completed per-design syncs plus whatever was there before -- no design is ever
-//! left mid-write. Enumeration itself is not cancellable mid-walk (it does no local
-//! writes) and fails outright, nothing written, on any request error.
+//! left mid-write. Enumeration writes nothing: a request error fails it outright, and a
+//! cancel during it ends the pass as cancelled.
+//!
+//! # A lost connection ends the sync
+//!
+//! When the transport says that no connection can be made, or the connection was lost during
+//! two designs in a row, the pass ends with [`MirrorOutcome::Interrupted`], keeps what it
+//! copied and says how many designs were not reached.
 //!
 //! # Module split
 //!
@@ -100,5 +107,5 @@ pub use options::{
 };
 pub use source_id::{SOURCE_ID_PREFIX, source_id};
 pub use sync::run_mirror_sync;
-pub use transport::LibraryTransport;
+pub use transport::{Failure, LibraryTransport};
 pub use wire::frosting_from_wire;

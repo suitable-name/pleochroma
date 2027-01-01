@@ -71,7 +71,7 @@ impl TextDiff {
     }
 
     /// The rows with every run of unchanged lines more than `context` lines away from a
-    /// change folded into one [`DiffKind::Skipped`] row.
+    /// change folded into one [`DiffKind::Skipped`] row. `usize::MAX` folds nothing.
     #[must_use]
     pub fn collapsed(&self, context: usize) -> Vec<DiffRow> {
         let mut keep = vec![false; self.rows.len()];
@@ -80,7 +80,7 @@ impl TextDiff {
                 continue;
             }
             let from = position.saturating_sub(context);
-            let to = (position + context).min(self.rows.len() - 1);
+            let to = position.saturating_add(context).min(self.rows.len() - 1);
             keep[from..=to].fill(true);
         }
         let mut out = Vec::new();

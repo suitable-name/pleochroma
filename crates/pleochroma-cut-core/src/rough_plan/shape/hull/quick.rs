@@ -72,7 +72,7 @@ fn push_node(
     index
 }
 
-/// The tolerance [`hull_triangles`](super::hull_triangles) uses for `points`, after the same
+/// The tolerance [`hull_triangles`](super::outline::hull_triangles) uses for `points`, after the same
 /// finite check.
 pub(super) fn tolerance(points: &[DVec3]) -> Result<f64, HullError> {
     if points.iter().any(|p| !p.is_finite()) {
@@ -95,6 +95,8 @@ pub(super) fn quick_hull_faces(pts: &[DVec3], eps: f64) -> Option<Vec<Face>> {
     for face in seed_faces {
         push_node(&mut nodes, &mut edges, face);
     }
+    #[cfg(test)]
+    probe::record_start(nodes.capacity());
     for (index, &p) in pts.iter().enumerate() {
         if seed.contains(&index) {
             continue;
@@ -189,6 +191,38 @@ pub(super) fn quick_hull_faces(pts: &[DVec3], eps: f64) -> Option<Vec<Face>> {
     )
 }
 
+/// What the tests of the cost of a quickhull observe: how many hulls were started on this
+/// thread and how many nodes the first of the run had room for after its seed.
+#[cfg(test)]
+pub(super) mod probe {
+    use std::cell::Cell;
+
+    thread_local! {
+        static STARTS: Cell<usize> = const { Cell::new(0) };
+        static ROOM_AFTER_SEED: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn record_start(room: usize) {
+        STARTS.with(|c| c.set(c.get() + 1));
+        ROOM_AFTER_SEED.with(|c| c.set(room));
+    }
+
+    /// The quickhulls started on this thread since [`reset`].
+    pub(super) fn starts() -> usize {
+        STARTS.with(Cell::get)
+    }
+
+    /// The node capacity of the latest quickhull after its seed tetrahedron.
+    pub(super) fn room_after_seed() -> usize {
+        ROOM_AFTER_SEED.with(Cell::get)
+    }
+
+    pub(super) fn reset() {
+        STARTS.with(|c| c.set(0));
+        ROOM_AFTER_SEED.with(|c| c.set(0));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -270,7 +304,8 @@ mod tests {
     }
 
     /// The outline corners of a design whose float hull used to double its faces without end:
-    /// clusters of nearly coincident, nearly coplanar points.
+    /// clusters of nearly coincident, nearly coplanar points (the quick hull runs on the
+    /// stuck fixture too, not only `hull_faces`).
     ///
     /// Every round of the quickhull removes the apex's point from the lists, so it ends after
     /// at most one round per point; the faces it returns are triangles of the input's points.
@@ -298,6 +333,50 @@ mod tests {
             );
             assert!(face.n.is_finite() && face.d.is_finite(), "{:?}", face.v);
         }
+    }
+
+    /// `n` points spread over a sphere of radius 10 (every one a hull vertex).
+    fn sphere_cloud(n: u32) -> Vec<DVec3> {
+        let golden = std::f64::consts::PI * (3.0 - 5.0_f64.sqrt());
+        (0..n)
+            .map(|i| {
+                let z = 1.0 - 2.0 * (f64::from(i) + 0.5) / f64::from(n);
+                let ring = z.mul_add(-z, 1.0).sqrt();
+                let angle = golden * f64::from(i);
+                DVec3::new(ring * angle.cos(), ring * angle.sin(), z) * 10.0
+            })
+            .collect()
+    }
+
+    /// The quickhull reserves no node per input point (a node is 96 bytes, and the
+    /// points inside the hull make none), so a scan that is refused anyway costs no gigabytes.
+    #[test]
+    fn the_quick_hull_reserves_no_room_per_input_point() {
+        let points = sphere_cloud(20_000);
+        let eps = tolerance(&points).expect("finite");
+        probe::reset();
+        let faces = quick_hull_faces(&points, eps).expect("a volume");
+        assert!(faces.len() > 1000, "{} faces", faces.len());
+        assert!(
+            probe::room_after_seed() <= 16,
+            "room for {} nodes after the seed of {} points",
+            probe::room_after_seed(),
+            points.len()
+        );
+    }
+
+    /// `import_hull` builds a large cloud's hull with the quickhull, not with the
+    /// quadratic exact hull, and refuses it with the face count.
+    #[test]
+    fn import_hull_of_a_large_cloud_goes_through_the_quick_hull() {
+        use super::super::{HullError, MAX_HULL_PLANES, import_hull};
+        let points = sphere_cloud(5_000);
+        probe::reset();
+        assert!(matches!(
+            import_hull(&points),
+            Err(HullError::TooComplex(faces)) if faces > MAX_HULL_PLANES
+        ));
+        assert_eq!(probe::starts(), 1, "the quickhull builds the refused hull");
     }
 
     #[test]

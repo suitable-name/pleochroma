@@ -3,23 +3,23 @@ use pleochroma_cut_core::meet_preservation::PreservationViolation;
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Copy)]
-pub(crate) enum GatePhase {
+pub enum GatePhase {
     Seed,
     LineTrial,
     /// A non-improving line trial certified after its search stalled.
     DeferredTrial,
-    FinalIterate,
     ExplicitCertification,
+    FallbackCacheCertification,
 }
 
 impl GatePhase {
-    fn label(self) -> &'static str {
+    pub(super) const fn label(self) -> &'static str {
         match self {
             Self::Seed => "seed",
             Self::LineTrial => "line_trial",
             Self::DeferredTrial => "deferred_trial",
-            Self::FinalIterate => "final_iterate",
             Self::ExplicitCertification => "explicit_certification",
+            Self::FallbackCacheCertification => "fallback_cache_certification",
         }
     }
 }
@@ -38,7 +38,7 @@ pub struct ProjectionGateDiagnostics {
 }
 
 /// Short diagnostic text without authored surface-name lists or complete designs.
-pub(crate) fn diagnostic_reason(error: &PreservationViolation) -> String {
+pub fn diagnostic_reason(error: &PreservationViolation) -> String {
     let text = match error {
         PreservationViolation::AtSurfaces { inner, .. } => inner.to_string(),
         _ => error.to_string(),
@@ -63,14 +63,19 @@ fn refusal(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum ProjectionMissReason {
+pub enum ProjectionMissReason {
     UnsupportedNetwork,
     InvalidSeed,
     PlaneProvenanceChanged,
     UnusableSeedResidual,
     InvalidLinearization,
     InvalidCorrection,
-    NoFeasibleDirection,
+    StationaryLinearization,
+    CorrectionNonconvergence,
+    CorrectionIterationLimit,
+    ProjectionIterationLimit,
+    DeferredBudgetExhausted,
+    IntervalRefuted,
     NoFeasibleCandidate,
     NoResidualProgress,
     OriginalGateRejected,
@@ -81,7 +86,7 @@ pub(crate) enum ProjectionMissReason {
 }
 
 impl ProjectionMissReason {
-    pub(crate) fn label(self) -> &'static str {
+    pub(crate) const fn label(self) -> &'static str {
         match self {
             Self::UnsupportedNetwork => "unsupported_network",
             Self::InvalidSeed => "invalid_seed",
@@ -89,7 +94,12 @@ impl ProjectionMissReason {
             Self::UnusableSeedResidual => "unusable_seed_residual",
             Self::InvalidLinearization => "invalid_linearization",
             Self::InvalidCorrection => "invalid_correction",
-            Self::NoFeasibleDirection => "no_feasible_direction",
+            Self::StationaryLinearization => "stationary_linearization",
+            Self::CorrectionNonconvergence => "correction_nonconvergence",
+            Self::CorrectionIterationLimit => "correction_iteration_limit",
+            Self::ProjectionIterationLimit => "projection_iteration_limit",
+            Self::DeferredBudgetExhausted => "deferred_budget_exhausted",
+            Self::IntervalRefuted => "interval_refuted",
             Self::NoFeasibleCandidate => "no_feasible_candidate",
             Self::NoResidualProgress => "no_residual_progress",
             Self::OriginalGateRejected => "original_gate_rejected",
@@ -100,20 +110,16 @@ impl ProjectionMissReason {
         }
     }
 
-    pub(crate) fn cacheable(self) -> bool {
-        !matches!(
-            self,
-            Self::UnsupportedNetwork
-                | Self::ExecutionFailure
-                | Self::Cancelled
-                | Self::UnclassifiedGateFailure
-        )
+    pub(crate) const fn cacheable(self) -> bool {
+        // This cache is for the whole exact request. Refusals of individual
+        // candidates belong to the separate authoritative certificate caches.
+        matches!(self, Self::InvalidSeed)
     }
 }
 
 /// Only known deterministic preservation failures may enter a negative cache.
 /// Unknown future kinds and cancellation retain their original retry semantics.
-pub(crate) fn cacheable_violation(kind: &str) -> bool {
+pub fn cacheable_violation(kind: &str) -> bool {
     matches!(
         kind,
         "invalid_baseline"
@@ -127,8 +133,30 @@ pub(crate) fn cacheable_violation(kind: &str) -> bool {
             | "girdle_gauge"
             | "unrepresentable"
             | "projection_failed"
-            | "at_surfaces"
     )
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum FallbackCacheBypass {
+    UnencodableProposal,
+    UncertifiedRefusal,
+    UncertifiedResult,
+    RequestLimits,
+    Cancelled,
+    ServiceFailure,
+}
+
+impl FallbackCacheBypass {
+    pub(super) const fn label(self) -> &'static str {
+        match self {
+            Self::UnencodableProposal => "unencodable_proposal",
+            Self::UncertifiedRefusal => "uncertified_refusal",
+            Self::UncertifiedResult => "uncertified_result",
+            Self::RequestLimits => "request_limits",
+            Self::Cancelled => "cancelled",
+            Self::ServiceFailure => "service_failure",
+        }
+    }
 }
 
 /// CPU fallback work grouped by the accelerated projection's reason for stopping.
@@ -148,8 +176,20 @@ pub struct ProjectionFallbackDiagnostics {
     pub refused_service_ms: f64,
     /// Exact request cache hits returning a previously certified CPU result.
     pub cached_successes: u64,
-    /// Exact request cache hits returning a deterministic previous refusal.
+    /// Legacy diagnostic. Uncertified CPU projection refusals are never reused.
     pub cached_refusals: u64,
+    /// Eligible request keys looked up while the service was healthy.
+    pub cache_lookups: u64,
+    /// Lookups that required another CPU projection.
+    pub cache_misses: u64,
+    /// Completed CPU projections that satisfied the request and independent gate.
+    pub cache_eligible_results: u64,
+    /// Older entries displaced when admitting an independently certified result.
+    pub cache_evictions: u64,
+    /// Explicit invalidations when replacing an episode's existing geometry service.
+    pub cache_invalidations: u64,
+    /// Reasons a request or completed result could not use the fallback cache.
+    pub cache_bypasses_by_reason: BTreeMap<String, u64>,
 }
 
 #[derive(Clone, Default)]
@@ -214,23 +254,53 @@ mod tests {
     use super::{ClassifiedCounts, ProjectionMissReason};
 
     #[test]
-    fn fallback_outcomes_and_cache_hits_keep_the_original_miss_reason() {
+    fn fallback_outcomes_keep_the_original_miss_reason() {
         let mut counts = ClassifiedCounts::default();
-        let reason = ProjectionMissReason::NoFeasibleDirection;
+        let reason = ProjectionMissReason::StationaryLinearization;
         counts.miss(reason);
         counts.fallback(reason).calls += 1;
         counts.fallback(reason).refused += 1;
         counts.fallback(reason).service_ms += 12.5;
         counts.miss(reason);
-        counts.fallback(reason).cached_refusals += 1;
-        assert_eq!(counts.misses["no_feasible_direction"], 2);
-        let work = &counts.fallbacks["no_feasible_direction"];
-        assert_eq!((work.calls, work.refused, work.cached_refusals), (1, 1, 1));
+        assert_eq!(counts.misses["stationary_linearization"], 2);
+        let work = &counts.fallbacks["stationary_linearization"];
+        assert_eq!((work.calls, work.refused, work.cached_refusals), (1, 1, 0));
         assert_eq!(work.service_ms, 12.5);
         assert!(!ProjectionMissReason::ExecutionFailure.cacheable());
         assert!(!super::cacheable_violation("cancelled"));
         assert!(!super::cacheable_violation("future_backend_failure"));
         assert!(super::cacheable_violation("shape_limit"));
+    }
+
+    /// `PreservationViolation::kind()` never yields `at_surfaces` (an
+    /// `AtSurfaces` annotation reports the kind of the failure it wraps), so
+    /// `cacheable_violation` accepts exactly the kinds a producer can emit and not that word.
+    #[test]
+    fn cacheable_violation_accepts_only_kinds_a_producer_emits() {
+        use pleochroma_cut_core::meet_preservation::PreservationViolation;
+        let annotated = PreservationViolation::AtSurfaces {
+            inner: Box::new(PreservationViolation::DetachedJunction(2)),
+            surfaces: vec!["a".into()],
+        };
+        assert_eq!(annotated.kind(), "detached_junction");
+        assert!(super::cacheable_violation(annotated.kind()));
+        assert!(!super::cacheable_violation("at_surfaces"));
+        for kind in [
+            "invalid_baseline",
+            "relation",
+            "candidate_topology",
+            "stale_candidate",
+            "detached_junction",
+            "lost_facet",
+            "collapsed_edge",
+            "shape_limit",
+            "girdle_gauge",
+            "unrepresentable",
+            "projection_failed",
+        ] {
+            assert!(super::cacheable_violation(kind), "{kind}");
+        }
+        assert!(!super::cacheable_violation("cancelled"));
     }
 
     #[test]
@@ -269,7 +339,7 @@ mod tests {
             PreservationViolation::StaleCandidate,
             PreservationViolation::Cancelled,
         ] {
-            counts.gate(super::GatePhase::FinalIterate, 0.0, Some(&error));
+            counts.gate(super::GatePhase::ExplicitCertification, 0.0, Some(&error));
         }
         assert_eq!(counts.original_gate_rejection_examples.len(), 4);
     }

@@ -3,19 +3,15 @@
 //! Property tests use fixed seeds (a splitmix64 generator, no dependency).
 
 use super::{
-    MAX_MESH_TRIANGLES, MAX_ZONES, MeshProblem, PleochroicMode, Zone, ZoneAbsorption, ZoneFrame,
-    ZoneKernel, ZoneShape, ZonedAbsorption, ZoningError,
-    kernels::perp_basis,
-    segment_optical_depth,
-    test_support::{
-        Rng, absorb, build as build_in_frame, cube_parts, cube_shape, test_frame, unit,
-    },
+    MAX_ZONES, Zone, ZoneAbsorption, ZoneFrame, ZoneKernel, ZoneShape, ZonedAbsorption,
+    axis_reference,
+    hand_computed_tests::band,
+    test_support::{Rng, absorb, build as build_in_frame, cube_shape, test_frame, unit},
     zone_lengths, zone_lengths_f32,
 };
 use crate::optics::{
-    absorption::{AbsorptionBand, AbsorptionTensor},
+    absorption::AbsorptionTensor,
     birefringence::{AbsorptionTensor3, alpha_axis_from_turn},
-    materials::AbsorptionUnit,
     raytracer::spectral_absorption,
 };
 use glam::{DQuat, DVec3, Vec3};
@@ -26,11 +22,11 @@ use std::f64::consts::{PI, TAU};
 // ---------------------------------------------------------------------------------------------
 
 /// A base plus the given shapes in order, in the shared test frame.
-fn build(shapes: Vec<ZoneShape>, softness: f32) -> ZonedAbsorption {
+pub(super) fn build(shapes: Vec<ZoneShape>, softness: f32) -> ZonedAbsorption {
     build_in_frame(shapes, test_frame(), softness)
 }
 
-fn one_zone(shape: ZoneShape) -> ZonedAbsorption {
+pub(super) fn one_zone(shape: ZoneShape) -> ZonedAbsorption {
     let mut z = ZonedAbsorption::new(absorb(0.1));
     z.zones.push(Zone {
         shape,
@@ -154,7 +150,7 @@ fn fixtures(softness: f32) -> Vec<(&'static str, ZonedAbsorption)> {
     out
 }
 
-fn assert_close(name: &str, got: &[f64], want: &[f64], tol: f64) {
+pub(super) fn assert_close(name: &str, got: &[f64], want: &[f64], tol: f64) {
     for (k, (g, w)) in got.iter().zip(want).enumerate() {
         assert!(
             (g - w).abs() <= tol,
@@ -167,7 +163,7 @@ fn assert_close(name: &str, got: &[f64], want: &[f64], tol: f64) {
 // Brute-force reference (independent of the kernels' interval algebra)
 // ---------------------------------------------------------------------------------------------
 
-fn depth_of(shape: &ZoneShape, local: DVec3, sharp: bool) -> f64 {
+pub(super) fn depth_of(shape: &ZoneShape, local: DVec3, sharp: bool) -> f64 {
     match shape {
         ZoneShape::HalfSpace { normal, offset } => normal.dot(local) - offset,
         ZoneShape::Slab {
@@ -201,7 +197,7 @@ fn depth_of(shape: &ZoneShape, local: DVec3, sharp: bool) -> f64 {
             r_out,
             phase,
         } => {
-            let (basis_u, basis_v) = perp_basis(*axis_dir);
+            let (basis_u, basis_v) = axis_reference(*axis_dir);
             let rel = local - *axis_point;
             let (qx, qy) = (rel.dot(basis_u), rel.dot(basis_v));
             let mut support = f64::NEG_INFINITY;
@@ -222,7 +218,7 @@ fn depth_of(shape: &ZoneShape, local: DVec3, sharp: bool) -> f64 {
             angle_from,
             angle_to,
         } => {
-            let (basis_u, basis_v) = perp_basis(*axis_dir);
+            let (basis_u, basis_v) = axis_reference(*axis_dir);
             let rel = local - *axis_point;
             let (qx, qy) = (rel.dot(basis_u), rel.dot(basis_v));
             let span = angle_to - angle_from;
@@ -567,612 +563,6 @@ fn frames_compose_and_invert() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Hand-computed cases
-// ---------------------------------------------------------------------------------------------
-
-fn watermelon() -> ZonedAbsorption {
-    // Base everywhere; zone 1: the bicolour half space z >= 0; zone 2: a solid trigonal prism
-    // of apothem 1 around the z axis (side normals at 0, 120, 240 degrees from +X; the
-    // reference direction of axis +Z is +X, the second +Y), overriding both.
-    let mut z = ZonedAbsorption::new(absorb(0.1));
-    z.zones.push(Zone {
-        shape: ZoneShape::HalfSpace {
-            normal: DVec3::Z,
-            offset: 0.0,
-        },
-        absorption: absorb(0.2),
-    });
-    z.zones.push(Zone {
-        shape: ZoneShape::CoaxialPrism {
-            axis_point: DVec3::ZERO,
-            axis_dir: DVec3::Z,
-            n_sides: 3,
-            r_in: 0.0,
-            r_out: 1.0,
-            phase: 0.0,
-        },
-        absorption: absorb(0.4),
-    });
-    assert_eq!(z.validate(), Ok(()));
-    z
-}
-
-#[test]
-fn watermelon_prism_in_a_bicolour_half_space_has_the_hand_computed_lengths() {
-    let z = watermelon();
-    let s3 = 3.0_f64.sqrt();
-
-    // Along x at y = 0, z = +1: the triangle spans x in [-2, 1] (3 mm), the rest is the
-    // half space. [base, half space, prism].
-    let l = zone_lengths(&z, DVec3::new(-3.0, 0.0, 1.0), DVec3::new(3.0, 0.0, 1.0));
-    assert_close("upper x line", &l, &[0.0, 3.0, 3.0, 0.0, 0.0], 1e-12);
-
-    // The same line below the half space: the rest is the base.
-    let l = zone_lengths(&z, DVec3::new(-3.0, 0.0, -1.0), DVec3::new(3.0, 0.0, -1.0));
-    assert_close("lower x line", &l, &[3.0, 0.0, 3.0, 0.0, 0.0], 1e-12);
-
-    // Along the axis: always inside the prism, which overrides the half space.
-    let l = zone_lengths(&z, DVec3::new(0.0, 0.0, -2.0), DVec3::new(0.0, 0.0, 3.0));
-    assert_close("axis", &l, &[0.0, 0.0, 5.0, 0.0, 0.0], 1e-12);
-
-    // Along y at x = 0.5, z = 1 the prism chord is 5 / sqrt(3): the side normal at 120 degrees
-    // bounds y by (1 + 0.25) / (sqrt(3) / 2), so the chord is twice that.
-    let chord = 5.0 / s3;
-    let l = zone_lengths(&z, DVec3::new(0.5, -3.0, 1.0), DVec3::new(0.5, 3.0, 1.0));
-    assert_close("y line", &l, &[0.0, 6.0 - chord, chord, 0.0, 0.0], 1e-12);
-
-    // A slanted line that leaves the base, enters the prism, crosses z = 0 inside it and
-    // leaves into the half space: from (-3, 0, -1) to (3, 0, 1), parameter t:
-    //   t in [0, 1/6]   base          (x < -2, z < 0)
-    //   t in [1/6, 2/3] prism         (x in [-2, 1])
-    //   t in [2/3, 1]   half space    (x > 1, z > 0)
-    let a = DVec3::new(-3.0, 0.0, -1.0);
-    let b = DVec3::new(3.0, 0.0, 1.0);
-    let len = (b - a).length();
-    let l = zone_lengths(&z, a, b);
-    assert_close(
-        "slanted line",
-        &l,
-        &[len / 6.0, len / 3.0, len / 2.0, 0.0, 0.0],
-        1e-12,
-    );
-}
-
-#[test]
-fn watermelon_optical_depth_is_the_alpha_weighted_sum() {
-    let z = watermelon();
-    let a = DVec3::new(-3.0, 0.0, 1.0);
-    let b = DVec3::new(3.0, 0.0, 1.0);
-    let expected = f64::mul_add(f64::from(0.4_f32), 3.0, f64::from(0.2_f32) * 3.0);
-    let got = segment_optical_depth(&z, a, b, 550.0);
-    assert!((got - expected).abs() < 1e-9, "got {got}, want {expected}");
-
-    let a = DVec3::new(-3.0, 0.0, -1.0);
-    let b = DVec3::new(3.0, 0.0, 1.0);
-    let len = (b - a).length();
-    let expected =
-        len * (f64::from(0.1_f32) / 6.0 + f64::from(0.2_f32) / 3.0 + f64::from(0.4_f32) / 2.0);
-    let got = segment_optical_depth(&z, a, b, 550.0);
-    assert!((got - expected).abs() < 1e-9, "got {got}, want {expected}");
-}
-
-#[test]
-fn simple_shapes_have_the_hand_computed_lengths() {
-    // Slab z in [0, 1].
-    let z = one_zone(ZoneShape::Slab {
-        normal: DVec3::Z,
-        offset_min: 0.0,
-        offset_max: 1.0,
-    });
-    let l = zone_lengths(&z, DVec3::new(0.0, 0.0, -1.0), DVec3::new(0.0, 0.0, 2.0));
-    assert_close("slab", &l, &[2.0, 1.0, 0.0, 0.0, 0.0], 1e-12);
-
-    // Tube r in [1, 2] about z: along x through the axis the core goes to the base.
-    let z = one_zone(ZoneShape::CoaxialCylinder {
-        axis_point: DVec3::ZERO,
-        axis_dir: DVec3::Z,
-        r_in: 1.0,
-        r_out: 2.0,
-    });
-    let l = zone_lengths(&z, DVec3::new(-3.0, 0.0, 0.0), DVec3::new(3.0, 0.0, 0.0));
-    assert_close("tube", &l, &[4.0, 2.0, 0.0, 0.0, 0.0], 1e-12);
-
-    // First-quadrant sector about +Z (reference direction +X, second +Y).
-    let z = one_zone(ZoneShape::Sector {
-        axis_point: DVec3::ZERO,
-        axis_dir: DVec3::Z,
-        angle_from: 0.0,
-        angle_to: PI / 2.0,
-    });
-    let l = zone_lengths(&z, DVec3::new(-2.0, 1.0, 0.0), DVec3::new(2.0, 1.0, 0.0));
-    assert_close("sector", &l, &[2.0, 2.0, 0.0, 0.0, 0.0], 1e-12);
-
-    // Three-quarter sector (everything but the fourth quadrant), a span above pi.
-    let z = one_zone(ZoneShape::Sector {
-        axis_point: DVec3::ZERO,
-        axis_dir: DVec3::Z,
-        angle_from: 0.0,
-        angle_to: 1.5 * PI,
-    });
-    let l = zone_lengths(&z, DVec3::new(-2.0, -1.0, 0.0), DVec3::new(2.0, -1.0, 0.0));
-    assert_close("wide sector", &l, &[2.0, 2.0, 0.0, 0.0, 0.0], 1e-12);
-
-    // Full turn: all space.
-    let z = one_zone(ZoneShape::Sector {
-        axis_point: DVec3::ZERO,
-        axis_dir: DVec3::Z,
-        angle_from: 0.0,
-        angle_to: TAU,
-    });
-    let l = zone_lengths(&z, DVec3::new(-2.0, -1.0, 0.0), DVec3::new(2.0, -1.0, 0.0));
-    assert_close("full sector", &l, &[0.0, 4.0, 0.0, 0.0, 0.0], 1e-12);
-}
-
-#[test]
-fn mesh_cube_has_the_hand_computed_lengths_including_through_an_edge() {
-    let z = one_zone(cube_shape(DVec3::ZERO, 1.0));
-    assert_eq!(z.validate(), Ok(()));
-    // Straight through two faces.
-    let l = zone_lengths(&z, DVec3::new(-3.0, 0.2, 0.1), DVec3::new(3.0, 0.2, 0.1));
-    assert_close("through faces", &l, &[4.0, 2.0, 0.0, 0.0, 0.0], 1e-12);
-    // Along the diagonal of the square section, exactly through two vertical edges.
-    let l = zone_lengths(&z, DVec3::new(-2.0, -2.0, 0.0), DVec3::new(2.0, 2.0, 0.0));
-    let s2 = 2.0_f64.sqrt();
-    assert_close(
-        "through edges",
-        &l,
-        &[2.0 * s2, 2.0 * s2, 0.0, 0.0, 0.0],
-        1e-9,
-    );
-    // Starting inside, ending outside.
-    let l = zone_lengths(&z, DVec3::ZERO, DVec3::new(3.0, 0.1, 0.2));
-    let total = DVec3::new(3.0, 0.1, 0.2).length();
-    let inside = total / 3.0;
-    assert_close(
-        "from inside",
-        &l,
-        &[total - inside, inside, 0.0, 0.0, 0.0],
-        1e-12,
-    );
-}
-
-#[test]
-fn soft_half_space_matches_the_closed_form_integral() {
-    // Half space z >= 0 with a 0.4 mm smoothstep: weight S(z / 0.4 + 0.5), S(x) = 3x^2 - 2x^3,
-    // antiderivative x^3 - x^4 / 2 in x.
-    let width = 0.4_f64;
-    let mut zoning = one_zone(ZoneShape::HalfSpace {
-        normal: DVec3::Z,
-        offset: 0.0,
-    });
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "the softness width is stored as f32, like the production field"
-    )]
-    let softness = width as f32;
-    zoning.boundary_softness_mm = softness;
-    let band = f64::from(zoning.boundary_softness_mm);
-    let prim = |t: f64| (0.5 * t * t * t).mul_add(-t, t * t * t);
-
-    // Across the whole band the smoothstep is symmetric, so the zone gets exactly its sharp
-    // share.
-    let lengths = zone_lengths(
-        &zoning,
-        DVec3::new(0.0, 0.0, -1.0),
-        DVec3::new(0.0, 0.0, 2.0),
-    );
-    assert_close(
-        "symmetric band",
-        &lengths,
-        &[1.0, 2.0, 0.0, 0.0, 0.0],
-        1e-12,
-    );
-
-    // Inside the band only: z from -0.3 w to 0.4 w, x from 0.2 to 0.9.
-    let start = DVec3::new(0.0, 0.0, -0.3 * band);
-    let end = DVec3::new(0.0, 0.0, 0.4 * band);
-    let zone_len = band * (prim(0.9) - prim(0.2));
-    let lengths = zone_lengths(&zoning, start, end);
-    assert_close(
-        "inside the band",
-        &lengths,
-        &[(end - start).length() - zone_len, zone_len, 0.0, 0.0, 0.0],
-        1e-13,
-    );
-}
-
-#[test]
-fn soft_slab_thicker_than_the_band_keeps_its_sharp_length() {
-    let mut z = one_zone(ZoneShape::Slab {
-        normal: DVec3::Z,
-        offset_min: 0.0,
-        offset_max: 1.0,
-    });
-    z.boundary_softness_mm = 0.2;
-    let l = zone_lengths(&z, DVec3::new(0.0, 0.0, -1.0), DVec3::new(0.0, 0.0, 2.0));
-    assert_close("soft slab", &l, &[2.0, 1.0, 0.0, 0.0, 0.0], 1e-12);
-}
-
-// ---------------------------------------------------------------------------------------------
-// Optical depth and tensors
-// ---------------------------------------------------------------------------------------------
-
-fn band(peak: f32) -> Vec<AbsorptionBand> {
-    vec![AbsorptionBand::new(550.0, 1.0e6, peak)]
-}
-
-#[test]
-fn pleochroic_zone_absorption_follows_the_tracer_evaluation() {
-    let zone = ZoneAbsorption::per_mm(AbsorptionTensor::uniaxial(band(1.0), band(3.0)));
-    // Orientation mean.
-    assert!((zone.alpha(550.0, None) - 5.0 / 3.0).abs() < 1e-6);
-    // E field along the c axis reads the extraordinary coefficient, across it the ordinary.
-    let along = PleochroicMode {
-        e_mode_hat: Vec3::Z,
-        c_axis: Vec3::Z,
-        alpha_axis: None,
-    };
-    let across = PleochroicMode {
-        e_mode_hat: Vec3::X,
-        c_axis: Vec3::Z,
-        alpha_axis: None,
-    };
-    assert!((zone.alpha(550.0, Some(&along)) - 3.0).abs() < 1e-6);
-    assert!((zone.alpha(550.0, Some(&across)) - 1.0).abs() < 1e-6);
-    assert!((zone.alpha_midpoint(550.0, Vec3::X, Vec3::Z, Vec3::Z) - 2.0).abs() < 1e-6);
-
-    // Biaxial orientation mean.
-    let tri = ZoneAbsorption::per_mm(AbsorptionTensor::biaxial(band(1.0), band(2.0), band(6.0)));
-    assert!((tri.alpha(550.0, None) - 3.0).abs() < 1e-6);
-
-    // Not pleochroic: the single band set, mode ignored.
-    let iso = absorb(0.5);
-    assert!((iso.alpha(550.0, Some(&along)) - 0.5).abs() < 1e-6);
-}
-
-#[test]
-fn optical_depth_of_a_pleochroic_zone_uses_the_mode() {
-    let mut z = ZonedAbsorption::new(absorb(0.0));
-    z.zones.push(Zone {
-        shape: ZoneShape::HalfSpace {
-            normal: DVec3::Z,
-            offset: 0.0,
-        },
-        absorption: ZoneAbsorption::per_mm(AbsorptionTensor::uniaxial(band(1.0), band(3.0))),
-    });
-    let a = DVec3::new(0.0, 0.0, -1.0);
-    let b = DVec3::new(0.0, 0.0, 3.0);
-    let mean = segment_optical_depth(&z, a, b, 550.0);
-    assert!((mean - 3.0 * 5.0 / 3.0).abs() < 1e-5, "mean form: {mean}");
-    let mode = PleochroicMode {
-        e_mode_hat: Vec3::Z,
-        c_axis: Vec3::Z,
-        alpha_axis: None,
-    };
-    let along = super::segment_optical_depth_mode(&z, a, b, 550.0, Some(&mode));
-    assert!((along - 9.0).abs() < 1e-5, "along c: {along}");
-}
-
-// ---------------------------------------------------------------------------------------------
-// Validation
-// ---------------------------------------------------------------------------------------------
-
-fn valid_half_space() -> ZonedAbsorption {
-    one_zone(ZoneShape::HalfSpace {
-        normal: DVec3::Z,
-        offset: 0.0,
-    })
-}
-
-#[test]
-fn validation_checks_zone_count_finiteness_and_unit_directions() {
-    let ok = valid_half_space();
-    assert_eq!(ok.validate(), Ok(()));
-
-    // Zone count.
-    let mut too_many = ok;
-    let first = too_many.zones[0].clone();
-    for _ in 0..MAX_ZONES {
-        too_many.zones.push(first.clone());
-    }
-    assert_eq!(
-        too_many.validate(),
-        Err(ZoningError::TooManyZones {
-            count: MAX_ZONES + 1
-        })
-    );
-    // Exactly the maximum is fine.
-    too_many.zones.pop();
-    assert_eq!(too_many.validate(), Ok(()));
-
-    // Non-finite parameters.
-    let nan_offset = one_zone(ZoneShape::HalfSpace {
-        normal: DVec3::Z,
-        offset: f64::NAN,
-    });
-    assert!(matches!(
-        nan_offset.validate(),
-        Err(ZoningError::NotFinite { zone: Some(1), .. })
-    ));
-    let inf_radius = one_zone(ZoneShape::CoaxialCylinder {
-        axis_point: DVec3::ZERO,
-        axis_dir: DVec3::Z,
-        r_in: 0.0,
-        r_out: f64::INFINITY,
-    });
-    assert!(matches!(
-        inf_radius.validate(),
-        Err(ZoningError::NotFinite { .. })
-    ));
-
-    // Directions must be unit.
-    let long_normal = one_zone(ZoneShape::HalfSpace {
-        normal: DVec3::new(0.0, 0.0, 2.0),
-        offset: 0.0,
-    });
-    assert!(matches!(
-        long_normal.validate(),
-        Err(ZoningError::NotUnit { zone: 1, .. })
-    ));
-    let zero_axis = one_zone(ZoneShape::Sector {
-        axis_point: DVec3::ZERO,
-        axis_dir: DVec3::ZERO,
-        angle_from: 0.0,
-        angle_to: 1.0,
-    });
-    assert!(matches!(
-        zero_axis.validate(),
-        Err(ZoningError::NotUnit { .. })
-    ));
-}
-
-#[test]
-fn validation_rejects_bad_slab_radii_side_counts_and_angles() {
-    // Slab, radii, sides, angles.
-    let slab = one_zone(ZoneShape::Slab {
-        normal: DVec3::Z,
-        offset_min: 1.0,
-        offset_max: 1.0,
-    });
-    assert_eq!(slab.validate(), Err(ZoningError::BadSlab { zone: 1 }));
-    for (r_in, r_out) in [(1.0, 1.0), (2.0, 1.0), (-0.1, 1.0)] {
-        let tube = one_zone(ZoneShape::CoaxialCylinder {
-            axis_point: DVec3::ZERO,
-            axis_dir: DVec3::Z,
-            r_in,
-            r_out,
-        });
-        assert_eq!(
-            tube.validate(),
-            Err(ZoningError::BadRadii { zone: 1 }),
-            "r_in {r_in}, r_out {r_out}"
-        );
-    }
-    for n_sides in [0, 2, 13, 100] {
-        let prism = one_zone(ZoneShape::CoaxialPrism {
-            axis_point: DVec3::ZERO,
-            axis_dir: DVec3::Z,
-            n_sides,
-            r_in: 0.0,
-            r_out: 1.0,
-            phase: 0.0,
-        });
-        assert_eq!(
-            prism.validate(),
-            Err(ZoningError::BadSideCount { zone: 1, n_sides })
-        );
-    }
-    for n_sides in [3, 12] {
-        let prism = one_zone(ZoneShape::CoaxialPrism {
-            axis_point: DVec3::ZERO,
-            axis_dir: DVec3::Z,
-            n_sides,
-            r_in: 0.0,
-            r_out: 1.0,
-            phase: 0.0,
-        });
-        assert_eq!(prism.validate(), Ok(()));
-    }
-    for (from, to) in [(1.0, 1.0), (2.0, 1.0), (0.0, 7.0)] {
-        let sector = one_zone(ZoneShape::Sector {
-            axis_point: DVec3::ZERO,
-            axis_dir: DVec3::Z,
-            angle_from: from,
-            angle_to: to,
-        });
-        assert_eq!(
-            sector.validate(),
-            Err(ZoningError::BadAngles { zone: 1 }),
-            "{from}..{to}"
-        );
-    }
-}
-
-#[test]
-fn validation_rejects_bad_units_bands_softness_and_frames() {
-    let ok = valid_half_space();
-
-    // Units.
-    let mut model_unit = ok.clone();
-    model_unit.zones[0].absorption.unit = AbsorptionUnit::ModelUnit;
-    assert_eq!(
-        model_unit.validate(),
-        Err(ZoningError::NotPerMm { zone: Some(1) })
-    );
-    let mut base_unit = ok.clone();
-    base_unit.base.unit = AbsorptionUnit::ModelUnit;
-    assert_eq!(
-        base_unit.validate(),
-        Err(ZoningError::NotPerMm { zone: None })
-    );
-
-    // Bands.
-    let mut bad_band = ok.clone();
-    bad_band.base = ZoneAbsorption::per_mm(AbsorptionTensor::isotropic(vec![AbsorptionBand::new(
-        550.0, 0.0, 0.1,
-    )]));
-    assert_eq!(
-        bad_band.validate(),
-        Err(ZoningError::BadBands { zone: None })
-    );
-
-    // Softness and frame.
-    for softness in [
-        -0.1_f32,
-        f32::NAN,
-        f32::INFINITY,
-        f32::MIN_POSITIVE,
-        1e-7,
-        2e3,
-    ] {
-        let mut z = ok.clone();
-        z.boundary_softness_mm = softness;
-        assert_eq!(z.validate(), Err(ZoningError::BadSoftness), "{softness}");
-    }
-    for softness in [0.0_f32, 1e-6, 0.25, 1e3] {
-        let mut z = ok.clone();
-        z.boundary_softness_mm = softness;
-        assert_eq!(z.validate(), Ok(()), "{softness}");
-    }
-    let mut bad_rotation = ok.clone();
-    bad_rotation.frame.rotation = DQuat::from_xyzw(0.0, 0.0, 0.0, 2.0);
-    assert_eq!(bad_rotation.validate(), Err(ZoningError::BadFrame));
-    let mut bad_translation = ok;
-    bad_translation.frame.translation = DVec3::new(f64::NAN, 0.0, 0.0);
-    assert_eq!(bad_translation.validate(), Err(ZoningError::BadFrame));
-}
-
-#[test]
-fn a_mesh_shell_with_an_index_out_of_range_does_not_panic_the_kernel() {
-    let (vertices, mut triangles) = cube_parts(DVec3::ZERO, 1.0);
-    triangles[0][1] = 9_999;
-    let z = one_zone(ZoneShape::MeshShell {
-        vertices,
-        triangles,
-    });
-    assert!(z.validate().is_err());
-    let kernel = ZoneKernel::new(&z);
-    let lengths = kernel.lengths(DVec3::new(-3.0, 0.1, 0.2), DVec3::new(3.0, 0.1, 0.2));
-    assert!(lengths.iter().all(|l| l.is_finite() && *l >= 0.0));
-    let _ = kernel.mesh_contains(0, DVec3::ZERO);
-}
-
-#[test]
-fn a_prism_depth_uses_the_side_normals_of_its_own_angles() {
-    let shape = ZoneShape::CoaxialPrism {
-        axis_point: DVec3::new(0.1, -0.2, 0.3),
-        axis_dir: unit(0.2, 1.0, -0.4),
-        n_sides: 6,
-        r_in: 0.2,
-        r_out: 1.1,
-        phase: 0.37,
-    };
-    let z = build(vec![shape.clone()], 0.15);
-    let kernel = ZoneKernel::new(&z);
-    let mut rng = Rng(11);
-    for _ in 0..50 {
-        let p = rng.point(1.5);
-        let want = depth_of(&shape, z.frame.inverse_point(p), false);
-        assert!((kernel.depth_at(0, p) - want).abs() < 1e-12, "{p}");
-    }
-}
-
-#[test]
-fn a_line_that_misses_a_mesh_shell_has_no_length_inside_it() {
-    let z = one_zone(cube_shape(DVec3::ZERO, 1.0));
-    let kernel = ZoneKernel::new(&z);
-    let miss = kernel.lengths(DVec3::new(-3.0, 5.0, 0.0), DVec3::new(3.0, 5.0, 0.0));
-    assert_eq!(miss[1], 0.0);
-    assert!((miss[0] - 6.0).abs() < 1e-12);
-    let hit = kernel.lengths(DVec3::new(-3.0, 0.1, 0.2), DVec3::new(3.0, 0.1, 0.2));
-    assert!((hit[1] - 2.0).abs() < 1e-12);
-}
-
-#[test]
-fn validation_checks_mesh_shells() {
-    let good = one_zone(cube_shape(DVec3::ZERO, 1.0));
-    assert_eq!(good.validate(), Ok(()));
-
-    let mesh_problem = |vertices: Vec<[f64; 3]>, triangles: Vec<[u32; 3]>| {
-        one_zone(ZoneShape::MeshShell {
-            vertices,
-            triangles,
-        })
-        .validate()
-    };
-    let (vertices, triangles) = cube_parts(DVec3::ZERO, 1.0);
-    let problem = |p: MeshProblem| -> Result<(), ZoningError> {
-        Err(ZoningError::BadMesh {
-            zone: 1,
-            problem: p,
-        })
-    };
-
-    // A hole.
-    let mut open = triangles.clone();
-    open.pop();
-    assert_eq!(
-        mesh_problem(vertices.clone(), open),
-        problem(MeshProblem::NotClosed)
-    );
-    // One flipped triangle.
-    let mut flipped = triangles.clone();
-    let t = flipped[3];
-    flipped[3] = [t[0], t[2], t[1]];
-    assert_eq!(
-        mesh_problem(vertices.clone(), flipped),
-        problem(MeshProblem::InconsistentWinding)
-    );
-    // An index past the end.
-    let mut bad_index = triangles.clone();
-    bad_index[0] = [0, 1, 99];
-    assert_eq!(
-        mesh_problem(vertices.clone(), bad_index),
-        problem(MeshProblem::IndexOutOfRange)
-    );
-    // A repeated vertex.
-    let mut repeated = triangles.clone();
-    repeated[0] = [0, 0, 1];
-    assert_eq!(
-        mesh_problem(vertices.clone(), repeated),
-        problem(MeshProblem::DegenerateTriangle)
-    );
-    // Too few and too many triangles.
-    assert_eq!(
-        mesh_problem(vertices.clone(), triangles[..3].to_vec()),
-        problem(MeshProblem::TooFewTriangles)
-    );
-    let many: Vec<[u32; 3]> = (0..=MAX_MESH_TRIANGLES).map(|_| triangles[0]).collect();
-    assert_eq!(
-        mesh_problem(vertices.clone(), many),
-        problem(MeshProblem::TooManyTriangles)
-    );
-    // A non-finite vertex.
-    let mut nan_vertices = vertices;
-    nan_vertices[2][1] = f64::NAN;
-    assert_eq!(
-        mesh_problem(nan_vertices, triangles),
-        problem(MeshProblem::NotFinite)
-    );
-
-    // Softness and a mesh do not mix.
-    let mut soft = good;
-    soft.boundary_softness_mm = 0.1;
-    assert_eq!(soft.validate(), Err(ZoningError::SoftMeshShell));
-}
-
-#[test]
-fn errors_display_something_useful() {
-    let text = ZoningError::TooManyZones { count: 5 }.to_string();
-    assert!(text.contains('5') && text.contains(&MAX_ZONES.to_string()));
-    assert!(
-        ZoningError::NotPerMm { zone: None }
-            .to_string()
-            .contains("base zone")
-    );
-}
-
-// ---------------------------------------------------------------------------------------------
 // Frame, scaling, sectors, oriented midpoint, mesh through vertices
 // ---------------------------------------------------------------------------------------------
 
@@ -1200,31 +590,10 @@ fn along_axis_snaps_to_the_identity_and_ignores_the_sign_of_the_line() {
     }
 }
 
-#[cfg(debug_assertions)]
-#[test]
-#[should_panic(expected = "finite positive factor")]
-fn scaling_by_zero_is_refused() {
-    drop(valid_half_space().scaled(0.0));
-}
-
-#[cfg(debug_assertions)]
-#[test]
-#[should_panic(expected = "finite positive factor")]
-fn scaling_by_a_negative_factor_is_refused() {
-    drop(valid_half_space().scaled(-1.0));
-}
-
-#[cfg(debug_assertions)]
-#[test]
-#[should_panic(expected = "finite positive factor")]
-fn scaling_by_nan_is_refused() {
-    drop(valid_half_space().scaled(f64::NAN));
-}
-
 /// The sign of a sector's signed depth is the wedge, and it is zero on the two bounding rays.
 #[test]
 fn a_sector_depth_is_positive_exactly_inside_its_wedge_and_zero_on_its_rays() {
-    let (u, v) = perp_basis(DVec3::Z);
+    let (u, v) = axis_reference(DVec3::Z);
     let on_ring = |angle: f64| (u * angle.cos() + v * angle.sin()) * 0.7;
     let spans = [
         (0.0, 1.5 * PI),
@@ -1261,6 +630,36 @@ fn a_sector_depth_is_positive_exactly_inside_its_wedge_and_zero_on_its_rays() {
             );
         }
     }
+}
+
+#[test]
+fn the_reference_of_an_axis_is_x_or_y_without_its_part_along_the_axis() {
+    let close = |a: DVec3, b: DVec3| (a - b).length() < 1e-12;
+
+    let (u, v) = axis_reference(DVec3::Z);
+    assert!(close(u, DVec3::X) && close(v, DVec3::Y), "{u} {v}");
+    let (u, v) = axis_reference(DVec3::X);
+    assert!(close(u, DVec3::Y) && close(v, DVec3::Z), "{u} {v}");
+    let (u, v) = axis_reference(-DVec3::X);
+    assert!(close(u, DVec3::Y) && close(v, -DVec3::Z), "{u} {v}");
+
+    // At the limit the X axis is still the seed, so `u` lies in the plane of X and the axis.
+    let at_limit = DVec3::new(0.9, 0.19_f64.sqrt(), 0.0);
+    let (u, _) = axis_reference(at_limit);
+    assert!(u.x > 0.0, "{u}");
+    let above = DVec3::new(0.91, 0.91_f64.mul_add(-0.91, 1.0).sqrt(), 0.0);
+    let (u, _) = axis_reference(above);
+    assert!(u.y > 0.0 && u.x < 0.0, "{u}");
+
+    for axis in [DVec3::Z, DVec3::X, -DVec3::X, at_limit, above] {
+        let (u, v) = axis_reference(axis);
+        assert!((u.length() - 1.0).abs() < 1e-12, "{axis}");
+        assert!(u.dot(axis).abs() < 1e-12, "{axis}");
+        assert!(close(v, axis.cross(u)), "{axis}");
+    }
+
+    let (u, v) = axis_reference(DVec3::ZERO);
+    assert!(u == DVec3::X && v == DVec3::ZERO, "{u} {v}");
 }
 
 #[test]

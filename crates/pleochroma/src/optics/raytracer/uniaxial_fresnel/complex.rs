@@ -1,15 +1,27 @@
 //! Minimal complex-number arithmetic.
 //!
 //! This crate has no `num-complex` dependency, and the WGSL mirror needs the exact
-//! same explicit re/im arithmetic (a `Cplx { re, im }` struct there, with
-//! hand-written `add`/`mul`/`div`/`sqrt`, exactly mirrors [`Cplx`]). The complex 3-vector
+//! same explicit re/im arithmetic (a `Cplx` struct with `re`/`im` fields there, with
+//! hand-written `add`/`mul`/`div`/`sqrt`, exactly mirrors `Cplx` here). The complex 3-vector
 //! type exists for the tests' world-space reference only.
 
 #[cfg(test)]
 use glam::Vec3;
 
-/// Minimal complex number. Hand-written so the WGSL `vec2<f32>` mirror can match it
-/// operation for operation.
+#[cfg(test)]
+thread_local! {
+    /// The calls of [`Cplx::div`] on this thread: what the solve tests count.
+    static DIVISIONS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// The complex divisions this thread has done so far.
+#[cfg(test)]
+pub(crate) fn division_count() -> u32 {
+    DIVISIONS.with(std::cell::Cell::get)
+}
+
+/// Minimal complex number. Hand-written so the WGSL `Cplx` struct (`re`/`im` fields) can match
+/// it operation for operation.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Cplx {
     pub re: f32,
@@ -40,15 +52,17 @@ impl Cplx {
         }
     }
 
+    /// The product, pinned bit for bit against its WGSL twin: plain multiplies and adds, not
+    /// fused ones.
     #[inline]
-    #[expect(
-        clippy::suboptimal_flops,
-        reason = "the product is pinned bit for bit against its WGSL twin: plain multiplies and adds, not fused ones"
-    )]
     pub(crate) const fn mul(self, o: Self) -> Self {
+        let re_re = self.re * o.re;
+        let im_im = self.im * o.im;
+        let re_im = self.re * o.im;
+        let im_re = self.im * o.re;
         Self {
-            re: self.re * o.re - self.im * o.im,
-            im: self.re * o.im + self.im * o.re,
+            re: re_re - im_im,
+            im: re_im + im_re,
         }
     }
 
@@ -60,6 +74,7 @@ impl Cplx {
         }
     }
 
+    #[cfg(any(test, feature = "gpu-self-test"))]
     #[inline]
     pub(crate) const fn conj(self) -> Self {
         Self {
@@ -77,6 +92,8 @@ impl Cplx {
     /// divisor gives a finite result instead of NaN.
     #[inline]
     pub(crate) fn div(self, o: Self) -> Self {
+        #[cfg(test)]
+        DIVISIONS.with(|count| count.set(count.get() + 1));
         let denom = o.im.mul_add(o.im, o.re * o.re).max(1e-20);
         Self {
             re: self.im.mul_add(o.im, self.re * o.re) / denom,

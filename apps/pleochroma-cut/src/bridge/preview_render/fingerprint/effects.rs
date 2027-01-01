@@ -4,22 +4,19 @@
 //! Each key is `0` for a design that sets nothing, and then adds nothing to the fingerprint
 //! text. A key is never `0` for anything set.
 
-use pleochroma::optics::{
-    inclusions::{bragg::StructureSpec, spec::InclusionSpec},
-    raytracer::surface::{EdgeAbrasion, FacetingMachine},
-};
+use pleochroma::optics::raytracer::surface::FacetingMachine;
+use pleochroma_solid::mesh_cache::fnv1a_64;
 use pleochroma_vault::model::surface_finish::StoredSurfaceFinish;
-
-use super::fnv1a;
 
 /// The three keys a fingerprint can carry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
 pub struct EffectsKey {
-    /// [`inclusions_hash`]: `;incl=<hash>`.
+    /// `;incl=<hash>`: the inclusion and play-of-color text the design's file states
+    /// ([`Self::with_stored_inclusions`]).
     pub inclusions: u64,
-    /// [`surfaces_hash`]: `;surf=<hash>`.
+    /// `;surf=<hash>`: the stored tier finishes with the faceting machine ([`Self::of_stored`]).
     pub surfaces: u64,
-    /// [`edge_hash`]: `;edge=<hash>`.
+    /// `;edge=<hash>`: the stored abraded edge ([`Self::of_stored`]).
     pub edge: u64,
 }
 
@@ -42,13 +39,13 @@ impl EffectsKey {
         let surfaces = if finish.tiers.is_empty() {
             0
         } else {
-            fnv1a(format!("{machine:?}|{:?}", finish.tiers).as_bytes()).max(1)
+            fnv1a_64(format!("{machine:?}|{:?}", finish.tiers).bytes()).max(1)
         };
         let edge = finish
             .edge
             .as_ref()
             .filter(|edge| !edge.is_off())
-            .map_or(0, |edge| fnv1a(format!("{edge:?}").as_bytes()).max(1));
+            .map_or(0, |edge| fnv1a_64(format!("{edge:?}").bytes()).max(1));
         Self {
             inclusions: 0,
             surfaces,
@@ -61,7 +58,7 @@ impl EffectsKey {
     /// surface keys, a library scan and the writer of a library picture both read this one row.
     #[must_use]
     pub fn with_stored_inclusions(mut self, text: Option<&str>) -> Self {
-        self.inclusions = text.map_or(0, |text| fnv1a(text.as_bytes()).max(1));
+        self.inclusions = text.map_or(0, |text| fnv1a_64(text.bytes()).max(1));
         self
     }
 
@@ -78,68 +75,4 @@ impl EffectsKey {
             let _ = write!(part, ";edge={:016x}", self.edge);
         }
     }
-}
-
-/// A hash of a design's inclusion choice and play-of-color choice (seed included). `0` when
-/// neither is set.
-///
-/// Hashes the `Debug` text of the specs: every `f32` prints its shortest round-trip form, so the
-/// text is deterministic and covers every field, including ones added later.
-#[must_use]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the key parts are built here and checked by the fingerprint tests; production keys come from `EffectsKey`"
-    )
-)]
-pub fn inclusions_hash(
-    inclusions: Option<&InclusionSpec>,
-    structure: Option<&StructureSpec>,
-) -> u64 {
-    if inclusions.is_none() && structure.is_none() {
-        return 0;
-    }
-    fnv1a(format!("{inclusions:?}|{structure:?}").as_bytes()).max(1)
-}
-
-/// A hash of a design's packed facet surface words (`FacetSurface::packed`, in plane order) and the
-/// faceting machine the scratch directions come from.
-///
-/// `0` when every word is ideal, so a design with no surface override does not depend on the user's
-/// machine.
-#[must_use]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the key parts are built here and checked by the fingerprint tests; production keys come from `EffectsKey`"
-    )
-)]
-pub fn surfaces_hash(words: &[u32], machine: &FacetingMachine) -> u64 {
-    use std::fmt::Write as _;
-    if words.iter().all(|&word| word == 0) {
-        return 0;
-    }
-    let mut text = format!("{machine:?}|");
-    for word in words {
-        let _ = write!(text, "{word:08x}");
-    }
-    fnv1a(text.as_bytes()).max(1)
-}
-
-/// A hash of the abraded-edge setting. `0` when it changes nothing.
-#[must_use]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the key parts are built here and checked by the fingerprint tests; production keys come from `EffectsKey`"
-    )
-)]
-pub fn edge_hash(edge: &EdgeAbrasion) -> u64 {
-    if !edge.active() {
-        return 0;
-    }
-    fnv1a(format!("{edge:?}").as_bytes()).max(1)
 }

@@ -1,7 +1,7 @@
 //! The surface edits split out of `apply`.
 //!
 //! They are the undo step a removed tier's surface needs and the gear-remap step that moves the
-//! facet positions of a surface finished facet by facet. Split from `apply` to keep that file
+//! facet positions of a surface finished facet by facet. Kept beside `apply` to keep that file
 //! readable.
 
 use super::{
@@ -43,9 +43,10 @@ impl Design {
             &tier_ids,
             |surface| !surface.facets.is_empty(),
             |surface| {
-                surface.with_positions_mapped(|position| {
-                    remap_index(position, from_gear, to_gear, rounding)
-                })
+                surface
+                    .with_positions_mapped_on_gear(f64::from(to_gear.unsigned_abs()), |position| {
+                        remap_index(position, from_gear, to_gear, rounding)
+                    })
             },
         );
         self.remap_steps(changed, |index, old| Edit::SetTierSurface {

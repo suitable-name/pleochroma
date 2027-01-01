@@ -11,9 +11,9 @@ use super::super::{
         environment::{EnvironmentSource, LightingPreset},
         intersect::{build_plane_soa, intersect_polyhedron},
         refraction::{
-            BounceContext, BounceRay, BounceState, ExitEvent, ExitSplitCtx, PathModeState, RngDraw,
-            apply_partial_fresnel_bounce, build_ray_wavelength_cache,
-            compute_bounce_refraction_geometry,
+            BounceContext, BounceRay, BounceState, ExitEvent, ExitSplitCtx, PathModeState,
+            RayMaterialContext, RayWavelengthCache, RngDraw, apply_partial_fresnel_bounce,
+            build_ray_wavelength_cache, compute_bounce_refraction_geometry,
         },
     },
     inner::build_ray_material_context,
@@ -24,6 +24,7 @@ use crate::{
         materials::{CrystalSystem, GemMaterial},
         polarization::StokesVector,
     },
+    simd::PlanesSoA32,
 };
 use glam::Vec3;
 
@@ -41,6 +42,122 @@ fn slab_planes() -> Vec<GpuFacetPlane> {
     ]
 }
 
+/// The fixed (`enabled: false`) exit-splitting context both
+/// `apply_partial_fresnel_bounce` calls require.
+fn slab_exit_ctx<'a>(
+    plane_soa: &'a PlanesSoA32,
+    split_radiance: &'a mut [f32; NUM_CHANNELS],
+    lambdas: [f32; NUM_CHANNELS],
+) -> ExitSplitCtx<'a> {
+    ExitSplitCtx {
+        plane_soa,
+        tools: crate::geometry::tool::PreparedTools::none(),
+        environment: EnvironmentSource::Studio {
+            preset: LightingPreset::RingLights,
+            exposure: 1.0,
+            light_yaw: 0.0,
+            light_pitch: 0.85,
+            backdrop: 0.0,
+            surface_glare: 1.0,
+            tray_shadow: None,
+            tray_mirror: None,
+            head_shadow_deg: crate::optics::raytracer::DEFAULT_HEAD_SHADOW_DEG,
+            sky_axis: Vec3::Y,
+        },
+        studio: None,
+        observer: Vec3::ZERO,
+        split_radiance,
+        enabled: false,
+        compat: [u8::MAX; NUM_CHANNELS],
+        field_solve_failures: crate::optics::raytracer::FieldSolveFailures::NONE,
+        split_mis_weight: 1.0,
+        rounded_edges: false,
+        direction_match: crate::optics::raytracer::refraction::DirectionMatch::default(),
+        spectral_bases: lambdas.map(crate::renderer::env_map::SpectralBasis::at),
+    }
+}
+
+/// The material context, wavelength cache and planes shared by both slab facets.
+struct SlabPass<'a> {
+    ctx: &'a RayMaterialContext<'a>,
+    cache: &'a RayWavelengthCache,
+    planes: &'a [GpuFacetPlane],
+}
+
+/// The exit facet (bounce 1): advances along `s1` from the entry point to the slab's `-Y` face
+/// and transmits through it. Returns `(k2, s2, exit_point)`, or `None` when the ray misses,
+/// would reflect back into the slab, or cannot leave it.
+fn slab_exit_pass(
+    pass: &SlabPass<'_>,
+    (entry_point, k1, s1): (Vec3, Vec3, Vec3),
+    seed: u32,
+    (stokes, path_pdf, exit_ctx): (
+        &mut [StokesVector; NUM_CHANNELS],
+        &mut [f32; NUM_CHANNELS],
+        &mut ExitSplitCtx<'_>,
+    ),
+) -> Option<(Vec3, Vec3, Vec3)> {
+    // Advance geometrically along S (k1/s1 as computed) to the exit facet.
+    let post_entry_origin = entry_point + s1 * 1e-4;
+    let exit_ray = Ray {
+        origin: post_entry_origin,
+        dir: s1,
+    };
+    let exit_hit = intersect_polyhedron(exit_ray, pass.planes)?;
+    assert!(
+        (exit_hit.normal - Vec3::NEG_Y).length() < 1e-6,
+        "seed {seed}: exit is not the slab's -Y face ({:?})",
+        exit_hit.normal
+    );
+    let exit_point = post_entry_origin + exit_hit.t * s1;
+    // `intersect_polyhedron`'s hit normal is outward-facing; flip it to match
+    // `apply_interior_segment`'s convention.
+    let exit_normal = -exit_hit.normal;
+
+    let geo1 =
+        compute_bounce_refraction_geometry(pass.ctx, pass.cache, exit_normal, k1, true, true);
+    if geo1.sin2_t > 1.0 {
+        return None; // Would TIR back into the slab -- keep searching for a seed that transmits.
+    }
+    // Exiting the crystal (`inside_gem == true`), so `entering_anisotropic`
+    // is false at this call regardless -- this value is never consulted.
+    let exit_plane_normal = k1.cross(exit_normal).normalize_or_zero();
+    let bctx1 = BounceContext {
+        ctx: pass.ctx,
+        cache: pass.cache,
+        geo: &geo1,
+    };
+    let mut state1 = BounceState {
+        stokes,
+        path_pdf,
+        hero_mode: &mut None,
+    };
+    let mut exit_event1 = ExitEvent {
+        exit: exit_ctx,
+        hit_point: exit_point,
+    };
+    let (k2, s2, inside_gem_2, _, _) = apply_partial_fresnel_bounce(
+        &bctx1,
+        BounceRay {
+            k_hat: k1,
+            normal: exit_normal,
+        },
+        PathModeState {
+            current_plane_normal: exit_plane_normal,
+            inside_gem: true,
+            is_extraordinary: true,
+        },
+        RngDraw {
+            rng_seed: seed,
+            bounce: 1,
+        },
+        &mut state1,
+        &mut exit_event1,
+    );
+    // Reflected back into the slab rather than leaving it.
+    (!inside_gem_2).then_some((k2, s2, exit_point))
+}
+
 /// Drives the entry facet (bounce 0) and exit facet (bounce 1) directly via
 /// [`compute_bounce_refraction_geometry`]/[`apply_partial_fresnel_bounce`],
 /// searching `rng_seed` for the first value that selects the extraordinary
@@ -50,12 +167,6 @@ fn slab_planes() -> Vec<GpuFacetPlane> {
 /// # Panics
 ///
 /// Panics if no seed in `0..SEED_SEARCH_LIMIT` satisfies every condition.
-#[expect(
-    clippy::too_many_lines,
-    reason = "the fixed (enabled: false) ExitSplitCtx both \
-              apply_partial_fresnel_bounce calls require; the search loop body \
-              itself is unchanged"
-)]
 fn trace_forced_extraordinary_slab(
     material: &GemMaterial,
     incident_origin: Vec3,
@@ -84,29 +195,7 @@ fn trace_forced_extraordinary_slab(
     // avoiding any dependence on this synthetic slab's `EnvironmentSource` choice.
     let plane_soa = build_plane_soa(&planes);
     let mut split_radiance = [0.0f32; NUM_CHANNELS];
-    let mut exit_ctx = ExitSplitCtx {
-        plane_soa: &plane_soa,
-        tools: &[],
-        environment: EnvironmentSource::Studio {
-            preset: LightingPreset::RingLights,
-            exposure: 1.0,
-            light_yaw: 0.0,
-            light_pitch: 0.85,
-            backdrop: 0.0,
-            surface_glare: 1.0,
-            tray_shadow: None,
-            tray_mirror: None,
-            head_shadow_deg: crate::optics::raytracer::DEFAULT_HEAD_SHADOW_DEG,
-        },
-        studio_rig: None,
-        observer: Vec3::ZERO,
-        split_radiance: &mut split_radiance,
-        enabled: false,
-        compat: [u8::MAX; NUM_CHANNELS],
-        split_mis_weight: 1.0,
-        direction_match: crate::optics::raytracer::refraction::DirectionMatch::default(),
-        spectral_bases: lambdas.map(crate::renderer::env_map::SpectralBasis::at),
-    };
+    let mut exit_ctx = slab_exit_ctx(&plane_soa, &mut split_radiance, lambdas);
 
     for seed in 0..SEED_SEARCH_LIMIT {
         let mut stokes = [StokesVector::unpolarized(1.0); NUM_CHANNELS];
@@ -137,6 +226,7 @@ fn trace_forced_extraordinary_slab(
         let mut state0 = BounceState {
             stokes: &mut stokes,
             path_pdf: &mut path_pdf,
+            hero_mode: &mut None,
         };
         let mut exit_event0 = ExitEvent {
             exit: &mut exit_ctx,
@@ -165,67 +255,18 @@ fn trace_forced_extraordinary_slab(
             continue; // Reflected at the top face, or entered the ordinary mode.
         }
 
-        // Advance geometrically along S (k1/s1 as computed) to the exit facet.
-        let post_entry_origin = entry_point + s1 * 1e-4;
-        let exit_ray = Ray {
-            origin: post_entry_origin,
-            dir: s1,
-        };
-        let Some(exit_hit) = intersect_polyhedron(exit_ray, &planes) else {
+        let Some((k2, s2, exit_point)) = slab_exit_pass(
+            &SlabPass {
+                ctx: &mat_ctx,
+                cache: &cache,
+                planes: &planes,
+            },
+            (entry_point, k1, s1),
+            seed,
+            (&mut stokes, &mut path_pdf, &mut exit_ctx),
+        ) else {
             continue;
         };
-        assert!(
-            (exit_hit.normal - Vec3::NEG_Y).length() < 1e-6,
-            "seed {seed}: exit is not the slab's -Y face ({:?})",
-            exit_hit.normal
-        );
-        let exit_point = post_entry_origin + exit_hit.t * s1;
-        // `intersect_polyhedron`'s hit normal is outward-facing; flip it to match
-        // `apply_interior_segment`'s convention.
-        let exit_normal = -exit_hit.normal;
-
-        let geo1 =
-            compute_bounce_refraction_geometry(&mat_ctx, &cache, exit_normal, k1, true, true);
-        if geo1.sin2_t > 1.0 {
-            continue; // Would TIR back into the slab -- keep searching for a seed that transmits.
-        }
-        // Exiting the crystal (`inside_gem == true`), so `entering_anisotropic`
-        // is false at this call regardless -- this value is never consulted.
-        let exit_plane_normal = k1.cross(exit_normal).normalize_or_zero();
-        let bctx1 = BounceContext {
-            ctx: &mat_ctx,
-            cache: &cache,
-            geo: &geo1,
-        };
-        let mut state1 = BounceState {
-            stokes: &mut stokes,
-            path_pdf: &mut path_pdf,
-        };
-        let mut exit_event1 = ExitEvent {
-            exit: &mut exit_ctx,
-            hit_point: exit_point,
-        };
-        let (k2, s2, inside_gem_2, _, _) = apply_partial_fresnel_bounce(
-            &bctx1,
-            BounceRay {
-                k_hat: k1,
-                normal: exit_normal,
-            },
-            PathModeState {
-                current_plane_normal: exit_plane_normal,
-                inside_gem: true,
-                is_extraordinary: true,
-            },
-            RngDraw {
-                rng_seed: seed,
-                bounce: 1,
-            },
-            &mut state1,
-            &mut exit_event1,
-        );
-        if inside_gem_2 {
-            continue; // Reflected back into the slab rather than leaving it.
-        }
 
         // Lateral displacement: perpendicular distance from exit_point to the
         // infinite line through entry_point along incident_dir.

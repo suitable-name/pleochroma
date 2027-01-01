@@ -1,11 +1,13 @@
 //! Small deterministic precompute and cache-identity checks.
 use super::{
-    build::{BuildSettings, build_with_settings, gaussian_kernel, spectral_to_rgb},
+    build::{BuildSettings, build_with_settings, spectral_to_rgb},
+    filter::gaussian_kernel,
     *,
 };
 use crate::{
     geometry::{cuts::StandardGemCuts, tool::StoneGeometry},
     optics::{materials::GemMaterial, raytracer::LightingPreset},
+    share_out::refuse_helpers,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -44,6 +46,7 @@ fn the_map_does_not_depend_on_the_thread_count() {
                     directions: 8,
                     photons: 4_097,
                     photon_chunk_size: 256,
+                    stream: 0,
                     threads,
                 },
             )
@@ -54,6 +57,113 @@ fn the_map_does_not_depend_on_the_thread_count() {
     for map in &maps[1..] {
         assert_eq!(maps[0], *map);
     }
+}
+
+#[test]
+fn a_shadow_map_without_helpers_is_the_same_map() {
+    let planes = StandardGemCuts::standard_round_brilliant();
+    let material = GemMaterial::by_name("Diamond").expect("built-in diamond");
+    let input = input(&planes, &material);
+    let cancel = AtomicBool::new(false);
+    let settings = BuildSettings {
+        resolution: 17,
+        directions: 8,
+        photons: 4_097,
+        photon_chunk_size: 256,
+        stream: 0,
+        threads: 2,
+    };
+    let build = |progress: &mut dyn FnMut(f32)| {
+        build_with_settings(
+            &input,
+            TrayShadowQuality::Preview,
+            &cancel,
+            progress,
+            settings,
+        )
+        .expect("small map")
+    };
+    let expected = build(&mut |_| {});
+    let mut fractions = Vec::new();
+    {
+        let _refused = refuse_helpers(0);
+        assert_eq!(build(&mut |fraction| fractions.push(fraction)), expected);
+    }
+    for granted in [1, 3] {
+        let _refused = refuse_helpers(granted);
+        assert_eq!(build(&mut |_| {}), expected, "{granted} helpers");
+    }
+    assert_eq!(fractions.first(), Some(&0.0));
+    assert!(fractions.windows(2).all(|pair| pair[0] <= pair[1]));
+    assert!((fractions.last().copied().unwrap_or(0.0) - 1.0).abs() < 1.0e-6);
+    let _refused = refuse_helpers(0);
+    a_cancelled_build_stops();
+}
+
+/// Both public builders and the settings entry refuse a light that stays with the viewer
+/// and a one-line lamp, each with its reason and before any work. Fails if the scope is checked behind
+/// the entry of the public builders, or not at all for the grading tray.
+#[test]
+fn the_grading_tray_builds_no_shadow() {
+    let planes = StandardGemCuts::standard_round_brilliant();
+    let material = GemMaterial::diamond();
+    let cancel = AtomicBool::new(false);
+    let small = BuildSettings {
+        resolution: 4,
+        directions: 4,
+        photons: 128,
+        photon_chunk_size: 64,
+        stream: 0,
+        threads: 1,
+    };
+    for (preset, reason) in [
+        (
+            LightingPreset::IsoHemisphere,
+            TrayShadowOff::StaysWithViewer,
+        ),
+        (LightingPreset::Aset, TrayShadowOff::StaysWithViewer),
+        (LightingPreset::UvLamp365, TrayShadowOff::UvLamp),
+        (LightingPreset::UvLamp395, TrayShadowOff::UvLamp),
+    ] {
+        let mut request = input(&planes, &material);
+        request.preset = preset;
+        let mut reports = 0_u32;
+        let mut progress = |_: f32| reports += 1;
+        let quality = TrayShadowQuality::Preview;
+        assert_eq!(
+            build_tray_shadow(&request, quality, &cancel, &mut progress),
+            Err(reason),
+            "{preset:?}"
+        );
+        assert_eq!(
+            build_tray_shadow_with_threads(
+                &request,
+                quality,
+                &cancel,
+                &mut progress,
+                std::num::NonZeroUsize::MIN,
+            ),
+            Err(reason),
+            "{preset:?}"
+        );
+        assert_eq!(
+            build_with_settings(&request, quality, &cancel, &mut progress, small),
+            Err(reason),
+            "{preset:?}"
+        );
+        assert_eq!(reports, 0, "{preset:?}: a refusal does no work");
+    }
+    // The control: the light tent builds its map through the same entry. The map grows with the
+    // extent it has to cover, so it has at least the requested resolution, not exactly it.
+    let map = build_with_settings(
+        &input(&planes, &material),
+        TrayShadowQuality::Preview,
+        &cancel,
+        &mut |_| {},
+        small,
+    )
+    .expect("the light tent has a shadow");
+    assert!(map.resolution() >= small.resolution, "{}", map.resolution());
 }
 
 #[test]
@@ -80,6 +190,7 @@ fn a_cancelled_build_stops() {
                 directions: 4,
                 photons: 4_097,
                 photon_chunk_size: 64,
+                stream: 0,
                 threads: 1
             }
         ),
@@ -89,6 +200,44 @@ fn a_cancelled_build_stops() {
         photon_updates, 1,
         "cancellation stops before another ordered chunk is splatted"
     );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn a_panicking_photon_reducer_releases_worker_scopes() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    let planes = StandardGemCuts::standard_round_brilliant();
+    let material = GemMaterial::diamond();
+    let input = input(&planes, &material);
+    let cancel = AtomicBool::new(false);
+    let settings = BuildSettings {
+        resolution: 8,
+        directions: 8,
+        photons: 8_192,
+        photon_chunk_size: 64,
+        stream: 0,
+        threads: 2,
+    };
+    let panic = catch_unwind(AssertUnwindSafe(|| {
+        build_with_settings(
+            &input,
+            TrayShadowQuality::Preview,
+            &cancel,
+            &mut |progress| {
+                assert!(progress <= 0.3, "injected ordered-reducer callback panic");
+            },
+            settings,
+        )
+    }));
+    assert!(panic.is_err());
+    let recovered = build_with_settings(
+        &input,
+        TrayShadowQuality::Preview,
+        &cancel,
+        &mut |_| {},
+        settings,
+    )
+    .expect("a new build recovers after the callback panic");
+    assert!(recovered.factors().iter().all(|value| value.is_finite()));
 }
 
 #[test]
@@ -124,7 +273,7 @@ fn the_key_ignores_exposure_backdrop_and_camera() {
 
 #[test]
 fn exposure_backdrop_head_shadow_and_glare_do_not_change_the_resolved_shadow() {
-    use crate::render_setup::stone_shadow_for;
+    use crate::render_setup::{StoneShadowRequest, stone_shadow_for};
     use std::sync::Arc;
     let planes = StandardGemCuts::standard_round_brilliant();
     let mut material = GemMaterial::by_name("Diamond").expect("built-in diamond");
@@ -161,12 +310,14 @@ fn exposure_backdrop_head_shadow_and_glare_do_not_change_the_resolved_shadow() {
     ];
     for environment in variants {
         let resolved = stone_shadow_for(
-            true,
-            environment,
-            request.geom,
-            &material,
-            request.max_bounces,
-            quality,
+            StoneShadowRequest {
+                enabled: true,
+                environment,
+                geom: request.geom,
+                material: &material,
+                max_bounces: request.max_bounces,
+                quality,
+            },
             &AtomicBool::new(false),
             &mut |_| {},
         )

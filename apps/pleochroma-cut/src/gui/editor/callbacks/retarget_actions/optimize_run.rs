@@ -11,46 +11,56 @@
 //! - [`select_candidate`] makes one option the dialog's proposal: its rows, verdict, masts and
 //!   optical table are copied to the places Apply, the embedded comparison and the compare
 //!   window already read for a Shift result. Apply then commits it as one undo step.
-//! - [`begin_probe`] times one evaluation on a worker so the dialog can say how long a search
+//! - [`probe::begin_probe`] times one evaluation on a worker so the dialog can say how long a search
 //!   will take before it is started. The editor crate has no clock; the time is taken here.
 //!
 //! A search is cancelled, and its results forgotten, by `RetargetAsyncRun::cancel_and_supersede`
 //! (in the parent module), which every change of input (mode, target, crown) goes through.
 
+use crate::gui::messages::MessageKind;
 use super::{
-    RETARGET_ASYNC,
+    RETARGET_ASYNC, next_run_id,
     check_run::{PrevalidatedEdit, current_gem, reset_check, set_external_check},
-    material::{resolve_target_selection, resolved_material_from_selection_for_design},
+    checked_target::CheckedTarget,
+    material::{TargetForm, resolve_target},
+    proposal::show_seed,
     proposal_view::{
-        candidate_row_views, plan_view, push_candidates, push_retarget_view, push_target_error,
-        push_target_readout, search_summary_line, string_model,
+        candidate_row_views, first_eligible, plan_view, push_candidates, push_retarget_view,
+        push_target_error, push_target_readout, search_summary_line, shown_target_options,
+        string_model,
     },
     sync_embedded_comparison,
 };
 use crate::{
     MainWindow, RetargetCandidateItem, RetargetModel,
     bridge::render_thread::RenderContext,
-    gui::editor::{
-        auto_solve,
-        retarget::{
-            CrownShift, GirdleAllowance, RetargetPlan, build_shift_plan,
-            check::RetargetCheck,
-            search::{
-                EFFORT_CHOICES, RANGE_CHOICES_DEG, SearchError, SearchInputs, SearchReport,
-                SearchSettings, estimate_text, probe_evaluation, run_search,
+    gui::{
+        background::CancelOnDrop,
+        editor::{
+            retarget::{
+                CrownShift, GirdleAllowance, RetargetPlan, build_shift_plan,
+                check::RetargetCheck,
+                search::{
+                    EFFORT_CHOICES, RANGE_CHOICES_DEG, SearchError, SearchInputs, SearchReport,
+                    SearchSettings, probe_evaluation, progress_text, run_search,
+                },
             },
+            stale::{self, ResultKind},
+            state::EditorState,
         },
-        stale::{self, ResultKind},
-        state::EditorState,
+        long_jobs::{self, JobSpec, JobTicket},
+        thread_start::{refusal_sentence, start_thread},
+        window_local::window_local,
     },
 };
-use pleochroma::optics::{LightingPreset, materials::GemMaterial};
-use pleochroma_cut_core::{
-    CANONICAL_LIGHTING_PRESET, Design, ObjectivePreset, optimize::SearchStage,
+use pleochroma::optics::materials::GemMaterial;
+use pleochroma_cut_core::{Design, ObjectivePreset, optimize::SearchStage};
+use pleochroma_editor::{
+    DesignWatch, EditorSession, HistoryDesignId, ResultBasis, long_jobs::LongJob,
 };
 use slint::{ComponentHandle, ModelRc, Timer, TimerMode, VecModel};
 use std::{
-    cell::{Cell, RefCell},
+    cell::RefCell,
     panic::{AssertUnwindSafe, catch_unwind},
     rc::Rc,
     sync::{
@@ -60,7 +70,13 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod estimate;
 mod pick;
+mod probe;
+
+use estimate::NOTHING_TO_SEARCH;
+pub(super) use estimate::{clear_probe, prepare_for_plan, refresh_estimate};
+use probe::ProbeState;
 
 /// How often the progress line is refreshed while a search runs.
 const POLL_INTERVAL: Duration = Duration::from_millis(150);
@@ -68,46 +84,50 @@ const POLL_INTERVAL: Duration = Duration::from_millis(150);
 /// The names of the effort choices, in the order of [`EFFORT_CHOICES`].
 const EFFORT_NAMES: [&str; 3] = ["Quick", "Normal", "Thorough"];
 
-/// Shown when no crown or pavilion facet could vary.
-const NOTHING_TO_SEARCH: &str =
-    "Nothing to search: no crown or pavilion facet has an angle of its own to vary.";
-
-/// What identifies one timing of the probe: the design generation, the lighting and the
-/// target's refractive index (as bits).
-type ProbeKey = (u64, i32, u64);
-
 /// What a finished search left, kept until an input changes.
 struct FinishedSearch {
     report: SearchReport,
     /// The Shift plan the search started from; a picked option re-lists its rows.
-    plan: RetargetPlan,
+    plan: Arc<RetargetPlan>,
     /// The live design the search ran against.
-    design: Design,
-    /// The design generation it ran against.
-    generation: u64,
-    /// Each option's edit, validated on the search's worker (`None`: Apply would refuse it,
-    /// or it could not be built), in the report's order.
-    edits: Vec<Option<pleochroma_cut_core::Edit>>,
+    design: Arc<Design>,
+    /// The design identity captured when the search started.
+    at: HistoryDesignId,
+    /// The designs the options describe: `at` and those reached by edits they do not read.
+    basis: ResultBasis,
+    /// Each option's edit, validated on the search's worker (`Err`: why it has none), in the
+    /// report's order.
+    edits: Vec<Result<pleochroma_cut_core::Edit, String>>,
+    /// The target the search ran for; a picked option is checked for exactly this one.
+    target: CheckedTarget,
+    /// Reads the identity of the open design when an option is picked.
+    watch: DesignWatch,
 }
 
-thread_local! {
+window_local! {
     /// The options of the last finished search; `None` after any change of input.
-    static FINISHED: RefCell<Option<FinishedSearch>> = const { RefCell::new(None) };
+    static FINISHED: Option<FinishedSearch>, holds: |_| false;
     /// Refreshes the progress line while a search runs.
-    static POLL: Timer = Timer::default();
+    static POLL: Timer, holds: Timer::running;
     /// The measured cost of one evaluation, in milliseconds, once the probe has run.
-    static STEP_MS: Cell<Option<f64>> = const { Cell::new(None) };
-    /// What the last finished probe measured.
-    static PROBED: Cell<Option<ProbeKey>> = const { Cell::new(None) };
+    static STEP_MS: Option<f64>, holds: |_| false;
+    /// What the probe is doing or last measured (see [`probe`]).
+    static PROBED: ProbeState, holds: |_| false;
 }
 
 /// Bumped by every probe; a probe whose number is no longer current drops its result.
-static PROBE_SERIAL: AtomicU64 = AtomicU64::new(0);
+/// Counts for the process; a release raises it, so a worker of a closed window stops.
+pub(super) static PROBE_SERIAL: AtomicU64 = AtomicU64::new(0);
+
+/// [`probe::claim`] for the tests of the other modules of the dialog.
+#[cfg(test)]
+pub(super) fn claim_probe_for_test(key: (u64, bool, u64)) -> bool {
+    probe::claim(key)
+}
 
 /// What the worker and the UI thread share.
 #[derive(Debug, Default)]
 pub(super) struct SearchProgress {
-    cancel: AtomicBool,
     evaluations: AtomicUsize,
     stage: AtomicU8,
 }
@@ -117,6 +137,8 @@ pub(super) struct SearchHandle {
     progress: Arc<SearchProgress>,
     started: Instant,
     total_steps: usize,
+    /// The worker's stop flag; raised when the handle goes, so no search outlives its window.
+    cancel: CancelOnDrop,
 }
 
 /// A reading of a running search.
@@ -131,7 +153,7 @@ struct Snapshot {
 impl SearchHandle {
     /// Asks the worker to stop at its next step.
     pub(super) fn cancel(&self) {
-        self.progress.cancel.store(true, AtomicOrdering::Relaxed);
+        self.cancel.cancel();
     }
 
     fn snapshot(&self) -> Snapshot {
@@ -146,49 +168,13 @@ impl SearchHandle {
 
 // --- Text ---
 
-/// `seconds` as short words: `a second`, `40 s`, `3 min`.
-fn duration_text(seconds: f64) -> String {
-    if seconds < 1.5 {
-        "a second".to_string()
-    } else if seconds < 90.0 {
-        format!("{seconds:.0} s")
-    } else {
-        format!("{:.0} min", seconds / 60.0)
-    }
-}
-
-/// The progress line of a running search.
-fn progress_text(
-    stage: SearchStage,
-    evaluations: usize,
-    total_steps: usize,
-    elapsed: Duration,
-) -> String {
-    let what = match stage {
-        SearchStage::BaselineFull => "Scoring the starting stone",
-        SearchStage::Coordinate => "Trying angles",
-        SearchStage::Polish => "Fine-tuning",
-        SearchStage::FinalFull => "Scoring the results",
-        SearchStage::Screening => "Choosing starting points",
-        SearchStage::Rows => "Moving the rows together",
-    };
-    let seconds = elapsed.as_secs_f64();
-    let left = if evaluations >= 10 && seconds >= 2.0 && evaluations < total_steps {
-        let remaining = seconds * (total_steps - evaluations) as f64 / evaluations as f64;
-        format!(" At most about {} left.", duration_text(remaining))
-    } else {
-        String::new()
-    };
-    format!("{what}: step {evaluations} of up to {total_steps}.{left}")
-}
-
 /// The name of effort choice `index`.
 fn effort_label(index: usize, steps: usize) -> String {
     let name = EFFORT_NAMES.get(index).copied().unwrap_or("Custom");
     format!("{name} ({steps} Steps)")
 }
 
-// --- Settings, options and the estimate ---
+// --- Settings and options ---
 
 /// The dialog's three Optimize combo boxes as search settings.
 fn settings_from_ui(ui: &MainWindow) -> SearchSettings {
@@ -205,8 +191,8 @@ fn settings_from_ui(ui: &MainWindow) -> SearchSettings {
     }
 }
 
-/// Fills the three combo boxes' option lists and puts them at their defaults. Called when the
-/// dialog opens.
+/// Fills the three combo boxes' option lists. Called when the dialog opens, which then puts
+/// the indices at their defaults.
 pub(super) fn push_options(ui: &MainWindow) {
     let model = ui.global::<RetargetModel>();
     model.set_objective_options(string_model(
@@ -223,100 +209,49 @@ pub(super) fn push_options(ui: &MainWindow) {
             .enumerate()
             .map(|(index, steps)| effort_label(index, *steps)),
     ));
-    let defaults = SearchSettings::default();
-    model.set_objective_index(i32::try_from(defaults.preset.index()).unwrap_or(0));
-    model.set_range_index(
-        i32::try_from(
-            RANGE_CHOICES_DEG
-                .iter()
-                .position(|degrees| (*degrees - defaults.range_deg).abs() < 1e-9)
-                .unwrap_or(0),
-        )
-        .unwrap_or(0),
-    );
-    model.set_effort_index(
-        i32::try_from(
-            EFFORT_CHOICES
-                .iter()
-                .position(|steps| *steps == defaults.evaluations)
-                .unwrap_or(0),
-        )
-        .unwrap_or(0),
-    );
-    refresh_estimate(ui);
-}
-
-/// Re-reads the three combo boxes: the objective's description and the time estimate.
-pub(super) fn refresh_estimate(ui: &MainWindow) {
-    let model = ui.global::<RetargetModel>();
-    let settings = settings_from_ui(ui);
-    let free = usize::try_from(model.get_free_tier_count()).unwrap_or(0);
-    let steps = settings.total_steps(free);
-    model.set_objective_description(settings.preset.description().into());
-    model.set_estimate_text(estimate_text(steps, STEP_MS.with(Cell::get)).into());
-}
-
-/// Called whenever Optimize mode has (re)built the Shift plan it starts from: shows how many
-/// angles can vary and starts timing one evaluation.
-pub(super) fn prepare_for_plan(
-    ui: &MainWindow,
-    design: &Design,
-    plan: &RetargetPlan,
-    generation: u64,
-) {
-    ui.global::<RetargetModel>()
-        .set_free_tier_count(i32::try_from(plan.moving_count()).unwrap_or(i32::MAX));
-    begin_probe(ui, design, plan, generation);
-    refresh_estimate(ui);
-}
-
-/// Times one evaluation of `design` in the target material on a worker thread (twice: the
-/// first run pays for one-off setup) and shows the estimate when it is done. Skipped when the
-/// same design, lighting and target were timed before.
-fn begin_probe(ui: &MainWindow, design: &Design, plan: &RetargetPlan, generation: u64) {
-    // Retarget is always timed and scored under the canonical lighting, not the viewport's.
-    let key: ProbeKey = (generation, 0, plan.n_to.to_bits());
-    if PROBED.with(Cell::get) == Some(key) {
-        return;
-    }
-    let serial = PROBE_SERIAL.fetch_add(1, AtomicOrdering::SeqCst) + 1;
-    let design = design.clone();
-    let gem = plan.target.gem.clone();
-    let lighting = CANONICAL_LIGHTING_PRESET;
-    let ui_weak = ui.as_weak();
-    std::thread::spawn(move || {
-        let time_one = || {
-            let started = Instant::now();
-            let solved = probe_evaluation(&design, &gem, lighting);
-            (solved, started.elapsed())
-        };
-        let _warm_up = time_one();
-        if PROBE_SERIAL.load(AtomicOrdering::SeqCst) != serial {
-            return;
-        }
-        let (solved, took) = time_one();
-        let step_ms = solved.then_some(took.as_secs_f64() * 1000.0);
-        let _ = ui_weak.upgrade_in_event_loop(move |ui| finish_probe(&ui, serial, key, step_ms));
-    });
-}
-
-/// A probe's result, back on the UI thread. Dropped when a newer probe was started.
-fn finish_probe(ui: &MainWindow, serial: u64, key: ProbeKey, step_ms: Option<f64>) {
-    if PROBE_SERIAL.load(AtomicOrdering::SeqCst) != serial {
-        return;
-    }
-    if step_ms.is_some() {
-        STEP_MS.with(|cell| cell.set(step_ms));
-        PROBED.with(|cell| cell.set(Some(key)));
-    }
-    refresh_estimate(ui);
 }
 
 // --- Resetting ---
 
+/// Carries the finished search over an edit that moved no geometry and no optics.
+pub(super) fn carry_over(before: &HistoryDesignId, session: &EditorSession) {
+    FINISHED.with_mut(|finished| {
+        if let Some(finished) = finished.as_mut() {
+            finished.basis.carry_over(before, session);
+        }
+    });
+}
+
+/// Files a finished search of `plan` over `design`, made at `at`, for the tests of the
+/// dialog's other modules.
+#[cfg(test)]
+pub(super) fn file_finished_for_test(
+    plan: RetargetPlan,
+    design: Design,
+    at: HistoryDesignId,
+    watch: DesignWatch,
+) {
+    FINISHED.set(Some(FinishedSearch {
+        report: pick::tests::report(pick::tests::baseline()),
+        plan: Arc::new(plan),
+        design: Arc::new(design),
+        basis: ResultBasis::at(at.clone()),
+        at,
+        edits: Vec::new(),
+        target: CheckedTarget::of(&pleochroma_cut_core::MaterialSelection::default(), &[]),
+        watch,
+    }));
+}
+
+/// The designs the filed search describes; `None` without one.
+#[cfg(test)]
+pub(super) fn finished_basis_for_test() -> Option<ResultBasis> {
+    FINISHED.with(|finished| finished.as_ref().map(|finished| finished.basis.clone()))
+}
+
 /// Drops the options of a finished search and stops the progress timer.
 pub(super) fn forget_results() {
-    FINISHED.with(|cell| cell.borrow_mut().take());
+    drop(FINISHED.take());
     POLL.with(Timer::stop);
 }
 
@@ -334,15 +269,12 @@ pub(super) fn reset_search_ui(ui: &MainWindow) {
     model.set_search_progress_text("".into());
     model.set_search_done(false);
     model.set_is_busy(false);
-    model.set_optimize_evaluations(0);
-    model.set_optimize_max_evaluations(0);
 }
 
 /// "Cancel" while a search runs (the dialog's button or the status strip's chip): stops the
 /// worker, forgets what it had and leaves the Shift angles listed.
 pub(super) fn cancel_optimize_run(ui: &MainWindow) {
-    RETARGET_ASYNC.with(|cell| cell.borrow_mut().cancel_and_supersede());
-    stale::clear(ResultKind::Retarget);
+    super::supersede_run(ui);
     reset_search_ui(ui);
     reset_check(ui);
     ui.global::<RetargetModel>()
@@ -353,66 +285,51 @@ pub(super) fn cancel_optimize_run(ui: &MainWindow) {
 
 // --- Running a search ---
 
-/// Pushes `RetargetModel.optimize_evaluations`/`optimize_max_evaluations` and feeds the same
-/// fraction to this run's status-strip chip, if one is registered (`max_evaluations == 0`,
-/// not yet known, reports indeterminate).
-fn set_optimize_progress(ui: &MainWindow, evaluations: usize, max_evaluations: usize) {
-    ui.global::<RetargetModel>()
-        .set_optimize_evaluations(i32::try_from(evaluations).unwrap_or(i32::MAX));
-    ui.global::<RetargetModel>()
-        .set_optimize_max_evaluations(i32::try_from(max_evaluations).unwrap_or(i32::MAX));
-    if let (Some(activity), Some(id)) = (
-        auto_solve::activity(),
-        RETARGET_ASYNC.with(|cell| cell.borrow().activity_id),
-    ) {
+/// Feeds how far the search is to its chip in the status strip; without a total the chip shows
+/// no share.
+fn feed_chip(evaluations: usize, max_evaluations: usize) {
+    if let Some(job) = RETARGET_ASYNC.with(|run| run.ticket.as_ref().map(JobTicket::id)) {
         let fraction = if max_evaluations == 0 {
             crate::gui::editor::activity::INDETERMINATE
         } else {
             (evaluations as f32 / max_evaluations as f32).min(1.0)
         };
-        activity.progress(id, fraction);
+        long_jobs::progress(job, fraction);
     }
 }
 
 /// The progress timer's tick: shows how far the running search has got.
 fn poll_progress(ui: &MainWindow) {
     let Some(snapshot) =
-        RETARGET_ASYNC.with(|cell| cell.borrow().handle.as_ref().map(SearchHandle::snapshot))
+        RETARGET_ASYNC.with(|run| run.handle.as_ref().map(SearchHandle::snapshot))
     else {
         return;
     };
-    set_optimize_progress(ui, snapshot.evaluations, snapshot.total_steps);
+    feed_chip(snapshot.evaluations, snapshot.total_steps);
     ui.global::<RetargetModel>().set_search_progress_text(
         progress_text(
             snapshot.stage,
             snapshot.evaluations,
             snapshot.total_steps,
-            snapshot.elapsed,
+            snapshot.elapsed.as_secs_f64(),
         )
         .into(),
     );
 }
 
-/// Registers the run in the status strip; cancelling from there runs [`cancel_optimize_run`].
-fn register_activity(ui: &MainWindow) -> Option<u64> {
-    auto_solve::activity().map(|activity| {
-        let ui_weak = ui.as_weak();
-        activity.start(
-            "retarget_optimize",
-            "Retarget Optimize",
-            Some(Box::new(move || {
-                // `cancel_optimize_run` finishes this very activity, and this closure runs
-                // from inside the registry's own borrow, so the call waits one event-loop
-                // tick (a `Timer::single_shot` needs no handle to keep it alive).
-                let ui_weak = ui_weak.clone();
-                Timer::single_shot(Duration::ZERO, move || {
-                    if let Some(ui) = ui_weak.upgrade() {
-                        cancel_optimize_run(&ui);
-                    }
-                });
-            })),
-        )
-    })
+/// Enters the run in the window's list of long jobs, with its row on the status strip;
+/// cancelling from there runs [`cancel_optimize_run`].
+fn enter_job(ui: &MainWindow) -> JobTicket {
+    let ui_weak = ui.as_weak();
+    let cancel = Box::new(move || {
+        if let Some(ui) = ui_weak.upgrade() {
+            cancel_optimize_run(&ui);
+        }
+    });
+    long_jobs::enter(
+        ui,
+        JobSpec::with_chip(LongJob::RetargetSearch, "Retarget Optimize", cancel),
+    )
 }
 
 /// The Search button: builds the Shift plan the search starts from, starts the worker and the
@@ -427,77 +344,118 @@ pub(super) fn start_search(
             .set_search_error("Wait for the Shift check to finish.".into());
         return;
     }
+    // Another run of the design stands in the way; the dialog's own search is replaced below.
+    if RETARGET_ASYNC.with(|run| run.ticket.is_none())
+        && let Some(reason) = long_jobs::refusal(LongJob::RetargetSearch)
+    {
+        ui.global::<RetargetModel>()
+            .set_search_error(reason.as_str().into());
+        return;
+    }
     // A new search replaces whatever the last one left.
-    RETARGET_ASYNC.with(|cell| cell.borrow_mut().cancel_and_supersede());
+    super::supersede_run(ui);
     reset_search_ui(ui);
     reset_check(ui);
-    stale::clear(ResultKind::Retarget);
     sync_embedded_comparison(ui, true);
 
-    let (design, generation) = {
+    let (design, at, generation, watch) = {
         let st = state.borrow();
         (
-            st.design.clone(),
+            Arc::new(st.design.clone()),
+            st.current_design_id(),
             st.generation.load(AtomicOrdering::Relaxed),
+            st.design_watch(),
         )
     };
-    let custom = render_ctx
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .custom_materials
-        .as_ref()
-        .clone();
+    let custom = RenderContext::custom_catalog(render_ctx);
     let model = ui.global::<RetargetModel>();
-    let selection = match resolve_target_selection(
-        &design,
-        &custom,
-        model.get_target_material_index(),
-        &model.get_target_ri_override_text(),
-    ) {
-        Ok(selection) => selection,
+    // Resolved against the list the cutter sees: a catalogue that changed since is refused.
+    let shown = shown_target_options(ui);
+    let form = TargetForm {
+        options: &shown,
+        combo_index: model.get_target_material_index(),
+        ri_override_text: &model.get_target_ri_override_text(),
+    };
+    let (selection, target) = match resolve_target(&design, &custom, form) {
+        Ok(resolved) => resolved,
         Err(message) => {
             push_target_error(ui, &message);
             return;
         }
     };
-    // The new material is scored in the orientation the design already has.
-    let target =
-        resolved_material_from_selection_for_design(&selection, &custom, &design.render_effects);
     push_target_readout(ui, &selection, &target);
     let crown = CrownShift {
         fraction: f64::from(model.get_crown_fraction()),
         scale_by_ratio: model.get_scale_crown_by_ratio(),
         follow_pavilion: model.get_crown_follows_pavilion(),
     };
-    let plan = build_shift_plan(&design, &target, crown, &custom);
-    if plan.moving_count() == 0 {
+    let plan = match build_shift_plan(&design, &target, crown, &custom) {
+        Ok(plan) => Arc::new(plan),
+        Err(problem) => {
+            push_target_error(ui, &problem.sentence());
+            return;
+        }
+    };
+    let settings = settings_from_ui(ui);
+    let key = probe::key(generation, settings, plan.n_to());
+    let Some(total_steps) = probe::search_steps(key, plan.moving_count(), settings, plan.part)
+    else {
         model.set_search_error(NOTHING_TO_SEARCH.into());
         return;
-    }
-
-    let settings = settings_from_ui(ui);
-    let lighting = CANONICAL_LIGHTING_PRESET;
-    let total_steps = settings.total_steps(plan.moving_count());
+    };
+    // The table lists the plan the search starts from, made for the design of this moment.
+    show_seed(ui, &plan, &design, &at);
+    let target = CheckedTarget::of(&selection, &custom);
     let progress = Arc::new(SearchProgress::default());
-    let run_id = RETARGET_ASYNC.with(|cell| {
-        let mut run = cell.borrow_mut();
-        run.run_id = run.run_id.wrapping_add(1);
-        run.run_id
+    let run_id = RETARGET_ASYNC.with_mut(|run| {
+        run.run_id = next_run_id();
+        let id = run.run_id;
+        run.tokens.claim_busy(id);
+        id
     });
 
-    model.set_is_busy(true);
-    model.set_search_progress_text("Starting the search...".into());
-    let activity_id = register_activity(ui);
-    RETARGET_ASYNC.with(|cell| {
-        let mut run = cell.borrow_mut();
-        run.activity_id = activity_id;
+    let cancel = CancelOnDrop::new();
+    let stop = cancel.shared();
+    show_progress_start(ui, &progress, total_steps, cancel);
+    spawn_worker(
+        SearchJob {
+            design,
+            plan,
+            custom,
+            settings,
+            at,
+            run_id,
+            progress,
+            cancel: stop,
+            target,
+            watch,
+        },
+        ui.as_weak(),
+    );
+}
+
+/// Shows the search as running: busy, the first progress line, the status-strip chip and the
+/// progress timer, and keeps the handle [`cancel_optimize_run`] stops it by.
+fn show_progress_start(
+    ui: &MainWindow,
+    progress: &Arc<SearchProgress>,
+    total_steps: usize,
+    cancel: CancelOnDrop,
+) {
+    ui.global::<RetargetModel>().set_is_busy(true);
+    ui.global::<RetargetModel>()
+        .set_search_progress_text("Starting the search...".into());
+    let ticket = enter_job(ui);
+    RETARGET_ASYNC.with_mut(|run| {
+        run.ticket = Some(ticket);
         run.handle = Some(SearchHandle {
-            progress: Arc::clone(&progress),
+            progress: Arc::clone(progress),
             started: Instant::now(),
             total_steps,
+            cancel,
         });
     });
-    set_optimize_progress(ui, 0, total_steps);
+    feed_chip(0, total_steps);
     POLL.with(|timer| {
         let ui_weak = ui.as_weak();
         timer.start(TimerMode::Repeated, POLL_INTERVAL, move || {
@@ -506,46 +464,47 @@ pub(super) fn start_search(
             }
         });
     });
-
-    spawn_worker(
-        SearchJob {
-            design,
-            plan,
-            custom,
-            settings,
-            lighting,
-            generation,
-            run_id,
-            progress,
-        },
-        ui.as_weak(),
-    );
 }
 
 /// Everything the worker thread needs.
 struct SearchJob {
-    design: Design,
-    plan: RetargetPlan,
-    custom: Vec<GemMaterial>,
+    design: Arc<Design>,
+    plan: Arc<RetargetPlan>,
+    custom: Arc<Vec<GemMaterial>>,
     settings: SearchSettings,
-    lighting: LightingPreset,
-    generation: u64,
+    at: HistoryDesignId,
     run_id: u64,
     progress: Arc<SearchProgress>,
+    /// The stop flag the search reads between steps.
+    cancel: Arc<AtomicBool>,
+    target: CheckedTarget,
+    watch: DesignWatch,
 }
 
 /// Runs `job` on a worker thread; the report comes back through [`finish_search`].
 fn spawn_worker(job: SearchJob, ui_weak: slint::Weak<MainWindow>) {
-    std::thread::spawn(move || {
+    let ui_refused = ui_weak.clone();
+    let run = job.run_id;
+    let refused = FinishedInputs {
+        plan: Arc::clone(&job.plan),
+        design: Arc::clone(&job.design),
+        at: job.at.clone(),
+        edits: Vec::new(),
+        target: job.target.clone(),
+        watch: job.watch.clone(),
+    };
+    let started = start_thread("retarget-search", move || {
         let SearchJob {
             design,
             plan,
             custom,
             settings,
-            lighting,
-            generation,
+            at,
             run_id,
             progress,
+            cancel,
+            target,
+            watch,
         } = job;
         let current = current_gem(&design, &custom);
         // A panic inside the search must not leave the dialog busy forever.
@@ -554,17 +513,29 @@ fn spawn_worker(job: SearchJob, ui_weak: slint::Weak<MainWindow>) {
                 design: &design,
                 plan: &plan,
                 current_gem: current.as_ref(),
-                lighting,
                 settings: &settings,
+                checked: None,
             };
-            run_search(&inputs, &progress.cancel, &|evaluations, stage| {
-                progress
-                    .evaluations
-                    .store(evaluations, AtomicOrdering::Relaxed);
-                progress
-                    .stage
-                    .store(stage.to_code(), AtomicOrdering::Relaxed);
-            })
+            let search = || {
+                run_search(&inputs, &cancel, &|evaluations, stage| {
+                    progress
+                        .evaluations
+                        .store(evaluations, AtomicOrdering::Relaxed);
+                    progress
+                        .stage
+                        .store(stage.to_code(), AtomicOrdering::Relaxed);
+                })
+            };
+            #[cfg(feature = "ui-harness")]
+            {
+                pick::repeat_a_lone_option(search(), &inputs, &|| {
+                    cancel.load(AtomicOrdering::Relaxed)
+                })
+            }
+            #[cfg(not(feature = "ui-harness"))]
+            {
+                search()
+            }
         }))
         .unwrap_or_else(|_| {
             Err(SearchError::Solve(
@@ -586,21 +557,36 @@ fn spawn_worker(job: SearchJob, ui_weak: slint::Weak<MainWindow>) {
                 FinishedInputs {
                     plan,
                     design,
-                    generation,
+                    at,
                     edits,
+                    target,
+                    watch,
                 },
                 outcome,
             );
         });
     });
+    if let Err(error) = started
+        && let Some(ui) = ui_refused.upgrade()
+    {
+        // The same end as a failed search (busy, timer and activity go back), with the
+        // sentence of the refusal as its error.
+        let sentence = refusal_sentence("The search could not start", &error);
+        finish_search(&ui, run, refused, Err(SearchError::Solve(sentence.clone())));
+        ui.global::<RetargetModel>()
+            .set_search_error(sentence.as_str().into());
+        crate::gui::show_toast(&ui, &sentence, MessageKind::Error);
+    }
 }
 
 /// What [`finish_search`] needs to keep with a report.
 struct FinishedInputs {
-    plan: RetargetPlan,
-    design: Design,
-    generation: u64,
-    edits: Vec<Option<pleochroma_cut_core::Edit>>,
+    plan: Arc<RetargetPlan>,
+    design: Arc<Design>,
+    at: HistoryDesignId,
+    edits: Vec<Result<pleochroma_cut_core::Edit, String>>,
+    target: CheckedTarget,
+    watch: DesignWatch,
 }
 
 /// A search's result, back on the UI thread. Dropped when a newer request has superseded the
@@ -611,33 +597,36 @@ fn finish_search(
     inputs: FinishedInputs,
     outcome: Result<SearchReport, SearchError>,
 ) {
-    if RETARGET_ASYNC.with(|cell| cell.borrow().run_id) != run_id {
+    if RETARGET_ASYNC.with(|run| run.run_id) != run_id {
         return;
     }
-    RETARGET_ASYNC.with(|cell| cell.borrow_mut().handle = None);
+    RETARGET_ASYNC.with_mut(|run| run.handle = None);
     POLL.with(Timer::stop);
-    // Finishing on its own; a cancelled run's chip was finished by the cancel, so `take()` is
-    // a harmless no-op there.
-    if let (Some(activity), Some(id)) = (
-        auto_solve::activity(),
-        RETARGET_ASYNC.with(|cell| cell.borrow_mut().activity_id.take()),
-    ) {
-        activity.finish(id);
+    // The search has ended on its own: its job goes with it.
+    let ticket = RETARGET_ASYNC.with_mut(|run| run.ticket.take());
+    if let Some(ticket) = ticket {
+        ticket.finish(ui);
     }
     let model = ui.global::<RetargetModel>();
-    model.set_is_busy(false);
+    // Only the run that still owns busy clears it.
+    if RETARGET_ASYNC.with_mut(|run| run.tokens.release_busy(run_id)) {
+        model.set_is_busy(false);
+    }
     model.set_search_progress_text("".into());
     model.set_search_done(true);
 
     let report = match outcome {
-        Ok(report) => report,
+        Ok(mut report) => {
+            // One eligibility rule for the list, the summary and the pick.
+            pick::refuse_unvalidated_options(&mut report, &inputs.edits);
+            report
+        }
         Err(SearchError::Cancelled) => {
             model.set_search_summary("The search was cancelled.".into());
             return;
         }
         Err(error) => {
             model.set_search_error(error.to_string().as_str().into());
-            stale::clear(ResultKind::Retarget);
             return;
         }
     };
@@ -645,20 +634,20 @@ fn finish_search(
     push_candidates(ui, candidate_row_views(&report.candidates));
     model.set_search_summary(search_summary_line(&report).as_str().into());
     model.set_search_notes(string_model(report.notes()));
-    let found = !report.candidates.is_empty();
-    FINISHED.with(|cell| {
-        *cell.borrow_mut() = Some(FinishedSearch {
-            report,
-            plan: inputs.plan,
-            design: inputs.design,
-            generation: inputs.generation,
-            edits: inputs.edits,
-        });
-    });
-    if found {
-        select_candidate(ui, 0);
-    } else {
-        stale::clear(ResultKind::Retarget);
+    let first = first_eligible(&report.candidates);
+    FINISHED.set(Some(FinishedSearch {
+        report,
+        plan: inputs.plan,
+        design: inputs.design,
+        basis: ResultBasis::at(inputs.at.clone()),
+        at: inputs.at,
+        edits: inputs.edits,
+        target: inputs.target,
+        watch: inputs.watch,
+    }));
+    // The first option Apply would accept; none when none is (the summary says why).
+    if let Some(index) = first {
+        select_candidate(ui, index);
     }
 }
 
@@ -671,7 +660,15 @@ struct Pick {
     check: RetargetCheck,
     /// The option's edit, validated already, with the design it was validated against.
     edit: Option<PrevalidatedEdit>,
-    generation: u64,
+    at: HistoryDesignId,
+    /// The designs the search's options describe.
+    basis: ResultBasis,
+    /// The design open at the moment of the pick.
+    now: HistoryDesignId,
+    /// The target the search ran for.
+    target: CheckedTarget,
+    /// The design the search ran against, kept as the check's source.
+    source: Arc<Design>,
 }
 
 /// Makes option `index` of the finished search the dialog's proposal: its rows replace the
@@ -680,8 +677,7 @@ struct Pick {
 ///
 /// The caller must not hold a borrow of the editor state: the comparison's handler reads it.
 pub(super) fn select_candidate(ui: &MainWindow, index: usize) {
-    let pick = FINISHED.with(|cell| {
-        let finished = cell.borrow();
+    let pick = FINISHED.with(|finished| {
         let finished = finished.as_ref()?;
         let candidate = finished.report.candidates.get(index)?;
         let plan = finished
@@ -697,89 +693,34 @@ pub(super) fn select_candidate(ui: &MainWindow, index: usize) {
                 .edits
                 .get(index)
                 .cloned()
-                .flatten()
-                .map(|edit| (finished.design.clone(), edit)),
-            generation: finished.generation,
+                .and_then(Result::ok)
+                .map(|edit| (Arc::clone(&finished.design), edit)),
+            at: finished.at.clone(),
+            basis: finished.basis.clone(),
+            now: finished.watch.now(),
+            target: finished.target.clone(),
+            source: Arc::clone(&finished.design),
         })
     });
     let Some(pick) = pick else {
         return;
     };
-    RETARGET_ASYNC.with(|cell| {
-        cell.borrow_mut().pending = Some((pick.proposal, pick.generation));
-    });
-    stale::stamp(ResultKind::Retarget, pick.generation);
+    let basis = pick.basis;
+    RETARGET_ASYNC.with_mut(|run| run.pending = Some((pick.proposal, basis.clone())));
+    stale::stamp(ui, ResultKind::Retarget, basis, &pick.now);
     push_retarget_view(ui, pick.view);
-    set_external_check(ui, pick.generation, pick.check, pick.edit);
+    set_external_check(
+        ui,
+        pick.at,
+        pick.check,
+        pick.edit,
+        pick.target,
+        &pick.source,
+    );
     ui.global::<RetargetModel>()
         .set_selected_candidate(i32::try_from(index).unwrap_or(0));
     sync_embedded_comparison(ui, true);
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn durations_read_in_short_words() {
-        assert_eq!(duration_text(0.2), "a second");
-        assert_eq!(duration_text(12.4), "12 s");
-        assert_eq!(duration_text(89.0), "89 s");
-        assert_eq!(duration_text(150.0), "2 min");
-    }
-
-    #[test]
-    fn the_progress_line_names_the_stage_and_the_steps() {
-        let line = progress_text(SearchStage::Coordinate, 5, 335, Duration::from_secs(1));
-        assert_eq!(line, "Trying angles: step 5 of up to 335.");
-        let line = progress_text(SearchStage::Polish, 300, 335, Duration::from_secs(60));
-        assert!(
-            line.starts_with("Fine-tuning: step 300 of up to 335."),
-            "{line}"
-        );
-        assert!(line.contains("At most about"), "{line}");
-        assert!(
-            progress_text(SearchStage::FinalFull, 335, 335, Duration::from_secs(90))
-                .ends_with("335.")
-        );
-        assert!(
-            progress_text(SearchStage::BaselineFull, 0, 335, Duration::ZERO)
-                .starts_with("Scoring the starting stone")
-        );
-    }
-
-    #[test]
-    fn the_time_left_is_a_ceiling_from_the_pace_so_far() {
-        // 100 steps in 20 s leaves 235 steps at 0.2 s each: about 47 s.
-        let line = progress_text(SearchStage::Coordinate, 100, 335, Duration::from_secs(20));
-        assert!(line.contains("about 47 s left"), "{line}");
-    }
-
-    #[test]
-    fn effort_choices_are_named_with_their_steps() {
-        assert_eq!(effort_label(1, 300), "Normal (300 Steps)");
-        assert_eq!(effort_label(9, 5), "Custom (5 Steps)");
-        assert_eq!(EFFORT_NAMES.len(), EFFORT_CHOICES.len());
-    }
-
-    #[test]
-    fn a_handle_cancels_the_worker_and_reads_its_progress() {
-        let progress = Arc::new(SearchProgress::default());
-        let handle = SearchHandle {
-            progress: Arc::clone(&progress),
-            started: Instant::now(),
-            total_steps: 50,
-        };
-        assert!(!progress.cancel.load(AtomicOrdering::Relaxed));
-        progress.evaluations.store(7, AtomicOrdering::Relaxed);
-        progress
-            .stage
-            .store(SearchStage::Polish.to_code(), AtomicOrdering::Relaxed);
-        let reading = handle.snapshot();
-        assert_eq!(reading.evaluations, 7);
-        assert_eq!(reading.stage, SearchStage::Polish);
-        assert_eq!(reading.total_steps, 50);
-        handle.cancel();
-        assert!(progress.cancel.load(AtomicOrdering::Relaxed));
-    }
-}
+mod tests;

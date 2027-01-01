@@ -19,7 +19,10 @@ use pleochroma_cut_core::{
     native::{DesignExtras, design_to_string},
     templates::TEMPLATES,
 };
-use pleochroma_editor::{loading::design_from_asc_text, templates::gallery_design};
+use pleochroma_editor::{
+    loading::design_from_asc_text,
+    templates::{gallery_design, template_spec},
+};
 use pleochroma_vault::{
     db::sqlite::{Database, DisplayFilters},
     local::{
@@ -73,7 +76,7 @@ pub(super) struct Subject {
 /// # Errors
 ///
 /// [`CliError::io`] when it cannot be opened.
-pub(super) fn open_library(path: &Path) -> Result<Database, CliError> {
+pub(in crate::commands) fn open_library(path: &Path) -> Result<Database, CliError> {
     Database::open_read_only(&path.to_string_lossy()).map_err(|error| {
         CliError::io(format!(
             "cannot open the design library {}: {error:#}",
@@ -142,15 +145,12 @@ pub(super) fn open_subject(source: &SourceRef, library: Option<&Database>) -> Su
 }
 
 fn template_subject(number: i32) -> Subject {
-    let name = usize::try_from(number - 1)
-        .ok()
-        .and_then(|index| TEMPLATES.get(index))
-        .map_or("template", |spec| spec.name);
+    let name = template_spec(number).map_or("template", |spec| spec.name);
     Subject {
         source: "template",
         key: number.to_string(),
         title: name.to_string(),
-        design: Ok(gallery_design(number)),
+        design: gallery_design(number).map_err(|error| error.to_string()),
         loaded: None,
         mast_decimals: None,
     }
@@ -257,7 +257,7 @@ fn library_subject(id: i64, library: Option<&Database>) -> Subject {
 /// # Errors
 ///
 /// `no design file` when the record attaches none, else the reader's own message.
-pub(super) fn design_from_record(
+pub(in crate::commands) fn design_from_record(
     full: &FullDiagramRecord,
 ) -> Result<(Design, Option<Loaded>, Option<usize>), String> {
     let names = || full.attached_files.iter().map(|file| file.name.as_str());
@@ -314,4 +314,18 @@ pub(super) fn design_text(
     design_to_string(design, None, &extras).map_err(|error| {
         CliError::design(format!("the design cannot be written as a file: {error}"))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::template_subject;
+
+    /// A template number outside the gallery, the extreme ones too, opens as a plain "template".
+    #[test]
+    fn a_template_number_outside_the_gallery_opens_without_overflowing() {
+        for number in [i32::MIN, i32::MIN + 1, -1, 0, i32::MAX] {
+            assert_eq!(template_subject(number).title, "template", "{number}");
+        }
+        assert_ne!(template_subject(1).title, "template");
+    }
 }

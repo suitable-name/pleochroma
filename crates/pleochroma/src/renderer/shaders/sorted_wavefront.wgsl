@@ -57,7 +57,8 @@ fn sw_reach() {
         + out_compat[0] + hdr_env_dims.width + dist_dims.width + ray_core[0].ray_meta.x
         + sw_queues[0] + atomicLoad(&sw_counts[0]);
     let floats = planes[0].d + out_radiance[0] + out_lambdas[0] + out_path_pdf[0] + hdr_texels[0].x
-        + dist_func[0] + dist_cdf[0] + ray_chan[0].radiance[0] + ray_hit[0].hit_point.w;
+        + dist_func[0] + dist_cdf[0] + ray_chan[0].radiance[0] + ray_hit[0].hit_point.w
+        + cie_tables.cmf[0].x;
     out_xyz[0] = f32(words) + floats;
 }
 
@@ -76,6 +77,8 @@ fn sw_push(queue: u32, slot: u32) {
 // `transport_generate_ray` binds the estimator of this invocation.
 fn sw_start(tuple: u32, s: ptr<function, BounceRay>) -> SwStart {
     let gen = transport_generate_ray(tuple);
+    // One thread starts several paths: each counts its own lost solves.
+    CRYSTAL_LOST = 0u;
     (*s).origin = gen.origin;
     (*s).dir = gen.dir;
     (*s).k = gen.dir;
@@ -87,13 +90,12 @@ fn sw_start(tuple: u32, s: ptr<function, BounceRay>) -> SwStart {
     (*s).is_extraordinary = false;
     (*s).have_prev_plane_normal = false;
     (*s).path_escaped = false;
-    (*s).lambdas = gen.lambdas;
     for (var k: u32 = 0u; k < NUM_CHANNELS; k = k + 1u) {
-        (*s).stokes[k] = vec4<f32>(1.0, 0.0, 0.0, 0.0);
-        (*s).radiance[k] = 0.0;
-        (*s).path_pdf[k] = 1.0;
-        (*s).split_radiance[k] = 0.0;
-        (*s).compat[k] = 0xFFu;
+        RAY_STOKES[k] = vec4<f32>(1.0, 0.0, 0.0, 0.0);
+        RAY_RADIANCE[k] = 0.0;
+        RAY_PATH_PDF[k] = 1.0;
+        RAY_SPLIT_RADIANCE[k] = 0.0;
+        RAY_COMPAT[k] = 0xFFu;
     }
     return SwStart(gen.seed0, -gen.dir);
 }
@@ -111,7 +113,7 @@ fn sw_store(slot: u32, s: ptr<function, BounceRay>, bounce: u32) {
 
 // The words a new ray stores once: observer, seed, tuple (`ew_generate`'s).
 fn sw_store_start(slot: u32, tuple: u32, start: SwStart) {
-    ray_core[slot].observer = vec4<f32>(start.observer, 0.0);
+    ray_core[slot].observer = start.observer;
     ray_core[slot].ray_meta.y = start.seed0;
     ray_core[slot].ray_meta.w = tuple;
 }
@@ -157,13 +159,9 @@ fn sw_hit_load(slot: u32) -> BounceHit {
 // The path of `tuple` into its output slot, as `transport_main` ends; with `SW_FLAG_CHECK` it is
 // also counted and checksummed.
 fn sw_finalize(tuple: u32, s: ptr<function, BounceRay>) {
-    // `transport_finalize_ray` folds the staged exit splits into the radiance it is given by
-    // pointer: the one function-scope array of the sorted wavefront.
-    var radiance: array<f32, 8> = (*s).radiance;
-    transport_finalize_ray(
-        tuple, (*s).lambdas, &radiance, (*s).split_radiance, (*s).path_pdf, (*s).compat,
-        (*s).path_escaped, (*s).nee_xyz,
-    );
+    // `transport_finalize_ray` folds the staged exit splits into `RAY_RADIANCE`.
+    CRYSTAL_TAIL_TUPLES = params.num_pixels * camera.num_samples;
+    transport_finalize_ray(tuple, (*s).path_escaped, (*s).nee_xyz);
     if ((sw.flags & SW_FLAG_CHECK) != 0u) {
         _ = atomicAdd(&sw_counts[SW_C_FINALIZED], 1u);
         _ = atomicAdd(&sw_counts[SW_C_SUM], tuple);
@@ -332,7 +330,7 @@ fn sw_front_main(
         sw_retire(slot, tuple, side, &s);
         return;
     }
-    let rc = transport_hoist_ray_constants(s.lambdas);
+    let rc = transport_hoist_ray_constants(HOIST_ALL);
     var h: BounceHit = bounce_hit_blank();
     let next = sw_front(&s, &h, rc, bounce, start.seed0, start.observer);
     if (sw_route(slot, tuple, side, bounce, next, &s, &h) && fresh) {
@@ -356,7 +354,7 @@ fn sw_arm_frosted(
     var h: BounceHit = sw_hit_load(slot);
     let ray_tag = ray_core[slot].ray_meta;
     let start = sw_stored_start(slot);
-    let rc = transport_hoist_ray_constants(s.lambdas);
+    let rc = transport_hoist_ray_constants(HOIST_ALL);
     let r = bounce_arm_frosted(&s, &h, rc, ray_tag.z, start.seed0, start.observer);
     sw_arm_finish(slot, side, ray_tag, start, rc, r, &s, &h);
 }
@@ -377,7 +375,7 @@ fn sw_arm_tir(
     var h: BounceHit = sw_hit_load(slot);
     let ray_tag = ray_core[slot].ray_meta;
     let start = sw_stored_start(slot);
-    let rc = transport_hoist_ray_constants(s.lambdas);
+    let rc = transport_hoist_ray_constants(HOIST_ALL);
     let r = bounce_arm_tir(&s, &h, rc, ray_tag.z, start.seed0, start.observer);
     sw_arm_finish(slot, side, ray_tag, start, rc, r, &s, &h);
 }
@@ -398,7 +396,7 @@ fn sw_arm_uni_entry(
     var h: BounceHit = sw_hit_load(slot);
     let ray_tag = ray_core[slot].ray_meta;
     let start = sw_stored_start(slot);
-    let rc = transport_hoist_ray_constants(s.lambdas);
+    let rc = transport_hoist_ray_constants(HOIST_ALL);
     let r = bounce_arm_uni_entry(&s, &h, rc, ray_tag.z, start.seed0, start.observer);
     sw_arm_finish(slot, side, ray_tag, start, rc, r, &s, &h);
 }
@@ -419,7 +417,7 @@ fn sw_arm_uni_internal(
     var h: BounceHit = sw_hit_load(slot);
     let ray_tag = ray_core[slot].ray_meta;
     let start = sw_stored_start(slot);
-    let rc = transport_hoist_ray_constants(s.lambdas);
+    let rc = transport_hoist_ray_constants(HOIST_ALL);
     let r = bounce_arm_uni_internal(&s, &h, rc, ray_tag.z, start.seed0, start.observer);
     sw_arm_finish(slot, side, ray_tag, start, rc, r, &s, &h);
 }
@@ -440,7 +438,7 @@ fn sw_arm_generic(
     var h: BounceHit = sw_hit_load(slot);
     let ray_tag = ray_core[slot].ray_meta;
     let start = sw_stored_start(slot);
-    let rc = transport_hoist_ray_constants(s.lambdas);
+    let rc = transport_hoist_ray_constants(HOIST_ALL);
     let r = bounce_arm_generic(&s, &h, rc, ray_tag.z, start.seed0, start.observer);
     sw_arm_finish(slot, side, ray_tag, start, rc, r, &s, &h);
 }
@@ -494,7 +492,7 @@ fn sw_drain_main(
             h = sw_hit_load(slot);
         }
     }
-    let rc = transport_hoist_ray_constants(s.lambdas);
+    let rc = transport_hoist_ray_constants(HOIST_ALL);
     loop {
         if (!arm_due) {
             if (bounce >= params.max_bounces) {

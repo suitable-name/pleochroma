@@ -8,15 +8,15 @@ fn ew_arm_uni_entry_finish(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (i >= ew.chunk_rays) {
         return;
     }
-    let core = ray_core[i];
-    if (core.ray_meta.z != TAG_UNI_ENTRY_FINISH) {
+    let core = &ray_core[i];
+    if ((*core).ray_meta.z != TAG_UNI_ENTRY_FINISH) {
         return;
     }
 
     var s = ew_load(i);
     var h = ew_hit_load(i);
-    let rc = transport_hoist_ray_constants(s.lambdas);
-    let seed0 = core.ray_meta.y;
+    let rc = transport_hoist_ray_constants(HOIST_INDICES);
+    let seed0 = (*core).ray_meta.y;
 
     surface_finish_event(&s, &h, rc, ew.bounce, seed0);
     ew_store(i, s);

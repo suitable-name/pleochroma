@@ -32,8 +32,10 @@ pub fn check_gear_quantization(design: &Design) -> Vec<ManufacturabilityWarning>
     let mut warnings = Vec::new();
     for (tier_index, tier) in design.tiers.iter().enumerate() {
         for &requested in &tier.indices {
-            let achievable = requested.round();
-            let delta = requested - achievable;
+            // Measure the local error before wrapping the tooth number. The distance
+            // from 95.6 to tooth zero on a 96 wheel is -0.4 teeth.
+            let rounded = requested.round();
+            let delta = requested - rounded;
             // A NaN or infinite index has no tooth either: `delta` is NaN there and would
             // fail every comparison.
             if !delta.is_finite() || delta.abs() > GEAR_QUANTIZATION_EPS {
@@ -42,7 +44,8 @@ pub fn check_gear_quantization(design: &Design) -> Vec<ManufacturabilityWarning>
                     tier_id: design.tier_id_at_or_synthetic(tier_index),
                     tier_name: tier.name.clone(),
                     requested,
-                    achievable,
+                    // The remainder of a non-finite value is NaN. Clear negative zero.
+                    achievable: rounded.rem_euclid(gear_teeth).abs(),
                     azimuth_error_deg: 360.0 * delta / gear_teeth,
                 });
             }

@@ -77,6 +77,32 @@ fn excluding_an_unknown_entry_id_fails_through_the_foreign_key_and_writes_nothin
     assert_eq!(exclusion_row_count(&db), 0);
 }
 
+/// A batch is all or nothing. One id that names no design
+/// rolls the whole batch back, and a good batch changes every mark.
+#[test]
+fn a_batch_of_marks_changes_all_of_them_or_none() {
+    let db = in_memory_db();
+    let a = save_entry(&db, "Alpha");
+    let b = save_entry(&db, "Beta");
+
+    db.set_planner_excluded_many(&[a, b], true)
+        .expect("a good batch");
+    assert_eq!(db.planner_excluded_ids().unwrap(), BTreeSet::from([a, b]));
+    db.set_planner_excluded_many(&[a, b], false)
+        .expect("a good batch");
+    assert!(db.planner_excluded_ids().unwrap().is_empty());
+
+    let err = db
+        .set_planner_excluded_many(&[a, b + 999, b], true)
+        .expect_err("an id with no design fails the batch");
+    assert!(format!("{err:#}").contains("FOREIGN KEY"), "{err:#}");
+    assert!(
+        db.planner_excluded_ids().unwrap().is_empty(),
+        "the mark written before the failure is rolled back"
+    );
+    assert_eq!(exclusion_row_count(&db), 0);
+}
+
 #[test]
 fn including_a_design_that_is_not_excluded_or_does_not_exist_is_ok() {
     let db = in_memory_db();
@@ -302,7 +328,4 @@ fn the_readers_work_on_a_read_only_connection_and_the_writer_refuses() {
 
     drop(ro);
     drop(db);
-    let _ = std::fs::remove_file(&path);
-    let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
-    let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
 }

@@ -1,0 +1,60 @@
+// The bars of the Color Pattern window that say what the open session is for and when its
+// stone is gone. They read `ColorPatternModel`, so a window file and a test unit mount them alike.
+import { Theme } from "../../theme.slint";
+import { ColorPatternModel } from "../../models/color_pattern.slint";
+import { LiveText } from "../live_text.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
+import { PatternButton } from "parts.slint";
+
+// The stone the pattern was made for changed: Done is off, and the pattern can be kept as a
+// preset.
+export component PatternTargetLostBar inherits Rectangle {
+    height: 44px;
+    background: Theme.surface-warning;
+
+    HorizontalLayout {
+        padding-left: 16px;
+        padding-right: 12px;
+        spacing: 8px;
+        LiveText {
+            horizontal-stretch: 1;
+            min-width: 0px;
+            text: ColorPatternModel.target_lost + " Keep this pattern as a preset to use it there.";
+            font-size: 13px;
+            color: Theme.text-primary;
+            vertical-alignment: center;
+            wrap: word-wrap;
+        }
+        VerticalLayout {
+            alignment: center;
+            PatternButton {
+                text: "Keep as Preset...";
+                hint: "Open the gallery and give this pattern a name.";
+                clicked => {
+                    ColorPatternModel.open_gallery();
+                    ColorPatternModel.save_preset();
+                }
+            }
+        }
+    }
+}
+
+// What the session is for, or where its pattern came from. The full sentence is the tooltip and
+// the accessible text of the elided line.
+export component PatternSessionNote inherits Rectangle {
+    height: 28px;
+    background: ColorPatternModel.stone_target && !ColorPatternModel.targets_design ? Theme.surface-warning : Theme.bg-dark;
+
+    Tooltip { TooltipText { text: @markdown("\{ColorPatternModel.session_note}"); } }
+    Text {
+        x: 16px;
+        width: parent.width - 32px;
+        height: parent.height;
+        text: ColorPatternModel.session_note;
+        font-size: 12px;
+        color: Theme.text-primary;
+        vertical-alignment: center;
+        overflow: elide;
+        accessible-role: AccessibleRole.text;
+    }
+}

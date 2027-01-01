@@ -9,6 +9,7 @@ use super::{
         pool::{CandidatePool, PoolEntry},
     },
     fixtures::{brilliant, imported_rbc},
+    stand_ins::{imported, on_each},
 };
 use crate::design::{
     Design, FacetSide, GirdleBand, KNIFE_EDGE_GAP, girdle_band_in, mast_through, tier_hinges,
@@ -136,60 +137,98 @@ fn admits(guard: &ShapeGuard, measured: &Measured) -> bool {
     )
 }
 
+/// Runs `check` on the measured stand-in, then on the measured library design.
+fn on_each_measured(check: impl Fn(&Design)) {
+    on_each(imported(), imported_rbc(), check);
+}
+
 /// The fixture's girdle band must be live for the girdle tests below to mean anything.
 fn assert_has_girdle(measured: &Measured) {
     let thickness = measure_solid(&measured.planes).and_then(|m| m.girdle_thickness);
     assert!(
         thickness.is_some_and(|t| t > 0.0),
-        "RBC-445 must have a live girdle band, got {thickness:?}"
+        "the stone must have a live girdle band, got {thickness:?}"
     );
 }
 
 #[test]
 fn the_starting_design_always_passes_its_own_guard() {
-    let Some(design) = imported_rbc() else {
-        return;
-    };
-    let start = measured(design);
-    assert_has_girdle(&start);
-    let guard = guard_for(&start, 1.0);
-    assert!(
-        admits(&guard, &start),
-        "a design is exactly as thick as itself"
-    );
+    on_each_measured(|design| {
+        let start = measured(design.clone());
+        assert_has_girdle(&start);
+        let guard = guard_for(&start, 1.0);
+        assert!(
+            admits(&guard, &start),
+            "a design is exactly as thick as itself"
+        );
+    });
 }
 
 #[test]
 fn a_girdle_thinner_than_the_requested_fraction_of_the_start_is_rejected() {
-    let Some(design) = imported_rbc() else {
-        return;
-    };
-    let start = measured(design);
+    on_each_measured(|design| {
+        let start = measured(design.clone());
+        assert_has_girdle(&start);
+        // Asking for 1.5 times the starting band means no design of the same thickness
+        // qualifies, which is what a band that has thinned to two thirds looks like from
+        // the other side.
+        let strict = guard_for(&start, 1.5);
+        assert!(!admits(&strict, &start));
+        let lenient = guard_for(&start, 0.5);
+        assert!(admits(&lenient, &start));
+    });
+}
+
+/// `ShapeGuard::measure` reads the girdle thickness from the metrics the caller
+/// holds and measures no solid of its own. A guard given no metrics has no girdle to keep and
+/// admits the start at any fraction, while the same guard given the start's metrics holds it to
+/// that fraction: were the metrics measured inside `measure`, the two guards would agree.
+#[test]
+fn the_guard_takes_the_girdle_from_the_metrics_it_is_given() {
+    on_each_measured(check_guard_reads_given_metrics);
+}
+
+fn check_guard_reads_given_metrics(design: &Design) {
+    let start = measured(design.clone());
     assert_has_girdle(&start);
-    // Asking for 1.5 times the starting band means no design of the same thickness
-    // qualifies, which is what a band that has thinned to two thirds looks like from
-    // the other side.
-    let strict = guard_for(&start, 1.5);
-    assert!(!admits(&strict, &start));
-    let lenient = guard_for(&start, 0.5);
-    assert!(admits(&lenient, &start));
+    let measure = |metrics| {
+        ShapeGuard::measure(
+            &start.design,
+            &start.solved,
+            &start.planes,
+            &start.mesh,
+            metrics,
+            1.5,
+        )
+        .with_thinnest_fraction(Some(0.0))
+    };
+    let held = measure_solid(&start.planes);
+    assert!(!admits(&measure(held.as_ref()), &start));
+    assert!(admits(&measure(None), &start));
 }
 
 #[test]
 fn a_lost_table_facet_is_rejected() {
-    let Some(design) = imported_rbc() else {
-        return;
-    };
-    let start = measured(design);
+    // The table: tier 0 of the stand-in, tier 11 of RBC-445.
+    on_each(
+        (imported(), 0),
+        imported_rbc().map(|design| (design, 11)),
+        check_lost_table,
+    );
+}
+
+fn check_lost_table((design, table): &(Design, usize)) {
+    let table = *table;
+    let start = measured(design.clone());
     assert_has_girdle(&start);
     let guard = guard_for(&start, 0.5);
     assert!(admits(&guard, &start));
 
-    // Tier 11 is the +0.0 table. Lift its plane above the stone: the facet no longer
-    // reaches the solid, so its ring is gone and the guard must say no.
+    // Lift the +0.0 table's plane above the stone: the facet no longer reaches the solid,
+    // so its ring is gone and the guard must say no.
     let mut lifted = start.design;
-    assert_eq!(lifted.tiers[11].angle_deg.to_bits(), 0.0f64.to_bits());
-    lifted.tiers[11].constraint = MeetConstraint::ScaleReference(9.0);
+    assert_eq!(lifted.tiers[table].angle_deg.to_bits(), 0.0f64.to_bits());
+    lifted.tiers[table].constraint = MeetConstraint::ScaleReference(9.0);
     let lifted = measured(lifted);
     assert!(
         !admits(&guard, &lifted),
@@ -400,28 +439,28 @@ fn the_overall_floor_and_the_thinnest_floor_are_independent() {
 
 #[test]
 fn tier_plane_ranges_cover_every_tier_in_order_after_the_preform() {
-    let Some(design) = imported_rbc() else {
-        return;
-    };
-    let start = measured(design);
-    let ranges = tier_plane_ranges(&start.design, &start.solved);
-    assert_eq!(ranges.len(), start.design.tiers.len());
-    let preform_len = start.design.preform.planes().len();
-    assert_eq!(ranges[0].start, preform_len);
-    for pair in ranges.windows(2) {
-        assert_eq!(pair[0].end, pair[1].start, "ranges must be contiguous");
-    }
-    assert_eq!(ranges.last().map(|r| r.end), Some(start.planes.len()));
+    on_each_measured(|design| {
+        let start = measured(design.clone());
+        let ranges = tier_plane_ranges(&start.design, &start.solved);
+        assert_eq!(ranges.len(), start.design.tiers.len());
+        let preform_len = start.design.preform.planes().len();
+        assert_eq!(ranges[0].start, preform_len);
+        for pair in ranges.windows(2) {
+            assert_eq!(pair[0].end, pair[1].start, "ranges must be contiguous");
+        }
+        assert_eq!(ranges.last().map(|r| r.end), Some(start.planes.len()));
+    });
 }
 
 /// The guard is wired into the candidate gate: the same design that is accepted
 /// without a guard is rejected under a guard it cannot satisfy.
 #[test]
 fn evaluate_candidate_rejects_what_the_guard_rejects() {
-    let Some(design) = imported_rbc() else {
-        return;
-    };
-    let start = measured(design);
+    on_each_measured(check_candidate_gate_uses_guard);
+}
+
+fn check_candidate_gate_uses_guard(design: &Design) {
+    let start = measured(design.clone());
     assert_has_girdle(&start);
     let material = GemMaterial::diamond();
     let weights = ObjectiveWeights::default();
@@ -433,13 +472,15 @@ fn evaluate_candidate_rejects_what_the_guard_rejects() {
     let evaluate = |guard: Option<&ShapeGuard>| {
         candidate::evaluate_candidate(
             &start.design,
-            &material,
-            &weights,
-            &baseline,
-            CANONICAL_LIGHTING_PRESET,
-            guard,
-            None,
-            candidate::preform_volume(&start.design),
+            &candidate::Scoring::for_test(
+                &material,
+                &weights,
+                &baseline,
+                CANONICAL_LIGHTING_PRESET,
+                guard,
+                None,
+                candidate::preform_volume(&start.design),
+            ),
         )
     };
     assert!(matches!(evaluate(None), CandidateOutcome::Accepted { .. }));
@@ -462,6 +503,7 @@ fn entry(angles: &[f64], score: f32) -> PoolEntry {
         design: None,
         angles: angles.to_vec(),
         score,
+        start: 0,
     }
 }
 
@@ -613,34 +655,86 @@ fn equal_scores_keep_their_arrival_order_and_bad_scores_are_ignored() {
 /// from another "distinct". A run with no free angle has only its masts to go by.
 #[test]
 fn a_run_with_free_angles_tells_states_apart_by_their_angles_alone() {
-    let Some(design) = imported_rbc() else {
-        return;
-    };
-    let MeetConstraint::ScaleReference(mast) = design.tiers[0].constraint else {
+    // A pavilion main: tier 5 of the stand-in, tier 0 of RBC-445.
+    on_each(
+        (imported(), 5),
+        imported_rbc().map(|design| (design, 0)),
+        check_pool_tells_states_apart,
+    );
+}
+
+fn check_pool_tells_states_apart((design, tier): &(Design, usize)) {
+    let tier = *tier;
+    let MeetConstraint::ScaleReference(mast) = design.tiers[tier].constraint else {
         panic!("an imported tier is pinned");
     };
     let mut nudged = design.clone();
-    nudged.tiers[0].angle_deg += 0.1;
-    nudged.tiers[0].constraint = MeetConstraint::ScaleReference(mast * 1.01);
+    nudged.tiers[tier].angle_deg += 0.1;
+    nudged.tiers[tier].constraint = MeetConstraint::ScaleReference(mast * 1.01);
 
-    // Tier 0's angle is free: the nudged state is the same candidate, and the better score
+    // The tier's angle is free: the nudged state is the same candidate, and the better score
     // of the two is what stays.
     let mut pool = CandidatePool::new(3, 0.5);
-    pool.offer_design(&design, &[0], 2.0);
-    pool.offer_design(&nudged, &[0], 1.0);
+    pool.offer_design(design, &[tier], 2.0);
+    pool.offer_design(&nudged, &[tier], 1.0);
     let entries = kept(&pool);
     assert_eq!(entries.len(), 1, "a tenth of a degree is one candidate");
     assert_eq!(entries[0].score.to_bits(), 1.0f32.to_bits());
     assert!(
-        pool.rivals_for_design(&nudged, &[0]).is_empty(),
+        pool.rivals_for_design(&nudged, &[tier]).is_empty(),
         "the end point's own look-alike is no rival"
     );
 
     // No angle is free: the masts are the state, and these two differ.
     let mut pool = CandidatePool::new(3, 0.5);
-    pool.offer_design(&design, &[], 2.0);
+    pool.offer_design(design, &[], 2.0);
     pool.offer_design(&nudged, &[], 1.0);
     assert_eq!(kept(&pool).len(), 2, "a mast-only run keeps both");
+}
+
+/// A state keeps the start it was seen on through the pool: a pool offers its states on
+/// the start it was told (a second descent numbers its starts after the first's), a
+/// descent's states can be shifted behind the starts before it, and a state that evicts a
+/// look-alike takes the look-alike's place with its own start.
+#[test]
+fn a_pool_state_keeps_the_start_it_was_seen_on() {
+    let mut first = CandidatePool::new(4, 0.5);
+    first.offer(vec![0.0], 1.0);
+    assert_eq!(
+        kept(&first)[0].start,
+        0,
+        "a pool offers on start 0 at first"
+    );
+
+    let mut second = CandidatePool::new(4, 0.5).offering_on_start(3);
+    second.offer(vec![5.0], 2.0);
+    assert_eq!(kept(&second)[0].start, 3);
+
+    let shifted = second.shifted_starts(2);
+    assert_eq!(
+        kept(&shifted)[0].start,
+        5,
+        "raised behind the earlier starts"
+    );
+
+    let mut merged = shifted;
+    for entry in first.into_entries() {
+        merged.offer_entry(entry);
+    }
+    let starts: Vec<usize> = kept(&merged).iter().map(|entry| entry.start).collect();
+    assert_eq!(
+        starts,
+        vec![0, 5],
+        "each state keeps its own start, best first"
+    );
+
+    merged.offer_entry(entry(&[5.1], 0.5).on_start(7));
+    let kept_now = kept(&merged);
+    assert_eq!(
+        kept_now[0].start, 7,
+        "the better look-alike brings its own start"
+    );
+    assert_eq!(kept_now.len(), 2, "and evicted the state it resembles");
 }
 
 #[test]

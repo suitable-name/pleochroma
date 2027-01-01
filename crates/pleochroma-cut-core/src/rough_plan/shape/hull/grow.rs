@@ -159,6 +159,8 @@ mod tests {
         assert_eq!(store.owner((3, 3)), None);
     }
 
+    /// The store keeps the edge owners as it goes, so a point needs no map rebuilt from
+    /// every face: removing and pushing faces updates the owners in place.
     #[test]
     fn removing_and_pushing_keep_the_creation_order_and_the_owners() {
         let pts = corners();

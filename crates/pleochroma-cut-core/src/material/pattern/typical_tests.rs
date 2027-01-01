@@ -28,7 +28,7 @@ const OWN_COLORS: [[f64; 3]; 6] = [
     [95.0, 0.0, 0.0],
 ];
 
-const SPECIES: [&str; 10] = [
+const SPECIES: [&str; 11] = [
     "Sapphire",
     "Ruby",
     "Emerald",
@@ -36,6 +36,7 @@ const SPECIES: [&str; 10] = [
     "Morganite",
     "Tourmaline",
     "Amethyst",
+    "Citrine",
     "Ametrine",
     "Fluorite",
     "Topaz",
@@ -70,7 +71,7 @@ fn every_built_in_species_resolves_to_its_typical_list() {
         Banded, Bicolor, ColorBand, CoreAndRim, HexagonalBanding, PartiColor, ReverseWatermelon,
         Sectors, Split, Tricolor, Watermelon,
     };
-    let expected: [(&str, &[TemplateId]); 7] = [
+    let expected: [(&str, &[TemplateId]); 8] = [
         ("Sapphire", &[HexagonalBanding, PartiColor, ColorBand]),
         ("Ruby", &[HexagonalBanding]),
         ("Emerald", &[HexagonalBanding, CoreAndRim]),
@@ -79,6 +80,7 @@ fn every_built_in_species_resolves_to_its_typical_list() {
             &[Watermelon, ReverseWatermelon, Bicolor, Tricolor],
         ),
         ("Amethyst", &[Sectors, Split]),
+        ("Citrine", &[Sectors, Split]),
         ("Ametrine", &[Split, Sectors]),
         ("Topaz", &[Bicolor]),
     ];
@@ -99,9 +101,9 @@ fn every_built_in_species_resolves_to_its_typical_list() {
         assert_eq!(ids(name), want, "{name}");
         resolved += usize::from(!want.is_empty());
     }
-    // Sapphire, Ruby, Emerald, Aquamarine, Morganite, Tourmaline, Amethyst, Ametrine, Topaz:
-    // the built-in table has no Fluorite or Heliodor, and plain Citrine is not typically zoned.
-    assert_eq!(resolved, 9);
+    // Sapphire, Ruby, Emerald, Aquamarine, Morganite, Tourmaline, Amethyst, Citrine, Ametrine,
+    // Topaz: the built-in table has no Fluorite or Heliodor.
+    assert_eq!(resolved, 10);
     // The names that are not in the table resolve too (a custom material of that name).
     assert_eq!(ids("fluorite"), [Banded, Tricolor]);
     assert_eq!(ids("Heliodor"), [CoreAndRim]);
@@ -451,12 +453,77 @@ fn ametrine_splits_in_purple_and_yellow_and_amethyst_in_strong_and_pale() {
     // The seeds: a deeper purple and a softer, more golden yellow.
     assert_eq!(single_lch(&pattern, 0), [46.0, 45.0, 305.0]);
     assert_eq!(single_lch(&pattern, 1), [84.0, 58.0, 85.0]);
-    // Plain citrine is not zoned in purple and yellow.
-    assert!(typical_patterns("Citrine").is_empty());
+    // Plain citrine is not zoned in purple and yellow (its own-hue zoning is pinned below).
     let own = [48.0, 42.0, 305.0];
     let pattern = built(&typical_patterns("Amethyst")[1], own, follows());
     assert_eq!(single_lch(&pattern, 1), own);
     assert!(single_lch(&pattern, 0)[0] > own[0]);
+}
+
+/// A citrine zones in its own hue (sectors and a split, the amethyst builders), never in
+/// the purple of an amethyst or ametrine seed.
+#[test]
+fn citrine_zones_in_its_own_hue_never_in_purple() {
+    assert_eq!(
+        ids("Citrine"),
+        [TemplateId::Sectors, TemplateId::Split],
+        "the typical list of Citrine"
+    );
+    let own = [84.0, 58.0, 85.0];
+    for entry in typical_patterns("Citrine") {
+        let pattern = built(entry, own, follows());
+        let mut lches = Vec::new();
+        let mut index = 0;
+        while pattern.zone(index).is_some() {
+            lches.push(single_lch(&pattern, index));
+            index += 1;
+        }
+        assert!(lches.len() >= 2, "{:?}", entry.template);
+        for lch in &lches {
+            assert!(
+                (lch[2] - own[2]).abs() < 1e-9,
+                "{:?}: {lch:?}",
+                entry.template
+            );
+            assert_ne!(*lch, [46.0, 45.0, 305.0], "{:?}", entry.template);
+        }
+        assert!(
+            lches.contains(&own),
+            "{:?}: the stone's own color is one zone",
+            entry.template
+        );
+        assert!(
+            lches
+                .iter()
+                .any(|lch| *lch != own && (lch[1] < own[1] || lch[0] > own[0])),
+            "{:?}: the other zone is paler",
+            entry.template
+        );
+    }
+}
+
+/// A hue in the -180 to 180 convention is the same hue as its 0 to 360 form, so a pinkish
+/// stone of hue -40 (= 320) stays the pink half of a tourmaline and is not replaced by the preset.
+#[test]
+fn a_negative_hue_picks_the_same_tourmaline_half_as_its_positive_form() {
+    let entry = typical_patterns("Tourmaline")
+        .iter()
+        .find(|entry| entry.template == TemplateId::Bicolor)
+        .expect("tourmaline has a bicolor entry");
+    for hue in [320.0, 350.0, 10.0] {
+        let positive = [55.0, 35.0, hue];
+        let negative = [55.0, 35.0, hue - 360.0];
+        let keeps = |own: [f64; 3]| {
+            let pattern = built(entry, own, follows());
+            (0..2).any(|zone| single_lch(&pattern, zone) == own)
+        };
+        assert!(keeps(positive), "hue {hue} keeps the stone's own color");
+        assert!(
+            keeps(negative),
+            "hue {} keeps the stone's own color",
+            hue - 360.0
+        );
+    }
 }
 
 #[test]

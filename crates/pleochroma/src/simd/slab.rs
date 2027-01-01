@@ -68,6 +68,21 @@ impl PlanesSoA32 {
         &self.buf[3 * self.count..]
     }
 
+    /// Whether this arena contains the exact source plane components, including signed zeros.
+    pub(crate) fn matches_planes(&self, planes: &[crate::geometry::GpuFacetPlane]) -> bool {
+        self.count == planes.len()
+            && planes.iter().enumerate().all(|(index, plane)| {
+                let stored = [
+                    self.nx()[index],
+                    self.ny()[index],
+                    self.nz()[index],
+                    self.dvals()[index],
+                ];
+                let source = [plane.normal[0], plane.normal[1], plane.normal[2], plane.d];
+                stored.map(f32::to_bits) == source.map(f32::to_bits)
+            })
+    }
+
     /// Number of stored entries.
     #[must_use]
     pub const fn len(&self) -> usize {
@@ -84,6 +99,11 @@ impl PlanesSoA32 {
     #[must_use]
     pub fn normal(&self, i: usize) -> Vec3 {
         Vec3::new(self.nx()[i], self.ny()[i], self.nz()[i])
+    }
+
+    /// The original signed offset in the plane equation.
+    pub(crate) fn offset(&self, i: usize) -> f32 {
+        self.dvals()[i]
     }
 }
 
@@ -202,9 +222,10 @@ unsafe fn hmin_ps256(v: std::arch::x86_64::__m256) -> f32 {
 #[target_feature(enable = "avx2")]
 fn slab_scan_avx2(planes: &PlanesSoA32, origin: Vec3, dir: Vec3) -> SlabScan {
     use std::arch::x86_64::{
-        _CMP_GT_OQ, _CMP_LT_OQ, _CMP_NGT_UQ, _mm256_add_ps, _mm256_and_ps, _mm256_andnot_ps,
-        _mm256_blendv_ps, _mm256_cmp_ps, _mm256_div_ps, _mm256_loadu_ps, _mm256_movemask_ps,
-        _mm256_mul_ps, _mm256_set1_ps, _mm256_setzero_ps, _mm256_storeu_ps, _mm256_xor_ps,
+        _CMP_GT_OQ, _CMP_LT_OQ, _CMP_NGT_UQ, _CMP_UNORD_Q, _mm256_add_ps, _mm256_and_ps,
+        _mm256_andnot_ps, _mm256_blendv_ps, _mm256_cmp_ps, _mm256_div_ps, _mm256_loadu_ps,
+        _mm256_movemask_ps, _mm256_mul_ps, _mm256_set1_ps, _mm256_setzero_ps, _mm256_storeu_ps,
+        _mm256_xor_ps,
     };
     let n = planes.len();
     let dx = _mm256_set1_ps(dir.x);
@@ -268,7 +289,12 @@ fn slab_scan_avx2(planes: &PlanesSoA32, origin: Vec3, dir: Vec3) -> SlabScan {
             let exiting = _mm256_andnot_ps(entering, valid);
             let ent_max = hmax_ps256(_mm256_blendv_ps(neg_inf, t, entering));
             let ex_min = hmin_ps256(_mm256_blendv_ps(pos_inf, t, exiting));
-            let interesting = ent_max > st.t_near || ex_min < st.t_far;
+            // A lane whose `t` is NaN (a non-finite origin: `0 * inf`) makes the vector max and
+            // min depend on operand order, so such a block always goes to the scalar replay,
+            // which is the definition of the result. Every lane of a full block is a real
+            // plane, so no padding lane can count as unordered.
+            let any_unordered = _mm256_movemask_ps(_mm256_cmp_ps::<_CMP_UNORD_Q>(t, t)) != 0;
+            let interesting = any_unordered || ent_max > st.t_near || ex_min < st.t_far;
             if interesting {
                 _mm256_storeu_ps(denom_l.as_mut_ptr(), denom);
                 _mm256_storeu_ps(side_l.as_mut_ptr(), side);
@@ -304,10 +330,11 @@ fn slab_scan_avx2(planes: &PlanesSoA32, origin: Vec3, dir: Vec3) -> SlabScan {
 #[target_feature(enable = "avx512f")]
 fn slab_scan_avx512(planes: &PlanesSoA32, origin: Vec3, dir: Vec3) -> SlabScan {
     use std::arch::x86_64::{
-        _CMP_GT_OQ, _CMP_LT_OQ, _CMP_NGT_UQ, _mm512_add_ps, _mm512_and_si512, _mm512_castps_si512,
-        _mm512_castsi512_ps, _mm512_cmp_ps_mask, _mm512_div_ps, _mm512_loadu_ps,
-        _mm512_mask_blend_ps, _mm512_mul_ps, _mm512_reduce_max_ps, _mm512_reduce_min_ps,
-        _mm512_set1_epi32, _mm512_set1_ps, _mm512_setzero_ps, _mm512_storeu_ps, _mm512_xor_si512,
+        _CMP_GT_OQ, _CMP_LT_OQ, _CMP_NGT_UQ, _CMP_UNORD_Q, _mm512_add_ps, _mm512_and_si512,
+        _mm512_castps_si512, _mm512_castsi512_ps, _mm512_cmp_ps_mask, _mm512_div_ps,
+        _mm512_loadu_ps, _mm512_mask_blend_ps, _mm512_mul_ps, _mm512_reduce_max_ps,
+        _mm512_reduce_min_ps, _mm512_set1_epi32, _mm512_set1_ps, _mm512_setzero_ps,
+        _mm512_storeu_ps, _mm512_xor_si512,
     };
     let n = planes.len();
     let dx = _mm512_set1_ps(dir.x);
@@ -363,7 +390,9 @@ fn slab_scan_avx512(planes: &PlanesSoA32, origin: Vec3, dir: Vec3) -> SlabScan {
             let exiting = valid & !entering;
             let ent_max = _mm512_reduce_max_ps(_mm512_mask_blend_ps(entering, neg_inf, t));
             let ex_min = _mm512_reduce_min_ps(_mm512_mask_blend_ps(exiting, pos_inf, t));
-            let interesting = ent_max > st.t_near || ex_min < st.t_far;
+            // A NaN `t` lane sends the block to the scalar replay, see the AVX2 body.
+            let any_unordered = _mm512_cmp_ps_mask::<_CMP_UNORD_Q>(t, t) != 0;
+            let interesting = any_unordered || ent_max > st.t_near || ex_min < st.t_far;
             if interesting {
                 _mm512_storeu_ps(denom_l.as_mut_ptr(), denom);
                 _mm512_storeu_ps(side_l.as_mut_ptr(), side);
@@ -400,7 +429,8 @@ fn slab_scan_avx512(planes: &PlanesSoA32, origin: Vec3, dir: Vec3) -> SlabScan {
 ///
 /// The vector paths compute `denom`/`side`/`t` lanes with the exact scalar operation order and
 /// replay the per-plane decisions sequentially, so the result is bit-identical to the scalar
-/// loop at every dispatch level.
+/// loop at every dispatch level. A block whose `t` lanes cannot change the state is skipped; a
+/// block with a NaN lane is always replayed.
 #[must_use]
 pub fn slab_scan(planes: &PlanesSoA32, origin: Vec3, dir: Vec3) -> SlabScan {
     match simd_level() {
@@ -418,6 +448,15 @@ pub fn slab_scan(planes: &PlanesSoA32, origin: Vec3, dir: Vec3) -> SlabScan {
 mod tests {
     use super::*;
 
+    /// The plane count is checked once, when the arena is built; the scan
+    /// loops carry no checked index conversion. The bound assert runs before any
+    /// allocation, so an over-large count is rejected without building an arena.
+    #[test]
+    #[should_panic(expected = "plane count fits in i32")]
+    fn plane_count_bound_is_checked_once_when_the_arena_is_built() {
+        let _ = PlanesSoA32::from_normals_d(std::iter::empty(), i32::MAX as usize + 1);
+    }
+
     /// The slab scan must agree bit-for-bit with the scalar replay at every
     /// available dispatch level, including the parallel-outside early exit
     /// and first-strict-improver tie semantics.
@@ -428,8 +467,9 @@ mod tests {
             state = state
                 .wrapping_mul(6_364_136_223_846_793_005)
                 .wrapping_add(1);
-            (((state >> 33) as f32) / (u32::MAX as f32)).mul_add(2.0, -1.0)
+            (((state >> 32) as f32) / (u32::MAX as f32)).mul_add(2.0, -1.0)
         };
+        let mut octants = [0; 8];
         for count in [1usize, 5, 8, 9, 16, 17, 40, 100] {
             for round in 0..20 {
                 // A random unit direction per round: a fixed axis would leave the x/z
@@ -438,6 +478,10 @@ mod tests {
                     let d = Vec3::new(next(), next(), next());
                     d / d.length().max(1e-3)
                 };
+                let octant = usize::from(dir.x > 0.0)
+                    | (usize::from(dir.y > 0.0) << 1)
+                    | (usize::from(dir.z > 0.0) << 2);
+                octants[octant] += 1;
                 let mut raw: Vec<([f32; 3], f32)> = Vec::new();
                 for i in 0..count {
                     // Every ninth plane is exactly parallel to this round's `dir`
@@ -482,6 +526,54 @@ mod tests {
                 }
             }
         }
+        assert_eq!(octants.iter().sum::<usize>(), 160);
+        assert!(octants.iter().all(|&count| count > 0), "{octants:?}");
+    }
+
+    #[test]
+    fn signed_slabs_match_analytic_cube_entries_and_exits() {
+        let raw = [
+            (Vec3::X.to_array(), -1.0),
+            (Vec3::NEG_X.to_array(), -1.0),
+            (Vec3::Y.to_array(), -1.0),
+            (Vec3::NEG_Y.to_array(), -1.0),
+            (Vec3::Z.to_array(), -1.0),
+            (Vec3::NEG_Z.to_array(), -1.0),
+        ];
+        // First six planes define the cube; the replicas exercise equal hits in vector
+        // blocks and the final lane is a near-parallel duplicate of the +Z side.
+        let mut planes = raw.repeat(2);
+        planes.push((Vec3::Z.to_array(), -1.0));
+        let soa = PlanesSoA32::from_planes(&planes);
+        let mut comparisons = 0;
+        for signs in 0..8 {
+            let sign = |axis| if signs & (1 << axis) == 0 { -1.0 } else { 1.0 };
+            let dir = Vec3::new(sign(0), sign(1) * 0.5, sign(2) * 0.25);
+            let near_idx = i32::from(dir.x > 0.0);
+            let far_idx = 1 - near_idx;
+            for (origin, near, far) in [(Vec3::ZERO, -1.0, 1.0), (-2.0 * dir, 1.0, 3.0)] {
+                let (got, widths) = check_every_level(&soa, origin, dir);
+                let expected = SlabScan::Slab {
+                    t_near: near,
+                    near_idx,
+                    t_far: far,
+                    far_idx,
+                };
+                assert_eq!(bits_of(got), bits_of(expected));
+                let swapped = SlabScan::Slab {
+                    t_near: near,
+                    near_idx: far_idx,
+                    t_far: far,
+                    far_idx: near_idx,
+                };
+                assert_ne!(bits_of(got), bits_of(swapped));
+                comparisons += widths;
+            }
+        }
+        let near_parallel = Vec3::new(1.0, 0.0, SLAB_PARALLEL_EPS * 0.5);
+        let (outside, widths) = check_every_level(&soa, Vec3::Z * 2.0, near_parallel);
+        assert_eq!(outside, SlabScan::Outside);
+        assert_eq!(comparisons, 16 * widths);
     }
 
     /// A NaN direction sends every plane to the parallel branch: an origin outside a
@@ -512,6 +604,99 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Every dispatch level (the entry, and AVX2 / AVX-512 where the CPU has them) against the
+    /// scalar scan, bit for bit; returns the scalar result and how many vector levels ran.
+    fn check_every_level(soa: &PlanesSoA32, origin: Vec3, dir: Vec3) -> (SlabScan, usize) {
+        let want = slab_scan_scalar(soa, origin, dir);
+        let mut levels = 0;
+        assert_eq!(bits_of(slab_scan(soa, origin, dir)), bits_of(want));
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::arch::is_x86_feature_detected!("avx2") {
+                // SAFETY: guarded by runtime detection above.
+                unsafe {
+                    assert_eq!(bits_of(slab_scan_avx2(soa, origin, dir)), bits_of(want));
+                };
+                levels += 1;
+            }
+            if std::arch::is_x86_feature_detected!("avx512f") {
+                // SAFETY: guarded by runtime detection above.
+                unsafe {
+                    assert_eq!(bits_of(slab_scan_avx512(soa, origin, dir)), bits_of(want));
+                };
+                levels += 1;
+            }
+        }
+        (want, levels)
+    }
+
+    /// A ray origin with a non-finite component makes some lanes of a block NaN
+    /// (`0 * inf`) while others are finite or infinite; the vector kernels must still equal the
+    /// scalar scan bit for bit at every dispatch level, with the NaN lane in every position of
+    /// a block and for plane sets that end in a tail for either vector width.
+    #[test]
+    fn a_non_finite_origin_matches_scalar_at_every_dispatch_level() {
+        let normals: [[f32; 3]; 8] = [
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [0.6, 0.8, 0.0],
+            [0.0, 0.6, 0.8],
+            [-1.0, 0.0, 0.0],
+            [0.0, -1.0, 0.0],
+            [0.577, 0.577, 0.577],
+        ];
+        let dir = Vec3::new(0.3, -0.9, 0.3).normalize();
+        let initial = SlabState::new().finish();
+        let mut vector_runs = 0;
+        for count in [8usize, 9, 16, 17, 24, 40] {
+            for rotation in 0..8 {
+                let raw: Vec<([f32; 3], f32)> = (0..count)
+                    .map(|i| (normals[(i + rotation) % 8], 1.0))
+                    .collect();
+                let soa = PlanesSoA32::from_planes(&raw);
+                // a) the NaN lanes (normal x of zero) share a block with infinite ones.
+                let origin = Vec3::new(f32::INFINITY, 0.0, 0.0);
+                let first_block: Vec<f32> = (0..8)
+                    .map(|i| {
+                        let normal = soa.normal(i);
+                        (-(soa.dvals()[i] + normal.dot(origin))) / normal.dot(dir)
+                    })
+                    .collect();
+                assert!(first_block.iter().any(|t| t.is_nan()), "a NaN lane");
+                assert!(first_block.iter().any(|t| !t.is_nan()), "a non-NaN lane");
+                let (want, levels) = check_every_level(&soa, origin, dir);
+                vector_runs += levels;
+                assert_ne!(
+                    bits_of(want),
+                    bits_of(initial),
+                    "the block must change the scalar state, so skipping it would show"
+                );
+                if rotation != 0 {
+                    continue;
+                }
+                let rays = [
+                    (Vec3::new(f32::NEG_INFINITY, 2.0, 0.0), dir),
+                    (Vec3::new(f32::NAN, 0.0, 0.0), dir),
+                    (Vec3::new(0.0, f32::INFINITY, f32::NAN), dir),
+                    (
+                        Vec3::new(0.5, 0.25, -0.5),
+                        Vec3::new(f32::INFINITY, -0.9, 0.3),
+                    ),
+                    (
+                        Vec3::new(f32::INFINITY, 0.0, 0.0),
+                        Vec3::new(0.0, -1.0, 0.0),
+                    ),
+                    (Vec3::new(0.5, 0.25, -0.5), dir),
+                ];
+                for (origin, ray_dir) in rays {
+                    vector_runs += check_every_level(&soa, origin, ray_dir).1;
+                }
+            }
+        }
+        println!("vector levels compared: {vector_runs}");
     }
 
     /// An origin exactly on a plane (`side == +0`) gives `t = -0 / denom`: the sign of that

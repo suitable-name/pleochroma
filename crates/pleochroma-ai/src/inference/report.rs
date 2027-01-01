@@ -5,13 +5,8 @@
 //! handed to the user is measured separately, once for the starting design and once for the
 //! final one, at [`InferenceConfig::report_fidelity`](super::InferenceConfig::report_fidelity).
 
-#![allow(
-    clippy::redundant_pub_crate,
-    reason = "private module: `pub(crate)` documents the intended reach of each item"
-)]
-
 use super::error::InferenceError;
-use crate::env::common::{evaluate_design, preform_volume};
+use crate::env::{evaluate_design, preform_volume};
 use pleochroma::{
     color::metrics::FaceUpTone,
     geometry::meet_solver::MeetConstraint,
@@ -24,16 +19,16 @@ use pleochroma_cut_core::{
 
 /// What one design measures like.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct DesignReport {
+pub(super) struct DesignReport {
     /// Windowing, extinction and tilt brilliance.
-    pub(crate) components: ObjectiveComponents,
+    pub(super) components: ObjectiveComponents,
     /// [`ObjectiveWeights::score_with_yield`] of the components and the yield loss (lower is
     /// better).
-    pub(crate) score: f32,
+    pub(super) score: f32,
     /// `100 -` the volumetric yield percentage; `0.0` when the yield cannot be measured (the
     /// cut-core optimizer's convention).
-    pub(crate) yield_loss_pct: f32,
-    pub(crate) tone: FaceUpTone,
+    pub(super) yield_loss_pct: f32,
+    pub(super) tone: FaceUpTone,
 }
 
 /// Read-only, geometry-aware score of a materialized design. Creates no environment.
@@ -59,6 +54,10 @@ pub struct ScoreReadout {
 
 /// Scores a finished design with the carved-geometry, lighting and objective path the
 /// environments use.
+///
+/// # Errors
+///
+/// [`InferenceError::Unscorable`] when the design does not solve or a figure is not finite.
 pub fn score_design_at_fidelity(
     design: &Design,
     gem: &GemMaterial,
@@ -100,7 +99,7 @@ pub fn score_design_at_fidelity(
 ///
 /// [`InferenceError::Unscorable`] when the design does not solve or a figure is not finite.
 #[cfg(test)]
-pub(crate) fn report_design(
+pub(super) fn report_design(
     design: &Design,
     gem: &GemMaterial,
     weights: &ObjectiveWeights,
@@ -116,7 +115,7 @@ pub(crate) fn report_design(
     )
 }
 
-pub(crate) fn report_design_with_settings(
+pub(super) fn report_design_with_settings(
     design: &Design,
     gem: &GemMaterial,
     weights: &ObjectiveWeights,
@@ -150,7 +149,7 @@ pub(crate) fn report_design_with_settings(
 /// Tiers that follow a relation are left out: they take the angle their relation gives once
 /// the others have moved, which the apply paths (cut-core's `apply_optimize_result`, the
 /// editor's retarget) work out themselves.
-pub(crate) fn angle_changes(base: &Design, end: &Design) -> Vec<AngleChange> {
+pub(super) fn angle_changes(base: &Design, end: &Design) -> Vec<AngleChange> {
     base.tiers
         .iter()
         .zip(&end.tiers)
@@ -168,7 +167,7 @@ pub(crate) fn angle_changes(base: &Design, end: &Design) -> Vec<AngleChange> {
 
 /// The mast changes between `base` and `end`: every tier that is a `ScaleReference` tier in
 /// both and whose mast differs (the hinge-anchored tiers the policy turned).
-pub(crate) fn mast_changes(base: &Design, end: &Design) -> Vec<MastChange> {
+pub(super) fn mast_changes(base: &Design, end: &Design) -> Vec<MastChange> {
     base.tiers
         .iter()
         .zip(&end.tiers)

@@ -7,7 +7,7 @@ use pleochroma::{
     geometry::{GpuFacetPlane, cuts::StandardGemCuts},
     optics::{
         materials::GemMaterial,
-        raytracer::{Camera, LightingPreset, hash_u32, trace_spectral_ray},
+        raytracer::{Camera, LightingPreset, TraceRay, hash_u32, trace_spectral_ray},
     },
 };
 
@@ -35,13 +35,15 @@ fn render_pixel_grid_chromaticities(
                 let pixel_id = u32::try_from(iy * grid + ix).expect("a pixel id fits in u32");
                 let seed = hash_u32(seed_salt ^ hash_u32(pixel_id ^ hash_u32(s ^ 0x51ED_270B)));
                 xyz_sum += trace_spectral_ray(
-                    ray,
+                    TraceRay {
+                        initial_ray: ray,
+                        max_bounces: 12,
+                        environment: LightingPreset::RingLights.studio(1.0, 0.85, 0.95),
+                        rng_seed: seed,
+                        hero_rand: pleochroma::optics::raytracer::unit_from_u32(hash_u32(seed)),
+                    },
                     planes,
                     material,
-                    12,
-                    LightingPreset::RingLights.studio(1.0, 0.85, 0.95),
-                    seed,
-                    (hash_u32(seed) as f32) / 4_294_967_295.0,
                     None,
                 );
             }
@@ -87,7 +89,7 @@ fn test_image_level_chromatic_spread_reveals_dispersion_fire_vs_flat_material() 
     // A moderately oblique view so pavilion facets and internal TIR bounces are
     // actually in frame (a straight-down face-up view sees mostly the flat table
     // facet, with far fewer dispersive refraction events per ray).
-    let camera = Camera::new(0.35, 0.55, 3.1, 42.0);
+    let camera = Camera::new(0.35, 0.55, 3.1, 42.0).expect("a fixed pose is a valid camera");
 
     let chroma_dispersive = render_pixel_grid_chromaticities(
         &camera,

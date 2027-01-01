@@ -17,12 +17,50 @@ slint::include_modules!();
 // keeps its many `pub fn`s out of the public API, which would otherwise need `# Errors`
 // and `# Panics` docs.
 mod bridge;
+// File staging and publication for desktop operations.
+mod publish;
 #[cfg(feature = "render-bench")]
 pub use bridge::render_thread::benchmark;
 /// Slint user interface layer.
 pub mod gui;
+/// Coverage accounting and window-free harness checks, compiled for tests and the harness.
+#[cfg(any(test, feature = "ui-harness"))]
+pub mod harness_effects;
+/// The glue of the UI test targets around `uiprobe`.
+///
+/// Launch and shutdown of the real `MainWindow`, the throw-away profile, fixtures and the
+/// secondary-window operations.
+#[cfg(feature = "ui-harness")]
+pub mod harness_kit;
+/// The lesson tables and routes, compiled for tests and the harness.
+#[cfg(any(test, feature = "ui-harness"))]
+pub mod harness_lessons;
+/// The window-free privacy rules of the UI test harnesses, compiled for tests and the harness.
+#[cfg(any(test, feature = "ui-harness"))]
+pub mod harness_privacy;
+#[cfg(feature = "ui-harness")]
+pub mod harness_routes;
 #[cfg(feature = "ui-harness")]
 pub mod harness_support;
+/// Window-free harness seams for unit tests without the harness feature.
+#[cfg(all(test, not(feature = "ui-harness")))]
+mod harness_support {
+    mod batch_fault;
+    pub use batch_fault::take_batch_panic;
+    mod delivery_desk;
+    mod fault_guard;
+    mod holds;
+    mod library_rows;
+    mod messages;
+    mod popup_place;
+    mod thread_gate;
+    mod thread_fault;
+    mod view_work;
+    pub mod view_workers;
+    mod window_fault;
+    pub use thread_fault::{refuse_next_thread, take_thread_refusal};
+    pub use window_fault::{refuse_next_window, take_window_refusal};
+}
 
 /// Whether the UI harness's seams answer in place of the real thing: file dialogs, the
 /// clipboard, the OS opener, the library in the working directory and the RADV restart. Only in
@@ -43,7 +81,9 @@ pub(crate) const fn harness_seams_active() -> bool {
     false
 }
 mod color_search;
+// The locked file that says a running program owns something on disk.
+mod live_marker;
+mod local_time;
 mod locate_io;
-mod mesh_io;
 mod plan_limit;
 mod settings;

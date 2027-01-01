@@ -252,6 +252,7 @@ mod tests {
             lambdas: lambdas.to_vec(),
             path_pdf: path_pdf.to_vec(),
             compat: vec![255; 8],
+            submitted: Vec::new(),
         }
     }
 
@@ -265,6 +266,7 @@ mod tests {
             lambdas: one.lambdas.repeat(4),
             path_pdf: one.path_pdf.repeat(4),
             compat: one.compat.repeat(4),
+            submitted: Vec::new(),
         };
         let result = decompose(&input, 4, 2, 1800, 37);
         assert!(result.valid());

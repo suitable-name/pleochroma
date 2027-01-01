@@ -1,21 +1,20 @@
 //! Validation/checkpoint messages between CLI iterations; all output shares the live console.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, time::Instant};
 
 use crate::{
     cli_args::CliArgs,
     cli_console::Console,
+    cli_entry::{SkipLog, evaluation_snapshot, print_eval_groups, validate_with_progress},
     cli_report::completed_metrics,
     cli_resume::{RecoverySession, ResumePhase},
     cli_run::{StopRequest, save_best_validation, save_progress, save_telemetry},
-    evaluation_snapshot, print_eval_groups,
     runner::{Algorithm, TrainingRunner},
     stats::{EvaluationSnapshot, IterationMetricPoint, rfc3339_utc_now},
-    validate_with_progress,
 };
 
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
-pub(super) struct RunRecords {
+pub struct RunRecords {
     pub(super) history: Vec<IterationMetricPoint>,
     pub(super) logs: Vec<(String, String, String)>,
     pub(super) evaluations: Vec<EvaluationSnapshot>,
@@ -32,8 +31,15 @@ pub(super) struct RunRecords {
     /// default `true` keeps those runs' file until the identity changes.
     #[serde(default = "fixed_best_name")]
     best_validation_fixed_name: bool,
-    pub(super) skips: crate::SkipLog,
+    pub(super) skips: SkipLog,
     pub(super) training_seconds: f32,
+    #[serde(default)]
+    pub(super) last_drain_logged: Option<usize>,
+    /// Active wall time observed at the preceding persisted boundary.
+    #[serde(default)]
+    wall_before_segment: f64,
+    #[serde(skip)]
+    segment_started: Option<Instant>,
 }
 
 const fn fixed_best_name() -> bool {
@@ -46,6 +52,24 @@ fn identity_tag(identity: &str) -> String {
 }
 
 impl RunRecords {
+    pub(super) const fn start_clock(&mut self, started: Instant) {
+        self.segment_started = Some(started);
+    }
+
+    pub(super) fn elapsed_wall_secs(&self) -> f64 {
+        self.wall_before_segment
+            + self
+                .segment_started
+                .map_or(0.0, |tick| tick.elapsed().as_secs_f64())
+    }
+
+    pub(super) fn persisted(&self) -> Self {
+        let mut records = self.clone();
+        records.wall_before_segment = self.elapsed_wall_secs();
+        records.segment_started = None;
+        records
+    }
+
     /// Compares validation scores within `identity` from now on; returns whether it changed.
     /// The best score of the identity left behind is retired, not discarded.
     fn enter_validation_identity(&mut self, identity: String) -> bool {
@@ -84,7 +108,7 @@ impl RunRecords {
 /// Saves and validates after an iteration as scheduled. Returns whether the iteration's state
 /// is committed, so a stop needs no further save. On a stop request a due validation is
 /// committed as pending instead of run.
-pub(super) fn after_iteration(
+pub fn after_iteration(
     runner: &mut TrainingRunner,
     args: &CliArgs,
     records: &mut RunRecords,
@@ -127,7 +151,7 @@ pub(super) fn after_iteration(
     }
 }
 
-pub(super) fn complete_validation(
+pub fn complete_validation(
     runner: &mut TrainingRunner,
     args: &CliArgs,
     records: &mut RunRecords,
@@ -144,7 +168,7 @@ pub(super) fn complete_validation(
         "iteration {iter}/{}: validation in progress",
         args.iterations
     ));
-    let directory = recovery.validation_directory(iter, runner.device_label());
+    let directory = recovery.validation_directory(iter, runner.device_label())?;
     console.message(&format!(
         "Validation cases, passes, steps and teacher progress are saved in {}; model-independent references are retained beside this directory.",
         directory.display()
@@ -165,14 +189,11 @@ pub(super) fn complete_validation(
             .evaluations
             .push(evaluation_snapshot(iter, "validation", &report));
         refresh_validation_figures(runner, records, console);
-        save_best_validation(runner, args, records, console)?;
+        save_best_validation(runner, args, records, console, recovery.output_plan())?;
     }
     runner.progress().phase("save validation telemetry", 0);
-    save_telemetry(runner, args, records)?;
+    save_telemetry(runner, args, records, recovery.output_plan())?;
     recovery.save(runner, args, records, ResumePhase::Training)?;
-    for warning in recovery.prune_validation_journals(iter) {
-        console.warning(&format!("warning: {warning}"));
-    }
     Ok(())
 }
 
@@ -190,27 +211,12 @@ fn refresh_validation_figures(
         .last_mut()
         .filter(|last| last.iteration == iteration)
     {
-        copy_validation_figures(last, &runner.metric_point(last.steps_per_sec));
+        last.attach_validation(&runner.metric_point(last.steps_per_sec));
         console.metrics(completed_metrics(
             last,
             runner.config().algo == Algorithm::Imitation,
         ));
     }
-}
-
-const fn copy_validation_figures(
-    recorded: &mut IterationMetricPoint,
-    fresh: &IterationMetricPoint,
-) {
-    recorded.val_score = fresh.val_score;
-    recorded.val_deployed_score = fresh.val_deployed_score;
-    recorded.val_brilliance = fresh.val_brilliance;
-    recorded.val_windowing = fresh.val_windowing;
-    recorded.val_improvement = fresh.val_improvement;
-    recorded.val_improvement_sampled = fresh.val_improvement_sampled;
-    recorded.val_improvement_oracle = fresh.val_improvement_oracle;
-    recorded.val_evaluations_per_step = fresh.val_evaluations_per_step;
-    recorded.val_designs = fresh.val_designs;
 }
 
 const fn validation_due(iteration: usize, total: usize, cadence: usize) -> bool {
@@ -247,7 +253,7 @@ mod tests {
         let mut fresh = point(19, 0.25, Some(41.5));
         fresh.val_designs = 16;
         fresh.val_deployed_score = Some(39.5);
-        copy_validation_figures(&mut recorded, &fresh);
+        recorded.attach_validation(&fresh);
         assert_eq!(recorded.update_of_iteration, Some(18));
         assert_eq!(recorded.imitation_loss, 0.5);
         assert_eq!(recorded.val_score, Some(41.5));
@@ -306,5 +312,169 @@ mod tests {
         assert_eq!(records.best_validation_tag(), Some(identity_tag("cuda:A")));
         // A new run never uses the fixed name.
         assert!(!RunRecords::default().best_validation_fixed_name);
+    }
+
+    /// P2-03: the session clock accumulates active wall time across resumed segments, excludes
+    /// downtime, and `persisted()` snapshots it without a live segment.
+    #[test]
+    fn session_clock_accumulates_resumed_wall_time_and_persisted_snapshots_without_a_live_segment()
+    {
+        let mut resumed: RunRecords = serde_json::from_value(serde_json::json!({
+            "history": [], "logs": [], "evaluations": [], "best_validation_score": null,
+            "skips": {"total": 0, "pending": 0}, "training_seconds": 0.0,
+            "wall_before_segment": 2.0,
+        }))
+        .unwrap();
+        assert_eq!(
+            resumed.wall_before_segment, 2.0,
+            "the resumed segment keeps its persisted wall time"
+        );
+        assert_eq!(
+            resumed.elapsed_wall_secs(),
+            2.0,
+            "before start_clock only the persisted wall time counts"
+        );
+        resumed.start_clock(Instant::now());
+        let elapsed = resumed.elapsed_wall_secs();
+        assert!(
+            elapsed >= 2.0,
+            "the live segment adds to the resumed wall time"
+        );
+        let persisted = resumed.persisted();
+        assert!(
+            persisted.wall_before_segment >= elapsed,
+            "persisted() snapshots the accumulated wall time"
+        );
+        assert!(
+            persisted.wall_before_segment >= 2.0,
+            "the snapshot never loses the resumed wall time"
+        );
+        assert!(
+            persisted.segment_started.is_none(),
+            "a persisted record starts without a live segment"
+        );
+        assert_eq!(persisted.elapsed_wall_secs(), persisted.wall_before_segment);
+
+        // A backdated start makes the live segment's contribution unambiguous without sleeping.
+        let mut live = RunRecords::default();
+        live.start_clock(
+            Instant::now()
+                .checked_sub(std::time::Duration::from_secs(3))
+                .unwrap(),
+        );
+        let persisted = live.persisted();
+        assert!(
+            persisted.wall_before_segment >= 3.0,
+            "persisted() folds the live segment into the wall time"
+        );
+        assert_eq!(
+            live.wall_before_segment, 0.0,
+            "the snapshot leaves the live record's clock running"
+        );
+        assert!(live.segment_started.is_some());
+        assert!(persisted.segment_started.is_none());
+    }
+
+    /// GUI-03: a stop requested after the iteration completed and before validation commits
+    /// saves the pending validation progress and reports the iteration as committed without
+    /// running validation.
+    #[test]
+    fn a_stop_before_validation_commit_saves_the_pending_validation_and_stays_committed() {
+        use std::{
+            path::Path,
+            sync::{
+                Arc,
+                atomic::{AtomicBool, Ordering},
+            },
+        };
+        let temporary = tempfile::tempdir().unwrap();
+        let mut raw: Vec<String> = [
+            "--fixture",
+            "--device",
+            "cpu",
+            "--tier",
+            "s",
+            "--workers",
+            "1",
+            "--batch-size",
+            "16",
+            "--mini-batch",
+            "8",
+            "--epochs",
+            "1",
+            "--updates-per-round",
+            "1",
+            "--label-every",
+            "2",
+            "--validation-every",
+            "1",
+            "--validation-designs",
+            "1",
+            "--iterations",
+            "1",
+            "--seed",
+            "42",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        raw.push("--save-stats".to_owned());
+        raw.push(
+            temporary
+                .path()
+                .join("telemetry.json")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        raw.push("--save-weights".to_owned());
+        raw.push(
+            temporary
+                .path()
+                .join("weights.ckpt.json")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        let crate::cli_args::Parsed::Run(parsed) =
+            crate::cli_args::parse_args(&raw).expect("fixture arguments")
+        else {
+            panic!("run arguments");
+        };
+        let (args, mut recovery) =
+            crate::cli_resume::prepare(*parsed, &raw).expect("fresh recovery session");
+        let split =
+            crate::cli_entry::load_split(&args, recovery.database_path(), recovery.output_plan())
+                .expect("fixture split");
+        let mut runner = TrainingRunner::new(crate::cli_args::build_config(&args), split)
+            .expect("fixture runner");
+        runner.iterate(&mut || true).unwrap().unwrap();
+        let mut records = recovery.take_records();
+        records.start_clock(Instant::now());
+        let console = Console::new();
+        let requested = Arc::new(AtomicBool::new(false));
+        let stop = StopRequest::stop_request_for_test(Arc::clone(&requested));
+        // The stop arrives after the iteration finished and before validation commits.
+        requested.store(true, Ordering::SeqCst);
+        let committed = after_iteration(
+            &mut runner,
+            &args,
+            &mut records,
+            &mut recovery,
+            1,
+            &console,
+            &stop,
+        )
+        .expect("the pending validation progress is saved");
+        assert!(
+            committed,
+            "a due validation commits the iteration even while it stays pending"
+        );
+        assert_eq!(recovery.phase(), ResumePhase::ValidationPending);
+        assert!(
+            runner.stats().last_validation.is_none(),
+            "validation did not run on the stop"
+        );
+        assert!(
+            Path::new(&args.stats_path).is_file(),
+            "the iteration progress was saved"
+        );
     }
 }

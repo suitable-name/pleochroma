@@ -1,8 +1,8 @@
-//! M6, pavilion depth and angles (blueprint 3.5): a control that shows what angles alone can do.
+//! M6, pavilion depth and angles: a control that shows what angles alone can do.
 //!
 //! Every pavilion facet tier gets its tangent multiplied by one factor (the axial stretch of the
 //! pavilion), clamped at the critical angle plus the safety margin. The pinned tiers cut after the
-//! first changed tier become picked meets first (H2), so they follow the change; the changed tiers that
+//! first changed tier become picked meets first, so they follow the change; the changed tiers that
 //! stay pinned turn about their girdle hinge (`mast_through`), so the girdle outline does not move.
 
 use super::{Applicability, BuildRefusal, Move, Seed, SeedLimits};
@@ -24,13 +24,22 @@ use std::collections::BTreeSet;
 /// Start values until the calibration sessions.
 pub const PAVILION_FACTORS: [f64; 4] = [0.94, 0.97, 1.03, 1.06];
 
+/// How far above the critical angle a pavilion that sits just under it is taken at least when it
+/// is steepened, in degrees: a smaller step stays inside the cutting error guard 4 tests (0.3).
+///
+/// Start value until the calibration.
+pub const PAVILION_CLEAR_OF_CRITICAL_DEG: f64 = 0.75;
+
+/// "Just under": at most this many degrees below the cleared angle.
+const NEAR_CRITICAL_DEG: f64 = 1.5;
+
 /// The smallest mast a hinge may give; a hinge behind the plane (or on the axis) gives less.
 const MIN_MAST: f64 = 1e-9;
 
 /// An angle that moves less than this, in degrees, is unchanged.
 const MIN_CHANGE_DEG: f64 = 1e-6;
 
-/// The weaknesses M6 is tried for (blueprint 3.6): the center ones, small tilt and depth.
+/// The weaknesses M6 is tried for: the center ones, small tilt and depth.
 const ADDRESSED: [WeaknessKind; 6] = [
     WeaknessKind::ViewerReflection,
     WeaknessKind::OneNoteCenter,
@@ -98,13 +107,17 @@ fn flat_order(base: &BaseAnalysis) -> Vec<usize> {
 ///
 /// A tier that follows a relation is left to its relation. A pinned tier without a hinge cannot turn
 /// and is left alone. With a factor below one a tier already under the critical angle plus the safety
-/// margin keeps its angle, and no tier goes below that floor.
+/// margin keeps its angle, and no tier goes below that floor. With a factor above one a tier just
+/// under the critical angle goes at least [`PAVILION_CLEAR_OF_CRITICAL_DEG`] above it.
 fn planned_changes(base: &BaseAnalysis, factor: f64) -> Result<Vec<Change>, BuildRefusal> {
     let facets = pavilion_facets(base);
     if facets.is_empty() {
         return Err(BuildRefusal::NotApplicable);
     }
     let floor = ((base.material.critical_angle_deg + SAFE_MARGIN_DEG) * 100.0).ceil() / 100.0;
+    let clear = ((base.material.critical_angle_deg + PAVILION_CLEAR_OF_CRITICAL_DEG) * 100.0)
+        .ceil()
+        / 100.0;
     let mut changes = Vec::new();
     for tier in facets {
         let Some(held) = base.design.tiers.get(tier) else {
@@ -121,6 +134,8 @@ fn planned_changes(base: &BaseAnalysis, factor: f64) -> Result<Vec<Change>, Buil
                 continue;
             }
             scaled.max(floor)
+        } else if magnitude < clear && clear - magnitude <= NEAR_CRITICAL_DEG {
+            scaled.max(clear)
         } else {
             scaled
         };
@@ -140,7 +155,7 @@ fn planned_changes(base: &BaseAnalysis, factor: f64) -> Result<Vec<Change>, Buil
     Ok(changes)
 }
 
-/// H2: turns the pinned pavilion tiers cut after the first changed tier into picked meets where they
+/// Turns the pinned pavilion tiers cut after the first changed tier into picked meets where they
 /// stand on a corner, in `design`. Returns the positions adopted, ascending.
 fn adopt_dependants(
     base: &BaseAnalysis,
@@ -231,6 +246,11 @@ fn move_params(
         .collect();
     record.amount = Some(params.factor);
     if let Some(&(_, old_deg, new_deg)) = changes.first() {
+        // A tier taken clear of the critical angle moved further than the factor asked for.
+        let ratio = new_deg.abs().to_radians().tan() / old_deg.abs().to_radians().tan();
+        if (ratio - params.factor).abs() > 0.005 {
+            record.amount = Some(ratio);
+        }
         record.angle_deg = Some(new_deg.abs());
         record.angle_offset_deg = Some(new_deg.abs() - old_deg.abs());
     }

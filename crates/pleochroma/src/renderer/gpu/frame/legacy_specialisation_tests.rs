@@ -15,21 +15,24 @@ use crate::{
 use super::{GpuFrameScene, GpuPipelineKind, classify_material};
 
 #[test]
-#[ignore = "over 60 s in the workspace run (2026-11-11); run on request: scripts/run_tests_on_request.sh"]
+#[ignore = "over 60 s in the workspace run; run on request: scripts/run_tests_on_request.sh"]
 fn legacy_wavefront_reuses_only_matching_dispersion_pipelines() {
     let Some(mut renderer) = renderer_or_skip("legacy_wavefront_dispersion_pipelines") else {
         return;
     };
     renderer.set_pipeline_kind(GpuPipelineKind::Wavefront);
-    if renderer.pipeline_kind() != GpuPipelineKind::Wavefront {
-        println!("adapter cannot bind the legacy wavefront pipeline; skipping");
+    if !crate::renderer::gpu::test_support::able_or_skip(
+        "legacy_wavefront_dispersion_pipelines",
+        renderer.pipeline_kind() == GpuPipelineKind::Wavefront,
+        "cannot bind the legacy wavefront pipeline",
+    ) {
         return;
     }
     assert!(
         renderer.wavefront_pipelines.is_empty(),
         "selection must not compile a generic kernel"
     );
-    let camera = Camera::new(0.35, 0.28, 5.0, 18.0);
+    let camera = Camera::new(0.35, 0.28, 5.0, 18.0).expect("a fixed pose is a valid camera");
     let planes = StandardGemCuts::standard_round_brilliant();
     let zircon = GemMaterial::by_name("Zircon").expect("built-in Zircon");
     let rutile = GemMaterial::by_name("Rutile").expect("built-in Rutile");

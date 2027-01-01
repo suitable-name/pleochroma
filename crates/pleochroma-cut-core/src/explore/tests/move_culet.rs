@@ -152,6 +152,43 @@ fn seeds_that_pass_the_gate_stay_cuttable() {
     }
 }
 
+/// A culet corner that collapses a tier is not seeded ahead of one that keeps it.
+///
+/// On the floating tier design the deepest corners (rank 0) cut the whole new tier
+/// to slivers of about 1e-15 of the stone's width squared (or to nothing), so the gate refused
+/// every such seed while they filled the seed budget. They are not seeds now: no seed of a limit of
+/// eight fails the gate on an undersized or vanished facet, and the corners that keep the tier
+/// (rank 1) are among the eight.
+#[test]
+fn a_culet_corner_that_collapses_a_tier_is_not_seeded_ahead_of_one_that_keeps_it() {
+    use crate::explore::types::GateFailureKind;
+    let design = super::golden::floating_pentalume();
+    let material = pleochroma::optics::materials::GemMaterial::by_name("Sapphire")
+        .expect("sapphire is built in");
+    let base = crate::explore::base::BaseAnalysis::build(&design, &material, None)
+        .expect("the floating tier base builds");
+    let seeds = CuletFacets.seeds(&base, &SeedLimits::new(8));
+    assert!(!seeds.is_empty(), "the move still seeds");
+    for seed in &seeds {
+        if let Err(failure) = check(&base, &seed.design, MoveFamily::Culet) {
+            assert!(
+                !matches!(
+                    failure.kind,
+                    GateFailureKind::UndersizedFacet | GateFailureKind::VanishedFacet
+                ),
+                "seed {} collapses its tier: {failure:?}",
+                seed.params.ordinal
+            );
+        }
+    }
+    assert!(
+        seeds
+            .iter()
+            .any(|seed| seed.params.extra.contains(&("corner_rank", 1.0))),
+        "a corner that keeps the tier is among the first eight seeds"
+    );
+}
+
 /// `build` refuses what its row refuses.
 #[test]
 fn build_refuses_what_its_row_refuses() {

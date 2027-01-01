@@ -60,6 +60,30 @@ fn parses_meet_instruction_drops_connector_words() {
     );
 }
 
+/// Connector words are dropped in any letter case; names keep their case.
+#[test]
+fn connector_words_are_dropped_in_any_letter_case() {
+    let names = |text: &str| match parse_meet_instruction(text) {
+        Some(MeetInstruction::Meet(names)) => names,
+        other => panic!("{text:?} read as {other:?}"),
+    };
+    assert_eq!(names("MEET P1 AND P2"), ["P1", "P2"]);
+    assert_eq!(names("Meet The Points P1, P2 And G1"), ["P1", "P2", "G1"]);
+    assert_eq!(names("MEETS AT POINT C1 WITH C2"), ["C1", "C2"]);
+    assert_eq!(names("meet OF TO OR P3"), ["P3"]);
+    assert_eq!(names("MEET a AND A"), ["a", "A"]);
+    assert_eq!(names("meet An P1"), ["An", "P1"]);
+    let schedule =
+        parse_asc("g 96 0\ny 1 n\nI 1.54\na 41 0.5 3 n C1 G MEET P1 AND P2\n").expect("must parse");
+    assert_eq!(
+        schedule.tiers[0].meet_instruction(),
+        Some(MeetInstruction::Meet(vec![
+            "P1".to_string(),
+            "P2".to_string()
+        ]))
+    );
+}
+
 /// The verb is a whole word: `Meets` and `Meeting` are the verb, `Meetpoint` too, and
 /// the connector words around the names are dropped rather than read as names.
 #[test]
@@ -86,6 +110,28 @@ fn meet_verb_is_a_word_and_connectors_are_dropped() {
         parse_meet_instruction("Meety"),
         Some(MeetInstruction::Other("Meety".to_string()))
     );
+}
+
+/// A name glued to the verb keeps its letter. Fails when the leading word
+/// `meets` is taken as the verb first (`MeetS1` then names `1`); the spaced forms fail when
+/// the plural verb is rejected instead.
+#[test]
+fn a_name_glued_to_the_verb_keeps_its_letter() {
+    for (note, expected) in [
+        ("MeetS1", &["S1"][..]),
+        ("Meets S1", &["S1"]),
+        ("meets1", &["s1"]),
+        ("Meet1", &["1"]),
+        ("Meets 1", &["1"]),
+        ("MeetS12, P2", &["S12", "P2"]),
+    ] {
+        let text = format!("g 96 0\ny 1 n\nI 1.54\na 41 0.5 3 n C1 G {note}\n");
+        let schedule = parse_asc(&text).expect("parses");
+        let Some(MeetInstruction::Meet(names)) = schedule.tiers[0].meet_instruction() else {
+            panic!("{note:?} must read as a meet");
+        };
+        assert_eq!(names, expected, "{note}");
+    }
 }
 
 #[test]

@@ -14,10 +14,6 @@ use pleochroma_net::library::{
 use pleochroma_vault::model::{file::AttachedFile, frosting::StoredTierFrosting};
 use std::fmt;
 
-/// The number of rows at which a [`LibraryRequest::Search`] answer is cut off by the worker
-/// (the vault's `SEARCH_RESULT_CAP`); an answer this long may be missing rows.
-const SEARCH_RESULT_CAP: usize = 1000;
-
 /// Why a browse request did not produce its result. `E` is the transport's own error.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BrowseError<E> {
@@ -54,7 +50,8 @@ impl<E: fmt::Debug + fmt::Display> std::error::Error for BrowseError<E> {}
 /// bounds, the sort order and an optional tag name.
 #[derive(Debug, Clone)]
 pub struct SearchSpec<'a> {
-    /// Free text matched against the design's title and designer.
+    /// Free text matched against the design's title, designer, design ID and the notes of its
+    /// tiers.
     pub text: &'a str,
     /// A shape name, or empty for any shape.
     pub shape: &'a str,
@@ -73,7 +70,11 @@ pub struct SearchSpec<'a> {
 pub struct SearchResults {
     /// The matching designs, in the requested order.
     pub items: Vec<DesignSummary>,
-    /// Whether the worker's row cap was reached: `items.len() >= 1000`, so more rows may match.
+    /// How many designs match, those left out by the row limit included.
+    pub matched: usize,
+    /// Matching designs a tilt filter left out because they have no current curves.
+    pub excluded_for_missing_curves: usize,
+    /// Whether `items` is only the first part of the matches.
     pub capped: bool,
 }
 
@@ -86,6 +87,26 @@ pub struct RemoteFilterOptions {
     pub gears: Vec<String>,
     /// The observed bounds of the numeric attributes.
     pub ranges: AttributeRangesWire,
+    /// The stored values the worker left out of `ranges` because they do not decode; empty
+    /// for complete bounds.
+    pub left_out: Vec<String>,
+}
+
+/// One design's record as a browse shows it.
+///
+/// The two cases are separate so that a record with rows left out cannot be taken for the
+/// whole design.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BrowsedRecord {
+    /// Every stored row of the design is in the record.
+    Complete(Box<DesignRecord>),
+    /// Stored rows of the design do not decode: the record is for showing only.
+    Incomplete {
+        /// The record without the damaged rows.
+        record: Box<DesignRecord>,
+        /// What is missing, one text per row.
+        left_out: Vec<String>,
+    },
 }
 
 /// A design's file, ready for the caller to open.
@@ -123,6 +144,11 @@ fn ask<T: LibraryTransport>(
     }
 }
 
+/// A count of the wire as a number of rows (saturating).
+fn count_from_wire(count: u32) -> usize {
+    usize::try_from(count).unwrap_or(usize::MAX)
+}
+
 /// Runs one [`LibraryRequest::Search`].
 ///
 /// # Errors
@@ -142,15 +168,28 @@ pub fn search<T: LibraryTransport>(
         tag_filter: spec.tag.map(str::to_owned),
     };
     match ask(transport, &request)? {
-        LibraryResponse::SearchResults { items, .. } => Ok(SearchResults {
-            capped: items.len() >= SEARCH_RESULT_CAP,
+        LibraryResponse::SearchResults {
             items,
-        }),
+            excluded_for_missing_curves,
+            matched_count,
+        } => {
+            // Never less than the rows that came.
+            let matched = count_from_wire(matched_count).max(items.len());
+            Ok(SearchResults {
+                capped: matched > items.len(),
+                matched,
+                excluded_for_missing_curves: count_from_wire(excluded_for_missing_curves),
+                items,
+            })
+        }
         _ => Err(BrowseError::Unexpected("Search")),
     }
 }
 
 /// Runs one [`LibraryRequest::FilterOptions`].
+///
+/// Bounds that leave damaged values out are still returned, with the values named in
+/// [`RemoteFilterOptions::left_out`].
 ///
 /// # Errors
 ///
@@ -167,13 +206,25 @@ pub fn filter_options<T: LibraryTransport>(
             shapes,
             gears,
             ranges,
+            left_out: Vec::new(),
+        }),
+        LibraryResponse::IncompleteFilterOptions {
+            shapes,
+            gears,
+            ranges,
+            left_out,
+        } => Ok(RemoteFilterOptions {
+            shapes,
+            gears,
+            ranges,
+            left_out,
         }),
         _ => Err(BrowseError::Unexpected("FilterOptions")),
     }
 }
 
 /// Fetches one design's record (rows and attachment metadata, not attachment bytes) by the
-/// worker's entry id.
+/// worker's entry id. A design with damaged rows comes back as [`BrowsedRecord::Incomplete`].
 ///
 /// # Errors
 ///
@@ -181,9 +232,12 @@ pub fn filter_options<T: LibraryTransport>(
 pub fn fetch_record<T: LibraryTransport>(
     transport: &T,
     entry_id: i64,
-) -> Result<DesignRecord, BrowseError<T::Error>> {
+) -> Result<BrowsedRecord, BrowseError<T::Error>> {
     match ask(transport, &LibraryRequest::FetchDesign { entry_id })? {
-        LibraryResponse::Design(record) => Ok(*record),
+        LibraryResponse::Design(record) => Ok(BrowsedRecord::Complete(record)),
+        LibraryResponse::IncompleteDesign { record, left_out } => {
+            Ok(BrowsedRecord::Incomplete { record, left_out })
+        }
         LibraryResponse::NotFound => Err(BrowseError::NotFound),
         _ => Err(BrowseError::Unexpected("FetchDesign")),
     }
@@ -340,23 +394,58 @@ mod tests {
             fetch_record(&transport, 99),
             Err(BrowseError::NotFound)
         ));
-        assert_eq!(fetch_record(&transport, 7).unwrap().entry_id, 7);
+        assert!(matches!(
+            fetch_record(&transport, 7),
+            Ok(BrowsedRecord::Complete(record)) if record.entry_id == 7
+        ));
+    }
+
+    /// A worker that states fewer matches than the rows it sends.
+    struct Miscounting;
+
+    impl LibraryTransport for Miscounting {
+        type Error = String;
+
+        fn request(&self, _: &LibraryRequest) -> Result<LibraryResponse, String> {
+            let row = design_summary(1, "Round", "https://example.test/1", "v1");
+            Ok(LibraryResponse::SearchResults {
+                items: vec![row.clone(), row],
+                excluded_for_missing_curves: 7,
+                matched_count: 1,
+            })
+        }
+
+        fn failure(_: &String) -> crate::Failure {
+            crate::Failure::Request
+        }
     }
 
     #[test]
     fn search_reports_capped() {
-        let few = one_design();
-        let results = search(&few, &spec()).unwrap();
-        assert_eq!(results.items.len(), 1);
-        assert!(!results.capped);
+        for (designs, rows, matched, capped) in [
+            (1, 1, 1, false),
+            (1000, 1000, 1000, false),
+            (1001, 1000, 1001, true),
+            (1200, 1000, 1200, true),
+        ] {
+            let summaries: Vec<DesignSummary> = (0..designs)
+                .map(|id| {
+                    design_summary(id, "Round", &format!("https://example.test/{id}"), "v1")
+                })
+                .collect();
+            let transport = FakeTransport::new(summaries, Vec::new()).for_browse();
+            let results = search(&transport, &spec()).unwrap();
+            assert_eq!(
+                (results.items.len(), results.matched, results.capped),
+                (rows, matched, capped),
+                "{designs} designs"
+            );
+        }
 
-        let summaries: Vec<DesignSummary> = (0..1000)
-            .map(|id| design_summary(id, "Round", &format!("https://example.test/{id}"), "v1"))
-            .collect();
-        let many = FakeTransport::new(summaries, Vec::new()).for_browse();
-        let results = search(&many, &spec()).unwrap();
-        assert_eq!(results.items.len(), 1000);
-        assert!(results.capped);
+        let results = search(&Miscounting, &spec()).unwrap();
+        assert_eq!(results.matched, 2);
+        assert_eq!(results.excluded_for_missing_curves, 7);
+        assert!(!results.capped);
     }
 
     #[test]
@@ -385,6 +474,41 @@ mod tests {
         let options = filter_options(&transport).unwrap();
         assert_eq!(options.shapes, vec!["Round".to_string()]);
         assert_eq!(options.gears, vec!["96".to_string()]);
+    }
+
+    /// A worker that answers every request with a reply that belongs to none of them.
+    struct OffTopic;
+
+    impl LibraryTransport for OffTopic {
+        type Error = String;
+
+        fn request(&self, _: &LibraryRequest) -> Result<LibraryResponse, String> {
+            Ok(LibraryResponse::DesignSourceNotAvailable)
+        }
+
+        fn failure(_: &String) -> crate::Failure {
+            crate::Failure::Request
+        }
+    }
+
+    #[test]
+    fn a_reply_of_another_kind_is_reported_as_unexpected() {
+        assert!(matches!(
+            search(&OffTopic, &spec()),
+            Err(BrowseError::Unexpected("Search"))
+        ));
+        assert!(matches!(
+            filter_options(&OffTopic),
+            Err(BrowseError::Unexpected("FilterOptions"))
+        ));
+        assert!(matches!(
+            fetch_record(&OffTopic, 7),
+            Err(BrowseError::Unexpected("FetchDesign"))
+        ));
+        assert!(matches!(
+            fetch_design_file(&OffTopic, 7),
+            Err(BrowseError::Unexpected("FetchDesignNative"))
+        ));
     }
 
     #[test]

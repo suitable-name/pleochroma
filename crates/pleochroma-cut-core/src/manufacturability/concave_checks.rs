@@ -4,22 +4,23 @@
 
 use super::{
     mesh_checks::polygon_area,
-    tool_cull::{Bound, Plane, boxes_separated, needed_planes, outside_stone},
+    tool_cull::{Bound, Plane, ball_misses, boxes_separated, needed_planes, outside_stone},
     warning::ManufacturabilityWarning,
 };
-use crate::design::Design;
+use crate::design::{AlignedMasts, ConcaveResolveError, Design};
 use glam::DVec3;
 use pleochroma::geometry::{
     meet_solver::SolvedTier,
     stone_metrics::{
-        SolidMesh, SolidMetrics, SolidStatus, TOOL_SEGMENTS, ToolBounds, build_solid_mesh,
-        build_solid_mesh_and_measure_with_vertices, build_solid_mesh_geom_from_flat, mesh_volume,
-        tessellate_tool, tool_bounds,
+        SolidIncompleteReason, SolidMesh, SolidMetrics, SolidStatus, TOOL_SEGMENTS, ToolBounds,
+        build_solid_mesh, build_solid_mesh_and_measure_with_vertices,
+        build_solid_mesh_geom_from_flat, mesh_volume, tessellate_tool, tool_bounds,
     },
     tool::ToolPrimitive,
 };
 // The tests build both meshes from the planes alone ([`sliver_warnings`], and `reference_tests`
 // through `super::*`).
+use self::extremes::{flat_extremes_lost, sets_extent, shrunk_extremes};
 #[cfg(test)]
 use pleochroma::geometry::stone_metrics::build_solid_mesh_geom;
 use std::{
@@ -27,9 +28,17 @@ use std::{
     sync::{Mutex, PoisonError},
 };
 
+use self::ending::Solids;
+pub(super) use self::ending::{CheckEnd, warnings_or_incomplete};
+
+mod ending;
+mod extremes;
 #[cfg(test)]
-#[path = "mesh_checks/reference_tests.rs"]
+mod incomplete_tests;
+#[cfg(test)]
 mod reference_tests;
+#[cfg(test)]
+mod walk_tests;
 
 /// A tool or overlap that removes less than this fraction of the stone's volume
 /// removes nothing a cutter could see: it is a graze, not a cut.
@@ -107,41 +116,38 @@ fn broken_through_facet(
     None
 }
 
-/// Which extremes of the flat stone's bounding box (`lo` and `hi`) the carved stone no longer
-/// reaches: `[axis][0]` is the low side and `[axis][1]` the high side, each `true` when the
-/// carved mesh's extent on that side falls short of the flat stone's by more than `eps`.
-///
-/// A tool that removes a vertex of an extreme does not shrink the stone when another vertex or
-/// a face still sets that extreme, so the extents, not the vertices, decide.
-fn shrunk_extremes(lo: DVec3, hi: DVec3, carved: &SolidMesh, eps: f64) -> [[bool; 2]; 3] {
-    let mut carved_lo = DVec3::splat(f64::INFINITY);
-    let mut carved_hi = DVec3::splat(f64::NEG_INFINITY);
-    for (_, ring) in &carved.rings {
-        for &vertex in ring {
-            carved_lo = carved_lo.min(vertex);
-            carved_hi = carved_hi.max(vertex);
-        }
-    }
-    std::array::from_fn(|axis| {
-        [
-            carved_lo[axis] > lo[axis] + eps,
-            carved_hi[axis] < hi[axis] - eps,
-        ]
-    })
-}
-
 /// Check 6 (concave designs only): the concave-tool warnings of an already-solved design.
 ///
 /// Empty for a design without concave tiers, and also when the tiers cannot be
 /// resolved (an invalid tier is reported by validation, not here), so planar
 /// manufacturability output never changes. See [`concave_tool_warnings`] for the warnings.
+/// A reconstruction refusal is reported as [`ManufacturabilityWarning::GeometryIncomplete`].
 #[must_use]
 pub fn check_concave_tools(
     design: &Design,
     solved: &[SolvedTier],
     min_facet_area_fraction_of_w2: f64,
 ) -> Vec<ManufacturabilityWarning> {
-    check_concave_tools_with_flat(design, solved, min_facet_area_fraction_of_w2, None)
+    warnings_or_incomplete(check_concave_tools_with_flat(
+        design,
+        solved,
+        min_facet_area_fraction_of_w2,
+        None,
+        &|| false,
+    ))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread asked check 6 for the warnings of a design with concave
+    /// tiers (a cache hit counts): the probe of the optimizer's flat-only path.
+    static CONCAVE_CHECK_REQUESTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The number of check-6 requests this thread made so far (see `CONCAVE_CHECK_REQUESTS`).
+#[cfg(test)]
+pub fn concave_check_requests() -> usize {
+    CONCAVE_CHECK_REQUESTS.with(std::cell::Cell::get)
 }
 
 /// The flat stone's one arrangement walk: the status of its mesh, and its metrics with its
@@ -165,21 +171,43 @@ impl FlatStone {
 
 /// [`check_concave_tools`] for a caller that already arranged the flat stone.
 ///
-/// `flat` is `FlatStone::of(&design.planes_from_solved(solved))`, which are the planes the
-/// concave tools are carved from; `None` arranges them here. The warnings are the same.
+/// `flat` is `FlatStone::of(&design.planes_from_solved(solved))`; `None` arranges those planes
+/// here. The tools are placed on that arrangement, so the flat stone is arranged once however
+/// the check is reached. Errors leave the cache unchanged.
 pub(super) fn check_concave_tools_with_flat(
     design: &Design,
     solved: &[SolvedTier],
     min_facet_area_fraction_of_w2: f64,
     flat: Option<FlatStone>,
-) -> Vec<ManufacturabilityWarning> {
+    stopped: &dyn Fn() -> bool,
+) -> Result<Vec<ManufacturabilityWarning>, CheckEnd> {
     if design.concave_tiers.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    let Ok((planes, tools, placements)) = design.geometry_from_solved(solved) else {
-        return Vec::new();
+    #[cfg(test)]
+    CONCAVE_CHECK_REQUESTS.with(|count| count.set(count.get() + 1));
+    let flat = if let Some(flat) = flat {
+        flat
+    } else {
+        // A mast list that does not match the design has no stone to check.
+        let Some(masts) = AlignedMasts::new(design, solved) else {
+            return Ok(Vec::new());
+        };
+        FlatStone::of(&design.planes_from_aligned(&masts))
     };
-    let preform_len = design.preform.planes().len();
+    if let SolidStatus::Incomplete { reason } = &flat.status {
+        return Err((*reason).into());
+    }
+    let measured = flat
+        .measured
+        .as_ref()
+        .map(|(metrics, vertices)| (metrics, vertices.as_slice()));
+    let (planes, tools, placements) = match design.geometry_on_flat(solved, measured) {
+        Ok(geometry) => geometry,
+        Err(ConcaveResolveError::Incomplete(reason)) => return Err(reason.into()),
+        Err(_) => return Ok(Vec::new()),
+    };
+    let preform_len = design.preform.plane_count();
     // The warnings cost many mesh builds, and the tier table asks on every refresh, so an
     // unchanged stone is answered from a small shared cache. The key holds every input the
     // warnings read, and a hit compares all of them, not just the hash.
@@ -190,35 +218,44 @@ pub(super) fn check_concave_tools_with_flat(
         &placements,
         min_facet_area_fraction_of_w2,
     );
-    let hit = cached_concave_warnings(
-        &CONCAVE_WARNINGS_CACHE
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner),
-        &key,
-    );
-    if let Some(hit) = hit {
-        return hit;
-    }
-    // Computed outside the lock: two threads asking for the same new stone may both
-    // compute it, which only costs time -- the answer depends on the inputs alone.
-    let warnings = concave_tool_warnings_with_flat(
-        &planes,
-        preform_len,
-        &tools,
-        &placements,
-        min_facet_area_fraction_of_w2,
-        flat,
-    );
-    remember_concave_warnings(key, &warnings);
-    warnings
+    check_and_cache_concave_warnings(&CONCAVE_WARNINGS_CACHE, key, || {
+        concave_tool_warnings_with_flat(
+            &planes,
+            preform_len,
+            &tools,
+            &placements,
+            min_facet_area_fraction_of_w2,
+            Some(flat),
+            Solids {
+                probe: build_solid_mesh,
+                stopped,
+            },
+        )
+    })
 }
 
-/// Stores `warnings` under `key` in [`CONCAVE_WARNINGS_CACHE`], dropping the oldest entry
-/// when it is full.
-fn remember_concave_warnings(key: ConcaveWarningsKey, warnings: &[ManufacturabilityWarning]) {
-    let mut cache = CONCAVE_WARNINGS_CACHE
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
+fn check_and_cache_concave_warnings(
+    cache: &ConcaveWarningsCache,
+    key: ConcaveWarningsKey,
+    check: impl FnOnce() -> Result<Vec<ManufacturabilityWarning>, CheckEnd>,
+) -> Result<Vec<ManufacturabilityWarning>, CheckEnd> {
+    let hit = cached_concave_warnings(&cache.lock().unwrap_or_else(PoisonError::into_inner), &key);
+    if let Some(hit) = hit {
+        return Ok(hit);
+    }
+    // Compute outside the lock. Only complete checks enter the shared cache.
+    let warnings = check()?;
+    remember_concave_warnings(cache, key, &warnings);
+    Ok(warnings)
+}
+
+/// Stores a complete result, dropping the oldest entry when the cache is full.
+fn remember_concave_warnings(
+    cache: &ConcaveWarningsCache,
+    key: ConcaveWarningsKey,
+    warnings: &[ManufacturabilityWarning],
+) {
+    let mut cache = cache.lock().unwrap_or_else(PoisonError::into_inner);
     if cached_concave_warnings(&cache, &key).is_some() {
         return;
     }
@@ -245,8 +282,8 @@ fn cached_concave_warnings(
 const CONCAVE_WARNINGS_CACHE_LEN: usize = 4;
 
 /// Oldest first; see [`check_concave_tools`].
-static CONCAVE_WARNINGS_CACHE: Mutex<Vec<(ConcaveWarningsKey, Vec<ManufacturabilityWarning>)>> =
-    Mutex::new(Vec::new());
+type ConcaveWarningsCache = Mutex<Vec<(ConcaveWarningsKey, Vec<ManufacturabilityWarning>)>>;
+static CONCAVE_WARNINGS_CACHE: ConcaveWarningsCache = Mutex::new(Vec::new());
 
 /// Everything [`concave_tool_warnings`] reads, as exact bits, plus a 64-bit hash of them.
 ///
@@ -311,7 +348,8 @@ impl ConcaveWarningsKey {
 /// `ToolRemovesHullVertex`), then every `ToolsOverlap` pair, then every `ConcaveSliver`
 /// by facet id.
 ///
-/// - **Misses**: the tool's convex polytope clipped to the stone has (almost) no
+/// - **Misses**: the actual ball or capsule has a separating plane, or
+///   the tool's convex polytope clipped to the stone has (almost) no
 ///   volume: it lies outside the stone or only grazes it. A missing tool is reported
 ///   alone, the other per-tool checks being moot.
 /// - **Enclosed**: the tool removes volume but touches no flat facet and no other tool, so
@@ -351,14 +389,18 @@ pub fn concave_tool_warnings(
     placements: &[(usize, usize)],
     min_facet_area_fraction_of_w2: f64,
 ) -> Vec<ManufacturabilityWarning> {
-    concave_tool_warnings_with_flat(
+    warnings_or_incomplete(concave_tool_warnings_with_flat(
         planes,
         preform_len,
         tools,
         placements,
         min_facet_area_fraction_of_w2,
         None,
-    )
+        Solids {
+            probe: build_solid_mesh,
+            stopped: &|| false,
+        },
+    ))
 }
 
 /// [`concave_tool_warnings`] for a caller that already arranged the flat stone `planes`
@@ -374,63 +416,50 @@ fn concave_tool_warnings_with_flat(
     placements: &[(usize, usize)],
     min_facet_area_fraction_of_w2: f64,
     flat: Option<FlatStone>,
-) -> Vec<ManufacturabilityWarning> {
+    solids: Solids<'_>,
+) -> Result<Vec<ManufacturabilityWarning>, CheckEnd> {
     let mut warnings = Vec::new();
     if tools.is_empty() {
-        return warnings;
+        return Ok(warnings);
     }
     let FlatStone {
         status: flat_status,
         measured,
     } = flat.unwrap_or_else(|| FlatStone::of(planes));
+    if let SolidStatus::Incomplete { reason } = flat_status {
+        return Err(reason.into());
+    }
     let Some((metrics, vertices)) = measured else {
-        return warnings;
+        return Ok(warnings);
     };
     let area_threshold = min_facet_area_fraction_of_w2 * metrics.width_axis * metrics.width_axis;
     let min_removed = REMOVED_VOLUME_FRACTION * metrics.volume;
     let eps = VERTEX_EPS * (1.0 + metrics.width_axis);
     let contact_floor = CONTACT_AREA_FRACTION * metrics.width_axis * metrics.width_axis;
-    let stone = stone_around(planes, &vertices, eps);
+    let stone = stone_around(planes, &vertices, eps, solids);
     let (lo, hi) = (stone.lo, stone.hi);
-    // The carved stone, once: its extents decide the hull warning and its facets the slivers.
-    // It is built from the flat mesh already held, which a stone that does not close never has.
-    let carved = match &flat_status {
-        SolidStatus::Closed(flat) => match build_solid_mesh_geom_from_flat(planes, tools, flat) {
-            SolidStatus::Closed(carved) => Some(carved),
-            _ => None,
-        },
-        _ => None,
-    };
+    let misses: Vec<bool> = tools.iter().map(|tool| ball_misses(tool, planes)).collect();
+    if (solids.stopped)() {
+        return Err(CheckEnd::Stopped);
+    }
+    let carved = carved_mesh(planes, tools, &misses, &flat_status)?;
     let shrunk = carved
         .as_ref()
         .map(|carved| shrunk_extremes(lo, hi, carved, EXTENT_FRACTION * (hi - lo).max_element()));
-    let overlaps = overlap_warnings(&stone, tools, min_removed);
+    let overlaps = overlap_warnings(&stone, tools, &misses, min_removed)?;
 
-    let polytopes: Vec<Vec<Plane>> = tools
-        .iter()
-        .map(|tool| tessellate_tool(tool, TOOL_SEGMENTS))
-        .collect();
-    for (k, polytope) in polytopes.iter().enumerate() {
+    for (k, tool) in tools.iter().enumerate() {
         let (tier, placement) = placements[k];
-        // An invalid tool has no polytope and no box; a tool wholly beyond a stone
-        // plane has no volume in the stone, so neither needs a mesh.
-        let removed = tool_bounds(&tools[k], TOOL_SEGMENTS)
-            .filter(|bounds| {
-                !polytope.is_empty() && !outside_stone(&Bound::Obb(bounds), planes, eps)
-            })
-            .and_then(|bounds| stone.clipped(&[(polytope.as_slice(), &bounds)]))
-            .filter(|(mesh, _)| mesh_volume(mesh) > min_removed);
-        let Some((removed, kept)) = removed else {
+        let cut = if misses[k] {
+            None
+        } else {
+            removed_by(&stone, tool, min_removed)?
+        };
+        let Some(Cut { polytope, areas }) = cut else {
             warnings.push(ManufacturabilityWarning::ToolMissesStone { tier, placement });
             continue;
         };
-
-        // `kept[id]` is the flat plane of mesh facet `id < kept.len()`; the rest are tool facets.
-        let areas = facet_areas(&removed);
-        if !areas
-            .iter()
-            .any(|(&id, &area)| id < kept.len() && area > contact_floor)
-        {
+        if !areas.iter().any(|&(_, area)| area > contact_floor) {
             // A tool that opens into another tool's cavity is reached through it.
             let opens_into_a_tool = overlaps.iter().any(|warning| {
                 matches!(warning, ManufacturabilityWarning::ToolsOverlap { a, b } if *a == k || *b == k)
@@ -440,13 +469,7 @@ fn concave_tool_warnings_with_flat(
             }
             continue;
         }
-        let touched: Vec<usize> = areas
-            .into_iter()
-            .filter(|&(id, area)| id < kept.len() && area >= area_threshold)
-            .map(|(id, _)| kept[id])
-            .collect();
-        let stroke_axis = (tools[k].sweep_kind != 0).then(|| tool_axis_f64(&tools[k]));
-        if let Some(facet) = broken_through_facet(planes, &touched, stroke_axis) {
+        if let Some(facet) = cut_breakthrough(tool, planes, &areas, area_threshold) {
             warnings.push(ManufacturabilityWarning::ToolBreaksThrough {
                 tier,
                 placement,
@@ -455,6 +478,9 @@ fn concave_tool_warnings_with_flat(
         }
 
         let mut removes_hull_vertex = false;
+        // Without a carved mesh the flat stone's surviving corners decide.
+        let lost =
+            shrunk.unwrap_or_else(|| flat_extremes_lost(&vertices, &polytope, (lo, hi), eps));
         for (vertex, &v) in vertices.iter().enumerate() {
             if !polytope.iter().all(|&(n, m)| n.dot(v) - m < -eps) {
                 continue;
@@ -466,7 +492,7 @@ fn concave_tool_warnings_with_flat(
                     vertex,
                 });
             }
-            removes_hull_vertex |= sets_extent(v, (lo, hi), eps, shrunk);
+            removes_hull_vertex |= sets_extent(v, (lo, hi), eps, lost);
         }
         if removes_hull_vertex {
             warnings.push(ManufacturabilityWarning::ToolRemovesHullVertex { tier, placement });
@@ -482,12 +508,106 @@ fn concave_tool_warnings_with_flat(
             area_threshold,
         ));
     }
-    warnings
+    Ok(warnings)
+}
+
+/// Only facets touched over a significant area count for a breakthrough.
+fn cut_breakthrough(
+    tool: &ToolPrimitive,
+    planes: &[Plane],
+    areas: &[(usize, f64)],
+    threshold: f64,
+) -> Option<usize> {
+    let touched: Vec<_> = areas
+        .iter()
+        .filter(|&&(_, area)| area >= threshold)
+        .map(|&(facet, _)| facet)
+        .collect();
+    let stroke_axis = (tool.sweep_kind != 0).then(|| tool_axis_f64(tool));
+    broken_through_facet(planes, &touched, stroke_axis)
+}
+
+/// The tool's polytope and the areas removed on the original flat facets.
+struct Cut {
+    polytope: Vec<Plane>,
+    areas: Vec<(usize, f64)>,
+}
+
+/// No cut for invalid tools, for tools beyond the stone, or for negligible volume.
+fn removed_by(
+    stone: &Stone<'_>,
+    tool: &ToolPrimitive,
+    min_removed: f64,
+) -> Result<Option<Cut>, CheckEnd> {
+    let Some(bounds) = tool_bounds(tool, TOOL_SEGMENTS) else {
+        return Ok(None);
+    };
+    if outside_stone(&Bound::Obb(&bounds), stone.planes, stone.slack) {
+        return Ok(None);
+    }
+    let polytope = tessellate_tool(tool, TOOL_SEGMENTS);
+    if polytope.is_empty() {
+        return Ok(None);
+    }
+    let Some((mesh, kept)) = stone.clipped(&[(&polytope, &bounds)])? else {
+        return Ok(None);
+    };
+    if mesh_volume(&mesh).partial_cmp(&min_removed) != Some(std::cmp::Ordering::Greater) {
+        return Ok(None);
+    }
+    // Only the first kept.len() facets are stone facets, the rest are the tool.
+    let areas = facet_areas(&mesh)
+        .into_iter()
+        .filter_map(|(id, area)| kept.get(id).map(|&facet| (facet, area)))
+        .collect();
+    Ok(Some(Cut { polytope, areas }))
+}
+
+/// Extents and sliver areas must exclude phantom cuts by the enlarged ball mesh.
+/// Only flat facet ids matter here. Keep original tool positions for all warnings.
+fn carved_mesh(
+    planes: &[Plane],
+    tools: &[ToolPrimitive],
+    misses: &[bool],
+    status: &SolidStatus,
+) -> Result<Option<SolidMesh>, SolidIncompleteReason> {
+    let flat = match status {
+        SolidStatus::Closed(flat) => flat,
+        SolidStatus::Incomplete { reason } => return Err(*reason),
+        SolidStatus::Unbounded { .. } | SolidStatus::Degenerate { .. } => return Ok(None),
+    };
+    let active;
+    let cutters = if misses.contains(&true) {
+        active = tools
+            .iter()
+            .zip(misses)
+            .filter_map(|(&tool, &miss)| (!miss).then_some(tool))
+            .collect::<Vec<_>>();
+        active.as_slice()
+    } else {
+        tools
+    };
+    completed_mesh(build_solid_mesh_geom_from_flat(planes, cutters, flat))
+}
+
+fn completed_mesh(status: SolidStatus) -> Result<Option<SolidMesh>, SolidIncompleteReason> {
+    match status {
+        SolidStatus::Closed(mesh) => Ok(Some(mesh)),
+        SolidStatus::Incomplete { reason } => Err(reason),
+        SolidStatus::Unbounded { .. } | SolidStatus::Degenerate { .. } => Ok(None),
+    }
 }
 
 /// The [`Stone`] of `planes` whose corners are `vertices`, with `eps` of slack.
-fn stone_around<'a>(planes: &'a [Plane], vertices: &[DVec3], eps: f64) -> Stone<'a> {
+fn stone_around<'a>(
+    planes: &'a [Plane],
+    vertices: &[DVec3],
+    eps: f64,
+    solids: Solids<'a>,
+) -> Stone<'a> {
     Stone {
+        probe: solids.probe,
+        stopped: solids.stopped,
         planes,
         lo: vertices
             .iter()
@@ -507,23 +627,6 @@ fn planes_meeting_at(planes: &[(DVec3, f64)], preform_len: usize, v: DVec3, eps:
         .count()
 }
 
-/// Whether the vertex `v` sets an extent of the stone `(lo, hi)` that the carved stone lost.
-///
-/// With no carved mesh to compare (`shrunk` is `None`), a removed extreme vertex is taken to
-/// shrink the stone.
-fn sets_extent(
-    v: DVec3,
-    (lo, hi): (DVec3, DVec3),
-    eps: f64,
-    shrunk: Option<[[bool; 2]; 3]>,
-) -> bool {
-    (0..3).any(|axis| {
-        let (low_side, high_side) = shrunk.map_or((true, true), |s| s[axis].into());
-        (low_side && (v[axis] - lo[axis]).abs() <= eps)
-            || (high_side && (v[axis] - hi[axis]).abs() <= eps)
-    })
-}
-
 /// The flat stone as the concave checks see it: its planes, the axis-aligned box around its
 /// vertices, and the slack the bounding tests allow for rounding.
 struct Stone<'a> {
@@ -531,6 +634,8 @@ struct Stone<'a> {
     lo: DVec3,
     hi: DVec3,
     slack: f64,
+    probe: fn(&[Plane]) -> SolidStatus,
+    stopped: &'a dyn Fn() -> bool,
 }
 
 impl Stone<'_> {
@@ -542,7 +647,13 @@ impl Stone<'_> {
     /// Leaves out the planes that cannot shape the result ([`needed_planes`]): a stone plane
     /// some tool lies strictly inside, and a tool plane the stone's box, or another tool's
     /// box, lies strictly inside.
-    fn clipped(&self, tools: &[(&[Plane], &ToolBounds)]) -> Option<(SolidMesh, Vec<usize>)> {
+    fn clipped(
+        &self,
+        tools: &[(&[Plane], &ToolBounds)],
+    ) -> Result<Option<(SolidMesh, Vec<usize>)>, CheckEnd> {
+        if (self.stopped)() {
+            return Err(CheckEnd::Stopped);
+        }
         let boxes: Vec<Bound<'_>> = tools
             .iter()
             .map(|&(_, bounds)| Bound::Obb(bounds))
@@ -568,10 +679,7 @@ impl Stone<'_> {
                     .map(|index| polytope[index]),
             );
         }
-        match build_solid_mesh(&all) {
-            SolidStatus::Closed(mesh) => Some((mesh, kept)),
-            _ => None,
-        }
+        Ok(completed_mesh((self.probe)(&all))?.map(|mesh| (mesh, kept)))
     }
 }
 
@@ -583,12 +691,17 @@ impl Stone<'_> {
 fn overlap_warnings(
     stone: &Stone<'_>,
     tools: &[ToolPrimitive],
+    misses: &[bool],
     min_removed: f64,
-) -> Vec<ManufacturabilityWarning> {
+) -> Result<Vec<ManufacturabilityWarning>, CheckEnd> {
     let mut warnings = Vec::new();
     let coarse: Vec<Option<(Vec<Plane>, ToolBounds)>> = tools
         .iter()
-        .map(|tool| {
+        .zip(misses)
+        .map(|(tool, &miss)| {
+            if miss {
+                return None;
+            }
             let bounds = tool_bounds(tool, OVERLAP_SEGMENTS)?;
             let polytope = tessellate_tool(tool, OVERLAP_SEGMENTS);
             (!polytope.is_empty()
@@ -611,7 +724,7 @@ fn overlap_warnings(
                 .clipped(&[
                     (polytope_a.as_slice(), box_a),
                     (polytope_b.as_slice(), box_b),
-                ])
+                ])?
                 .is_some_and(|(mesh, _)| mesh_volume(&mesh) > min_removed);
             if overlap {
                 warnings.push(ManufacturabilityWarning::ToolsOverlap {
@@ -622,7 +735,7 @@ fn overlap_warnings(
         }
     }
 
-    warnings
+    Ok(warnings)
 }
 
 /// `ConcaveSliver` for every facet the tools leave smaller than `area_threshold`, from the

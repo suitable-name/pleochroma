@@ -9,7 +9,10 @@ use pleochroma::geometry::{
 };
 use pleochroma_cut_core::{
     Design, PreformSpec,
-    native::{AttachmentBlob, AttachmentRole, DesignExtras, design_from_str, design_to_file},
+    native::{
+        AttachmentBlob, AttachmentRole, DesignExtras, design_file_to_string, design_from_str,
+        design_to_file,
+    },
 };
 use pleochroma_editor::{
     files::{InputFileKind, convert_foreign_design},
@@ -40,7 +43,8 @@ fn convert_native(source: &Source, adopt: bool) -> Result<Converted> {
     let original_text = std::str::from_utf8(&source.bytes).context("native design is not UTF-8")?;
     let mut file = native_format::parse(original_text).context("invalid native design")?;
     let mut loaded = design_from_str(original_text).context("native design cannot be restored")?;
-    let mut warnings = Vec::new();
+    // What the loader set aside or repaired is part of the report: a rewritten file can lack it.
+    let mut warnings = std::mem::take(&mut loaded.load_notes);
     let mut draft = loaded.draft;
     if draft {
         warnings.push("The source native document is already marked as a draft.".to_owned());
@@ -66,8 +70,11 @@ fn convert_native(source: &Source, adopt: bool) -> Result<Converted> {
         if adopted_meets > 0 {
             file.tiers = design_to_file(&loaded.design, None, &DesignExtras::default()).tiers;
         }
+        // The loader made every attachment name writable; the parsed table still holds the
+        // names as read, which the writer may refuse.
+        file.attachments = native_format::attachment_tables(&loaded.attachments);
         file.draft = draft;
-        file.version = file.version.max(file.needed_version());
+        file.raise_version_to_needed();
         checked_text(&file, &loaded.design)?
     };
     Ok(Converted {
@@ -99,11 +106,13 @@ fn convert_schedule(
             return Err(anyhow!("expected ASC, GEM or GCS cutting instructions"));
         }
     };
-    let schedule = asc::parse_asc(&text).context("invalid cutting instructions")?;
-    ensure!(
-        !schedule.tiers.is_empty(),
-        "the schedule has no facet tiers"
-    );
+    let schedule = asc::parse_asc(&text).map_err(|error| {
+        if matches!(error, asc::AscParseError::NoTierRecords) {
+            anyhow!("The cutting instructions hold no tiers, so there is no stone to convert.")
+        } else {
+            anyhow!(error).context("invalid cutting instructions")
+        }
+    })?;
     if kind == InputFileKind::Gcs {
         warnings.push(
             "GCS preview material and dispersion settings are not fully translated; the original GCS attachment preserves them. Supported facet frosting is imported."
@@ -161,8 +170,22 @@ fn infer_bounding_preform(
         .into_iter()
         .map(GpuFacetPlane::to_halfspace_f64)
         .collect();
-    let mesh = match build_solid_mesh(&planes) {
+    infer_preform_from_status(design, build_solid_mesh(&planes), warnings)
+}
+
+fn infer_preform_from_status(
+    design: &mut Design,
+    status: SolidStatus,
+    warnings: &mut Vec<String>,
+) -> bool {
+    let mesh = match status {
         SolidStatus::Closed(mesh) => mesh,
+        SolidStatus::Incomplete { reason } => {
+            warnings.push(format!(
+                "Source solid reconstruction did not finish ({reason}). Saved as a draft with the editor's default rough."
+            ));
+            return true;
+        }
         SolidStatus::Unbounded { .. } => {
             warnings.push(
                 "Source facets do not enclose a finite solid; saved as a draft with the editor's default rough."
@@ -224,7 +247,7 @@ fn verify_solved(design: &Design) -> Result<()> {
         .context("the native constraints do not solve")?;
     ensure!(
         !solved.is_empty(),
-        "the native document has no planar facet tiers"
+        "the native document has no planar tiers"
     );
     ensure!(solved.len() == design.tiers.len(), "tier count changed");
     ensure!(
@@ -257,8 +280,10 @@ fn original_attachment(source: &Source, kind: InputFileKind) -> AttachmentBlob {
 }
 
 fn checked_text(file: &native_format::DesignFile, expected: &Design) -> Result<String> {
-    let text = native_format::to_string(file).context("cannot write native design")?;
-    let parsed = native_format::parse(&text).context("written native document cannot be parsed")?;
+    // The checked writer: a material table this build would refuse to read back is an error here,
+    // not a document the converter writes and the editor then cannot open.
+    let text = design_file_to_string(file).context("cannot write native design")?;
+    let parsed = native_format::parse(&text).context("written native document cannot be read")?;
     ensure!(parsed == *file, "native serialization changed the document");
     let restored = design_from_str(&text).context("written native design cannot be restored")?;
     ensure!(
@@ -275,5 +300,30 @@ fn checked_text(file: &native_format::DesignFile, expected: &Design) -> Result<S
 }
 
 #[cfg(test)]
-#[path = "convert_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[test]
+fn incomplete_reconstruction_keeps_the_default_rough_for_the_draft() {
+    use pleochroma::geometry::stone_metrics::SolidIncompleteReason;
+    use pleochroma_cut_core::ScheduleMeta;
+
+    let preform = PreformSpec::block(2.0, 1.0, 4.0);
+    let mut design = Design::new(
+        preform,
+        ScheduleMeta::standard_round_brilliant(),
+        Vec::new(),
+    );
+    let original = design.preform.clone();
+    let mut warnings = Vec::new();
+    let reason = SolidIncompleteReason::ResourceLimit;
+    assert!(infer_preform_from_status(
+        &mut design,
+        SolidStatus::Incomplete { reason },
+        &mut warnings,
+    ));
+    assert_eq!(design.preform, original);
+    assert_eq!(warnings.len(), 1);
+    assert!(warnings[0].contains(&reason.to_string()));
+    assert!(warnings[0].contains("draft"));
+}

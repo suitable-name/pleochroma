@@ -1,3 +1,4 @@
+import { ModalScope, Shield } from "@pleochroma-kit/components/kit/modal.slint";
 import { Theme } from "../theme.slint";
 import { TutorialsModel } from "../models/tutorials.slint";
 import { HelpTopics } from "../models/help.slint";
@@ -7,13 +8,13 @@ import { TipButton } from "compact_controls.slint";
 // The welcome dialog a new user sees once (`PreferencesModel.first_run_tour_pending`), and
 // again from Edit > Preferences... ("Show the Welcome Tour Again"). Three answers, each of
 // which records that the welcome has been seen: take the tour (a short guide, "welcome-tour"),
-// start with a template (opens the New Design dialog), or not now. Mounted by `app.slint`
-// inside a wrapping `FocusScope`: Escape means "Not now" and Enter takes the tour.
-export component WelcomeDialog inherits Rectangle {
-    background: Theme.overlay-backdrop;
-
-    // Swallows clicks on the backdrop: the welcome closes only through one of its buttons.
-    TouchArea {}
+// start with a template (opens the New Design dialog), or decline. Escape declines and Enter takes the tour.
+export component WelcomeDialog inherits ModalScope {
+    title: "Welcome to Pleochroma Cut";
+    closes_outside: false;
+    can_confirm: true;
+    confirmed => { TutorialsModel.tour_start(); }
+    dismissed => { TutorialsModel.tour_dismiss(); }
 
     Rectangle {
         width: min(500px, parent.width - 40px);
@@ -26,7 +27,7 @@ export component WelcomeDialog inherits Rectangle {
         drop-shadow-color: Theme.modal-shadow;
         clip: true;
 
-        TouchArea {}
+        Shield {}
 
         content := VerticalLayout {
             padding: 20px;
@@ -69,7 +70,7 @@ export component WelcomeDialog inherits Rectangle {
                 }
                 TipButton {
                     text: "Take the 2-Minute Tour";
-                    hint: "Walk through the window step by step: where the stone, the tier list and the inspector are. Enter does the same.";
+                    hint: "Walk through the window step by step: where the stone, the tier table and the inspector are. Enter does the same.";
                     primary: true;
                     clicked => { TutorialsModel.tour_start(); }
                 }

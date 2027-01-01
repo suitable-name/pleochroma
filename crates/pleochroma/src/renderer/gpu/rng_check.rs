@@ -26,7 +26,10 @@ use crate::{
         cranley_patterson_rotate, hash_u32, low_discrepancy_base2, radical_inverse_base,
         wrapped_hero_wavelengths,
     },
-    renderer::gpu::compute,
+    renderer::gpu::{
+        compute,
+        self_check_error::{InCheck, SelfCheck},
+    },
 };
 
 const SHADER_SRC: &str = include_str!("../shaders/rng_equivalence.wgsl");
@@ -236,14 +239,29 @@ fn compare_record(
 /// thousands of ULP. See [`crate::renderer::gpu::ulp`] for why ULP rather than a relative epsilon.
 pub const FLOAT_ULP_BUDGET: u32 = 4;
 
-/// Absolute-difference floor for `jx`/`jy`/`hero_rand`/`lambdas` comparisons.
+/// Absolute tolerance of a unit-interval draw (`jx`, `jy`, `hero_rand`): [`FLOAT_ULP_BUDGET`]
+/// ULP of a value in `[0.5, 1)`, which is `f32::EPSILON / 2` apart.
 ///
-/// See [`crate::renderer::gpu::ulp::within_tolerance`]. `jx`/`jy` are a draw in `[0, 1)` minus
-/// `0.5`, so a one-ULP difference of the draw (6e-8 near `0.5`) becomes hundreds of thousands of
-/// ULP when the difference lands near zero. `1e-6` covers that and is 8 ULP of `0.5`, so for
-/// `hero_rand` and values of order one the ULP budget still decides. `lambdas` stays in
-/// `[380, 780]`, so the floor is inert there.
-pub const FLOAT_ABS_FLOOR: f32 = 1e-6;
+/// `jx`/`jy` are a draw in `[0, 1)` minus `0.5`, so a one-ULP difference of the draw (6e-8 near
+/// `0.5`) becomes hundreds of thousands of ULP when the result lands near zero. The error of the
+/// draw itself is bounded by its own spacing, so the comparison is absolute: the same tolerance
+/// holds at every value of the draw, and a draw of order one is judged at the same
+/// [`FLOAT_ULP_BUDGET`] ULP. The wavelength fields stay in `[380, 780]` and are judged
+/// by ULP distance alone.
+pub const DRAW_ABS_TOLERANCE: f32 = FLOAT_ULP_BUDGET as f32 * f32::EPSILON / 2.0;
+
+/// Whether a CPU and a GPU unit-interval draw agree within [`DRAW_ABS_TOLERANCE`]. A value that
+/// is not finite on either side never agrees.
+#[must_use]
+pub fn draw_agrees(cpu: f32, gpu: f32) -> bool {
+    cpu.is_finite() && gpu.is_finite() && (cpu - gpu).abs() <= DRAW_ABS_TOLERANCE
+}
+
+/// Whether a CPU and a GPU wavelength agree within [`FLOAT_ULP_BUDGET`] ULP.
+#[must_use]
+pub fn wavelength_agrees(cpu: f32, gpu: f32) -> bool {
+    crate::renderer::gpu::ulp::ulp_distance(cpu, gpu) <= FLOAT_ULP_BUDGET
+}
 
 /// One float field's ULP distance from the CPU reference, kept only when it's the
 /// running argmax -- see [`FloatUlpResult`].
@@ -274,8 +292,7 @@ pub struct FloatUlpArgmax {
 pub struct FloatUlpResult {
     /// Maximum tolerated ULP distance.
     pub budget: u32,
-    /// Max ULP among comparisons NOT exempted by [`FLOAT_ABS_FLOOR`] -- what
-    /// [`Self::passed`] checks against `budget`.
+    /// Max ULP among comparisons that are not draws exempted by [`DRAW_ABS_TOLERANCE`].
     pub max_ulp: u32,
     /// Max ULP among ALL comparisons, including exempted ones -- purely informational.
     pub max_raw_ulp: u32,
@@ -283,10 +300,14 @@ pub struct FloatUlpResult {
     pub argmax: Option<FloatUlpArgmax>,
     /// Number of comparisons that exceeded the budget.
     pub over_budget_count: usize,
-    /// Number of comparisons exempted by the absolute floor.
+    /// Number of draws inside [`DRAW_ABS_TOLERANCE`] whose ULP distance is past the budget.
     pub exempted_count: usize,
     /// Total values compared.
     pub total_values_compared: usize,
+    /// Worst absolute difference of a unit-interval draw (`jx`, `jy`, `hero_rand`).
+    pub max_abs_draw: f32,
+    /// Worst absolute difference of a wavelength (scale 380 to 780).
+    pub max_abs_wavelength: f32,
 }
 
 impl FloatUlpResult {
@@ -308,6 +329,8 @@ struct FloatUlpAccumulator {
     over_budget_count: usize,
     exempted_count: usize,
     total_values_compared: usize,
+    max_abs_draw: f32,
+    max_abs_wavelength: f32,
 }
 
 impl FloatUlpAccumulator {
@@ -320,15 +343,29 @@ impl FloatUlpAccumulator {
         c: f32,
         g: f32,
     ) {
-        use crate::renderer::gpu::ulp::{ulp_distance, within_tolerance};
+        use crate::renderer::gpu::ulp::ulp_distance;
 
         self.total_values_compared += 1;
         let ulp = ulp_distance(c, g);
         self.max_raw_ulp = self.max_raw_ulp.max(ulp);
+        let is_wavelength = field == "lambdas";
+        let diff = (c - g).abs();
+        if diff.is_finite() {
+            if is_wavelength {
+                self.max_abs_wavelength = self.max_abs_wavelength.max(diff);
+            } else {
+                self.max_abs_draw = self.max_abs_draw.max(diff);
+            }
+        }
 
-        if within_tolerance(c, g, FLOAT_ULP_BUDGET, FLOAT_ABS_FLOOR) {
+        let agrees = if is_wavelength {
+            wavelength_agrees(c, g)
+        } else {
+            draw_agrees(c, g)
+        };
+        if agrees {
             if ulp > FLOAT_ULP_BUDGET {
-                // Within tolerance only via the abs-floor clause: a near-zero exemption.
+                // A draw inside the absolute tolerance only: a near-zero exemption.
                 self.exempted_count += 1;
             } else {
                 self.max_ulp = self.max_ulp.max(ulp);
@@ -369,6 +406,8 @@ impl FloatUlpAccumulator {
             over_budget_count: self.over_budget_count,
             exempted_count: self.exempted_count,
             total_values_compared: self.total_values_compared,
+            max_abs_draw: self.max_abs_draw,
+            max_abs_wavelength: self.max_abs_wavelength,
         }
     }
 }
@@ -378,15 +417,19 @@ impl FloatUlpAccumulator {
 /// Exercises `num_pixels * num_samples` `(pixel, sample)` pairs, each carrying
 /// [`NUM_BOUNCES`] bounces.
 ///
+/// # Errors
+///
+/// A [`SelfCheckError`](crate::renderer::gpu::self_check_error::SelfCheckError) naming the check
+/// when the dispatch or the readback fails or the context recorded a GPU failure.
+///
 /// # Panics
 ///
-/// Panics if the context recorded a GPU failure, and on `wgpu` API misuse.
-#[must_use]
+/// On `wgpu` API misuse.
 pub fn run(
     ctx: &crate::renderer::gpu::GpuContext,
     num_pixels: u32,
     num_samples: u32,
-) -> RngCheckResult {
+) -> SelfCheck<RngCheckResult> {
     let total = (num_pixels as usize) * (num_samples as usize);
 
     let params = Params {
@@ -424,10 +467,10 @@ pub fn run(
         &pipeline,
         &bind_group,
         (workgroups, 1, 1),
-    );
+    )
+    .in_check("rng_check::run")?;
 
-    let gpu_records: Vec<RngRecord> = compute::readback(&ctx.device, &ctx.queue, &out_buf, total);
-    ctx.assert_no_failure("rng_check::run");
+    let gpu_records: Vec<RngRecord> = ctx.checked_readback(&out_buf, total, "rng_check::run")?;
 
     // Both tiers walk every record in one pass. Tier 1's diagnostic list caps at 64
     // entries (plenty to diagnose a break), but that cap must not cut the Tier 2 scan
@@ -446,16 +489,47 @@ pub fn run(
         float_acc.record(pixel, sample, &cpu, gpu_record);
     }
 
-    RngCheckResult {
+    Ok(RngCheckResult {
         total_records: total,
         mismatches,
         float_ulp: float_acc.finish(),
-    }
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// A unit-interval draw is judged by an absolute tolerance of
+    /// `FLOAT_ULP_BUDGET` ULP of `[0.5, 1)`, so 0.75 against 0.75 + 8 ULP fails, 0.001 against
+    /// 0.001 + 2e-7 passes, 0.001 against 0.001 + 5e-7 fails; a wavelength is judged by ULP alone,
+    /// so 550 against 550 + 8 ULP fails.
+    #[test]
+    fn the_float_floor_leaves_the_ulp_budget_in_charge_for_draws_of_order_one() {
+        let draw = 0.75_f32;
+        let off = f32::from_bits(draw.to_bits() + 8);
+        assert!(!draw_agrees(draw, off));
+        assert!(draw_agrees(0.001, 0.001 + 2e-7));
+        assert!(!draw_agrees(0.001, 0.001 + 5e-7));
+        assert!(!draw_agrees(f32::NAN, 0.5));
+        let wavelength = 550.0_f32;
+        let off = f32::from_bits(wavelength.to_bits() + 8);
+        assert!(!wavelength_agrees(wavelength, off));
+        assert!(wavelength_agrees(
+            wavelength,
+            f32::from_bits(wavelength.to_bits() + FLOAT_ULP_BUDGET)
+        ));
+    }
+
+    /// The header of `rng_equivalence.wgsl` states the float budget the check enforces
+    /// (it said 1 ULP while the check allows [`FLOAT_ULP_BUDGET`]).
+    #[test]
+    fn the_shader_header_states_the_float_ulp_budget_the_check_enforces() {
+        let expected = format!("`FLOAT_ULP_BUDGET` ({FLOAT_ULP_BUDGET} ULP)");
+        assert!(
+            SHADER_SRC.contains(&expected),
+            "the shader header must contain {expected}"
+        );
+    }
 
     /// The GPU computes the CPU's seed, rotations and per-bounce hash draws bit for bit
     /// (Tier 1 of this module). Skips without an adapter; `PLEOCHROMA_REQUIRE_GPU=1` makes
@@ -468,7 +542,7 @@ mod tests {
         ) else {
             return;
         };
-        let result = run(&ctx, 257, 96);
+        let result = run(&ctx, 257, 96).expect("the rng self-check runs");
         assert_eq!(result.total_records, 257 * 96);
         assert!(
             result.tier1_passed(),

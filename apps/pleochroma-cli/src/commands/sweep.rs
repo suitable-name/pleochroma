@@ -25,19 +25,14 @@ use crate::{
     outcome::{CliError, CommandResult, Outcome},
     stone::analyze,
 };
-use pleochroma_cut_core::{
-    Design,
-    optimize::{CANONICAL_LIGHT_PITCH, CANONICAL_LIGHT_YAW},
-};
-use pleochroma_editor::{
-    solve_policy::design_to_gpu_planes_from_solved,
-    sweep::{
-        SweepError, SweepMetric, SweepOptions, SweepOutcome, SweepRange, SweepRow, SweepScene,
-        best_flags, default_worker_count, plan_sweep, sweep_csv, sweep_tier_angle,
-    },
+use pleochroma::color::metrics::FIGURE_MODEL_VERSION;
+use pleochroma_cut_core::{CANONICAL_LIGHTING_PRESET, Design};
+use pleochroma_editor::sweep::{
+    SweepError, SweepMetric, SweepOptions, SweepOutcome, SweepRange, SweepRow, best_flags,
+    default_worker_count, plan_sweep, sweep_csv, sweep_tier_angle,
 };
 use serde_json::{Map, Value, json};
-use std::sync::atomic::AtomicBool;
+use std::{fmt::Write as _, sync::atomic::AtomicBool};
 
 /// The decimals of a figure in JSON, as in the CSV.
 const FIGURE_DECIMALS: i32 = 4;
@@ -78,6 +73,7 @@ fn sweep_error(error: &SweepError) -> CliError {
         | SweepError::Vertical { .. } => CliError::design(error.to_string()),
         SweepError::BadNumber(_)
         | SweepError::StepNotPositive
+        | SweepError::StepTooSmall { .. }
         | SweepError::OutOfBounds { .. }
         | SweepError::TooManySteps { .. } => CliError::usage(error.to_string()),
     }
@@ -182,6 +178,7 @@ fn text_report(header: &Header<'_>, outcome: &SweepOutcome, metrics: &[SweepMetr
             ),
         ),
     ]);
+    let _ = writeln!(text, "Figure model {FIGURE_MODEL_VERSION}");
     text.push('\n');
     text.push_str(&rows_table(outcome, metrics));
     let best: Vec<String> = best_angles(outcome, metrics)
@@ -249,6 +246,7 @@ fn json_report(header: &Header<'_>, outcome: &SweepOutcome, metrics: &[SweepMetr
         "current_deg": json_optional(Some(outcome.current_deg), FIGURE_DECIMALS),
         "material": header.material,
         "lighting": header.lighting,
+        "figure_model": FIGURE_MODEL_VERSION,
         "tilt_average": outcome.tilt_average,
         "requested": outcome.requested,
         "rows": rows,
@@ -273,18 +271,9 @@ fn execute(loaded: &Loaded, catalogue: &Catalogue, args: &SweepArgs) -> CommandR
         step_deg: args.step_deg,
     };
     let plan = plan_sweep(design, tier, range).map_err(|error| sweep_error(&error))?;
-    let analysis = analyze(design);
-    // Sized by the design's girdle diameter (at the design's current angles), like the render.
-    let gem = scoring.sized_gem(
-        design,
-        &design_to_gpu_planes_from_solved(design, analysis.require_stone(design)?),
-    );
-    let scene = SweepScene {
-        material: &gem,
-        environment: args
-            .lighting
-            .studio(1.0, CANONICAL_LIGHT_YAW, CANONICAL_LIGHT_PITCH),
-    };
+    analyze(design).require_stone(design)?;
+    // The material is resolved once; every row rates it on its own solved stone, sized by the
+    // design's girdle width like the render, and scores it under the grading tray.
     let options = SweepOptions {
         tilt_average: args.tilt,
         workers: default_worker_count(),
@@ -292,7 +281,7 @@ fn execute(loaded: &Loaded, catalogue: &Catalogue, args: &SweepArgs) -> CommandR
     let outcome = sweep_tier_angle(
         design,
         &plan,
-        &scene,
+        &scoring.resolved,
         &options,
         &AtomicBool::new(false),
         &|_, _| {},
@@ -302,7 +291,7 @@ fn execute(loaded: &Loaded, catalogue: &Catalogue, args: &SweepArgs) -> CommandR
     let header = Header {
         loaded,
         material: &scoring.label,
-        lighting: lighting_name(args.lighting),
+        lighting: lighting_name(CANONICAL_LIGHTING_PRESET),
         notes: &notes,
     };
     let metrics = shown_metrics(args.tilt);
@@ -326,7 +315,7 @@ fn execute(loaded: &Loaded, catalogue: &Catalogue, args: &SweepArgs) -> CommandR
 /// range cannot be swept, or the design is not a usable stone.
 pub fn run(args: &SweepArgs) -> CommandResult {
     let (loaded, catalogue) = open(&args.design, args.db.as_deref())?;
-    execute(&loaded, &catalogue, args)
+    loaded.with_load_notes(execute(&loaded, &catalogue, args))
 }
 
 #[cfg(test)]
@@ -336,7 +325,6 @@ mod tests {
         outcome::{EXIT_DESIGN, EXIT_OK, EXIT_USAGE},
         testing,
     };
-    use pleochroma_cut_core::CANONICAL_LIGHTING_PRESET;
     use std::path::PathBuf;
 
     /// The tier the tests sweep, and its angle in `design`.
@@ -359,13 +347,30 @@ mod tests {
             csv: None,
             json: false,
             material: None,
-            lighting: CANONICAL_LIGHTING_PRESET,
             db: None,
         }
     }
 
     fn loaded() -> Loaded {
         Loaded::in_memory(testing::brilliant_at_172(), "brilliant.psdd")
+    }
+
+    /// Fails when the report of a sweep does not name the figure model of its values.
+    #[test]
+    fn the_json_names_the_figure_model() {
+        let design = testing::brilliant_at_172();
+        let mut wanted = args(&design, 1.0, 1.0);
+        wanted.json = true;
+        let outcome = execute(&loaded(), &Catalogue::default(), &wanted).expect("sweeps");
+        let value: Value = serde_json::from_str(&outcome.stdout).expect("valid JSON");
+        assert_eq!(value["figure_model"], 2);
+        wanted.json = false;
+        let text = execute(&loaded(), &Catalogue::default(), &wanted).expect("sweeps");
+        assert!(
+            text.stdout.contains("\nFigure model 2\n"),
+            "{}",
+            text.stdout
+        );
     }
 
     #[test]
@@ -570,7 +575,6 @@ mod tests {
             csv: None,
             json: true,
             material: None,
-            lighting: CANONICAL_LIGHTING_PRESET,
             db: None,
         };
         let loaded = Loaded::in_memory(design, "fixture.psdd");

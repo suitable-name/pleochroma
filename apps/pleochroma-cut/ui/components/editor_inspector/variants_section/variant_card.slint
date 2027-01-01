@@ -1,0 +1,239 @@
+import { Theme } from "../../../theme.slint";
+import { PopupPlace } from "../../../models/popup_place.slint";
+import { VariantsModel, VariantRowData } from "../../../models/variants.slint";
+import { KitBadge, KitIconButton, KitIcons } from "../../kit/kit.slint";
+import { KitMenu, KitMenuItem } from "@pleochroma-kit/components/kit/menu.slint";
+import { R3Button } from "../../kit/r3c.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
+
+// One saved variant, as a card: its picture, its name (with "Working From" while new variants are
+// made from it), where it came from and when, its note, and Open as the one button. Rename, Note
+// and Delete are in the "..." menu.
+//
+// With the keyboard: Tab reaches the card; Enter opens the variant, F2 renames it, Delete deletes
+// it (after the question) and Space opens the menu, in which the arrow keys move, Enter chooses
+// and Escape closes. The card has one fixed height, so the list can be virtualised.
+export component VariantRowView inherits Rectangle {
+    in property <VariantRowData> entry;
+    // Saving, renaming and deleting are allowed (a design is open and nothing is running).
+    in property <bool> can_edit;
+    // Opening is allowed as well (the guide has not switched off undo and redo).
+    in property <bool> can_open;
+    callback open_requested();
+    // Tab brought the keyboard focus to the card: the list and the page scroll to show it.
+    callback keyboard_focused();
+    // A delete of this card was asked for: the list keeps its place for the keyboard.
+    callback delete_requested();
+    // Rename or Note was asked for on this card.
+    callback form_requested();
+    // The delete question is open: the card answers Escape only.
+    in property <bool> asking;
+    callback question_cancelled();
+    // Whether the card holds the keyboard, and the way to give it the keyboard.
+    out property <bool> held: row_keys.has-focus;
+    public function take_focus() {
+        row_keys.focus();
+    }
+
+    // Why a button is switched off.
+    property <string> busy_hint: "Switched off while something is being worked out.";
+
+    height: 88px;
+    background: root.entry.opened_from ? Theme.surface-selected : Theme.surface-raised;
+    border-radius: 10px;
+    border-width: (root.entry.opened_from || row_keys.has-focus) ? 2px : 1px;
+    border-color: row_keys.has-focus ? Theme.accent-cyan-hover : (root.entry.opened_from ? Theme.accent-cyan : Theme.border-subtle);
+    accessible-role: AccessibleRole.list-item;
+    // A screen reader (and the UI harness) learns which card has the keyboard focus.
+    accessible-item-selected: row_keys.has-focus;
+    accessible-label: root.entry.name + (root.entry.opened_from ? ", working from this one" : "") + ", " + root.entry.age;
+    accessible-description: root.entry.note + " Enter opens, F2 renames, Delete deletes, Space opens the menu.";
+
+    row_keys := FocusScope {
+        width: 100%;
+        height: 100%;
+        // Tab and Shift+Tab only: a click must not move the card under the pointer.
+        focus-gained(reason) => {
+            if reason == FocusReason.tab-navigation {
+                root.keyboard_focused();
+            }
+        }
+        key-pressed(event) => {
+            if root.asking {
+                if event.text == Key.Escape {
+                    root.question_cancelled();
+                    return accept;
+                }
+                return reject;
+            }
+            if event.text == Key.Return && root.can_open {
+                root.open_requested();
+                return accept;
+            }
+            if event.text == Key.F2 && root.can_edit {
+                root.form_requested();
+                VariantsModel.begin_rename(root.entry.key);
+                return accept;
+            }
+            if event.text == Key.Delete && root.can_edit {
+                root.delete_requested();
+                VariantsModel.begin_delete(root.entry.key);
+                return accept;
+            }
+            if event.text == Key.Space {
+                VariantsModel.menu_entry = root.entry;
+                menu.show();
+                return accept;
+            }
+            reject
+        }
+    }
+
+    Tooltip { TooltipText { text: @markdown("Saved \{root.entry.exact}"); } }
+
+    HorizontalLayout {
+        padding: 6px;
+        padding-right: 8px;
+        spacing: 12px;
+
+        Rectangle {
+            width: 64px;
+            background: Theme.surface-sunken;
+            border-radius: 8px;
+            clip: true;
+
+            if root.entry.has_picture: Image {
+                source: root.entry.picture;
+                width: 100%;
+                height: 100%;
+                image-fit: contain;
+            }
+            if !root.entry.has_picture && !root.entry.picture_loading: Text {
+                text: "No picture";
+                font-size: 9px;
+                color: Theme.text-muted;
+                wrap: word-wrap;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 3px;
+
+            HorizontalLayout {
+                spacing: 8px;
+                Text {
+                    text: root.entry.name;
+                    font-size: 13px;
+                    font-weight: 700;
+                    color: Theme.text-primary;
+                    overflow: elide;
+                    vertical-alignment: center;
+                }
+                if root.entry.opened_from: VerticalLayout {
+                    alignment: center;
+                    KitBadge {
+                        text: "Working From";
+                        fill: Theme.accent-cyan-surface;
+                        ink: Theme.accent-cyan;
+                    }
+                }
+                Rectangle { horizontal-stretch: 1; }
+            }
+            Text {
+                text: root.entry.parent == "" ? root.entry.age : root.entry.parent + " · " + root.entry.age;
+                font-size: 11px;
+                color: Theme.text-muted;
+                overflow: elide;
+            }
+            if root.entry.note != "": Text {
+                text: root.entry.note;
+                font-size: 11px;
+                color: Theme.text-secondary;
+                overflow: elide;
+            }
+        }
+
+        VerticalLayout {
+            alignment: center;
+            R3Button {
+                text: "Open";
+                reader_label: "Open " + root.entry.name;
+                h: 28px;
+                hint: root.can_open
+                    ? "Replace the open design with this variant.\nIt is one undo step, so Undo takes it back."
+                    : "Opening is switched off while something is being worked\nout or the lesson has switched off Undo and Redo.";
+                enabled: root.can_open;
+                clicked => { root.open_requested(); }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            more_button := KitIconButton {
+                d: KitIcons.more;
+                size: 28px;
+                icon_size: 15px;
+                label: "More for " + root.entry.name;
+                hint: "Rename, edit the note of, or delete this variant.";
+                clicked => {
+                    VariantsModel.menu_entry = root.entry;
+                    menu.show();
+                }
+            }
+        }
+    }
+
+    // Acts on `VariantsModel.menu_entry`, which the button above copies from this row: the popup
+    // reads no variant of the row itself (see `VariantsModel.menu_entry`).
+    menu := PopupWindow {
+        x: root.width - 190px;
+        y: PopupPlace.offset_y(root.absolute-position.y, root.height, self.height, -8px);
+        width: 180px;
+        height: PopupPlace.fit_height(root.absolute-position.y, root.height, list.wanted_height, -8px);
+        close-policy: close-on-click-outside;
+        list := KitMenu {
+            title: "Actions for " + VariantsModel.menu_entry.name;
+            close => { menu.close(); }
+            KitMenuItem {
+                text: "Rename";
+                label: "Rename " + VariantsModel.menu_entry.name;
+                hint: "Change the name of this variant.";
+                reason: root.busy_hint;
+                enabled: root.can_edit;
+                activated => {
+                    menu.close();
+                    root.form_requested();
+                    VariantsModel.begin_rename(VariantsModel.menu_entry.key);
+                }
+            }
+            KitMenuItem {
+                text: "Note";
+                label: "Edit the Note of " + VariantsModel.menu_entry.name;
+                hint: "Write or change the note that goes with this variant.";
+                reason: root.busy_hint;
+                enabled: root.can_edit;
+                activated => {
+                    menu.close();
+                    root.form_requested();
+                    VariantsModel.begin_note(VariantsModel.menu_entry.key);
+                }
+            }
+            KitMenuItem {
+                text: "Delete";
+                label: "Delete " + VariantsModel.menu_entry.name;
+                danger: true;
+                hint: "Delete this variant from your library. You are asked\nfirst, and a deleted variant cannot be brought back.";
+                reason: root.busy_hint;
+                enabled: root.can_edit;
+                activated => {
+                    menu.close();
+                    root.delete_requested();
+                    VariantsModel.begin_delete(VariantsModel.menu_entry.key);
+                }
+            }
+        }
+    }
+}

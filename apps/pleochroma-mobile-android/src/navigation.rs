@@ -1,10 +1,10 @@
 //! The Android Back commit (API 33+, from `BackNavigationController` through JNI).
 //!
-//! It calls `Navigation.commit` directly. It used to dispatch an Escape key and let
-//! `AppWindow`'s root `FocusScope` commit, but a key only reaches the item that has keyboard
-//! focus: once a text field, choice field or stepper had taken focus and its page was hidden,
-//! Slint dropped the focus altogether (`WindowInner::process_key_input`), every later Escape
-//! went nowhere, and Back never did anything again. The app has no `PopupWindow` that Escape
+//! It calls `Navigation.commit` directly. It does not dispatch an Escape key for
+//! `AppWindow`'s root `FocusScope` to commit: a key only reaches the item that has keyboard
+//! focus: once a text field, choice field or stepper has taken focus and its page is hidden,
+//! Slint drops the focus altogether (`WindowInner::process_key_input`), every later Escape
+//! goes nowhere, and Back does nothing. The app has no `PopupWindow` that Escape
 //! would have to close first. `commit` checks the target and the version and advances the
 //! version itself, so a duplicate queued callback for the same gesture is still rejected.
 use crate::{AppWindow, Navigation};

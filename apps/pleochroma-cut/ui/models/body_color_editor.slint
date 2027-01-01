@@ -1,70 +1,94 @@
-// State of the path-aware L*C*h colour editor (`components/material_editor/lch_editor.slint`).
+// State of the path-aware L*C*h color editor (`components/material_editor/lch_editor.slint`).
 //
 // Tone (L*), Chroma (C*) and Hue (h) are the sliders' values, under D65. Rust solves the
-// colour for the design's reference path on a background thread (`gui::editor::render_color`,
+// color for the design's reference path on a background thread (`gui::editor::render_color`,
 // using `pleochroma_editor::lch_color`) and pushes the swatches of the
-// solved colour at 3 mm / 5 mm / 10 mm / "this stone", the reachability badge and `busy`.
+// solved color in stones 3, 5 and 10 mm wide and in this stone, the reachability badge and `busy`.
 // Nothing is stored in the design until `apply_requested` (one undoable edit).
+// The places that can show the color editor.
+export enum ColorEditorHost { none, stone-tab, picture, material-dialog }
+
 export global BodyColorEditorModel {
     in-out property <float> tone: 55.0;
     in-out property <float> chroma: 40.0;
     in-out property <float> hue: 260.0;
-    // The solved colour as it looks at each reference path, with its caption.
+    // The sliders' color on the screen, moved into what a screen can show: where the picker opens.
+    in property <color> edited_color;
+    // The solved color as it looks in stones of three sizes and in this stone, with its caption.
     in property <[color]> swatches: [];
     in property <[string]> swatch_labels: [];
-    // "Reachable (Delta E 0.8)" or the distance of the closest reachable colour.
+    // "Reachable (Delta E 0.8)" or the distance of the closest reachable color.
     in property <string> badge_text: "";
     in property <bool> reachable: true;
     // A solve is running.
     in property <bool> busy: false;
-    // At least one solve has finished since the editor opened, so "Apply colour" has something.
+    // At least one solve has finished since the editor opened, so "Apply color" has something.
     in property <bool> has_solution: false;
 
-    // Where "Apply colour" stores the solve: 0 = the open design's material (Design settings and
-    // the toolbar's color popup while the picture shows the open design), 1 = the material editor dialog's colour (kept
-    // in the dialog until Save). The caller sets it just before `open_requested()`.
-    in-out property <int> target: 0;
+    // The place that shows the editor now. A place mounts its editor only while it is the open one.
+    in property <ColorEditorHost> open_host: ColorEditorHost.none;
 
-    // The design target (0) has one colour row per direction of the stone: one for a material that
-    // looks the same in every direction, "Along the Axis" and "Across the Axis" for a uniaxial one,
-    // "Alpha", "Beta" and "Gamma" for a biaxial one (`pleochroma_editor::lch_color::axis_rows`).
-    // The three sliders above edit the ACTIVE row; the rows keep their own colours. Empty for every
-    // other target and while the editor is closed; one row means a plain single colour (no row
-    // list is shown). Rust fills them when the editor opens.
+    // Where "Apply color" stores the solve: 0 = the open design's material (Design settings and
+    // the toolbar's color popup while the picture shows the open design), 1 = the material editor dialog's color (kept
+    // in the dialog until Save), 2 = the view-only color of the picture's color popup. Only Rust sets it, when an editor opens.
+    in property <int> target: 0;
+
+    // One color row per direction of the stone, for the design, the view-only color and a uniaxial or
+    // biaxial material of the dialog: one for a material that looks the same in every direction,
+    // "Along the Axis" and "Across the Axis" for a uniaxial one, "Alpha", "Beta" and "Gamma" for a
+    // biaxial one (`pleochroma_editor::lch_color::axis_rows`).
+    // The three sliders above edit the ACTIVE row; the rows keep their own colors. Empty for an
+    // isotropic material of the dialog and while the editor is closed; one row means a plain single
+    // color (no row list is shown). Rust fills them when the editor opens.
     in property <[string]> axis_labels: [];
-    // The tooltip of each row (which direction it colours).
+    // The tooltip of each row (which direction it colors).
     in property <[string]> axis_hints: [];
-    // The solved colour of each row at the stone's size, and its coarse name ("Blue").
+    // The solved color of each row at the stone's size, and its coarse name ("Blue").
     in property <[color]> axis_swatches: [];
     in property <[string]> axis_families: [];
     // The row the sliders edit.
-    in-out property <int> axis_active: 0;
+    in property <int> axis_active: 0;
 
     // "Save as Variant..." is offered: the editor edits the open design's color and its material is
-    // known. Rust sets it when the editor opens (false for the dialog, the view-only color and a
-    // zone color).
+    // known. Rust sets it when the editor opens (false for the dialog and the view-only color).
     in property <bool> can_save_variant: false;
     // The optical character of the material editor dialog's material (the combo index of
-    // `gui::optics::crystal_optics::optical_character_from_index`). The dialog sets it just before
-    // `open_requested()` with `target` 1, so the editor shows one color row per direction of the
+    // `pleochroma_editor::material_editor::form::optical_character_from_index`). The dialog sets it just before
+    // `open_requested()` of the dialog, so the editor shows one color row per direction of the
     // material being edited (one, two or three).
     in-out property <int> dialog_character_idx: 0;
-    // The name "Save as Variant..." starts with (the coarse color of the first direction, made
+    // The dialog's optical character changed (its list index): its open editor shows one row per
+    // direction again.
+    callback dialog_character_changed(int);
+    // Opens the name row with a suggested name (the coarse color of the first direction, made
     // unique among the material's variants).
-    callback suggest_variant_name() -> string;
-    // Save the editor's colors as a variant of the design's material under the given name, then
-    // use it on the design as one undoable edit. Returns false when nothing was saved (the reason
-    // is shown as a toast), so the name field stays open.
-    callback save_variant_requested(string) -> bool;
+    callback suggest_variant_name();
+    // The "Save as Variant..." name row is open, and the name typed in it. Rust closes the row after a stored save.
+    in-out property <bool> naming: false;
+    in-out property <string> variant_name: "";
+    // The library is storing the colors: the editor is locked until it answers.
+    in property <bool> saving_variant: false;
+    // Raised by one after each save that is stored and used by the design. The host closes its editor then.
+    in property <int> variants_saved: 0;
+    // The host whose colors the last stored save took.
+    in property <ColorEditorHost> saved_host: ColorEditorHost.none;
+    // Starts the save of the editor's colors as a variant of the design's material under the given
+    // name, to be used on the design as one undoable edit. A refusal leaves the row, the name and
+    // the colors as they are and is shown as a message.
+    callback save_variant_requested(string);
 
-    // The editor opened: seed the sliders from the `target`'s stored colour and solve.
-    callback open_requested();
-    // A colour row was chosen: the sliders now show and edit that direction's colour.
+    // A host opens the editor: Rust sets `target` and `open_host`, seeds the sliders from that
+    // target's stored color and solves. An editor shown elsewhere waits with what it held.
+    callback open_requested(ColorEditorHost);
+    // A host closes its editor; the one that waited last comes back.
+    callback close_requested(ColorEditorHost);
+    // A color row was chosen: the sliders now show and edit that direction's color.
     callback axis_selected(int);
     // A slider moved (tone, chroma, hue): solve again (the newest request wins).
     callback lch_edited(float, float, float);
-    // The HSB picker's colour: converted to L*C*h, set on the sliders, then solved.
+    // The HSB picker's color: converted to L*C*h, set on the sliders, then solved.
     callback picker_picked(color);
-    // Apply colour: store the last solved colour in the design as ONE undoable edit.
-    callback apply_requested();
+    // Apply color: store the last solved color in the design as ONE undoable edit. It does
+    // nothing for a host that does not show the editor.
+    callback apply_requested(ColorEditorHost);
 }

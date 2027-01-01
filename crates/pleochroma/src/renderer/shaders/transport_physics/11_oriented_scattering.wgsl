@@ -14,9 +14,10 @@
 // `04_scattering.wgsl`: the megakernel, both wavefronts and Tier 2's standalone kernels call the
 // SAME function objects. Nothing in this file reads `material`: the medium is passed in.
 //
-// WGSL shape rules: no function returns an array, no loop-indexed local
-// array carries data (the four families are four named vec4 pairs picked by `ori_dir` /
-// `ori_par`), every function-scope `var` is initialised explicitly.
+// WGSL shape rules: no function holds, passes or returns an array; the per-channel phases
+// live in the module-scope private table `ORI_PHASE`, and the four families are four named
+// vec4 pairs picked by `ori_dir` / `ori_par`. Every function-scope `var` is initialised
+// explicitly.
 // ---------------------------------------------------------------------------------
 
 // optics::raytracer::scattering::oriented::ORIENTED_COMPONENT_STREAM.
@@ -96,7 +97,7 @@ fn ori_unit(x: f32) -> f32 {
 
 // `stream_draw`: the unit random of the RNG stream `stream` at (rng_seed, bounce).
 fn ori_stream_draw(rng_seed: u32, bounce: u32, stream: u32) -> f32 {
-    return f32(hash_u32(rng_seed ^ hash_u32(bounce ^ stream))) / 4294967295.0;
+    return unit_from_u32(hash_u32(rng_seed ^ hash_u32(bounce ^ stream)));
 }
 
 // optics::inclusions::spectral::spectral_factor: (550 / lambda)^p for p in {0, 1, 2, 4}, by
@@ -310,20 +311,14 @@ fn ori_random_axis(j: u32) -> vec3<f32> {
     return vec3<f32>(r * cos(ar), r * sin(ar), z);
 }
 
-// The sum of the axes' extinction weights sin(theta) for the incoming direction, in axis order.
-fn ori_random_total(w_i: vec3<f32>) -> f32 {
-    var total: f32 = 0.0;
-    for (var j: u32 = 0u; j < ORI_RANDOM_AXES; j = j + 1u) {
-        let along = dot(w_i, ori_random_axis(j));
-        total = total + sqrt(max(1.0 - along * along, 0.0));
-    }
-    return total;
-}
+// The extinction weights sin(theta) of the axes for the incoming direction of the current
+// ori_random_needle_sample call. One writer (that function), fully written before it is read,
+// never passed to a function.
+var<private> ORI_AXIS_WEIGHT: array<f32, 64> = array<f32, 64>();
 
 // random_needle_phase: the discrete mixture of the needle cones weighted by sin(theta).
 fn ori_random_needle_phase(w_i: vec3<f32>, beta: f32, rho: f32, w_o: vec3<f32>) -> f32 {
-    // One pass over the axes accumulates the weights (`ori_random_total`'s sum, in the same
-    // order) and the weighted pdfs.
+    // One pass over the axes accumulates the weights (in axis order) and the weighted pdfs.
     var total: f32 = 0.0;
     var sum: f32 = 0.0;
     for (var j: u32 = 0u; j < ORI_RANDOM_AXES; j = j + 1u) {
@@ -339,15 +334,21 @@ fn ori_random_needle_phase(w_i: vec3<f32>, beta: f32, rho: f32, w_o: vec3<f32>) 
     return sum / total;
 }
 
-// random_needle_sample: `u_axis` picks the axis, `u1`/`u2` the cone sample.
+// random_needle_sample: `u_axis` picks the axis, `u1`/`u2` the cone sample. The first pass
+// stores each axis weight and sums them in axis order; the pick pass reads the stored weights.
 fn ori_random_needle_sample(w_i: vec3<f32>, beta: f32, rho: f32, u_axis: f32, u1: f32, u2: f32) -> vec3<f32> {
-    let total = ori_random_total(w_i);
+    var total: f32 = 0.0;
+    for (var j: u32 = 0u; j < ORI_RANDOM_AXES; j = j + 1u) {
+        let along = dot(w_i, ori_random_axis(j));
+        let w = sqrt(max(1.0 - along * along, 0.0));
+        ORI_AXIS_WEIGHT[j] = w;
+        total = total + w;
+    }
     let tgt = u_axis * total;
     var acc: f32 = 0.0;
     var chosen: u32 = ORI_RANDOM_AXES - 1u;
     for (var j: u32 = 0u; j < ORI_RANDOM_AXES; j = j + 1u) {
-        let along = dot(w_i, ori_random_axis(j));
-        acc = acc + sqrt(max(1.0 - along * along, 0.0));
+        acc = acc + ORI_AXIS_WEIGHT[j];
         if (tgt < acc) {
             chosen = j;
             break;
@@ -402,20 +403,26 @@ fn ori_mixture(sig: OriComponents, phases: OriComponents) -> f32 {
     return weighted / total;
 }
 
+// The per-channel mixture phases of the last `ori_channel_phases` call: one slot per channel,
+// all eight written by that call and by no other statement. One table serves every caller: the
+// scattering-point next-event estimate reads it before it returns, then
+// `scatter_phases_evaluate` rewrites it for the sampled direction, and `bounce_scatter_commit`
+// reads that second set. No reader straddles another call, so the callers cannot overwrite
+// each other's values.
+var<private> ORI_PHASE: array<f32, 8> = array<f32, 8>();
+
 // OrientedMedium::channel_phases: the mixture phase of every channel (each with its own
-// wavelength's weights) into `per_channel`, returning the hero's (channel 0).
+// wavelength's weights) into `ORI_PHASE`, returning the hero's (channel 0).
 fn ori_channel_phases(
     m: OrientedMedium,
-    lambdas: array<f32, 8>,
     w_i: vec3<f32>,
     w_o: vec3<f32>,
-    per_channel: ptr<function, array<f32, 8>>,
 ) -> f32 {
     let phases = ori_phases(m, w_i, w_o);
     for (var k: u32 = 0u; k < 8u; k = k + 1u) {
-        (*per_channel)[k] = ori_mixture(ori_extinctions(m, w_i, lambdas[k]), phases);
+        ORI_PHASE[k] = ori_mixture(ori_extinctions(m, w_i, RAY_LAMBDAS[k]), phases);
     }
-    return (*per_channel)[0];
+    return ORI_PHASE[0];
 }
 
 // OrientedMedium::sample_direction: draws the scattered direction from the mixture at the
@@ -468,25 +475,20 @@ struct OrientedScatterResult {
 // oriented::maybe_scatter_oriented: the per-bounce extinction/scatter estimator for a medium
 // with oriented inclusions. The same decisions as `maybe_scatter_or_extinguish` with the
 // per-channel coefficient sigma_s,k(w) in place of the scalar and the mixture sampler in place
-// of Henyey-Greenstein; channel 0 is the hero. `lambdas` are the ray's eight wavelengths.
-// `stokes`/`path_pdf` are updated in place like `maybe_scatter_or_extinguish`'s.
+// of Henyey-Greenstein; channel 0 is the hero. `RAY_LAMBDAS` holds the ray's eight wavelengths.
+// `RAY_STOKES`/`RAY_PATH_PDF` are updated in place like `maybe_scatter_or_extinguish`'s.
 fn maybe_scatter_oriented(
     m: OrientedMedium,
-    lambdas: array<f32, 8>,
-    alphas: array<f32, 8>,
     ray_dir: vec3<f32>,
     hit_t: f32,
     rng_seed: u32,
     bounce: u32,
-    stokes: ptr<function, array<vec4<f32>, 8>>,
-    path_pdf: ptr<function, array<f32, 8>>,
 ) -> OrientedScatterResult {
-    // Per absorption-length unit, like `alphas`.
-    var sigma_s = array<f32, 8>();
+    // Per absorption-length unit, like `SEG_ALPHAS`; written here for all 8 slots before any read.
     for (var k: u32 = 0u; k < 8u; k = k + 1u) {
-        sigma_s[k] = ori_sigma_s(m, ray_dir, lambdas[k]) / m.path_scale;
+        SEG_SIGMA_S[k] = ori_sigma_s(m, ray_dir, RAY_LAMBDAS[k]) / m.path_scale;
     }
-    let sigma_t_hero = max(alphas[0] + sigma_s[0], 1e-12);
+    let sigma_t_hero = max(SEG_ALPHAS[0] + SEG_SIGMA_S[0], 1e-12);
 
     let dist_rand = ori_stream_draw(rng_seed, bounce, DISTANCE_SAMPLE_STREAM);
     let one_minus_u = max(1.0 - dist_rand, 1e-7);
@@ -498,28 +500,28 @@ fn maybe_scatter_oriented(
     if (t_free < hit_t_scaled) {
         let pdf_hero = sigma_t_hero * one_minus_u;
         for (var k: u32 = 0u; k < 8u; k = k + 1u) {
-            let sigma_t_k = alphas[k] + sigma_s[k];
+            let sigma_t_k = SEG_ALPHAS[k] + SEG_SIGMA_S[k];
             let tr_k = exp_poly(-sigma_t_k * t_free);
-            let weight = tr_k * sigma_s[k] / pdf_hero;
-            let intensity = max((*stokes)[k].x, 0.0) * weight;
-            (*stokes)[k] = vec4<f32>(intensity, 0.0, 0.0, 0.0);
-            (*path_pdf)[k] = (*path_pdf)[k] * (sigma_t_k * tr_k);
+            let weight = tr_k * SEG_SIGMA_S[k] / pdf_hero;
+            let intensity = max(RAY_STOKES[k].x, 0.0) * weight;
+            RAY_STOKES[k] = vec4<f32>(intensity, 0.0, 0.0, 0.0);
+            RAY_PATH_PDF[k] = RAY_PATH_PDF[k] * (sigma_t_k * tr_k);
         }
         let u_c = ori_stream_draw(rng_seed, bounce, ORIENTED_COMPONENT_STREAM);
         let u1 = ori_stream_draw(rng_seed, bounce, PHASE_DIR_U_STREAM);
         let u2 = ori_stream_draw(rng_seed, bounce, PHASE_DIR_V_STREAM);
         result.scattered = 1u;
         result.t_free = t_free / m.path_scale;
-        result.new_dir = ori_sample_direction(m, ray_dir, lambdas[0], u_c, u1, u2);
+        result.new_dir = ori_sample_direction(m, ray_dir, RAY_LAMBDAS[0], u_c, u1, u2);
         return result;
     }
 
     let survive_hero = exp_poly(-sigma_t_hero * hit_t_scaled);
     for (var k: u32 = 0u; k < 8u; k = k + 1u) {
-        let sigma_t_k = alphas[k] + sigma_s[k];
+        let sigma_t_k = SEG_ALPHAS[k] + SEG_SIGMA_S[k];
         let survive_k = exp_poly(-sigma_t_k * hit_t_scaled);
-        (*stokes)[k] = (*stokes)[k] * (survive_k / max(survive_hero, 1e-30));
-        (*path_pdf)[k] = (*path_pdf)[k] * survive_k;
+        RAY_STOKES[k] = RAY_STOKES[k] * (survive_k / max(survive_hero, 1e-30));
+        RAY_PATH_PDF[k] = RAY_PATH_PDF[k] * survive_k;
     }
     return result;
 }

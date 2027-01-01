@@ -1,64 +1,195 @@
-//! What the preview and tilt batches share about running SEVERAL remote dispatchers at
-//! once.
+//! What the library batches share about running SEVERAL remote dispatchers at once.
 //!
 //! One dispatcher keeps one picture (or design) in flight on the remote and waits for
 //! it, so a remote that renders a small picture in a fraction of the round trip sits
 //! idle most of the time. A batch therefore spawns `AppSettings::remote_batch_lanes`
 //! dispatchers over its one shared [`WorkQueue`](super::batch_queue::WorkQueue); each
 //! claims, sends, waits and writes on its own, and `claim_shared` hands every item to
-//! exactly one of them. Two pieces of state belong to the group rather than to any one
-//! dispatcher:
+//! exactly one of them. Each holds a
+//! [`MayReturn`](super::batch_queue::MayReturn) of the queue while it runs, so the local
+//! lanes wait for what it may still hand back. Two pieces of state belong to all dispatchers
+//! rather than to any one of them:
 //!
-//! - [`DispatcherGroup`]: how many dispatchers are still running, so the local lanes'
-//!   "no more requeues are coming" flag is raised only when the LAST one has ended;
 //! - [`RemoteStatus`]: the remote half of the progress snapshot -- dispatchers running,
-//!   items in flight, and the title of the item started most recently.
+//!   items in flight, and the title of the item started most recently;
+//! - [`RemotePeer`](super::remote_peer::RemotePeer), for the tilt and the RI range batch: how
+//!   the remote is doing, so failures count for all dispatchers together.
+//!
+//! [`run_dispatcher`] is the loop of one dispatcher of a batch whose unit of work is a design
+//! (RI ranges, tilt curves); what it knows about the remote is in
+//! [`RemotePeer`](super::remote_peer::RemotePeer).
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use super::{
+    batch_queue::WorkQueue,
+    design_tally::{Outcome, Tally},
+    failures::{BatchFailures, FailureKind},
+    remote_backoff::{REMOTE_WAIT_SLICE, wait_unless},
+    remote_peer::{Attempt, Back, Notice, RemotePeer, Shortfall, Turn},
+};
+use crate::gui::background::guarded;
+use std::{
+    sync::atomic::{AtomicBool, Ordering},
+    time::{Duration, Instant},
+};
+use tracing::warn;
 
-/// The remote dispatchers of one batch. Raises the batch's "remote lane done" flag when
-/// the last of them ends, however it ends -- the flag is what lets the local lanes stop
-/// waiting for further requeues (see `gui::batch::batch_queue`'s module doc comment).
-pub struct DispatcherGroup<'a> {
-    running: AtomicUsize,
-    done: &'a AtomicBool,
+/// What one dispatcher's attempt on one design came to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemoteStep {
+    /// Settled here, the remote was not asked.
+    Unsent(Outcome),
+    /// The remote delivered a result.
+    Answered(Outcome),
+    /// The design came back without a result.
+    Short {
+        /// The design's title.
+        title: String,
+        /// Why.
+        short: Shortfall,
+    },
 }
 
-impl<'a> DispatcherGroup<'a> {
-    /// A group of `count` dispatchers that raises `done` when the last of them ends. A
-    /// `count` of zero never raises it: a batch with no remote lane pre-sets the flag
-    /// itself.
+/// The clock of the dispatchers: the real one, or a scripted one in a test.
+#[derive(Clone, Copy)]
+pub struct LaneClock<'a> {
+    /// The time now.
+    pub now: &'a (dyn Fn() -> Instant + Sync),
+    /// Waits this long, or until the closure says stop.
+    pub wait: &'a (dyn Fn(Duration, &dyn Fn() -> bool) + Sync),
+}
+
+impl LaneClock<'static> {
+    /// The system clock and a wait a Cancel cuts short.
     #[must_use]
-    pub const fn new(count: usize, done: &'a AtomicBool) -> Self {
+    pub const fn real() -> Self {
         Self {
-            running: AtomicUsize::new(count),
-            done,
+            now: &Instant::now,
+            wait: &wait_sliced,
         }
-    }
-
-    /// A guard a dispatcher holds for its whole run: dropping it counts that dispatcher
-    /// out. Drop is the signal, so a dispatcher that panics still lets the batch finish.
-    /// Declare the guard first in the dispatcher, so it drops after everything the
-    /// dispatcher requeued for the local lanes.
-    #[must_use = "the dispatcher is counted out when the guard drops"]
-    pub const fn guard(&self) -> DispatcherGuard<'_, 'a> {
-        DispatcherGuard { group: self }
     }
 }
 
-/// Counts one dispatcher out of its [`DispatcherGroup`] when dropped.
-pub struct DispatcherGuard<'g, 'a> {
-    group: &'g DispatcherGroup<'a>,
+fn wait_sliced(total: Duration, stop: &dyn Fn() -> bool) {
+    wait_unless(total, REMOTE_WAIT_SLICE, stop);
 }
 
-impl Drop for DispatcherGuard<'_, '_> {
-    fn drop(&mut self) {
-        // `AcqRel`: the last dispatcher out must see every requeue the others made
-        // before they counted themselves out, and the local lanes that read `done` with
-        // `Acquire` must see them too.
-        if self.group.running.fetch_sub(1, Ordering::AcqRel) == 1 {
-            self.group.done.store(true, Ordering::Release);
+/// What a dispatcher shares with the rest of its batch.
+pub struct Dispatch<'a> {
+    /// The designs still to do.
+    pub queue: &'a WorkQueue<i64>,
+    /// What the batch knows about its remote.
+    pub peer: &'a RemotePeer,
+    /// The counters of the batch.
+    pub tally: &'a Tally,
+    /// Raised by Cancel.
+    pub cancel: &'a AtomicBool,
+    /// The time and the waiting.
+    pub clock: LaneClock<'a>,
+    /// Why designs failed.
+    pub failures: &'a BatchFailures,
+}
+
+/// Runs one dispatcher until the shared pool is empty, the remote is given up or the batch is
+/// cancelled. `send` settles or sends one design, `tell` shows a notice about the remote, and
+/// `moved` is called after every design.
+pub fn run_dispatcher(
+    shared: &Dispatch<'_>,
+    send: &dyn Fn(i64) -> RemoteStep,
+    tell: &dyn Fn(Notice),
+    moved: &dyn Fn(),
+) {
+    let cancelled = || shared.cancel.load(Ordering::Relaxed);
+    while !cancelled() {
+        let attempt = match shared.peer.next_turn((shared.clock.now)()) {
+            Turn::Over => break,
+            Turn::Wait(delay) => {
+                if shared.queue.shared_is_empty() {
+                    break;
+                }
+                (shared.clock.wait)(delay, &|| cancelled() || shared.queue.shared_is_empty());
+                continue;
+            }
+            Turn::Go(attempt) => attempt,
+        };
+        let Some(entry_id) = shared.queue.claim_shared() else {
+            break;
+        };
+        let step = guarded("a remote batch request", || send(entry_id));
+        settle(shared, attempt, entry_id, step, tell);
+        moved();
+    }
+}
+
+/// Counts or passes on the design `entry_id` according to what `send` made of it.
+fn settle(
+    shared: &Dispatch<'_>,
+    attempt: Attempt<'_>,
+    entry_id: i64,
+    step: Result<RemoteStep, String>,
+    tell: &dyn Fn(Notice),
+) {
+    let local = shared.peer.has_local_lanes();
+    match step {
+        Ok(RemoteStep::Unsent(outcome)) => {
+            drop(attempt);
+            shared.tally.account(outcome);
         }
+        Ok(RemoteStep::Answered(outcome)) => {
+            attempt.answered();
+            // A local lane resolves a design that changed afresh.
+            if outcome == Outcome::Stale && local {
+                shared.queue.return_to_local(entry_id);
+            } else {
+                shared.tally.account(outcome);
+            }
+        }
+        Ok(RemoteStep::Short { title, short }) => {
+            fall_short(shared, attempt, entry_id, &title, &short, tell);
+        }
+        // A panic says nothing about the remote.
+        Err(text) => {
+            drop(attempt);
+            if local {
+                shared.queue.return_to_local(entry_id);
+            } else {
+                shared
+                    .failures
+                    .note(FailureKind::Internal, entry_id, "", &text);
+                shared.tally.account(Outcome::Failed);
+            }
+        }
+    }
+}
+
+/// Passes on a design the remote did not deliver.
+fn fall_short(
+    shared: &Dispatch<'_>,
+    attempt: Attempt<'_>,
+    entry_id: i64,
+    title: &str,
+    short: &Shortfall,
+    tell: &dyn Fn(Notice),
+) {
+    let disposal = attempt.fell_short(entry_id, short, (shared.clock.now)());
+    warn!(
+        entry_id,
+        title,
+        "a remote batch request fell short ({}); {}",
+        short.why(),
+        disposal.back.place()
+    );
+    match disposal.back {
+        Back::SharedPool => shared.queue.return_to_shared_front(vec![entry_id]),
+        Back::LocalLanes => shared.queue.return_to_local(entry_id),
+        Back::Failed => {
+            shared
+                .failures
+                .note(FailureKind::Remote, entry_id, title, short.why());
+            shared.tally.account(Outcome::Failed);
+        }
+    }
+    if let Some(notice) = disposal.notice {
+        tell(notice);
     }
 }
 
@@ -126,66 +257,11 @@ impl RemoteStatus {
 }
 
 #[cfg(test)]
+mod loop_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gui::batch::batch_queue::WorkQueue;
-    use std::{
-        panic::{AssertUnwindSafe, catch_unwind},
-        sync::Mutex,
-        time::Duration,
-    };
-
-    #[test]
-    fn done_is_raised_only_when_the_last_dispatcher_ends() {
-        let done = AtomicBool::new(false);
-        let group = DispatcherGroup::new(3, &done);
-        let first = group.guard();
-        let second = group.guard();
-        let third = group.guard();
-        drop(first);
-        assert!(!done.load(Ordering::Acquire));
-        drop(second);
-        assert!(!done.load(Ordering::Acquire));
-        drop(third);
-        assert!(done.load(Ordering::Acquire));
-    }
-
-    #[test]
-    fn concurrent_dispatchers_raise_done_exactly_once_all_are_out() {
-        let done = AtomicBool::new(false);
-        let group = DispatcherGroup::new(8, &done);
-        std::thread::scope(|scope| {
-            for _ in 0..8 {
-                scope.spawn(|| {
-                    let _guard = group.guard();
-                    std::thread::sleep(std::time::Duration::from_millis(5));
-                });
-            }
-        });
-        assert!(done.load(Ordering::Acquire));
-    }
-
-    #[test]
-    fn a_panicking_dispatcher_still_counts_out() {
-        let done = AtomicBool::new(false);
-        let group = DispatcherGroup::new(1, &done);
-        let outcome = catch_unwind(AssertUnwindSafe(|| {
-            let _guard = group.guard();
-            panic!("dispatcher failed");
-        }));
-        assert!(outcome.is_err());
-        assert!(
-            done.load(Ordering::Acquire),
-            "the local lanes must not wait forever on a dead dispatcher"
-        );
-    }
-
-    #[test]
-    fn an_empty_group_never_raises_the_flag() {
-        let done = AtomicBool::new(false);
-        let _group = DispatcherGroup::new(0, &done);
-        assert!(!done.load(Ordering::Acquire));
-    }
 
     #[test]
     fn the_status_is_active_while_any_dispatcher_runs() {
@@ -238,55 +314,12 @@ mod tests {
         assert_eq!(status.title(), "");
     }
 
-    /// Four dispatchers drain one queue, handing every third item back for the local
-    /// lane. The local lane follows the stop rule the engines use -- read the flag, THEN
-    /// claim, and stop only on an empty claim after an observed `true` -- so it must see
-    /// every requeue, and no item may be served twice or not at all.
-    #[test]
-    fn the_local_lane_outlives_every_requeue_of_several_dispatchers() {
-        const ITEMS: u32 = 600;
-        let queue = WorkQueue::new(0..ITEMS);
-        let done = AtomicBool::new(false);
-        let group = DispatcherGroup::new(4, &done);
-        let remote_served = Mutex::new(Vec::new());
-        let local_served = Mutex::new(Vec::new());
-        std::thread::scope(|scope| {
-            for _ in 0..4 {
-                scope.spawn(|| {
-                    let _guard = group.guard();
-                    while let Some(item) = queue.claim_shared() {
-                        if item % 3 == 0 {
-                            std::thread::sleep(Duration::from_micros(40));
-                            queue.return_to_local(item);
-                        } else {
-                            remote_served.lock().unwrap().push(item);
-                        }
-                    }
-                });
-            }
-            scope.spawn(|| {
-                loop {
-                    let remote_finished = done.load(Ordering::Acquire);
-                    match queue.claim_local() {
-                        Some(item) => local_served.lock().unwrap().push(item),
-                        None if remote_finished => break,
-                        None => std::thread::yield_now(),
-                    }
-                }
-            });
-        });
-        let mut served = remote_served.into_inner().unwrap();
-        served.extend(local_served.into_inner().unwrap());
-        served.sort_unstable();
-        assert_eq!(served, (0..ITEMS).collect::<Vec<_>>());
-    }
-
     #[test]
     fn a_notice_replaces_the_title_without_counting_an_item() {
         let mut status = RemoteStatus::default();
         status.dispatcher_started();
-        status.note("Remote paused after 2 failure(s) -- retrying in 2s");
+        status.note("Paused after 2 failures, next try in 2s");
         assert_eq!(status.in_flight(), 0);
-        assert!(status.title().starts_with("Remote paused"));
+        assert!(status.title().starts_with("Paused after"));
     }
 }

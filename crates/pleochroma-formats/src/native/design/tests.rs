@@ -9,7 +9,7 @@ fn schedule() -> ScheduleTable {
     ScheduleTable {
         gemcad_version: "GemCad 5.0".to_string(),
         gear_teeth: 96,
-        gear_reference_angle: 3.5,
+        gear_index_offset: 3.5,
         symmetry_order: 4,
         mirror: true,
         refractive_index: 1.62,
@@ -121,7 +121,7 @@ fn unknown_keys_survive_at_every_level() {
 }
 
 /// The text of a document the writer refuses, as the reader would meet it.
-fn raw_text(file: &DesignFile) -> String {
+pub(super) fn raw_text(file: &DesignFile) -> String {
     toml::to_string_pretty(file).expect("raw serialization")
 }
 
@@ -184,6 +184,8 @@ fn refused_field(file: &DesignFile) -> Option<&'static str> {
     written
 }
 
+/// `validate` checks every number of the schedule, preform, girdle and tiers; the writer and
+/// the reader refuse the same field for a NaN, an infinity or an out-of-range value.
 #[test]
 fn numbers_that_are_not_finite_or_out_of_range_are_refused_by_writer_and_reader() {
     type Mutation = fn(&mut DesignFile);
@@ -198,8 +200,9 @@ fn numbers_that_are_not_finite_or_out_of_range_are_refused_by_writer_and_reader(
             f.schedule.refractive_index = f64::INFINITY;
         }),
         ("schedule.gear_reference_angle", |f| {
-            f.schedule.gear_reference_angle = f64::INFINITY;
+            f.schedule.gear_index_offset = f64::INFINITY;
         }),
+        // Symmetry order 0 and anything above the shared bound are rejected.
         ("schedule.symmetry_order", |f| f.schedule.symmetry_order = 0),
         ("schedule.symmetry_order", |f| {
             f.schedule.symmetry_order = 721;
@@ -260,6 +263,7 @@ fn numbers_that_are_not_finite_or_out_of_range_are_refused_by_writer_and_reader(
     assert_eq!(parse(&text).expect("parses own output"), file);
 }
 
+/// A non-finite concave tier number is refused by the writer and the reader alike.
 #[test]
 fn a_non_finite_concave_number_is_refused() {
     let mut tier = concave_tier("P8");
@@ -268,6 +272,9 @@ fn a_non_finite_concave_number_is_refused() {
     assert_eq!(refused_field(&file), Some("concave_tiers.tool_azimuth_deg"));
 }
 
+/// `to_string` runs the full validation and refuses a version below `needed_version()`
+/// (or above what this build writes), so it never writes a file the reader or an older build
+/// would show differently.
 #[test]
 fn the_writer_refuses_a_version_below_what_the_content_needs() {
     // A meet pick added after construction: the version stayed 1, and an older build would
@@ -356,7 +363,7 @@ fn path_helpers_tell_the_formats_apart() {
     assert_eq!(detect_kind_of_path(Path::new("x.asc")), FileKind::Unknown);
 }
 
-fn concave_tier(name: &str) -> ConcaveTierTable {
+pub(super) fn concave_tier(name: &str) -> ConcaveTierTable {
     ConcaveTierTable {
         name: name.to_string(),
         angle_deg: -62.0,
@@ -784,80 +791,4 @@ fn the_writer_refuses_a_legacy_format_and_a_frame_without_concave_tiers() {
         })
     ));
     assert!(parse(&raw_text(&framed)).is_ok());
-}
-
-/// The writer refuses a refractive-index override that is not above 1 and a concave tool that
-/// is not positive; the reader opens both.
-#[test]
-fn the_writer_refuses_numbers_the_reader_accepts() {
-    let mut low = sample();
-    low.material.refractive_index_override = Some(0.9);
-    assert!(matches!(
-        to_string(&low),
-        Err(DesignFileError::InvalidField {
-            field: "material.refractive_index_override",
-            ..
-        })
-    ));
-    assert!(parse(&raw_text(&low)).is_ok());
-
-    let mut tool = concave_tier("P8");
-    tool.diameter_ratio = 0.0;
-    let thin = sample().with_concave_tiers(vec![tool]);
-    assert!(matches!(
-        to_string(&thin),
-        Err(DesignFileError::ConcaveTierMissingGeometry { index: 0 })
-    ));
-    assert!(parse(&raw_text(&thin)).is_ok());
-}
-
-/// A truncated body keeps a readable header, and the version of a newer file is judged first.
-#[test]
-fn a_truncated_body_keeps_its_header_and_a_newer_version_wins() {
-    let text = to_string(&sample()).expect("serializes");
-    let cut = text.find("[[tiers]]").expect("the sample has tiers");
-    let broken = format!("{}[[tiers]]\nname = ", &text[..cut]);
-    assert!(matches!(check_header(&broken), Ok(1)));
-    assert!(matches!(parse(&broken), Err(DesignFileError::Parse(_))));
-    let newer = broken.replacen("version = 1", "version = 7", 1);
-    assert!(matches!(
-        check_header(&newer),
-        Err(DesignFileError::UnsupportedVersion {
-            found: 7,
-            supported: DESIGN_VERSION_TARGET_KINDS
-        })
-    ));
-    assert!(matches!(
-        parse(&newer),
-        Err(DesignFileError::UnsupportedVersion { found: 7, .. })
-    ));
-}
-
-/// A byte-order mark does not change what a file reads as, and `[source]` is not number-checked.
-#[test]
-fn a_bom_is_skipped_and_a_non_finite_source_figure_opens() {
-    let text = to_string(&sample()).expect("serializes");
-    let with_bom = format!("\u{feff}{text}");
-    assert_eq!(
-        parse(&with_bom).expect("a BOM is skipped"),
-        parse(&text).expect("parses")
-    );
-    assert_eq!(detect_kind(with_bom.as_bytes()), FileKind::Design);
-    let nan = format!("{text}\n[source]\nvol_w3 = nan\n");
-    assert!(parse(&nan).is_ok());
-}
-
-#[test]
-fn concave_tier_without_a_tool_code_is_refused_not_defaulted() {
-    let mut tier = concave_tier("P8");
-    tier.tool = String::new();
-    let file = sample().with_concave_tiers(vec![tier]);
-    assert!(matches!(
-        to_string(&file),
-        Err(DesignFileError::ConcaveTierMissingGeometry { index: 0 })
-    ));
-    assert!(matches!(
-        parse(&raw_text(&file)),
-        Err(DesignFileError::ConcaveTierMissingGeometry { index: 0 })
-    ));
 }

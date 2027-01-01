@@ -38,10 +38,21 @@ pub mod cut_slider;
 pub fn to_pixel_buffer(
     rasterizer: &raster::SolidRasterizer,
 ) -> slint::SharedPixelBuffer<slint::Rgba8Pixel> {
-    let mut buffer =
-        slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(rasterizer.width, rasterizer.height);
+    rgba_pixel_buffer(
+        rasterizer.color(),
+        (rasterizer.width(), rasterizer.height()),
+    )
+}
+
+/// A pixel buffer of `size` holding the row-major RGBA8 bytes of `rgba`.
+#[must_use]
+pub fn rgba_pixel_buffer(
+    rgba: &[u8],
+    size: (u32, u32),
+) -> slint::SharedPixelBuffer<slint::Rgba8Pixel> {
+    let mut buffer = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(size.0, size.1);
     let dst: &mut [slint::Rgba8Pixel] = buffer.make_mut_slice();
-    let src: &[slint::Rgba8Pixel] = bytemuck::cast_slice(&rasterizer.color);
+    let src: &[slint::Rgba8Pixel] = bytemuck::cast_slice(rgba);
     dst.copy_from_slice(src);
     buffer
 }
@@ -51,9 +62,10 @@ pub fn to_pixel_buffer(
 pub fn to_diagram_pixel_buffer(
     frame: &diagram2d::DiagramFrame,
 ) -> slint::SharedPixelBuffer<slint::Rgba8Pixel> {
-    let mut buffer = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(frame.width, frame.height);
+    let mut buffer =
+        slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(frame.width(), frame.height());
     let dst: &mut [slint::Rgba8Pixel] = buffer.make_mut_slice();
-    let src: &[slint::Rgba8Pixel] = bytemuck::cast_slice(&frame.color);
+    let src: &[slint::Rgba8Pixel] = bytemuck::cast_slice(frame.color());
     dst.copy_from_slice(src);
     buffer
 }

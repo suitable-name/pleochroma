@@ -1,15 +1,15 @@
 //! The row facts cache: where each job computes and whether it is Ray-Traced.
 //!
 //! The database row holds neither, so the controller reads them from the job's snapshot, once
-//! per job id, with a small serde probe that skips the rest of the text. A save, a copy or a
-//! bulk change replaces or drops the entry; ids no longer listed are dropped. Showing the rows
+//! per job revision, with a small serde probe that skips the rest of the text. A new revision
+//! or removal drops the entry. Showing the rows
 //! (`apply_view`) never decodes a snapshot: it reads this cache only.
 
 use super::super::rows::{FactsMap, JobFacts};
 use pleochroma::renderer::engine::EngineSpec;
 use pleochroma_render_jobs::ComputeChoice;
 use serde::Deserialize;
-use std::collections::BTreeSet;
+use std::collections::HashMap;
 
 /// The two keys of a job file that the row needs.
 #[derive(Deserialize)]
@@ -34,57 +34,55 @@ pub fn read_facts(snapshot: &str) -> Option<JobFacts> {
     })
 }
 
-/// The facts read so far, by job id.
+/// The facts for the last observed revision of each listed job.
 #[derive(Debug, Default)]
 pub struct FactsCache {
     known: FactsMap,
-    /// Jobs whose snapshot could not be read: not asked again until the job changes.
-    unreadable: BTreeSet<i64>,
+    /// Also records revisions whose snapshot could not be decoded.
+    revisions: HashMap<i64, u32>,
 }
 
 impl FactsCache {
     /// An empty cache.
-    pub const fn new() -> Self {
-        Self {
-            known: FactsMap::new(),
-            unreadable: BTreeSet::new(),
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The revision that was read for each job, so it is not read again.
+    pub fn known(&self) -> HashMap<i64, u32> {
+        self.revisions.clone()
+    }
+
+    /// Drops deleted jobs and superseded revisions, then keeps what was `read` at the listed
+    /// revision.
+    pub fn take(
+        &mut self,
+        listed: &HashMap<i64, u32>,
+        read: Vec<(i64, u32, Option<JobFacts>)>,
+    ) {
+        self.revisions
+            .retain(|id, revision| listed.get(id) == Some(&*revision));
+        self.known.retain(|id, _| self.revisions.contains_key(id));
+        for (id, revision, facts) in read {
+            if listed.get(&id) == Some(&revision) {
+                self.insert(id, revision, facts);
+            }
         }
     }
 
-    /// Drops every entry whose id is not in `listed` and returns the listed ids that have no
-    /// entry yet (the ones to read).
-    pub fn retain_listed(&mut self, listed: &[i64]) -> Vec<i64> {
-        self.known.retain(|id, _| listed.contains(id));
-        self.unreadable.retain(|id| listed.contains(id));
-        listed
-            .iter()
-            .copied()
-            .filter(|id| !self.known.contains_key(id) && !self.unreadable.contains(id))
-            .collect()
-    }
-
-    /// Stores what was read for `id` (`None`: the snapshot could not be read).
-    pub fn insert(&mut self, id: i64, facts: Option<JobFacts>) {
+    fn insert(&mut self, id: i64, revision: u32, facts: Option<JobFacts>) {
+        self.revisions.insert(id, revision);
         if let Some(facts) = facts {
-            self.unreadable.remove(&id);
             self.known.insert(id, facts);
         } else {
             self.known.remove(&id);
-            self.unreadable.insert(id);
         }
     }
 
-    /// Forgets `id`, so the next refresh reads it again (after an edit).
+    /// Forgets `id`, so the next refresh reads it again.
     pub fn forget(&mut self, id: i64) {
         self.known.remove(&id);
-        self.unreadable.remove(&id);
-    }
-
-    /// Replaces the compute choice of a known job (a bulk change), without a read.
-    pub fn set_compute(&mut self, id: i64, compute: ComputeChoice) {
-        if let Some(facts) = self.known.get_mut(&id) {
-            facts.compute = compute;
-        }
+        self.revisions.remove(&id);
     }
 
     /// The facts the rows are built from.
@@ -125,50 +123,75 @@ mod tests {
         assert_eq!(read_facts(r#"{"format":8}"#), None);
     }
 
-    /// Reads every listed id that has no entry, noting each read.
-    fn sync(cache: &mut FactsCache, reads: &mut Vec<i64>, listed: &[i64]) {
-        for id in cache.retain_listed(listed) {
+    /// Takes a listing without new facts and gives the rows that are still to be read.
+    fn to_read(cache: &mut FactsCache, listed: &HashMap<i64, u32>) -> Vec<(i64, u32)> {
+        cache.take(listed, Vec::new());
+        let known = cache.known();
+        let mut missing: Vec<(i64, u32)> = listed
+            .iter()
+            .filter(|&(id, _)| !known.contains_key(id))
+            .map(|(&id, &revision)| (id, revision))
+            .collect();
+        missing.sort_unstable();
+        missing
+    }
+
+    fn sync(cache: &mut FactsCache, reads: &mut Vec<i64>, listed: &[(i64, u32)]) {
+        for (id, revision) in to_read(cache, &listed.iter().copied().collect()) {
             reads.push(id);
-            cache.insert(id, read_facts(path_text()));
+            cache.insert(id, revision, read_facts(path_text()));
         }
     }
 
-    /// The cache asks for each id once, drops ids that left the list, and asks again after
-    /// `forget`.
     #[test]
-    fn the_cache_reads_once_per_id_and_follows_an_edit() {
+    fn the_cache_reads_once_per_revision_and_follows_local_and_remote_edits() {
         let mut cache = FactsCache::new();
         let mut reads = Vec::new();
-        sync(&mut cache, &mut reads, &[1, 2]);
-        sync(&mut cache, &mut reads, &[1, 2]);
-        sync(&mut cache, &mut reads, &[1, 2, 3]);
+        sync(&mut cache, &mut reads, &[(1, 0), (2, 0)]);
+        sync(&mut cache, &mut reads, &[(1, 0), (2, 0)]);
+        sync(&mut cache, &mut reads, &[(1, 0), (2, 0), (3, 0)]);
         assert_eq!(reads, [1, 2, 3]);
 
-        cache.set_compute(2, ComputeChoice::Remote);
-        assert_eq!(cache.map()[&2].compute, ComputeChoice::Remote);
-        sync(&mut cache, &mut reads, &[1, 2, 3]);
-        assert_eq!(reads, [1, 2, 3]);
-
-        // An edit drops the entry; the next refresh reads that id again.
         cache.forget(2);
-        sync(&mut cache, &mut reads, &[1, 2, 3]);
+        sync(&mut cache, &mut reads, &[(1, 0), (2, 0), (3, 0)]);
         assert_eq!(reads, [1, 2, 3, 2]);
 
-        // An id that left the list is dropped, and read again if it comes back.
-        sync(&mut cache, &mut reads, &[1]);
+        let listed = HashMap::from([(1, 0), (2, 1)]);
+        assert_eq!(to_read(&mut cache, &listed), [(2, 1)]);
         assert_eq!(cache.map().len(), 1);
-        sync(&mut cache, &mut reads, &[1, 3]);
+        cache.insert(2, 1, read_facts(ray_text()));
+        assert_eq!(to_read(&mut cache, &listed), Vec::new());
+        assert_eq!(cache.map()[&2].compute, ComputeChoice::Both);
+        assert!(cache.map()[&2].is_ray);
+
+        sync(&mut cache, &mut reads, &[(1, 0), (2, 1), (3, 0)]);
         assert_eq!(reads, [1, 2, 3, 2, 3]);
     }
 
     #[test]
-    fn an_unreadable_job_is_not_asked_again_until_it_changes() {
+    fn pruning_a_large_revision_set_only_requests_new_or_changed_rows() {
         let mut cache = FactsCache::new();
-        assert_eq!(cache.retain_listed(&[4]), [4]);
-        cache.insert(4, None);
-        assert_eq!(cache.retain_listed(&[4]), [] as [i64; 0]);
-        assert!(cache.map().is_empty());
+        for id in 0..10_000 {
+            cache.insert(id, 0, read_facts(path_text()));
+        }
+        let mut listed: HashMap<_, _> = (5_000..10_000).map(|id| (id, 0)).collect();
+        listed.insert(5_001, 1);
+        listed.insert(10_001, 0);
+        assert_eq!(to_read(&mut cache, &listed), [(5_001, 1), (10_001, 0)]);
+        assert_eq!(cache.map().len(), 4_999);
+    }
+
+    #[test]
+    fn an_unreadable_revision_is_not_asked_again_until_it_changes() {
+        let mut cache = FactsCache::new();
+        let listed = HashMap::from([(4, 0)]);
+        assert_eq!(to_read(&mut cache, &listed), [(4, 0)]);
+        cache.insert(4, 0, None);
+        assert_eq!(to_read(&mut cache, &listed), Vec::new());
+        assert_eq!(cache.map().len(), 0);
+        assert_eq!(to_read(&mut cache, &HashMap::from([(4, 1)])), [(4, 1)]);
+        cache.insert(4, 1, None);
         cache.forget(4);
-        assert_eq!(cache.retain_listed(&[4]), [4]);
+        assert_eq!(to_read(&mut cache, &HashMap::from([(4, 1)])), [(4, 1)]);
     }
 }

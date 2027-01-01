@@ -23,11 +23,19 @@ export component ModelSection inherits Section {
         }
         SegmentButton {
             label: "Retarget";
-            tip: "Scores the stone in a target material. A retarget checkpoint also serves the optimizer, the reverse is refused.";
+            tip: "Scores the stone in a target material.";
             selected: TrainingController.model_mode == 1;
             enabled: UiState.can_command;
             activated => { if TrainingController.model_mode != 1 { TrainingController.select_model_mode(1); } }
         }
+    }
+    Text {
+        text: TrainingController.model_mode == 0
+            ? "Choose an Optimizer checkpoint for this mode."
+            : "Choose a Retarget checkpoint for this mode.";
+        color: TrainerTheme.text-muted;
+        font-size: 11px;
+        wrap: word-wrap;
     }
     Text {
         text: "Size";

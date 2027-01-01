@@ -1,7 +1,7 @@
 //! Tests for the settings model and its store. Each test works in its own temp directory.
 
 use std::{
-    fs,
+    fs, io,
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -52,6 +52,38 @@ fn recent(title: &str, kind: RecentKind, at: i64) -> RecentItem {
         opened_at_unix: at,
         kind,
     }
+}
+
+#[test]
+fn the_settings_are_saved_without_a_writer_thread() {
+    let temp = TempFiles::new("settings-no-writer");
+    let (mut store, _) =
+        SettingsStore::open_with(&temp.dirs(), |_| Err(io::Error::other("no threads")));
+    let with_material = |name: &str| MobileSettings {
+        material_name: name.to_owned(),
+        ..MobileSettings::default()
+    };
+    let (a, b, c) = (
+        with_material("Quartz"),
+        with_material("Topaz"),
+        with_material("Beryl"),
+    );
+    let read = || -> MobileSettings {
+        let text = fs::read_to_string(temp.settings_path()).expect("the file was written");
+        toml::from_str(&text).expect("the file parses")
+    };
+
+    store.save(&a);
+    store.save(&b);
+    store.flush();
+    assert_eq!(read(), b);
+
+    store.save(&c);
+    store.close();
+    assert_eq!(read(), c);
+
+    store.save(&a);
+    assert_eq!(read(), c);
 }
 
 #[test]
@@ -131,7 +163,7 @@ fn toml_round_trip_of_a_changed_value() {
 }
 
 #[test]
-fn a_0_11_1_remote_address_loads_as_a_one_element_list() {
+fn a_single_remote_address_loads_as_a_one_element_list() {
     // 0.11.1 wrote one `host:port` and knew neither the list nor the enrollment port.
     let old = "[remote]\nname = \"Studio\"\naddress = \"192.168.1.5:7878\"\nenrolled = true\n";
     let settings: MobileSettings = toml::from_str(old).expect("0.11.1 settings load");

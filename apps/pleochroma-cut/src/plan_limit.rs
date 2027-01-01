@@ -1,6 +1,7 @@
-//! The Rough planner's "Scan plan time limit".
+//! The Rough planner's "Scan Plan Time Limit".
 //!
-//! A plan of a mesh rough (a scan) can run for minutes. The limit is a deadline the plan's
+//! A plan of a rough with a mesh or around locked stones can run for minutes
+//! (`job::obeys_time_limit` of the core says which). The limit is a deadline the plan's
 //! progress callback checks, in seconds, `0` for none. When it is reached the plan stops
 //! and shows the layouts found so far. This module holds the window-free parts: the
 //! deadline, the text of the field, the words of the notes and the stored value.
@@ -14,9 +15,22 @@ pub const DEFAULT_LIMIT_SECS: u32 = 120;
 /// The largest limit the field takes, in seconds (one day). Larger values are refused.
 pub const MAX_LIMIT_SECS: u32 = 86_400;
 
+/// The label of the field on screen.
+const FIELD: &str = "Scan Plan Time Limit";
+
 /// Shown when the field does not hold whole seconds.
 pub const BAD_LIMIT_MESSAGE: &str =
-    "Scan plan time limit must be a whole number of seconds (0 = no limit).";
+    "Scan Plan Time Limit must be a whole number of seconds (0 = no limit).";
+
+/// `secs` within the range the field takes: at most [`MAX_LIMIT_SECS`].
+#[must_use]
+pub const fn clamp_limit_secs(secs: u32) -> u32 {
+    if secs > MAX_LIMIT_SECS {
+        MAX_LIMIT_SECS
+    } else {
+        secs
+    }
+}
 
 /// A running plan's deadline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,7 +46,7 @@ impl PlanDeadline {
     pub fn new(start: Instant, limit_secs: u32) -> Option<Self> {
         (limit_secs > 0).then(|| Self {
             start,
-            limit: Duration::from_secs(u64::from(limit_secs.min(MAX_LIMIT_SECS))),
+            limit: Duration::from_secs(u64::from(clamp_limit_secs(limit_secs))),
         })
     }
 
@@ -63,22 +77,10 @@ pub fn parse_limit(text: &str) -> Result<u32, String> {
         .map_err(|_| BAD_LIMIT_MESSAGE.to_string())?;
     if secs > MAX_LIMIT_SECS {
         return Err(format!(
-            "Scan plan time limit must be at most {MAX_LIMIT_SECS} s (0 = no limit)."
+            "{FIELD} must be at most {MAX_LIMIT_SECS} s (0 = no limit)."
         ));
     }
     Ok(secs)
-}
-
-/// The time left as shown next to the progress: `45 s` under a minute, else `m:ss`. Rounded
-/// up, so it never reads `0 s` while the plan still runs.
-#[must_use]
-pub fn remaining_text(remaining: Duration) -> String {
-    let secs = remaining.as_secs() + u64::from(remaining.subsec_nanos() > 0);
-    if secs < 60 {
-        format!("{secs} s")
-    } else {
-        format!("{}:{:02}", secs / 60, secs % 60)
-    }
 }
 
 /// The note on a plan that was stopped by the limit but has layouts.
@@ -86,7 +88,7 @@ pub fn remaining_text(remaining: Duration) -> String {
 pub fn stop_note(limit_secs: u64) -> String {
     format!(
         "Stopped at the time limit ({limit_secs} s): partial search; a rerun may differ. \
-         Raise the Scan plan time limit under Plan for a full plan."
+         Raise the {FIELD} under Plan Settings for a full plan."
     )
 }
 
@@ -95,7 +97,7 @@ pub fn stop_note(limit_secs: u64) -> String {
 pub fn nothing_found_message(limit_secs: u64) -> String {
     format!(
         "The time limit ({limit_secs} s) was reached before the plan had found any layout. \
-         Raise the Scan plan time limit under Plan (0 = no limit) and plan again."
+         Raise the {FIELD} under Plan Settings (0 = no limit) and plan again."
     )
 }
 
@@ -120,6 +122,7 @@ pub fn store_limit_secs(secs: u32) -> bool {
 mod tests {
     use super::*;
     use crate::settings::SettingsFile;
+    use pleochroma_rules::{Fact, Rel, check_facts, values_after};
 
     fn at(start: Instant, secs: u64) -> Instant {
         start + Duration::from_secs(secs)
@@ -179,26 +182,90 @@ mod tests {
     }
 
     #[test]
-    fn the_remaining_time_is_rounded_up_and_never_reads_zero_while_running() {
-        assert_eq!(remaining_text(Duration::from_secs(45)), "45 s");
-        assert_eq!(remaining_text(Duration::from_millis(44_100)), "45 s");
-        assert_eq!(remaining_text(Duration::from_millis(100)), "1 s");
-        assert_eq!(remaining_text(Duration::ZERO), "0 s");
-        assert_eq!(remaining_text(Duration::from_secs(60)), "1:00");
-        assert_eq!(remaining_text(Duration::from_secs(100)), "1:40");
-        assert_eq!(remaining_text(Duration::from_secs(7_325)), "122:05");
+    fn the_notes_name_the_limit_and_the_field() {
+        assert_eq!(
+            stop_note(5),
+            "Stopped at the time limit (5 s): partial search; a rerun may differ. \
+             Raise the Scan Plan Time Limit under Plan Settings for a full plan."
+        );
+        assert_eq!(
+            nothing_found_message(5),
+            "The time limit (5 s) was reached before the plan had found any layout. \
+             Raise the Scan Plan Time Limit under Plan Settings (0 = no limit) and plan again."
+        );
+        assert_eq!(
+            parse_limit("x"),
+            Err("Scan Plan Time Limit must be a whole number of seconds (0 = no limit).".to_string())
+        );
+        assert!(BAD_LIMIT_MESSAGE.starts_with(FIELD));
+        assert_eq!(
+            parse_limit("86401"),
+            Err("Scan Plan Time Limit must be at most 86400 s (0 = no limit).".to_string())
+        );
     }
 
     #[test]
-    fn the_notes_name_the_limit_and_the_field() {
-        let note = stop_note(5);
-        assert!(note.starts_with("Stopped at the time limit (5 s): partial search;"));
-        assert!(note.contains("a rerun may differ"));
-        assert!(note.contains("Scan plan time limit"));
-        let nothing_found = nothing_found_message(5);
-        assert!(nothing_found.contains("(5 s)"));
-        assert!(nothing_found.contains("before the plan had found any layout"));
-        assert!(nothing_found.contains("Scan plan time limit"));
+    fn the_notes_use_the_names_on_the_screen() {
+        let form = include_str!("../ui/components/rough_planner/plan_form.slint");
+        assert!(form.contains(&format!("label: \"{FIELD}\";")));
+        let window = include_str!("../ui/rough_planner_window.slint");
+        assert!(window.contains("title: \"Plan Settings\";"));
+        for note in [stop_note(5), nothing_found_message(5)] {
+            assert!(note.contains("under Plan Settings"), "{note}");
+        }
+    }
+
+    #[test]
+    fn a_stored_limit_outside_the_range_loads_as_the_one_that_is_used() {
+        let rows: [(i64, u32); 7] = [
+            (-1, 120),
+            (0, 0),
+            (1, 1),
+            (86_400, 86_400),
+            (86_401, 86_400),
+            (100_000, 86_400),
+            (5_000_000_000, 86_400),
+        ];
+        for (stored, expected) in rows {
+            let file: SettingsFile =
+                toml::from_str(&format!("[settings]\nplan_time_limit_secs = {stored}\n"))
+                    .expect("a limit");
+            let loaded = file.settings.plan_time_limit_secs;
+            assert_eq!(loaded, expected, "stored {stored}");
+            assert_eq!(parse_limit(&loaded.to_string()), Ok(loaded), "stored {stored}");
+        }
+    }
+
+    #[test]
+    fn the_settings_page_names_the_limits_of_the_two_keys() {
+        let page = include_str!("../docs/settings.md");
+        let row = page
+            .lines()
+            .find(|line| line.starts_with("| `plan_time_limit_secs`"))
+            .expect("the row of the time limit");
+        let last_cell = row
+            .trim_end()
+            .trim_end_matches('|')
+            .rsplit('|')
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .trim_matches('`')
+            .to_string();
+        let mut stated = values_after(row, "a value above `");
+        stated.extend(values_after(row, "counts as `"));
+        stated.push(last_cell);
+        check_facts(&[Fact {
+            row: "the scan plan time limit",
+            file: "docs/settings.md",
+            stated,
+            rel: Rel::Equal,
+            code: vec![
+                MAX_LIMIT_SECS.to_string(),
+                MAX_LIMIT_SECS.to_string(),
+                DEFAULT_LIMIT_SECS.to_string(),
+            ],
+        }]);
     }
 
     #[test]

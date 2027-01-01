@@ -7,8 +7,9 @@ use super::{
     fixtures::{expect_error, plain_block, sample_layout, settings, write, write_with_settings},
     format::{parse_and_validate_plan, payload_version_of},
     open::prepare_open,
-    store,
-    tests_db::{bits, checked_plan_text, library, planned_rough_with},
+    tests_db::{
+        bits, checked_plan_text, library, load_saved, planned_rough_with, store_plan_text,
+    },
 };
 use pleochroma_cut_core::rough_plan::PlanSettings;
 
@@ -64,8 +65,8 @@ fn a_stone_cap_round_trips_through_the_file_and_the_library() {
 
     // Through the library: the same text comes back, still schema version 1.
     let db = library();
-    let id = store::save_plan(&db, "Capped", &text).expect("stored");
-    let stored = store::load_saved(&db, id).expect("loaded");
+    let id = store_plan_text(&db, "Capped", &text);
+    let stored = load_saved(&db, id).expect("loaded");
     assert_eq!(stored.payload, text);
     assert_eq!(stored.payload_version, 1, "the cap is no schema change");
     assert_eq!(payload_version_of(&stored.payload), Some(1));
@@ -79,7 +80,7 @@ fn an_old_row_without_the_key_opens_with_no_stone_cap() {
     let text = old_plan_text();
     assert!(text.contains(COUNT_LINE), "{text}");
     let db = library();
-    let id = store::save_plan(&db, "Old", &text).expect("stored");
+    let id = store_plan_text(&db, "Old", &text);
     let opened = prepare_open(&db, id).expect("an old row opens");
     assert_eq!(opened.plan.settings.max_stones, 0);
     assert_eq!(opened.plan.settings, settings());
@@ -129,8 +130,8 @@ fn a_planned_capped_plan_survives_save_and_load() {
     let text = checked_plan_text(&model, &settings, &candidates, &planned);
     assert!(text.contains("max_stones = 2\n"), "{text}");
     let db = library();
-    let id = store::save_plan(&db, "Capped plan", &text).expect("stored");
-    let stored = store::load_saved(&db, id).expect("loaded");
+    let id = store_plan_text(&db, "Capped plan", &text);
+    let stored = load_saved(&db, id).expect("loaded");
     assert_eq!(stored.payload_version, 1);
     let loaded = parse_and_validate_plan(&stored.payload).expect("parsed");
     assert_eq!(

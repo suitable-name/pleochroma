@@ -41,8 +41,9 @@ pub use whitted::{
 
 use pleochroma::{
     geometry::{cuts::StandardGemCuts, tool::GPU_MAX_TOOL_PRIMITIVES},
-    optics::{materials::CrystalSystem, raytracer::LightingPreset},
+    optics::raytracer::LightingPreset,
     render_setup::Backdrop,
+    renderer::buffers::is_anisotropic,
 };
 use serde::{Deserialize, Serialize};
 
@@ -127,19 +128,16 @@ pub const fn kernels_for_class(class: u32) -> &'static [&'static str] {
 
 /// The class of a resolved material: 1 isotropic, 2 uniaxial, 3 biaxial.
 ///
-/// Mirrors the kind of `renderer::gpu::frame::specialisation::classify_material` (without
-/// its feature bits). The desktop crate keeps that function crate-private, so a test checks
-/// this one against the derivation the GPU upload makes (`GpuGemMaterial::encode`).
+/// Uses the anisotropy predicate shared with GPU material upload. Among active
+/// crystal materials, those with a biaxial indicatrix use the biaxial class.
 #[must_use]
 pub fn material_class(material: &pleochroma::optics::materials::GemMaterial) -> u32 {
-    if material.biaxial_delta_beta_alpha.is_some() {
-        BIAXIAL_CLASS
-    } else if material.crystal_system != CrystalSystem::Cubic
-        && material.birefringence_delta.abs() > 1e-4
-    {
-        UNIAXIAL_CLASS
-    } else {
+    if !is_anisotropic(material) {
         ISOTROPIC_CLASS
+    } else if material.biaxial_delta_beta_alpha.is_some() {
+        BIAXIAL_CLASS
+    } else {
+        UNIAXIAL_CLASS
     }
 }
 
@@ -242,9 +240,9 @@ pub const REASON_ORIENTED: &str =
 pub const REASON_EXTRAORDINARY: &str =
     "stones with an extraordinary-ray dispersion curve render on the CPU in the browser";
 /// Reason text: the material fluoresces.
-pub const REASON_FLUORESCENT: &str = "fluorescent stones not supported on GPU";
+pub const REASON_FLUORESCENT: &str = "glowing stones not supported on GPU";
 /// Reason text: the lighting is a UV lamp.
-pub const REASON_UV_LAMP: &str = "UV lamp lighting not supported on GPU";
+pub const REASON_UV_LAMP: &str = "black-light lamp lighting not supported on GPU";
 /// Reason text: the HDR map does not fit the adapter's storage binding.
 pub const REASON_HDR_TOO_BIG: &str = "HDR map exceeds GPU memory limits";
 /// Reason text: the stone has more concave tools than the GPU kernels trace
@@ -254,10 +252,8 @@ pub const REASON_TOO_MANY_TOOLS: &str = "more than 128 concave tools (the GPU tr
 
 /// Why `spec` is not eligible for WebGPU event-wavefront rendering in v1 (`None` = eligible).
 ///
-/// `fluorescent` is whether the scene's material carries fluorescence. A [`SceneSpec`]
-/// carries no physics recipe and neither web worker builds fluorescence today, so callers
-/// pass `false`; the rule is here so that a spec that learns to carry one cannot reach the
-/// GPU by accident.
+/// A spec whose material carries physics color data is refused whatever the caller says;
+/// `fluorescent` is for a caller whose built scene got data the spec does not carry.
 #[must_use]
 pub fn gpu_ineligibility_reason(
     spec: &SceneSpec,
@@ -287,7 +283,7 @@ pub fn gpu_ineligibility_reason(
     {
         return Some(REASON_EXTRAORDINARY);
     }
-    if fluorescent {
+    if fluorescent || !spec.material.physics_color.is_empty() {
         return Some(REASON_FLUORESCENT);
     }
     if spec.lighting.preset().is_uv_lamp() {
@@ -457,7 +453,7 @@ pub fn chrome_major_from_user_agent(user_agent: &str) -> String {
 
 /// What the GPU worker reports about the adapter; the admission key is hashed from it.
 ///
-/// On the WebGPU backend wgpu 30 fills only `description` (vendor and device are 0), and
+/// On the WebGPU backend wgpu fills only `description` (vendor and device are 0), and
 /// Chrome often leaves that empty, so the adapter's limits are part of the key too: two
 /// different GPUs rarely share every limit and a description.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -572,5 +568,7 @@ pub fn unit_adapter_key(
     }
 }
 
+#[cfg(test)]
+mod anisotropy_tests;
 #[cfg(test)]
 mod tests;

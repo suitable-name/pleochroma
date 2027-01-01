@@ -165,6 +165,70 @@ fn describe_reads_as_a_cutters_sentence_for_representative_variants() {
     );
 }
 
+/// Taking a tier's frosting and its surface finish away together reads as polishing that tier;
+/// any other mix is counted.
+#[test]
+fn a_polish_batch_has_one_name() {
+    use crate::design::TierFrosting;
+    let mut design = fresh_design();
+    design
+        .tiers
+        .push(tier("P1", -40.0, MeetConstraint::ScaleReference(0.5), &[]));
+    design
+        .tiers
+        .push(tier("P2", -43.0, MeetConstraint::ScaleReference(0.5), &[]));
+    let frosting = |frosting| Edit::SetTierFrosting { index: 0, frosting };
+    let surface = |index| Edit::SetTierSurface {
+        index,
+        surface: None,
+    };
+    let cases = [
+        (vec![frosting(None), surface(0)], "Polish tier P1"),
+        (vec![surface(0), frosting(None)], "Polish tier P1"),
+        (vec![frosting(None), surface(1)], "2 combined edits"),
+        (
+            vec![frosting(Some(TierFrosting::Tier)), surface(0)],
+            "2 combined edits",
+        ),
+        (
+            vec![frosting(None), surface(0), surface(1)],
+            "3 combined edits",
+        ),
+    ];
+    for (edits, name) in cases {
+        assert_eq!(Edit::Batch(edits).describe(&design), name);
+    }
+}
+
+/// The undo of removing a tier that carried a cheater offset, a note, a target, a
+/// frosting and a surface reads "Add tier X" (not "N combined edits"), and a multi-tier nudge
+/// reads "Change angles of N tiers" (not "Optimize N tiers").
+#[test]
+fn the_undo_of_a_removal_with_settings_reads_as_adding_the_tier() {
+    use crate::design::{SurfaceFinish, SurfaceGrade, TierFrosting, TierSurface, TierTarget};
+    let mut design = super::fixtures::three_tier_design();
+    let id = design.tier_ids[2];
+    design.tier_targets.insert(id, TierTarget::DepthMm(2.0));
+    design.tier_frosting.insert(id, TierFrosting::Tier);
+    design.tier_surfaces.insert(
+        id,
+        TierSurface::of_tier(SurfaceFinish::of_grade(SurfaceGrade::Mirror)),
+    );
+    let inverse = design
+        .apply_edit(Edit::RemoveTier { index: 2 })
+        .expect("the tier goes");
+    assert!(
+        matches!(&inverse, Edit::Batch(steps) if steps.len() > 3),
+        "the inverse carries the settings: {inverse:?}"
+    );
+    assert_eq!(inverse.describe(&design), "Add tier C1");
+
+    let nudge = Edit::RetargetAngles {
+        changes: vec![(0, -41.0, -40.0), (1, -35.0, -34.0), (2, 30.0, 31.0)],
+    };
+    assert_eq!(nudge.describe(&design), "Change angles of 3 tiers");
+}
+
 /// An old-style tier name (`1`, `A`) reads as the standard code the tier table shows, and a
 /// pavilion angle reads as a plain number, in every sentence that names a tier.
 #[test]

@@ -130,7 +130,7 @@ impl Gui {
     /// At startup: shows the switch's state, asks for consent when it was never given, and runs
     /// the daily check when it is due. No request is made before the user said yes.
     pub(super) fn init_update_check(&self) {
-        let prefs = self.settings.borrow().update.clone();
+        let prefs = self.settings.snapshot().update;
         self.with_c(|c| {
             c.set_update_enabled(prefs.enabled == Some(true));
             c.set_update_prompt(prefs.needs_consent());
@@ -151,7 +151,7 @@ impl Gui {
     pub(super) fn set_update_enabled(&self, enabled: bool) {
         self.update_settings(|s| s.update.enabled = Some(enabled));
         self.with_c(|c| c.set_update_enabled(enabled));
-        if enabled && self.settings.borrow().update.is_due(now_unix()) {
+        if enabled && self.settings.snapshot().update.is_due(now_unix()) {
             self.start_update_check(false);
         }
     }
@@ -194,7 +194,7 @@ impl Gui {
         let manual = manual || self.update_manual_wanted.replace(false);
         let now = now_unix();
         self.update_settings(|s| s.update.last_check_unix = now);
-        let prefs = self.settings.borrow().update.clone();
+        let prefs = self.settings.snapshot().update;
         let evaluation = evaluate(&prefs, manual, result, CURRENT_VERSION);
         if let Some(line) = evaluation.log {
             self.log("INFO", line);

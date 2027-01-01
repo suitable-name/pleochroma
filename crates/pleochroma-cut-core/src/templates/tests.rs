@@ -4,14 +4,14 @@ use super::*;
 use crate::{
     BuiltinMaterials, DEFAULT_MIN_FACET_AREA_FRACTION_OF_W2, Edit, ManufacturabilityWarning,
     ObjectiveFidelity, RemapRounding, check_manufacturability,
-    design::cutting_order::flat_cutting_order, evaluate_objective_under,
+    design::cutting_order::flat_cutting_order, evaluate_objective,
 };
 use pleochroma::{
     geometry::{
         GpuFacetPlane, MeetConstraint,
         stone_metrics::{SolidStatus, StoneProportions, build_solid_mesh, measure_solid},
     },
-    optics::{LightingPreset, materials::GemMaterial},
+    optics::materials::GemMaterial,
 };
 
 mod meets;
@@ -219,22 +219,17 @@ fn featured_shapes_do_not_window_catastrophically_in_their_default_material() {
         let stone = inspect(&design_on(spec, spec.preform.clone()), spec.name);
         let gem = GemMaterial::by_name(spec.default_material)
             .unwrap_or_else(|| panic!("{:?}: unknown material", spec.default_material));
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "plane offsets are narrowed to f32 for the raytracer, the GPU/storage precision"
-        )]
+        // Plane offsets are narrowed to f32 for the raytracer, the GPU/storage precision.
         let gpu: Vec<GpuFacetPlane> = stone
             .planes
             .iter()
-            .map(|&(n, m)| GpuFacetPlane::new(n.as_vec3(), -m as f32))
+            .map(|&(n, m)| {
+                GpuFacetPlane::try_new(n.as_vec3(), pleochroma::cast::f64_to_f32(-m))
+                    .expect("a template plane is valid")
+            })
             .collect();
-        let figures = evaluate_objective_under(
-            &gpu,
-            &gem,
-            ObjectiveFidelity::Fast,
-            LightingPreset::RingLights,
-        )
-        .expect("the stone has planes");
+        let figures =
+            evaluate_objective(&gpu, &gem, ObjectiveFidelity::Fast).expect("the stone has planes");
         assert!(
             figures.windowing_pct.is_finite() && figures.windowing_pct < 60.0,
             "{:?}: windowing {:.1} %",

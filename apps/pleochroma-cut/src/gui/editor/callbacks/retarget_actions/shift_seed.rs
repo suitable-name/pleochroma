@@ -6,49 +6,47 @@
 use super::check_run::PrevalidatedEdit;
 use pleochroma_cut_core::Design;
 use pleochroma_editor::retarget::check::RetargetCheck;
-use std::cell::RefCell;
+use crate::gui::window_local::window_local;
+use std::sync::Arc;
 
 #[derive(Clone)]
 struct ShiftSeed {
-    source: Design,
+    source: Arc<Design>,
     preview: ShiftPreview,
-    generation: u64,
 }
 
-thread_local! {
-    static SEED: RefCell<Option<ShiftSeed>> = const { RefCell::new(None) };
+window_local! {
+    /// The Shift side of the comparison, for the design it was checked on.
+    static SEED: Option<ShiftSeed>, holds: |_| false;
 }
 
 pub(super) fn clear() {
-    SEED.with(|slot| *slot.borrow_mut() = None);
+    SEED.set(None);
 }
 
 /// A certificate names valid geometry. An uncertified preview keeps its failing verdict
 /// and can never authorize Apply; a check without geometry remains explicitly unavailable.
 pub(super) fn install(
-    generation: u64,
-    source: &Design,
+    source: &Arc<Design>,
     check: &RetargetCheck,
     edit: Option<&PrevalidatedEdit>,
 ) {
     let seed = ShiftSeed {
-        source: source.clone(),
+        source: Arc::clone(source),
         preview: ShiftPreview {
             candidate: check.candidate.clone(),
             validated: edit.is_some() && check.allows_apply() && check.candidate.is_some(),
             headline: check.validity.headline(),
         },
-        generation,
     };
-    SEED.with(|slot| *slot.borrow_mut() = Some(seed));
+    SEED.set(Some(seed));
 }
 
-/// An older generation, or a different source design, never supplies a fallback baseline.
-pub(super) fn preview(source: &Design, generation: u64) -> Option<ShiftPreview> {
-    SEED.with(|slot| {
-        slot.borrow()
-            .as_ref()
-            .filter(|seed| seed.generation == generation && &seed.source == source)
+/// Returns the Shift preview for this exact source design.
+pub(super) fn preview(source: &Design) -> Option<ShiftPreview> {
+    SEED.with(|seed| {
+        seed.as_ref()
+            .filter(|seed| seed.source.as_ref() == source)
             .map(|seed| seed.preview.clone())
     })
 }
@@ -92,49 +90,51 @@ mod tests {
 
     #[test]
     fn picking_an_optimized_check_does_not_replace_the_shift_reference() {
-        let source = design();
-        let mut shifted = source.clone();
+        let source = Arc::new(design());
+        let mut shifted = Design::clone(&source);
         shifted.tiers[0].angle_deg += 1.0;
-        let certificate = (source.clone(), Edit::Batch(Vec::new()));
-        install(7, &source, &check(shifted.clone()), Some(&certificate));
+        let certificate = (Arc::clone(&source), Edit::Batch(Vec::new()));
+        install(&source, &check(shifted.clone()), Some(&certificate));
 
-        let mut optimized = source.clone();
+        let mut optimized = Design::clone(&source);
         optimized.tiers[0].angle_deg += 2.0;
-        super::super::check_run::set_check_for_test(7, Some(check(optimized)));
-        let shown = preview(&source, 7).expect("Shift survives candidate selection");
+        super::super::check_run::set_check_for_test(
+            Some(pleochroma_editor::EditorSession::fresh().current_design_id()),
+            Some(check(optimized)),
+        );
+        let shown = preview(&source).expect("Shift survives candidate selection");
         assert_eq!(shown.candidate, Some(shifted));
         assert!(shown.validated);
         clear();
     }
 
     #[test]
-    fn a_changed_source_or_generation_never_reuses_the_shift_side() {
-        let source = design();
-        let certificate = (source.clone(), Edit::Batch(Vec::new()));
-        install(7, &source, &check(source.clone()), Some(&certificate));
-        assert!(preview(&source, 8).is_none());
-        let mut changed = source.clone();
+    fn a_changed_source_never_reuses_the_shift_side() {
+        let source = Arc::new(design());
+        let certificate = (Arc::clone(&source), Edit::Batch(Vec::new()));
+        install(&source, &check(Design::clone(&source)), Some(&certificate));
+        let mut changed = Design::clone(&source);
         changed.tiers[0].angle_deg += 1.0;
-        assert!(preview(&changed, 7).is_none());
+        assert!(preview(&changed).is_none());
         clear();
-        assert!(preview(&source, 7).is_none());
+        assert!(preview(&source).is_none());
     }
 
     #[test]
     fn an_uncertified_shift_is_never_labeled_validated() {
-        let source = design();
-        let certificate = (source.clone(), Edit::Batch(Vec::new()));
-        let mut failed = check(source.clone());
+        let source = Arc::new(design());
+        let certificate = (Arc::clone(&source), Edit::Batch(Vec::new()));
+        let mut failed = check(Design::clone(&source));
         failed.candidate = None;
         // Establish source identity as the worker does through its baseline, then
         // exercise a delivered check with no usable Shift geometry.
-        install(7, &source, &failed, Some(&certificate));
-        let shown = preview(&source, 7).expect("source identified");
+        install(&source, &failed, Some(&certificate));
+        let shown = preview(&source).expect("source identified");
         assert!(shown.candidate.is_none());
         assert!(!shown.validated);
         // Buildable geometry without a certificate stays an unvalidated preview.
-        install(7, &source, &check(source.clone()), None);
-        let shown = preview(&source, 7).expect("uncertified preview");
+        install(&source, &check(Design::clone(&source)), None);
+        let shown = preview(&source).expect("uncertified preview");
         assert!(!shown.validated);
         clear();
     }

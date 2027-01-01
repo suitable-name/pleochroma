@@ -4,10 +4,11 @@
 //! material guess and clearing the detail pane.
 
 use crate::{
-    AngleItem, DiagramDetailData, LibraryModel, MainWindow,
-    gui::editor::material_lookup::material_for_refractive_index,
+    AngleItem, DiagramDetailData, FileItem, LibraryModel, MainWindow,
+    gui::{editor::material_lookup::material_for_refractive_index, index_list},
 };
-use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
+use pleochroma_vault::local::parse_angle_deg;
+use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
 /// The angle (degrees) that marks a girdle row.
 ///
@@ -18,20 +19,6 @@ const GIRDLE_ANGLE_DEG: f64 = 90.0;
 
 /// The tight tolerance that [`GIRDLE_ANGLE_DEG`] matches within.
 const GIRDLE_ANGLE_TOLERANCE_DEG: f64 = 0.01;
-
-/// Parses an angle-settings `angle` text, stripping a trailing degree sign first.
-///
-/// The vault crate's equivalent is private, so the logic is repeated here. U+FFFD is also
-/// stripped, since some stored rows use it in place of the degree sign. `None` if the text
-/// still does not parse.
-pub(super) fn parse_catalogue_angle_deg(angle: &str) -> Option<f64> {
-    angle
-        .trim()
-        .trim_end_matches(['\u{b0}', '\u{fffd}'])
-        .trim()
-        .parse()
-        .ok()
-}
 
 /// Case-insensitive, trim-insensitive equality against a lowercase `target`.
 fn eq_ignore_case_trim(text: &str, target: &str) -> bool {
@@ -221,7 +208,7 @@ pub(super) fn sides_from_rows<'a>(
     let provisional: Vec<Option<i32>> = rows
         .iter()
         .map(|&(facet, angle, index_val)| {
-            label_side(facet, parse_catalogue_angle_deg(angle), index_val)
+            label_side(facet, parse_angle_deg(angle), index_val)
         })
         .collect();
 
@@ -332,11 +319,33 @@ pub(super) fn standard_codes(rows: &[(&str, &str)], sides: &[i32]) -> Vec<String
         .collect()
 }
 
-/// Whether a row with this [`AngleItem::side`] is shown under `mode` (0 = All, 1 = Pavilion,
-/// 2 = Crown).
+/// One stored row of a library angle table as borrowed strings:
+/// `(facet, signed angle, index, notes, tool line)`.
+type TableRow<'a> = (&'a str, &'a str, &'a str, &'a str, Option<&'a str>);
+
+/// The page's row of one stored row of a library design (facet, angle, index, notes, tool line):
+/// the angle without its sign, the tool line as the second line, and the indices one by one as
+/// far as the index text can be read as a list.
+pub(super) fn library_item(order_index: u32, side: i32, code: &str, row: TableRow<'_>) -> AngleItem {
+    let (facet, angle, index, notes, tool_line) = row;
+    AngleItem {
+        order_idx: order_index.cast_signed(),
+        side,
+        code: code.into(),
+        facet: facet.into(),
+        angle: angle.trim_start_matches('-').into(),
+        index_val: index.into(),
+        index_list: index_list::of_library_text(index),
+        notes: notes.into(),
+        second_line: tool_line.unwrap_or_default().into(),
+        table_row: -1,
+    }
+}
+
+/// Whether a row of `side` shows under the filter `mode` (0 = All, 1 = Pavilion, 2 = Crown).
+/// The page asks this function too (`CuttingTableModel.row_shown`).
 ///
-/// This matches `cutting_table.slint`'s `row_shown` predicate. The row counts and the keyboard
-/// cursor share it, so they cannot disagree.
+/// The row counts and the keyboard cursor share it, so they cannot disagree.
 #[must_use]
 pub(super) const fn side_shown_in_mode(side: i32, mode: i32) -> bool {
     match mode {
@@ -348,9 +357,9 @@ pub(super) const fn side_shown_in_mode(side: i32, mode: i32) -> bool {
 
 /// Counts `angles` under `mode` (0 = All, 1 = Pavilion, 2 = Crown) by [`AngleItem::side`].
 ///
-/// It uses [`side_shown_in_mode`], which keeps [`setup_filtered_row_count_callback`] thin.
+/// It uses [`side_shown_in_mode`], as the keyboard cursor does.
 #[must_use]
-pub(super) fn count_angles_for_mode(angles: &ModelRc<AngleItem>, mode: i32) -> i32 {
+pub(super) fn count_angles_for_mode(angles: &[AngleItem], mode: i32) -> i32 {
     let count = angles
         .iter()
         .filter(|a| side_shown_in_mode(a.side, mode))
@@ -358,31 +367,68 @@ pub(super) fn count_angles_for_mode(angles: &ModelRc<AngleItem>, mode: i32) -> i
     i32::try_from(count).unwrap_or(i32::MAX)
 }
 
-/// Registers `LibraryModel::filtered_row_count`, the per-mode count behind the cutting table's
-/// "All Steps (N)", Pavilion and Crown pills.
-///
-/// Slint cannot compute it, since it has no general loop or array filter. The callback reads
-/// `current_angles` on each call, so the count stays current.
-pub fn setup_filtered_row_count_callback(ui: &MainWindow) {
-    let ui_weak = ui.as_weak();
-    ui.global::<LibraryModel>()
-        .on_filtered_row_count(move |mode: i32| {
-            let Some(ui) = ui_weak.upgrade() else {
-                return 0;
-            };
-            let angles = ui.global::<LibraryModel>().get_current_angles();
-            count_angles_for_mode(&angles, mode)
-        });
-    // The keyboard cursor is wired here too: it reads the same `side` filter.
-    super::row_cursor::setup_row_cursor_callback(ui);
+/// The size of a file of `bytes` bytes, in the unit that fits: bytes, KB or MB (one decimal).
+pub(super) fn file_size_text(bytes: u64) -> String {
+    const KB: u64 = 1024;
+    const MB: u64 = 1024 * 1024;
+    let tenths_of = |unit: u64| {
+        let tenths = (u128::from(bytes) * 10 + u128::from(unit / 2)) / u128::from(unit);
+        format!("{}.{}", tenths / 10, tenths % 10)
+    };
+    match bytes {
+        1 => "1 byte".to_owned(),
+        n if n < KB => format!("{n} bytes"),
+        n if n < MB => format!("{} KB", tenths_of(KB)),
+        _ => format!("{} MB", tenths_of(MB)),
+    }
 }
 
-/// Clears the detail pane and drops the row selection.
+/// One row of the file list; `bytes` is the size of the file's content.
+pub(super) fn file_item(id: i64, name: &str, url: &str, bytes: u64) -> FileItem {
+    FileItem {
+        id: id.to_string().into(),
+        name: name.into(),
+        url: url.into(),
+        size_str: file_size_text(bytes).into(),
+    }
+}
+
+/// Empties the detail pane and drops the row selection.
 ///
-/// Called when the selected design is deleted, and when a search refresh leaves it off the
-/// visible list, so the selection never points at a row that is not shown. The 3D viewport is
-/// left alone, because the design itself has not changed.
+/// Every load starts with it; a failed load, a deleted design and a list that no longer holds
+/// the selected row end with it. The picture is left alone.
 pub fn clear_current_detail_display(ui: &MainWindow) {
+    settle_rename_before(ui, -1);
+    clear_detail(ui);
+}
+
+/// Stores a title that is being typed, unless the design asked for is the one it is typed for.
+///
+/// It must run before `requested_entry_id` changes: the rename handler reads the old request.
+pub(super) fn settle_rename_before(ui: &MainWindow, asked: i32) {
+    let model = ui.global::<LibraryModel>();
+    if model.get_renaming_id() != asked {
+        model.invoke_finish_rename();
+    }
+}
+
+/// [`clear_current_detail_display`] without settling a typed title.
+pub(super) fn clear_detail(ui: &MainWindow) {
+    crate::gui::library::diagram_list::cancel_open_for_editing(ui);
+    crate::gui::editor::planned_stone::selection_cleared();
+    let model = ui.global::<LibraryModel>();
+    model.set_detail_request(model.get_detail_request().wrapping_add(1));
+    model.set_requested_entry_id(-1);
+    model.set_guide_load_on_commit(-1);
+    model.set_detail_revision(SharedString::new());
+    model.set_asc_export_reason(SharedString::new());
+    model.set_gcs_export_reason(SharedString::new());
+    model.set_detail_frosted_tiers(0);
+    crate::gui::library::status::clear(ui, crate::gui::library::status::StatusOwner::Detail);
+    model.set_detail_geometry_measured(false);
+    model.set_detail_geometry_ready(false);
+    model.set_detail_geometry_failed(false);
+    model.set_detail_geometry_status(SharedString::new());
     ui.global::<LibraryModel>()
         .set_current_detail(DiagramDetailData {
             id: -1,
@@ -403,8 +449,6 @@ pub fn clear_current_detail_display(ui: &MainWindow) {
             hw_ratio: SharedString::default(),
             cw_ratio: SharedString::default(),
             pw_ratio: SharedString::default(),
-            symmetry_order: SharedString::default(),
-            mirror_symmetry: false,
         });
     ui.global::<LibraryModel>().set_selected_entry_id(-1);
     ui.global::<LibraryModel>()
@@ -434,17 +478,6 @@ pub(super) fn format_optional_proportion(raw: Option<&str>) -> String {
     raw.map_or_default(format_proportion)
 }
 
-/// Trims `text`, and maps a blank result to `None`. A cleared metadata field is stored as
-/// `None`, not as an empty string.
-pub(super) fn non_empty(text: &str) -> Option<String> {
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed.to_string())
-    }
-}
-
 /// The material guess for [`DiagramDetailData::material_guess`], from the refractive index alone.
 ///
 /// A catalogue row stores no material. The text matches the editor's badge ("Sapphire? (from RI
@@ -457,4 +490,27 @@ pub(super) fn catalogue_material_guess(ri_text: Option<&str>) -> String {
     material_for_refractive_index(n_d).map_or_else(String::new, |(name, _)| {
         format!("{name}? (from RI {n_d:.2})")
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::file_item;
+    use pleochroma_cut_test_support::app_source::source;
+
+    /// Every row of the file list is built by one function, which always writes a size.
+    #[test]
+    fn every_listed_file_has_a_size() {
+        for (bytes, expected) in [(0, "0 bytes"), (51, "51 bytes"), (12_595, "12.3 KB")] {
+            let row = file_item(1, "a.asc", "", bytes);
+            assert_eq!(row.size_str.as_str(), expected);
+        }
+        for loader in [
+            "src/gui/library/detail/local_load.rs",
+            "src/gui/library/detail/remote_load.rs",
+        ] {
+            let code = source(loader).code();
+            assert!(code.contains("file_item("), "{loader}");
+            assert!(!code.contains("FileItem {"), "{loader}");
+        }
+    }
 }

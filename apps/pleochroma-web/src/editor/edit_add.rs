@@ -18,9 +18,9 @@ use crate::{
 use pleochroma::geometry::meet_solver::MeetConstraint;
 use pleochroma_editor::{
     EditorSession,
-    loading::{TierFormFields, next_free_block_name, non_integral_index_warning, parse_tier_form},
+    loading::{TierFormFields, non_integral_index_warning, parse_tier_form},
     session::tier_nudge_label,
-    tier_save::{other_tier_names_excluding, tier_save_edit},
+    tier_save::{other_tier_names_excluding, set_new_tier_side_and_name, tier_save_edit},
     view_model::row_format::first_unresolved_meet_name,
 };
 use slint::ComponentHandle;
@@ -69,10 +69,7 @@ fn add_tier_to(
         original_notes: None,
         other_tier_names: other_tier_names.clone(),
     })?;
-    // An unnamed tier can never be a meet target: name it like Save Tier does.
-    if tier.name.is_empty() {
-        tier.name = next_free_block_name(tier.angle_deg, &other_tier_names);
-    }
+    set_new_tier_side_and_name(&mut tier, &other_tier_names);
     // A name that resolves to nothing would silently degrade inside the solver.
     if let MeetConstraint::MeetNamed(names) = &tier.constraint
         && let Some(bad_name) = first_unresolved_meet_name(&session.design, names)
@@ -82,16 +79,14 @@ fn add_tier_to(
         ));
     }
     let warning = non_integral_index_warning(&tier.indices);
-    if pleochroma_cut_core::design::labelling::name_indicates_pavilion(&tier.name) {
-        tier.angle_deg = -tier.angle_deg.abs();
-    }
-    let (index, edit) = tier_save_edit(&session.design, -1, tier, selected);
+    let (index, edit) =
+        tier_save_edit(&session.design, -1, tier, selected).map_err(|e| e.to_string())?;
     session.apply(edit).map_err(|e| e.to_string())?;
     let label = session
         .design
         .tiers
         .get(index)
-        .map_or_else(String::new, |tier| tier_nudge_label(tier, index));
+        .map_or_else(String::new, |_| tier_nudge_label(&session.design, index));
     Ok(Added {
         index,
         label,
@@ -135,37 +130,46 @@ fn add_tier(ctx: &Ctx, form: &QuickTier<'_>) {
     }
 }
 
+/// Adds the preset tier at `preset`, if there is one.
+fn add_preset(ctx: &Ctx, preset: i32) {
+    let Some((angle, kind, meets, name)) =
+        usize::try_from(preset).ok().and_then(|i| PRESETS.get(i))
+    else {
+        return;
+    };
+    add_tier(
+        ctx,
+        &QuickTier {
+            angle,
+            kind: *kind,
+            meets,
+            name,
+            indices: "",
+        },
+    );
+}
+
 /// Wires the quick-add panel's callbacks.
 pub fn wire(model: &TierTableModel<'_>, ctx: &Ctx) {
     let c = ctx.clone();
     model.on_add_tier(move |angle, kind, meets, name, indices| {
-        add_tier(
-            &c,
-            &QuickTier {
-                angle: &angle,
-                kind,
-                meets: &meets,
-                name: &name,
-                indices: &indices,
-            },
-        );
+        if crate::editor::settle_typed(&c) {
+            add_tier(
+                &c,
+                &QuickTier {
+                    angle: &angle,
+                    kind,
+                    meets: &meets,
+                    name: &name,
+                    indices: &indices,
+                },
+            );
+        }
     });
     let c = ctx.clone();
     model.on_add_preset(move |preset| {
-        let Some((angle, kind, meets, name)) =
-            usize::try_from(preset).ok().and_then(|i| PRESETS.get(i))
-        else {
-            return;
-        };
-        add_tier(
-            &c,
-            &QuickTier {
-                angle,
-                kind: *kind,
-                meets,
-                name,
-                indices: "",
-            },
-        );
+        if crate::editor::settle_typed(&c) {
+            add_preset(&c, preset);
+        }
     });
 }

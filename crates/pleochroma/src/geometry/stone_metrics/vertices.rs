@@ -5,16 +5,20 @@
 
 use glam::DVec3;
 
-use super::{BLANK_HALF_EXTENT, EPS_FACE, EPS_FEAS, MIN_TRIPLE_DET, VERTEX_DEDUP};
-use crate::geometry::cuts::normals_coincide;
+use super::{BLANK_HALF_EXTENT, EPS_FEAS, MIN_TRIPLE_DET};
 
 #[cfg(test)]
+use super::VERTEX_DEDUP;
+use crate::geometry::cuts::normals_coincide;
+
 thread_local! {
-    /// Per-thread count of [`feasible_vertices`] calls (test-only; one per test thread).
+    /// Per-thread count of the binding-vertex plane-arrangement walks of the
+    /// stone (read through `stone_metrics::arrangement_walk_count`).
     pub(super) static FEASIBLE_VERTEX_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// One deduplicated vertex of the solid.
+#[cfg(test)]
 pub(super) struct SolidVertex {
     pub(super) v: DVec3,
 }
@@ -28,6 +32,7 @@ pub(super) struct SolidVertex {
 /// calls (the divergence-theorem sum in [`measure_solid`](super::measure_solid)
 /// depends on it); `by_x` is a lookup structure only, never observed by
 /// callers.
+#[cfg(test)]
 #[derive(Default)]
 struct VertexAccumulator {
     verts: Vec<SolidVertex>,
@@ -35,6 +40,7 @@ struct VertexAccumulator {
     by_x: Vec<usize>,
 }
 
+#[cfg(test)]
 impl VertexAccumulator {
     /// Inserts `v` unless some accepted vertex is within [`VERTEX_DEDUP`] of it on
     /// every axis. Same decisions as a linear scan over all accepted vertices: only
@@ -71,8 +77,7 @@ impl VertexAccumulator {
 ///
 /// The threshold only separates exact repeats from everything else. It runs before the
 /// offsets are divided by `pow2_scale_norm`, and it is relative so that it does not grow
-/// past [`EPS_FACE`] on a small design; planes that are merely close are merged
-/// afterwards, at normalised scale, by [`merge_near_parallel`].
+/// past an absolute face tolerance on a small design.
 pub(super) fn dedup_planes(planes: &[(DVec3, f64)]) -> Vec<(DVec3, f64)> {
     let mut out: Vec<(DVec3, f64)> = Vec::with_capacity(planes.len());
     for &(n, m) in planes {
@@ -86,56 +91,29 @@ pub(super) fn dedup_planes(planes: &[(DVec3, f64)]) -> Vec<(DVec3, f64)> {
     out
 }
 
-/// Merges planes of normalised offsets whose normals coincide and whose offsets
-/// differ by less than [`EPS_FACE`], keeping the smaller offset (the binding
-/// one) at the position of the first. `origin[i]` is the caller's index of
-/// `planes[i]`; the merged plane takes the index of the plane it was kept from.
-///
-/// A face collects every vertex within [`EPS_FACE`] of its plane, so two such planes
-/// would own the same ring.
-pub(super) fn merge_near_parallel(planes: &mut Vec<(DVec3, f64)>, origin: &mut Vec<usize>) {
-    let mut kept: Vec<(DVec3, f64)> = Vec::with_capacity(planes.len());
-    let mut kept_origin: Vec<usize> = Vec::with_capacity(planes.len());
-    for (&(n, m), &o) in planes.iter().zip(origin.iter()) {
-        let twin = kept
-            .iter()
-            .position(|&(n2, m2)| normals_coincide(n, n2) && (m - m2).abs() < EPS_FACE);
-        if let Some(j) = twin {
-            if m < kept[j].1 {
-                kept[j] = (n, m);
-                kept_origin[j] = o;
-            }
-        } else {
-            kept.push((n, m));
-            kept_origin.push(o);
-        }
-    }
-    *planes = kept;
-    *origin = kept_origin;
-}
-
 /// Drains one full (or final partial) [`crate::simd::TripleBatch`] solve into
 /// `visit`, in ascending lane order. `lanes[i]` holds the plane-index triple
-/// pushed into lane `i`. Returns `None` the moment a well-conditioned
+/// pushed into lane `i`. Returns `Unbounded` when a well-conditioned
 /// (`|det| >= MIN_TRIPLE_DET`) vertex escapes to the blank box, propagated by
 /// the caller via `?`. Shared by [`for_each_feasible_triple`]'s batching loop.
 ///
 /// `det_floor` is the smallest `|det|` a lane may have and still be solved and
-/// visited. [`feasible_vertices`] passes [`MIN_TRIPLE_DET`] itself, which makes
+/// visited. The legacy fixture walk passes [`MIN_TRIPLE_DET`] itself, which makes
 /// the escape branch's own `det_abs >= MIN_TRIPLE_DET` test always true there,
 /// so every lane that reaches the escape test is well-conditioned. A caller passing a lower
 /// floor (the B-rep, which wants to *report* ill-conditioned vertices rather
 /// than silently lose them) also sees feasible lanes with
 /// `det_floor <= |det| < MIN_TRIPLE_DET`, but such a lane never triggers the
 /// blank escape: it is dropped instead, so the escape decision stays exactly
-/// the one [`escaping_plane_indices`] replays.
-fn flush_solid_batch(
+/// the one the escaping-plane diagnostic replays.
+fn flush_solid_batch<E>(
     batch: &crate::simd::TripleBatch,
     lanes: &[[usize; 3]; crate::simd::TRIPLE_LANES],
     soa: &crate::simd::PlanesSoA64,
     det_floor: f64,
-    visit: &mut impl FnMut([usize; 3], f64, DVec3),
-) -> Option<()> {
+    charge: &mut impl FnMut(usize) -> Result<(), E>,
+    visit: &mut impl FnMut([usize; 3], f64, DVec3) -> Result<(), E>,
+) -> Result<(), TripleWalkFailure<E>> {
     let sol = crate::simd::solve_triple_batch(batch);
     for (lane, (&det, &triple)) in sol.det.iter().zip(lanes.iter()).enumerate().take(batch.len) {
         // A NaN determinant fails every ordered comparison, so a plain `< det_floor`
@@ -151,6 +129,7 @@ fn flush_solid_batch(
         if v.abs().max_element() > BLANK_HALF_EXTENT + 1.0 {
             continue;
         }
+        charge(soa.len()).map_err(TripleWalkFailure::Interrupted)?;
         if crate::simd::any_violation(soa, v, EPS_FEAS) {
             continue;
         }
@@ -158,13 +137,13 @@ fn flush_solid_batch(
         // closed the solid up -- there is no finite stone to measure.
         if v.abs().max_element() > BLANK_HALF_EXTENT - 1.0 {
             if det_abs >= MIN_TRIPLE_DET {
-                return None;
+                return Err(TripleWalkFailure::Unbounded);
             }
             continue;
         }
-        visit(triple, det, v);
+        visit(triple, det, v).map_err(TripleWalkFailure::Interrupted)?;
     }
-    Some(())
+    Ok(())
 }
 
 /// Pairs whose normals are closer to parallel than this (`|n_a x n_b|`) are
@@ -193,13 +172,19 @@ const SOLVE_RESIDUAL_NUMERATOR: f64 = 1e-11;
 /// `2e-15` for components of unit normals, so `M * inverse(M) * b - b` is at
 /// most about `3 * 2e-15 * 65 / |det| ~ 4e-13 / |det|` per row, with
 /// `|b|_inf <= 65`.)
-fn pair_misses_solid(all: &[(DVec3, f64)], a: usize, b: usize, det_floor: f64) -> bool {
+fn pair_misses_solid<E>(
+    all: &[(DVec3, f64)],
+    a: usize,
+    b: usize,
+    det_floor: f64,
+    charge: &mut impl FnMut(usize) -> Result<(), E>,
+) -> Result<bool, E> {
     let (na, ma) = all[a];
     let (nb, mb) = all[b];
     let dir = na.cross(nb);
     let sin = dir.length();
     if sin < PRUNE_MIN_SIN {
-        return false;
+        return Ok(false);
     }
     // The point on both planes closest to the origin, and the unit direction.
     let origin = (nb.cross(dir) * ma + dir.cross(na) * mb) / (sin * sin);
@@ -210,6 +195,7 @@ fn pair_misses_solid(all: &[(DVec3, f64)], a: usize, b: usize, det_floor: f64) -
         if c == a || c == b {
             continue;
         }
+        charge(1)?;
         let slope = nc.dot(unit);
         let room = mc + margin - nc.dot(origin);
         if slope > 0.0 {
@@ -217,13 +203,13 @@ fn pair_misses_solid(all: &[(DVec3, f64)], a: usize, b: usize, det_floor: f64) -
         } else if slope < 0.0 {
             lo = lo.max(room / slope);
         } else if room < 0.0 {
-            return true;
+            return Ok(true);
         }
         if lo > hi {
-            return true;
+            return Ok(true);
         }
     }
-    false
+    Ok(false)
 }
 
 /// Calls `visit(triple, det, vertex)` for every feasible plane triple of the
@@ -254,51 +240,98 @@ fn pair_misses_solid(all: &[(DVec3, f64)], a: usize, b: usize, det_floor: f64) -
 /// [`flush_solid_batch`], and feasibility checked with `any_violation`, which is
 /// bit-identical per lane to the scalar `glam` check (see `src/simd/mod.rs`'s
 /// determinism contract).
+#[cfg(test)]
 pub(in crate::geometry) fn for_each_feasible_triple(
     planes: &[(DVec3, f64)],
     det_floor: f64,
     prune_pairs: bool,
     mut visit: impl FnMut([usize; 3], f64, DVec3),
 ) -> Option<()> {
-    let mut all: Vec<(DVec3, f64)> = planes.to_vec();
-    for n in [
-        DVec3::X,
-        DVec3::NEG_X,
-        DVec3::Y,
-        DVec3::NEG_Y,
-        DVec3::Z,
-        DVec3::NEG_Z,
-    ] {
-        all.push((n, BLANK_HALF_EXTENT));
-    }
+    walk_feasible_triples(
+        planes,
+        det_floor,
+        prune_pairs,
+        || (),
+        |_| Ok(()),
+        |triple, det, point| {
+            visit(triple, det, point);
+            Ok(())
+        },
+    )
+    .ok()
+}
 
-    let mut soa = crate::simd::PlanesSoA64::with_capacity(all.len());
-    for &(n, m) in &all {
-        soa.push(n, m, 0);
-    }
+/// Why the shared triple walk stopped before exhausting every pair.
+pub(in crate::geometry) enum TripleWalkFailure<E> {
+    /// A feasible vertex reached the diagnostic blank.
+    Unbounded,
+    /// The caller stopped the enumeration explicitly.
+    Interrupted(E),
+}
+
+/// The shared walk with fallible scratch allocation, work charging and visitation.
+pub(in crate::geometry) fn walk_feasible_triples<E>(
+    planes: &[(DVec3, f64)],
+    det_floor: f64,
+    prune_pairs: bool,
+    allocation_error: impl FnOnce() -> E,
+    mut charge: impl FnMut(usize) -> Result<(), E>,
+    mut visit: impl FnMut([usize; 3], f64, DVec3) -> Result<(), E>,
+) -> Result<(), TripleWalkFailure<E>> {
+    let (all, soa) =
+        with_blank(planes).ok_or_else(|| TripleWalkFailure::Interrupted(allocation_error()))?;
 
     let p = all.len();
     let mut batch = crate::simd::TripleBatch::default();
     let mut lanes = [[0usize; 3]; crate::simd::TRIPLE_LANES];
     for a in 0..p {
         for b in (a + 1)..p {
-            if prune_pairs && pair_misses_solid(&all, a, b, det_floor) {
+            charge(1).map_err(TripleWalkFailure::Interrupted)?;
+            if prune_pairs
+                && pair_misses_solid(&all, a, b, det_floor, &mut charge)
+                    .map_err(TripleWalkFailure::Interrupted)?
+            {
                 continue;
             }
+            charge(p - (b + 1)).map_err(TripleWalkFailure::Interrupted)?;
             for c in (b + 1)..p {
                 let (pa, pb, pc) = (all[a], all[b], all[c]);
                 lanes[batch.len] = [a, b, c];
                 if batch.push((pa.0, pa.1), (pb.0, pb.1), (pc.0, pc.1)) {
-                    flush_solid_batch(&batch, &lanes, &soa, det_floor, &mut visit)?;
+                    flush_solid_batch(&batch, &lanes, &soa, det_floor, &mut charge, &mut visit)?;
                     batch = crate::simd::TripleBatch::default();
                 }
             }
         }
     }
     if batch.len > 0 {
-        flush_solid_batch(&batch, &lanes, &soa, det_floor, &mut visit)?;
+        flush_solid_batch(&batch, &lanes, &soa, det_floor, &mut charge, &mut visit)?;
     }
-    Some(())
+    Ok(())
+}
+
+fn with_blank(planes: &[(DVec3, f64)]) -> Option<(Vec<(DVec3, f64)>, crate::simd::PlanesSoA64)> {
+    let count = planes.len().checked_add(6)?;
+    let mut all = Vec::new();
+    all.try_reserve_exact(count).ok()?;
+    all.extend_from_slice(planes);
+    all.extend(
+        [
+            DVec3::X,
+            DVec3::NEG_X,
+            DVec3::Y,
+            DVec3::NEG_Y,
+            DVec3::Z,
+            DVec3::NEG_Z,
+        ]
+        .map(|normal| (normal, BLANK_HALF_EXTENT)),
+    );
+
+    let mut soa = crate::simd::PlanesSoA64::try_with_capacity(count).ok()?;
+    for &(n, m) in &all {
+        soa.push(n, m, 0);
+    }
+    Some((all, soa))
 }
 
 /// Enumerates the solid's distinct vertices: every well-conditioned plane triple
@@ -311,53 +344,13 @@ pub(in crate::geometry) fn for_each_feasible_triple(
 /// order and triples come from the same nested loops, so the vertex order and
 /// every decision (determinant, bounds, feasibility, blank escape) match a scalar
 /// walk exactly.
+#[cfg(test)]
 pub(super) fn feasible_vertices(planes: &[(DVec3, f64)]) -> Option<Vec<SolidVertex>> {
-    #[cfg(test)]
-    FEASIBLE_VERTEX_CALLS.with(|c| c.set(c.get() + 1));
     let mut acc = VertexAccumulator::default();
     for_each_feasible_triple(planes, MIN_TRIPLE_DET, true, |_, _, v| {
         acc.insert_if_new(v);
     })?;
     Some(acc.verts)
-}
-
-/// Maps each plane of `deduped` (in order) back to its index in `original`.
-///
-/// Valid because [`dedup_planes`] is a pure filter: it copies each retained
-/// plane through unchanged (no numeric transform) and never reorders
-/// anything, only drops exact repeats -- so `deduped` is, element for
-/// element, an order-preserving subsequence of `original`. A single lockstep
-/// scan (advancing `original`'s cursor past every plane it consumes, whether
-/// kept or skipped) recovers the mapping without re-implementing
-/// `dedup_planes`'s own equality test, and without ever revisiting an
-/// `original` index already assigned to an earlier `deduped` entry (so two
-/// bit-identical original planes are told apart by position, not silently
-/// both mapped to the first).
-pub(super) fn dedup_origin_indices(
-    original: &[(DVec3, f64)],
-    deduped: &[(DVec3, f64)],
-) -> Vec<usize> {
-    let same = |a: (DVec3, f64), b: (DVec3, f64)| {
-        a.0.x.to_bits() == b.0.x.to_bits()
-            && a.0.y.to_bits() == b.0.y.to_bits()
-            && a.0.z.to_bits() == b.0.z.to_bits()
-            && a.1.to_bits() == b.1.to_bits()
-    };
-    let mut out = Vec::with_capacity(deduped.len());
-    let mut cursor = 0usize;
-    for &d in deduped {
-        while cursor < original.len() && !same(original[cursor], d) {
-            cursor += 1;
-        }
-        // `cursor == original.len()` here would mean `deduped` contains a
-        // plane `dedup_planes` could not have produced from `original` --
-        // an invariant violation, not a real runtime case. Clamping instead
-        // of panicking keeps this diagnostic helper infallible even if that
-        // invariant is ever broken by a future edit to `dedup_planes`.
-        out.push(cursor.min(original.len().saturating_sub(1)));
-        cursor += 1;
-    }
-    out
 }
 
 /// Sorted indices of the real planes that take part in a vertex escaping to
@@ -374,7 +367,17 @@ pub(super) fn dedup_origin_indices(
 /// Not SIMD-batched, unlike [`feasible_vertices`]: it runs only on unbounded
 /// arrangements (an editor's invalid intermediate states), so a plain `glam` solve
 /// per triple, the same arithmetic one triple at a time, is enough.
+#[cfg(test)]
 pub(in crate::geometry) fn escaping_plane_indices(planes: &[(DVec3, f64)]) -> Vec<usize> {
+    escaping_planes_with_budget(planes, |_| Ok::<(), std::convert::Infallible>(()))
+        .unwrap_or_else(|never| match never {})
+}
+
+/// Collects escaping plane ids within the caller's work and cancellation limits.
+pub(in crate::geometry) fn escaping_planes_with_budget<E>(
+    planes: &[(DVec3, f64)],
+    mut charge: impl FnMut(usize) -> Result<(), E>,
+) -> Result<Vec<usize>, E> {
     let real_count = planes.len();
     let mut all: Vec<(DVec3, f64)> = planes.to_vec();
     for n in [
@@ -392,6 +395,7 @@ pub(in crate::geometry) fn escaping_plane_indices(planes: &[(DVec3, f64)]) -> Ve
     let mut escaping: Vec<usize> = Vec::new();
     for a in 0..p {
         for b in (a + 1)..p {
+            charge(p - b)?;
             for c in (b + 1)..p {
                 let (na, ma) = all[a];
                 let (nb, mb) = all[b];
@@ -412,6 +416,7 @@ pub(in crate::geometry) fn escaping_plane_indices(planes: &[(DVec3, f64)]) -> Ve
                 if v.abs().max_element() > BLANK_HALF_EXTENT + 1.0 {
                     continue;
                 }
+                charge(all.len())?;
                 if all.iter().any(|&(n, m)| n.dot(v) - m > EPS_FEAS) {
                     continue;
                 }
@@ -426,5 +431,5 @@ pub(in crate::geometry) fn escaping_plane_indices(planes: &[(DVec3, f64)]) -> Ve
         }
     }
     escaping.sort_unstable();
-    escaping
+    Ok(escaping)
 }

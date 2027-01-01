@@ -9,9 +9,10 @@
 //!
 //! - The wavelengths are [`wrapped_hero_wavelengths`] of the sample's `hero_rand`, from the same
 //!   [`sample_draws`].
-//! - The lighting is [`sample_environment_channels`] / [`sample_environment_channel`], the
-//!   functions the tracer's exit (`accumulate_miss_radiance`) calls: the studio rig is the one the
-//!   tracer builds, the observer is `-ray.dir` of the sample's camera ray, and the glare scale
+//! - The lighting is [`sample_environment_channels_with_bases`] /
+//!   [`sample_environment_channel_with_basis`], the lookups the tracer's exit
+//!   (`accumulate_miss_radiance`) makes: the studio lights are the ones the environment builds
+//!   once per frame, the spectral bases are built once per sample, the observer is `-ray.dir` of the sample's camera ray, and the glare scale
 //!   multiplies the first-surface reflection. A specular exit has no next-event estimation (the
 //!   tracer only connects scattering and frosted vertices to lights), so its miss weight is `1`.
 //! - The absorption is the tracer's: `exp(-tau)` at each of the sample's wavelengths from the
@@ -35,6 +36,15 @@
 
 use glam::Vec3;
 
+/// The per-channel tables of one sample's wavelength comb: wavelengths, principal absorption
+/// coefficients, dispersion shifts and spectral bases.
+type CombTables<'a> = (
+    &'a [f32; COMB_LEN],
+    &'a [[f32; DEPTH_LEN]; COMB_LEN],
+    &'a [f32; COMB_LEN],
+    &'a [SpectralBasis; COMB_LEN],
+);
+
 use super::{
     build::principal_alphas,
     layout::TileCache,
@@ -44,25 +54,24 @@ use super::{
 use crate::{
     geometry::tool::StoneGeometry,
     optics::{
-        fluorescence::Fluorescence,
         raytracer::{
-            PathEvents, PixelRotations, Ray, apply_von_kries_white_balance,
+            FieldSolveFailures, PathEvents, PixelRotations, Ray, apply_von_kries_white_balance,
             cranley_patterson_rotate,
             environment::{
-                EnvironmentSource, environment_white_balance, sample_environment_channel,
-                sample_environment_channels,
+                EnvironmentSource, StudioLights, environment_white_balance,
+                sample_environment_channel_with_basis, sample_environment_channels_with_bases,
             },
             hash_u32, integrate_channels_to_xyz, low_discrepancy_base2, radical_inverse_base,
             sample_draws,
-            surface::{SurfaceScene, unit_draw},
+            surface::{PreparedSurface, unit_draw},
             transport::{
-                PreparedMaterial, trace_spectral_ray_attributed_prepared, wrapped_hero_wavelengths,
+                PreparedMaterial, TraceRay, TraceRequest,
+                trace_spectral_ray_attributed_frame_counted, wrapped_hero_wavelengths,
             },
         },
-        studio_rig::StudioRig,
         tables::beer_lambert_factors,
     },
-    renderer::frame_scene::FrameScene,
+    renderer::{env_map::SpectralBasis, frame_scene::FrameScene},
     simd::PlanesSoA32,
 };
 
@@ -103,6 +112,8 @@ pub struct SampleParts {
     pub residual: Vec3,
     /// Whether the sample traced the residual.
     pub traced: bool,
+    /// The field solves that failed in the traced residual path.
+    pub lost: FieldSolveFailures,
 }
 
 impl SampleParts {
@@ -115,23 +126,26 @@ impl SampleParts {
 
 /// Everything phase B reads besides the cache of the pixel.
 pub struct Shader<'s, 'a> {
-    scene: &'s FrameScene<'a>,
+    scene: FrameScene<'a>,
     plane_soa: &'s PlanesSoA32,
     prepared: PreparedMaterial<'a>,
     shift: DispersionShift,
-    rig: Option<StudioRig>,
+    lights: Option<StudioLights>,
     white_balance: Option<Vec3>,
     glare_scale: f32,
 }
 
+/// `*out = fma(weight, light, *out)`.
+///
+/// Fused: twin of the `fma(` at the radiance sum of `pcb_position_radiance` in
+/// `shaders/path_cache/phase_b.wgsl` (`radiance_lo[k] = fma(weight, env, radiance_lo[k])`).
+pub(super) const fn add_product(out: &mut f32, weight: f32, light: f32) {
+    *out = weight.mul_add(light, *out);
+}
+
 /// The index a unit value picks among `count` positions.
 fn index_of(unit: f32, count: usize) -> usize {
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "the value is in [0, 1) and scaled by a small count; negative or NaN gives 0"
-    )]
-    let index = (unit * count as f32) as usize;
+    let index = crate::cast::f32_to_usize(unit * count as f32);
     index.min(count.saturating_sub(1))
 }
 
@@ -148,32 +162,53 @@ pub fn pick_position(pixel: u32, sample_num: u32, count: usize) -> usize {
 }
 
 impl<'s, 'a> Shader<'s, 'a> {
-    /// Builds the shader of a frame: the studio rig, the white balance and the glare scale of its
-    /// environment, and the prepared material the residual trace uses.
+    /// Builds the shader of a frame: the studio lights, the white balance and the glare scale of
+    /// its environment, and the prepared material the residual trace uses.
     #[must_use]
-    pub fn new(
-        scene: &'s FrameScene<'a>,
+    pub(super) fn new(
+        scene: &FrameScene<'a>,
         plane_soa: &'s PlanesSoA32,
         prepared: PreparedMaterial<'a>,
     ) -> Self {
+        let shift = DispersionShift::new(prepared.material());
+        Self::with_shift(*scene, plane_soa, prepared, shift)
+    }
+
+    /// The lighting view of this phase A source. Its material, camera and intersection arena
+    /// stay with the original cache even when a caller relights an identical scene clone.
+    pub(super) fn with_lighting<'v>(
+        &'v self,
+        environment: EnvironmentSource<'v>,
+    ) -> Shader<'v, 'v> {
+        Shader::with_shift(
+            FrameScene {
+                environment,
+                ..self.scene
+            },
+            self.plane_soa,
+            self.prepared.clone(),
+            self.shift,
+        )
+    }
+
+    fn with_shift(
+        scene: FrameScene<'a>,
+        plane_soa: &'s PlanesSoA32,
+        prepared: PreparedMaterial<'a>,
+        shift: DispersionShift,
+    ) -> Self {
         let environment = scene.environment;
-        let (rig, white_balance) = match environment {
-            EnvironmentSource::Studio {
-                light_yaw,
-                light_pitch,
-                ..
-            } => (
-                Some(StudioRig::new(light_yaw, light_pitch)),
-                Some(environment_white_balance(environment)),
-            ),
-            EnvironmentSource::HdrMap { .. } => (None, None),
+        let lights = environment.studio_lights();
+        let white_balance = match environment {
+            EnvironmentSource::Studio { .. } => Some(environment_white_balance(environment)),
+            EnvironmentSource::HdrMap { .. } => None,
         };
         Self {
             scene,
             plane_soa,
-            shift: DispersionShift::new(prepared.material),
+            shift,
             prepared,
-            rig,
+            lights,
             white_balance,
             glare_scale: environment.surface_glare().clamp(0.0, 1.0),
         }
@@ -229,11 +264,12 @@ impl<'s, 'a> Shader<'s, 'a> {
     ) -> SampleParts {
         let lambdas = wrapped_hero_wavelengths::<COMB_LEN>(hero_rand);
         let kept = self.kept(position.records, ray, &lambdas);
-        let (residual, traced) = self.residual(position, ray, (seed, hero_rand));
+        let (residual, traced, lost) = self.residual(position, ray, (seed, hero_rand));
         SampleParts {
             kept,
             residual,
             traced,
+            lost,
         }
     }
 
@@ -242,17 +278,19 @@ impl<'s, 'a> Shader<'s, 'a> {
         let observer = -ray.dir;
         // The band sums are needed only where a record absorbs.
         let alphas = if records.iter().any(ExitRecord::has_depth) {
-            principal_alphas(self.prepared.material, lambdas)
+            principal_alphas(self.prepared.material(), lambdas)
         } else {
             [[0.0; DEPTH_LEN]; COMB_LEN]
         };
         let shifts = lambdas.map(|lambda| self.shift.at(lambda));
+        // The spectral bases of the comb, built once for every lookup of the sample.
+        let bases = lambdas.map(SpectralBasis::at);
         let mut radiance = [0.0_f32; COMB_LEN];
         for record in records {
             self.add_record(
                 record,
                 (ray, observer),
-                (lambdas, &alphas, &shifts),
+                (lambdas, &alphas, &shifts, &bases),
                 &mut radiance,
             );
         }
@@ -269,19 +307,11 @@ impl<'s, 'a> Shader<'s, 'a> {
     /// transmittance at the channel's wavelength (`alphas` are the material's principal absorption
     /// coefficients there) times the environment along its exit direction at that wavelength
     /// (`shifts` are the channels' [`DispersionShift`] values).
-    #[expect(
-        clippy::suboptimal_flops,
-        reason = "plain multiply and add: no bit pin against the GPU, so no fused form"
-    )]
     fn add_record(
         &self,
         record: &ExitRecord,
         (ray, observer): (Ray, Vec3),
-        (lambdas, alphas, shifts): (
-            &[f32; COMB_LEN],
-            &[[f32; DEPTH_LEN]; COMB_LEN],
-            &[f32; COMB_LEN],
-        ),
+        (lambdas, alphas, shifts, bases): CombTables<'_>,
         radiance: &mut [f32; COMB_LEN],
     ) {
         let scale = if record.flags & FLAG_GLARE == 0 {
@@ -289,9 +319,10 @@ impl<'s, 'a> Shader<'s, 'a> {
         } else {
             self.glare_scale
         };
-        let mut weights = [0.0_f32; COMB_LEN];
-        for (weight, &lambda) in weights.iter_mut().zip(lambdas) {
-            *weight = record.weight_at(lambda) * scale;
+        // The record's half floats are decoded once for all eight wavelengths.
+        let mut weights = record.weights_at(lambdas);
+        for weight in &mut weights {
+            *weight *= scale;
         }
         if record.has_depth() {
             let mut args = [0.0_f32; COMB_LEN];
@@ -313,17 +344,27 @@ impl<'s, 'a> Shader<'s, 'a> {
         if (direct || record.ddir_dlambda == [0, 0]) && active > 2 {
             // One direction for every channel: the wavelength-independent lighting once.
             let dir = if direct { ray.dir } else { record.direction() };
-            let env =
-                sample_environment_channels(environment, dir, lambdas, self.rig.as_ref(), observer);
+            let env = sample_environment_channels_with_bases(
+                environment,
+                dir,
+                lambdas,
+                bases,
+                self.lights.as_ref(),
+                observer,
+            );
             for ((out, &weight), &light) in radiance.iter_mut().zip(&weights).zip(&env) {
                 if weight > 0.0 {
-                    *out += weight * light;
+                    add_product(out, weight, light);
                 }
             }
             return;
         }
-        for (((out, &weight), &lambda), &shift) in
-            radiance.iter_mut().zip(&weights).zip(lambdas).zip(shifts)
+        for ((((out, &weight), &lambda), &shift), basis) in radiance
+            .iter_mut()
+            .zip(&weights)
+            .zip(lambdas)
+            .zip(shifts)
+            .zip(bases)
         {
             if weight > 0.0 {
                 let dir = if direct {
@@ -331,14 +372,15 @@ impl<'s, 'a> Shader<'s, 'a> {
                 } else {
                     record.direction_at_shift(shift)
                 };
-                let light = sample_environment_channel(
+                let light = sample_environment_channel_with_basis(
                     environment,
                     dir,
                     lambda,
-                    self.rig.as_ref(),
+                    basis,
+                    self.lights.as_ref(),
                     observer,
                 );
-                *out += weight * light;
+                add_product(out, weight, light);
             }
         }
     }
@@ -349,18 +391,17 @@ impl<'s, 'a> Shader<'s, 'a> {
         position: PositionRef<'_>,
         ray: Ray,
         (seed, hero_rand): (u32, f32),
-    ) -> (Vec3, bool) {
+    ) -> (Vec3, bool, FieldSolveFailures) {
+        let skipped = (Vec3::ZERO, false, FieldSolveFailures::NONE);
         if position.residual < RESIDUAL_FLOOR {
-            return (Vec3::ZERO, false);
+            return skipped;
         }
         let probability = (position.residual * RESIDUAL_FIRE_GAIN).min(1.0);
         if unit_draw(seed, 0, RESIDUAL_FIRE_STREAM) > probability {
-            return (Vec3::ZERO, false);
+            return skipped;
         }
-        (
-            self.complete_residual(position, ray, (seed, hero_rand)),
-            true,
-        )
+        let (completed, lost) = self.complete_residual(position, ray, (seed, hero_rand));
+        (completed, true, lost)
     }
 
     /// The completion of one sample that is known to trace its residual.
@@ -370,36 +411,42 @@ impl<'s, 'a> Shader<'s, 'a> {
     /// (`shaders/path_cache/complete.wgsl`). The host runs this function for the CPU cached passes
     /// and where the GPU cannot complete them (`GpuPathCache::complete_residuals`): one ordinary
     /// path-tracer sample through `ray`, kept divided by the probability of tracing only if no
-    /// record covers the path. Zero when the position has no residual.
+    /// record covers the path. Zero when the position has no residual. The second value holds
+    /// the path's failed field solves, whose light the first one is missing.
     #[must_use]
     pub fn complete_residual(
         &self,
         position: PositionRef<'_>,
         ray: Ray,
         (seed, hero_rand): (u32, f32),
-    ) -> Vec3 {
+    ) -> (Vec3, FieldSolveFailures) {
         let probability = (position.residual * RESIDUAL_FIRE_GAIN).min(1.0);
         if probability <= 0.0 {
-            return Vec3::ZERO;
+            return (Vec3::ZERO, FieldSolveFailures::NONE);
         }
-        let (traced, events) = trace_spectral_ray_attributed_prepared(
-            ray,
-            StoneGeometry::planes_only(self.scene.planes),
-            self.plane_soa,
-            self.scene.facet_finishes,
+        let (traced, events, lost) = trace_spectral_ray_attributed_frame_counted(
+            TraceRequest::new(
+                TraceRay {
+                    initial_ray: ray,
+                    max_bounces: self.scene.max_bounces,
+                    environment: self.scene.environment,
+                    rng_seed: seed,
+                    hero_rand,
+                },
+                StoneGeometry::planes_only(self.scene.planes),
+                self.plane_soa,
+                crate::geometry::tool::PreparedTools::none(),
+                &[],
+            )
+            .with_studio_lights(self.lights.as_ref()),
             &self.prepared,
-            Fluorescence::none(),
-            self.scene.max_bounces,
-            self.scene.environment,
-            seed,
-            hero_rand,
-            SurfaceScene::IDEAL,
+            &PreparedSurface::IDEAL,
         );
         let hero = wrapped_hero_wavelengths::<COMB_LEN>(hero_rand)[0];
         if is_covered(position.records, hero, &events) {
-            Vec3::ZERO
+            (Vec3::ZERO, lost)
         } else {
-            traced / probability
+            (traced / probability, lost)
         }
     }
 
@@ -407,7 +454,8 @@ impl<'s, 'a> Shader<'s, 'a> {
     ///
     /// `local` is the position's index within the pixel, as phase B picked it (on the GPU, the
     /// position the sample was shaded with, so the cover test sees the records that were summed).
-    /// Zero for a position the pixel does not have.
+    /// Zero for a position the pixel does not have. The second value is as for
+    /// [`Self::complete_residual`].
     #[must_use]
     pub fn complete_residual_of_sample(
         &self,
@@ -416,13 +464,14 @@ impl<'s, 'a> Shader<'s, 'a> {
         (x, y): (u32, u32),
         (sample_num, local): (u32, usize),
         rot: &PixelRotations,
-    ) -> Vec3 {
+    ) -> (Vec3, FieldSolveFailures) {
+        let nothing = (Vec3::ZERO, FieldSolveFailures::NONE);
         let positions = tile.pixel_positions(local_pixel);
         let Ok(position_sample) = u32::try_from(local) else {
-            return Vec3::ZERO;
+            return nothing;
         };
         if local >= positions.len() {
-            return Vec3::ZERO;
+            return nothing;
         }
         let (width, height) = (self.scene.width, self.scene.height);
         let pixel = y * width + x;

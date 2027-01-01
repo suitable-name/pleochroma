@@ -22,13 +22,13 @@
 //! changes nothing about the search.
 
 use crate::{
-    design::{Design, tier_plane_ranges},
+    design::{AlignedMasts, Design, tier_plane_ranges_aligned},
     meet_preservation::{PreservationFacts, PreservationPolicy, ShapeMeasures},
 };
 use glam::DVec3;
 use pleochroma::geometry::{
     meet_solver::{Block, SolvedTier, classify_blocks},
-    stone_metrics::{SolidMesh, SolidStatus, build_solid_mesh, build_solid_mesh_and_measure},
+    stone_metrics::{SolidMesh, SolidStatus, build_solid_mesh_and_measure},
 };
 
 /// The two starting angles of a pair of tiers at least this far apart (in degrees) have an
@@ -100,7 +100,7 @@ impl LookGuard {
 /// evaluations and not the result.
 ///
 /// A keep-look run has no row search unless the request asks for one
-/// ([`super::OptimizeOptions::row_search`]). Measured on seven designs on 2026-11-25, it
+/// ([`super::OptimizeOptions::row_search`]). Measured on seven designs, it
 /// changed the best result by -0.02 to +0.05 points and took 1.5 to 3.2 times as long.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RowSearch {
@@ -272,6 +272,16 @@ const fn zone_slot(zone: Zone) -> usize {
     }
 }
 
+/// The closed mesh of `planes` and, when they are measurable, their proportions, from ONE
+/// arrangement walk (mesh and metrics together). `None` when the stone does not close.
+fn closed_stone(planes: &[(DVec3, f64)]) -> Option<(SolidMesh, Option<ShapeMeasures>)> {
+    let (SolidStatus::Closed(mesh), metrics) = build_solid_mesh_and_measure(planes) else {
+        return None;
+    };
+    let shape = metrics.and_then(|m| ShapeMeasures::measure_with_metrics(planes, &mesh, &m).ok());
+    Some((mesh, shape))
+}
+
 /// The area of a ring seen from above (y is vertical).
 fn top_view_area(ring: &[DVec3]) -> f64 {
     let twice: f64 = ring
@@ -297,9 +307,13 @@ fn true_area(ring: &[DVec3]) -> f64 {
 }
 
 /// The area of every tier's facets in `mesh`, one entry per tier range. A ring that belongs
-/// to no tier (a preform face) is skipped.
+/// to no tier (a preform face) is skipped. Empty when `solved` is not one entry per tier of
+/// `design`: no tier then has a live facet.
 fn tier_areas(design: &Design, solved: &[SolvedTier], mesh: &SolidMesh) -> Vec<TierArea> {
-    let ranges = tier_plane_ranges(design, solved);
+    let Some(masts) = AlignedMasts::new(design, solved) else {
+        return Vec::new();
+    };
+    let ranges = tier_plane_ranges_aligned(design, &masts);
     let mut areas = vec![TierArea::default(); ranges.len()];
     for (plane, ring) in &mesh.rings {
         if ring.len() < 3 {
@@ -350,7 +364,7 @@ fn shares(zones: &[Zone], areas: &[TierArea], view: ShareView) -> Vec<Option<f64
         .collect()
 }
 
-/// How much of its allowance a share change uses: above `1.0` fails (G2).
+/// How much of its allowance a share change uses: above `1.0` fails.
 pub(crate) fn share_ratio(before: f64, after: f64, guard: &LookGuard) -> f64 {
     (after - before).abs() / (guard.share_tolerance * before).max(guard.share_floor)
 }
@@ -371,7 +385,7 @@ fn share_change(tier: usize, before: f64, after: f64, guard: &LookGuard) -> Shar
     }
 }
 
-/// The swap of the pair `(i, j)` of one zone, if its order failed (G3).
+/// The swap of the pair `(i, j)` of one zone, if its order failed.
 ///
 /// A pair whose starting angles differ by more than [`EQUAL_ANGLE_DEG`] keeps its order: the
 /// steeper one must stay strictly steeper. A pair closer than that is equal: it may cross by
@@ -396,7 +410,7 @@ fn swap_of(i: usize, j: usize, before_abs: &[f64], after_abs: &[f64]) -> Option<
     })
 }
 
-/// Every pair of one crown or pavilion zone whose order failed, in tier order (G3). The
+/// Every pair of one crown or pavilion zone whose order failed, in tier order. The
 /// girdle is never ordered.
 fn swapped_pairs<'a>(
     zones: &'a [Zone],
@@ -416,7 +430,7 @@ fn swapped_pairs<'a>(
 }
 
 /// The pairs of `zones` whose order changed from `before_abs` to `after_abs` (the tiers'
-/// angle magnitudes), in tier order (G3).
+/// angle magnitudes), in tier order.
 pub(crate) fn order_swaps(zones: &[Zone], before_abs: &[f64], after_abs: &[f64]) -> Vec<OrderSwap> {
     swapped_pairs(zones, before_abs, after_abs).collect()
 }
@@ -434,7 +448,7 @@ fn optional_change(before: Option<f64>, after: Option<f64>) -> Option<f64> {
 }
 
 /// The proportion of `now` that exceeds its [`PreservationPolicy::KEEP_LOOK`] bound by the
-/// most, relative to the bound (G1). `meet_distance` is the movement of the original meets
+/// most, relative to the bound. `meet_distance` is the movement of the original meets
 /// (`PreservationFacts::shape_distance`), `None` when it was not measured.
 pub(crate) fn shape_limit_between(
     before: &ShapeMeasures,
@@ -512,10 +526,8 @@ impl LookBaseline {
     /// it has no measurable proportions.
     #[must_use]
     pub fn measure_solved(design: &Design, solved: &[SolvedTier]) -> Option<Self> {
-        if solved.len() != design.tiers.len() {
-            return None;
-        }
-        let planes = design.planes_from_solved(solved);
+        let masts = AlignedMasts::new(design, solved)?;
+        let planes = design.planes_from_aligned(&masts);
         let (SolidStatus::Closed(mesh), metrics) = build_solid_mesh_and_measure(&planes) else {
             return None;
         };
@@ -533,14 +545,12 @@ impl LookBaseline {
         design: &Design,
         solved: &[SolvedTier],
     ) -> Option<LookReport> {
-        if solved.len() != design.tiers.len() || design.tiers.len() != self.zones.len() {
+        let masts = AlignedMasts::new(design, solved)?;
+        if design.tiers.len() != self.zones.len() {
             return None;
         }
-        let planes = design.planes_from_solved(solved);
-        let SolidStatus::Closed(mesh) = build_solid_mesh(&planes) else {
-            return None;
-        };
-        Some(self.report(guard, design, solved, &planes, &mesh, None))
+        let (mesh, shape) = closed_stone(&design.planes_from_aligned(&masts))?;
+        Some(self.report(guard, design, solved, shape, &mesh, None))
     }
 
     /// How many tiers the measured design has.
@@ -554,12 +564,9 @@ impl LookBaseline {
     /// (`ShapeLimitKind::MeetMovement`), which needs the preservation baseline.
     #[must_use]
     pub fn report_for(&self, guard: &LookGuard, design: &Design) -> Option<LookReport> {
-        let solved = design.solve().ok()?;
-        let planes = design.planes_from_solved(&solved);
-        let SolidStatus::Closed(mesh) = build_solid_mesh(&planes) else {
-            return None;
-        };
-        Some(self.report(guard, design, &solved, &planes, &mesh, None))
+        let masts = design.solve_aligned().ok()?;
+        let (mesh, shape) = closed_stone(&design.planes_from_aligned(&masts))?;
+        Some(self.report(guard, design, masts.as_slice(), shape, &mesh, None))
     }
 
     /// Measures the look of a solved, closed `design` whose proportions are `shape`.
@@ -631,13 +638,14 @@ impl LookBaseline {
 
     /// The full report of a solved, closed `design`. With `facts` the proportions and the
     /// movement of the meets come from the preservation check; without them the proportions
-    /// are measured here and the meets are left out.
+    /// are `measured` (from the walk that built `mesh`, see [`closed_stone`]) and the meets
+    /// are left out.
     pub(crate) fn report(
         &self,
         guard: &LookGuard,
         design: &Design,
         solved: &[SolvedTier],
-        planes: &[(DVec3, f64)],
+        measured: Option<ShapeMeasures>,
         mesh: &SolidMesh,
         facts: Option<&PreservationFacts>,
     ) -> LookReport {
@@ -659,10 +667,7 @@ impl LookBaseline {
         };
         swaps.sort_by(|a, b| b.inversion_deg.total_cmp(&a.inversion_deg));
         swaps.truncate(MAX_LISTED_SWAPS);
-        let now = facts.map_or_else(
-            || ShapeMeasures::measure(planes, mesh).ok(),
-            |facts| Some(facts.shape),
-        );
+        let now = facts.map_or(measured, |facts| Some(facts.shape));
         let shape_limit = now.and_then(|now| {
             shape_limit_between(&self.shape, &now, facts.map(|facts| facts.shape_distance))
         });
@@ -689,3 +694,6 @@ impl LookBaseline {
         self.baseline_shares(view)
     }
 }
+
+#[cfg(test)]
+mod tests;

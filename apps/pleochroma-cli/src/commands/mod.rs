@@ -5,6 +5,8 @@
 //! and never a write. The pieces every command shares are here.
 
 mod batch;
+mod calibrate_precision;
+mod calibration;
 mod census;
 mod explore;
 mod export;
@@ -42,6 +44,7 @@ pub fn dispatch(command: &Command) -> CommandResult {
             "pleochroma-cli {}\n",
             env!("CARGO_PKG_VERSION")
         ))),
+        Command::Licenses => Ok(Outcome::text(crate::licenses::text())),
         Command::Batch(batch) => batch::run(batch),
         Command::Info(args) => info::run(args),
         Command::Materials(args) => materials::run(args),
@@ -57,6 +60,7 @@ pub fn dispatch(command: &Command) -> CommandResult {
         Command::Census(args) => census::run(args),
         Command::ImageCompare(args) => image_compare::run(args),
         Command::Sapphire(args) => sapphire::run(args),
+        Command::CalibratePrecision(args) => calibrate_precision::run(args),
         Command::Render(_) | Command::TiltVideo(_) => Err(CliError::usage(
             "internal: render commands need dispatch_streaming",
         )),
@@ -67,8 +71,9 @@ pub fn dispatch(command: &Command) -> CommandResult {
 ///
 /// `render` and `tilt-video` write their pictures themselves and report progress as they go
 /// (`terminal` says `progress` is a terminal, which rewrites one line); `census` writes one
-/// line per design it has measured; `explore` writes a line per stage of its run (unless it is
-/// quiet); every other command is [`dispatch`].
+/// line per design it has measured, as `calibrate-precision` does (which also writes its file
+/// itself); `explore` writes a line per stage of its run (unless it is quiet); every other
+/// command is [`dispatch`].
 ///
 /// # Errors
 ///
@@ -84,11 +89,13 @@ pub fn dispatch_streaming(
         }
         Command::Census(args) => census::run_streaming(args, progress),
         Command::Explore(args) => explore::run_streaming(args, progress),
+        Command::CalibratePrecision(args) => calibrate_precision::run_streaming(args, progress),
         other => dispatch(other),
     }
 }
 
-/// Opens the design file and the catalogue its commands resolve materials against.
+/// Opens the design file and the catalogue its commands resolve materials against. The
+/// command hands its result to [`Loaded::with_load_notes`].
 fn open(design: &Path, db: Option<&Path>) -> Result<(Loaded, Catalogue), CliError> {
     let loaded = load_path(design)?;
     let catalogue = loaded.catalogue(db)?;

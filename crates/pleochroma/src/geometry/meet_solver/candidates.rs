@@ -14,8 +14,7 @@
 //! fan-out.
 
 use super::{
-    BLANK_HALF_EXTENT, EPS_FEAS, LEVEL_TOL, MIN_TRIPLE_DET, MeetTierInput, SolveControl,
-    blocks::tier_sides,
+    BLANK_HALF_EXTENT, EPS_FEAS, MIN_TRIPLE_DET, MeetTierInput, SolveControl, blocks::tier_sides,
 };
 use glam::DVec3;
 
@@ -39,7 +38,7 @@ pub(super) struct CandidateVertex {
 
 /// Unit facet-plane normals for one tier's index instances, in `f64`. Azimuths follow
 /// [`super::super::cuts::StandardGemCuts::from_asc_schedule`]
-/// (`phi = 2*pi*index/gear_teeth_abs`) without its reference-angle offset, which rotates
+/// (`phi = 2*pi*index/gear_teeth_abs`) without its index offset, which rotates
 /// every tier alike and leaves masts unchanged. Crown normals tilt toward `+y`, pavilion
 /// toward `-y`.
 pub(super) fn tier_normals(
@@ -49,9 +48,11 @@ pub(super) fn tier_normals(
     is_crown: bool,
 ) -> Vec<DVec3> {
     let theta = angle_deg.abs().to_radians();
+    if !theta.is_finite() || super::super::cuts::gear::validate_gear(gear_teeth_abs).is_err() {
+        return Vec::new();
+    }
     let (sin_t, cos_t) = (theta.sin(), theta.cos());
     let y = if is_crown { cos_t } else { -cos_t };
-    let gear = f64::from(gear_teeth_abs.max(1));
 
     if indices.is_empty() {
         return vec![DVec3::new(0.0, y, sin_t)];
@@ -59,27 +60,39 @@ pub(super) fn tier_normals(
     indices
         .iter()
         .map(|&idx| {
-            let phi = 2.0 * std::f64::consts::PI * idx / gear;
-            DVec3::new(sin_t * phi.cos(), y, sin_t * phi.sin())
+            super::super::cuts::gear::azimuth(idx, gear_teeth_abs)
+                .ok()
+                .map(|phi| DVec3::new(sin_t * phi.cos(), y, sin_t * phi.sin()))
         })
-        .collect()
+        .collect::<Option<Vec<_>>>()
+        .unwrap_or_default()
 }
 
-/// Every tier's per-instance unit facet-plane normals.
+/// Every tier's per-instance unit facet-plane normals, checked.
 ///
 /// Exactly the construction [`solve_meet_points`](super::solve_meet_points) uses
 /// internally (same gear/azimuth/crown conventions, same sign-of-zero side
 /// rule), made public so external measurement code (e.g.
 /// [`super::super::stone_metrics`]) can rebuild the same plane arrangement from
-/// any mast vector, real or solved.
-#[must_use]
-pub fn tier_instance_normals(gear_teeth_abs: u32, tiers: &[MeetTierInput]) -> Vec<Vec<DVec3>> {
+/// any mast vector, real or solved. The input is validated like the checked
+/// solve paths; there is no unchecked entry that returns an empty list.
+///
+/// # Errors
+///
+/// Returns the first invalid angle, gear or tier value.
+pub fn try_tier_instance_normals(
+    gear_teeth_abs: u32,
+    tiers: &[MeetTierInput],
+) -> Result<Vec<Vec<DVec3>>, super::SolveError> {
+    if let Some(error) = super::first_invalid_input(gear_teeth_abs, tiers) {
+        return Err(error);
+    }
     let sides = tier_sides(tiers);
-    tiers
+    Ok(tiers
         .iter()
         .zip(&sides)
-        .map(|(t, &crown)| tier_normals(gear_teeth_abs, t.angle_deg, &t.indices, crown))
-        .collect()
+        .map(|(tier, &crown)| tier_normals(gear_teeth_abs, tier.angle_deg, &tier.indices, crown))
+        .collect())
 }
 
 /// The six bounding-blank planes.
@@ -101,6 +114,45 @@ pub(super) fn blank_planes() -> Vec<SolvePlane> {
     .collect()
 }
 
+/// Why a solved batch lane forms no vertex.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LaneRejection {
+    /// `|det|` is NaN or below [`MIN_TRIPLE_DET`].
+    Determinant,
+    /// The intersection has a NaN or infinite coordinate.
+    NotFinite,
+    /// A coordinate lies more than 1.0 outside the bounding blank.
+    OutOfBounds,
+}
+
+/// The intersection point of `lane`, or the first guard that rejects it.
+///
+/// Both enumeration paths (the full one here and the incremental one in `phase1_cache`)
+/// apply these guards, in this order, before any half-space test.
+pub(super) fn lane_vertex(
+    sol: &crate::simd::TripleSolution,
+    lane: usize,
+) -> Result<DVec3, LaneRejection> {
+    // `is_nan() || .. < MIN_TRIPLE_DET` rather than a plain `.. < MIN_TRIPLE_DET`:
+    // a NaN determinant (a non-finite mast or index) fails the plain `<`
+    // comparison and would otherwise fall through to a NaN-tainted vertex.
+    let det_abs = sol.det[lane].abs();
+    if det_abs.is_nan() || det_abs < MIN_TRIPLE_DET {
+        return Err(LaneRejection::Determinant);
+    }
+    let v = DVec3::new(sol.vx[lane], sol.vy[lane], sol.vz[lane]);
+    if !v.is_finite() {
+        return Err(LaneRejection::NotFinite);
+    }
+    if v.x.abs() > BLANK_HALF_EXTENT + 1.0
+        || v.y.abs() > BLANK_HALF_EXTENT + 1.0
+        || v.z.abs() > BLANK_HALF_EXTENT + 1.0
+    {
+        return Err(LaneRejection::OutOfBounds);
+    }
+    Ok(v)
+}
+
 /// Drains one full (or final partial) [`crate::simd::TripleBatch`] solve into
 /// `out`, in ascending lane order -- the same order the flushed triples were
 /// pushed in. Shared by [`enumerate_candidate_vertices_cancellable`]'s batching loop.
@@ -110,25 +162,13 @@ fn flush_candidate_batch(
     owner_meta: &[[usize; 3]; crate::simd::TRIPLE_LANES],
     out: &mut Vec<CandidateVertex>,
 ) {
+    #[cfg(test)]
+    super::work_probe::rebuilt_triples(batch.len);
     let sol = crate::simd::solve_triple_batch(batch);
     for (lane, owners) in owner_meta.iter().enumerate().take(batch.len) {
-        // `is_nan() || .. < MIN_TRIPLE_DET` rather than a plain `.. < MIN_TRIPLE_DET`:
-        // a NaN determinant (a non-finite mast or index) fails the plain `<`
-        // comparison and would otherwise fall through to a NaN-tainted vertex.
-        let det_abs = sol.det[lane].abs();
-        if det_abs.is_nan() || det_abs < MIN_TRIPLE_DET {
+        let Ok(v) = lane_vertex(&sol, lane) else {
             continue;
-        }
-        let v = DVec3::new(sol.vx[lane], sol.vy[lane], sol.vz[lane]);
-        if !v.is_finite() {
-            continue;
-        }
-        if v.x.abs() > BLANK_HALF_EXTENT + 1.0
-            || v.y.abs() > BLANK_HALF_EXTENT + 1.0
-            || v.z.abs() > BLANK_HALF_EXTENT + 1.0
-        {
-            continue;
-        }
+        };
         match crate::simd::classify_feasibility(soa, v, EPS_FEAS) {
             crate::simd::Feasibility::Dead => {}
             crate::simd::Feasibility::Ok(violated) => {
@@ -217,102 +257,36 @@ pub(super) fn sort_total_order(vals: &mut [f64]) {
     vals.sort_unstable_by(f64::total_cmp);
 }
 
-/// Groups candidate `n . v` values into distinct "levels" (descending; values within
-/// [`LEVEL_TOL`] of a level's head belong to it).
-///
-/// Callers pass only positive finite values (they filter `> 1e-9` first). For those,
-/// descending `partial_cmp` order and reversed [`f64::total_cmp`] order coincide, so
-/// [`sort_total_order`] gives the same output.
+mod levels;
 #[cfg(test)]
-pub(super) fn group_levels(mut vals: Vec<f64>) -> Vec<f64> {
-    group_levels_in(&mut vals)
-}
+pub(super) use levels::group_levels;
+pub(super) use levels::{filter_levels_by_instance_support, group_levels_in};
+#[cfg(test)]
+use levels::{filter_levels_by_value_streams, mark_levels_hit_by_values};
 
-/// `group_levels` on values the caller keeps: `vals` is sorted in place, so a caller that
-/// groups many times can refill one buffer instead of handing over a new vector each time.
-/// The levels are those of `group_levels` on the same values, bit for bit: a sort in a
-/// total order has one result, whatever order the values came in.
-pub(super) fn group_levels_in(vals: &mut [f64]) -> Vec<f64> {
-    sort_total_order(vals);
-    let mut levels: Vec<f64> = Vec::new();
-    for &v in vals.iter().rev() {
-        match levels.last() {
-            Some(&head) if (head - v).abs() <= LEVEL_TOL => {}
-            _ => levels.push(v),
-        }
-    }
-    levels
-}
+#[cfg(test)]
+mod support_filter_tests;
 
-/// Keeps only the levels realizable for *every* index instance of the tier. A level
-/// (derived from instance 0) survives if each other instance also has a candidate value
-/// within tolerance of it. This prunes levels that would place the tier's symmetric
-/// copies off any meet vertex. Falls back to the unfiltered list when the filter would
-/// empty it.
-///
-/// `levels` must be descending, as `group_levels_in` returns them. For each other instance
-/// the values `n_j . v` are scanned once, unsorted: the levels a value supports form one
-/// contiguous run of `levels` (found by two binary searches) and are marked. The test per
-/// level is `head - tol <= val <= head + tol` in [`f64::total_cmp`] order, so non-finite
-/// values stay consistent with it on every input.
-pub(super) fn filter_levels_by_instance_support(
-    levels: Vec<f64>,
-    normals_i: &[DVec3],
-    usable: &[&CandidateVertex],
-) -> Vec<f64> {
-    if normals_i.len() < 2 || levels.is_empty() {
-        return levels;
-    }
-    let tol = 4.0 * LEVEL_TOL;
-    let mut supported = vec![true; levels.len()];
-    let mut hit = vec![false; levels.len()];
-    for &nj in &normals_i[1..] {
-        hit.fill(false);
-        let mut marked = 0usize;
-        'values: for c in usable {
-            let val = nj.dot(c.v);
-            // Levels whose lower bound is above `val` come first, then those whose upper
-            // bound is still at or above it; the run between the two partitions is hit.
-            let first = levels.partition_point(|&head| (head - tol).total_cmp(&val).is_gt());
-            let end = levels.partition_point(|&head| (head + tol).total_cmp(&val).is_ge());
-            for flag in hit.iter_mut().take(end).skip(first) {
-                if !*flag {
-                    *flag = true;
-                    marked += 1;
-                    if marked == levels.len() {
-                        break 'values;
-                    }
-                }
-            }
-        }
-        let mut any_left = false;
-        for (keep, &was_hit) in supported.iter_mut().zip(&hit) {
-            *keep &= was_hit;
-            any_left |= *keep;
-        }
-        if !any_left {
-            return levels;
-        }
-    }
-    levels
-        .iter()
-        .zip(&supported)
-        .filter(|&(_, &keep)| keep)
-        .map(|(&head, _)| head)
-        .collect()
-}
+#[cfg(test)]
+mod cancel_tests;
+#[cfg(test)]
+mod guard_tests;
+#[cfg(test)]
+mod level_tests;
+#[cfg(test)]
+pub(super) mod test_support;
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{super::LEVEL_TOL, *};
 
     /// Small deterministic LCG (no external RNG dependency), matching the
     /// convention `simd`'s own tests use.
-    fn lcg(state: &mut u64) -> f64 {
+    pub(super) fn lcg(state: &mut u64) -> f64 {
         *state = state
             .wrapping_mul(6_364_136_223_846_793_005)
             .wrapping_add(1);
-        (((*state >> 33) as f64) / f64::from(u32::MAX)).mul_add(2.0, -1.0)
+        (((*state >> 32) as f64) / f64::from(u32::MAX)).mul_add(2.0, -1.0)
     }
 
     /// A realistic-shaped multi-tier normal set (crown, pavilion and girdle
@@ -356,7 +330,20 @@ mod tests {
         if normals_i.len() < 2 || levels.is_empty() {
             return levels.to_vec();
         }
-        let supported: Vec<f64> = levels
+        let supported = directly_supported_levels(levels, normals_i, usable);
+        if supported.is_empty() {
+            levels.to_vec()
+        } else {
+            supported
+        }
+    }
+
+    fn directly_supported_levels(
+        levels: &[f64],
+        normals_i: &[DVec3],
+        usable: &[&CandidateVertex],
+    ) -> Vec<f64> {
+        levels
             .iter()
             .copied()
             .filter(|&head| {
@@ -366,12 +353,7 @@ mod tests {
                         .any(|c| (nj.dot(c.v) - head).abs() <= 4.0 * LEVEL_TOL)
                 })
             })
-            .collect();
-        if supported.is_empty() {
-            levels.to_vec()
-        } else {
-            supported
-        }
+            .collect()
     }
 
     /// `sort_total_order` must produce exactly the sequence `sort_by(f64::total_cmp)`
@@ -464,113 +446,162 @@ mod tests {
     #[test]
     fn filter_levels_by_instance_support_matches_linear_reference() {
         let mut state = 99u64;
-        for _case in 0..200 {
-            #[expect(
-                clippy::cast_possible_truncation,
-                clippy::cast_sign_loss,
-                reason = "abs() of the LCG output times 4 is a small non-negative float; truncation to a bucket count is intended"
-            )]
-            let n_normals = 1 + (lcg(&mut state).abs() * 4.0) as usize; // 1..=4
+        let mut classes = [[0; 3]; 3];
+        for case in 0..200_usize {
+            let n_normals = 2 + (case / 3) % 3;
             let normals_i: Vec<DVec3> = (0..n_normals)
                 .map(|_| DVec3::new(lcg(&mut state), lcg(&mut state), lcg(&mut state)).normalize())
                 .collect();
-            let owned_verts: Vec<CandidateVertex> = (0..20)
+            let mut owned_verts: Vec<CandidateVertex> = (0..20)
                 .map(|_| CandidateVertex {
                     v: DVec3::new(lcg(&mut state), lcg(&mut state), lcg(&mut state)) * 2.0,
                     violated: None,
                     owners: [0, 1, 2],
                 })
                 .collect();
-            let usable: Vec<&CandidateVertex> = owned_verts.iter().collect();
-            let levels: Vec<f64> = {
-                let mut v: Vec<f64> = (0..8).map(|_| lcg(&mut state) * 2.0).collect();
-                v.sort_by(|x, y| y.partial_cmp(x).unwrap());
-                v
+            let level = lcg(&mut state).mul_add(0.5, 6.0);
+            let witnesses = match case % 3 {
+                0 => Vec::new(),
+                1 => vec![level],
+                _ => vec![level, -level],
             };
-
+            for &head in &witnesses {
+                owned_verts.extend(normals_i[1..].iter().map(|&n| CandidateVertex {
+                    v: n * head,
+                    violated: None,
+                    owners: [0, 1, 2],
+                }));
+            }
+            let usable: Vec<_> = owned_verts.iter().collect();
+            let miss = if witnesses.is_empty() { -20.0 } else { -level };
+            let levels = vec![level, miss];
+            let direct = directly_supported_levels(&levels, &normals_i, &usable);
+            assert_eq!(direct, witnesses);
+            classes[n_normals - 2][direct.len()] += 1;
             let want = filter_levels_by_instance_support_linear(&levels, &normals_i, &usable);
             let got = filter_levels_by_instance_support(levels, &normals_i, &usable);
             assert_eq!(want, got);
         }
+        assert_eq!(classes, [[23, 23, 22], [22, 22, 22], [22, 22, 22]]);
     }
 
-    /// Sort-and-binary-search reference with the same `total_cmp` predicate, for the
-    /// unsorted-scan version above.
-    fn filter_levels_by_instance_support_sorted(
-        levels: &[f64],
-        normals_i: &[DVec3],
-        usable: &[&CandidateVertex],
-    ) -> Vec<f64> {
-        if normals_i.len() < 2 || levels.is_empty() {
-            return levels.to_vec();
-        }
-        let tol = 4.0 * LEVEL_TOL;
-        let sorted_per_instance: Vec<Vec<f64>> = normals_i[1..]
-            .iter()
-            .map(|&nj| {
-                let mut vals: Vec<f64> = usable.iter().map(|c| nj.dot(c.v)).collect();
-                sort_total_order(&mut vals);
-                vals
-            })
-            .collect();
-        let supported: Vec<f64> = levels
-            .iter()
-            .copied()
-            .filter(|&head| {
-                sorted_per_instance.iter().all(|vals| {
-                    let lower = head - tol;
-                    let idx = vals.partition_point(|v| v.total_cmp(&lower).is_lt());
-                    idx < vals.len() && vals[idx].total_cmp(&(head + tol)).is_le()
-                })
-            })
-            .collect();
-        if supported.is_empty() {
-            levels.to_vec()
-        } else {
-            supported
-        }
-    }
-
-    /// The unsorted scan returns the sorted version's levels bit for bit, including
-    /// non-finite and signed-zero values, and levels placed exactly on the tolerance edge.
     #[test]
-    fn filter_levels_by_instance_support_matches_sorted_reference_with_non_finite_values() {
-        let mut state = 21u64;
+    fn instance_support_prunes_only_levels_missing_a_real_signed_projection() {
         let tol = 4.0 * LEVEL_TOL;
-        for _case in 0..200 {
-            let normals_i = vec![DVec3::X, DVec3::X, DVec3::Y, DVec3::Z];
-            let owned_verts: Vec<CandidateVertex> = (0..24)
-                .map(|k| {
-                    let v = match k % 8 {
-                        0 => DVec3::new(f64::NAN, f64::NAN, f64::NAN),
-                        1 => DVec3::new(-f64::NAN, 0.0, 0.0),
-                        2 => DVec3::new(f64::INFINITY, -0.0, 0.0),
-                        3 => DVec3::new(0.0, -0.0, -0.0),
-                        // Exactly one tolerance above a level of the grid below.
-                        4 => DVec3::new(0.0, 0.5 + tol, 0.5 - tol),
-                        _ => DVec3::new(lcg(&mut state), lcg(&mut state), lcg(&mut state)) * 2.0,
-                    };
-                    CandidateVertex {
-                        v,
-                        violated: None,
-                        owners: [0, 1, 2],
-                    }
-                })
-                .collect();
-            let usable: Vec<&CandidateVertex> = owned_verts.iter().collect();
-            let levels: Vec<f64> = {
-                let mut v: Vec<f64> = (0..8).map(|_| lcg(&mut state) * 2.0).collect();
-                v.push(0.5);
-                v.sort_by(|x, y| y.partial_cmp(x).unwrap());
-                v
-            };
-            let want = filter_levels_by_instance_support_sorted(&levels, &normals_i, &usable);
-            let got = filter_levels_by_instance_support(levels, &normals_i, &usable);
-            assert_eq!(want.len(), got.len());
-            for (w, g) in want.iter().zip(&got) {
-                assert_eq!(w.to_bits(), g.to_bits());
-            }
+        let levels = vec![2.0, 1.0, 0.0, -1.0, -2.0];
+        let normals = [DVec3::Z, DVec3::X, DVec3::Y];
+        let vertices = [
+            DVec3::new(0.5_f64.mul_add(tol, 1.0), 1.0, 1.0),
+            DVec3::new(-1.0, (-0.5_f64).mul_add(tol, -1.0), -1.0),
+            DVec3::new(tol, -tol, 0.0),
+            DVec3::new(2.0_f64.mul_add(tol, 2.0), 2.0, 2.0),
+            DVec3::new(-2.0, (-2.0_f64).mul_add(tol, -2.0), -2.0),
+        ]
+        .map(|v| CandidateVertex {
+            v,
+            violated: None,
+            owners: [0, 1, 2],
+        });
+        let usable: Vec<_> = vertices.iter().collect();
+        let wanted = [1.0, 0.0, -1.0];
+        let reference = filter_levels_by_instance_support_linear(&levels, &normals, &usable);
+        assert_eq!(reference, wanted);
+        assert_eq!(
+            filter_levels_by_instance_support(levels.clone(), &normals, &usable),
+            reference
+        );
+        for (value, wanted) in [
+            (tol, true),
+            (-tol, true),
+            (tol.next_up(), false),
+            ((-tol).next_down(), false),
+        ] {
+            let mut hit = [false];
+            assert_eq!(mark_levels_hit_by_values(&[0.0], tol, [value], &mut hit), 1);
+            assert_eq!(hit, [wanted]);
         }
+        // A rounded endpoint alone admits this value, although its actual difference
+        // exceeds the tolerance. Both of the signed neighbors at this edge are covered.
+        let mut hit = [false];
+        for (head, value) in [(1.0, 1.0 + tol), (-1.0, -1.0 - tol)] {
+            assert!((value - head).abs() > tol);
+            mark_levels_hit_by_values(&[head], tol, [value], &mut hit);
+            assert_eq!(hit, [false]);
+        }
+        // Every level has full support from Y alone.
+        let y_witnesses = [
+            DVec3::new(1.0, 1.0, 0.0),
+            DVec3::new(-1.0, -1.0, 0.0),
+            DVec3::new(0.0, 2.0, 0.0),
+            DVec3::new(0.0, -2.0, 0.0),
+            DVec3::ZERO,
+        ]
+        .map(|v| CandidateVertex {
+            v,
+            violated: None,
+            owners: [0, 1, 2],
+        });
+        let full: Vec<_> = y_witnesses.iter().collect();
+        assert_eq!(
+            filter_levels_by_instance_support(levels.clone(), &[DVec3::Z, DVec3::Y], &full),
+            levels
+        );
+        assert_eq!(
+            filter_levels_by_instance_support(levels.clone(), &normals, &full),
+            wanted
+        );
+        // With every witness removed, the explicit no-support fallback remains available.
+        assert_eq!(
+            filter_levels_by_instance_support(levels.clone(), &normals, &[]),
+            levels
+        );
+    }
+
+    /// The production wrapper gives, bit for bit, what the stream core gives for the same
+    /// dot products.
+    #[test]
+    fn the_instance_support_wrapper_equals_the_stream_core() {
+        let normals_i = [
+            DVec3::X,
+            DVec3::new(0.0, 0.6, 0.8),
+            DVec3::new(0.8, 0.0, 0.6),
+        ];
+        let owned: Vec<CandidateVertex> = [
+            DVec3::new(1.0, 2.0, 3.0),
+            DVec3::new(0.5, 1.0, 1.5),
+            DVec3::new(0.5, 2.0, 0.25),
+            DVec3::new(-1.0, 0.1, 0.4),
+        ]
+        .into_iter()
+        .map(|v| CandidateVertex {
+            v,
+            violated: None,
+            owners: [0, 1, 2],
+        })
+        .collect();
+        let usable: Vec<&CandidateVertex> = owned.iter().collect();
+        // Levels that the second instance supports in part.
+        let mut levels: Vec<f64> = vec![
+            normals_i[1].dot(owned[0].v),
+            7.0,
+            normals_i[1].dot(owned[2].v),
+        ];
+        levels.sort_by(|a, b| b.total_cmp(a));
+        let core = filter_levels_by_value_streams(
+            levels.clone(),
+            4.0 * LEVEL_TOL,
+            normals_i[1..].iter().map(|&nj| {
+                usable
+                    .iter()
+                    .map(move |c| nj.dot(c.v))
+                    .collect::<Vec<f64>>()
+            }),
+        );
+        let wrapper = filter_levels_by_instance_support(levels, &normals_i, &usable);
+        assert_eq!(
+            wrapper.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            core.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        );
     }
 
     /// Same equivalence check, on candidates actually produced by a real

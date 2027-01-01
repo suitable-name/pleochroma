@@ -2,12 +2,12 @@
 //! whether the design a guide needs has arrived.
 //!
 //! Both are pure decisions over plain values, so the desktop's runtime (which owns the
-//! windows, the unsaved-changes dialog and the clock) stays a thin shell around them.
+//! windows and the unsaved-changes dialog) stays a thin shell around them.
 
 use super::model::StartingState;
 #[cfg(test)]
 use crate::EditorSession;
-use crate::templates::{template_cards, template_spec};
+use crate::templates::{template_card_count, template_spec};
 use pleochroma_cut_core::{FreshDesignSpec, MaterialSelection, PreformSpec};
 
 /// Why a guide that needs a design cannot start while none is open.
@@ -18,6 +18,10 @@ pub const NEEDS_A_DESIGN: &str = "Open or create a design first.";
 /// A 96-sided cylinder of half-width 1.50, length over width 1.00 and depth 1.50: the blank
 /// the worked example asks for in the New Design dialog's Empty form.
 pub const EMPTY_START_PREFORM: PreformSpec = PreformSpec::cylinder(96, 1.5, 1.0, 1.5);
+
+/// Why a guide that starts from a template card cannot be created: the card is past the
+/// gallery or its number does not fit the editor's template index.
+const UNAVAILABLE_TEMPLATE: &str = "That starting template is not available.";
 
 /// The new design a lesson starts from, for gallery card `template_index` (`0` is Empty).
 ///
@@ -59,38 +63,47 @@ pub enum StartPlan {
         /// ([`lesson_start_spec`]).
         spec: Box<FreshDesignSpec>,
     },
-    /// Open library catalogue entry `entry_id` into the editor, asking about unsaved
-    /// changes first, then open the first step.
-    OpenLibrary {
-        /// The catalogue row id.
-        entry_id: i64,
-    },
+}
+
+/// Why starting a guide with `state` is blocked, given whether a design is open, or `None`
+/// when it can start.
+///
+/// A [`StartingState::RequiresOpenDesign`] without a design gives [`NEEDS_A_DESIGN`]; a
+/// [`StartingState::Template`] card past the gallery ([`template_card_count`]) or beyond `i32`
+/// gives "That starting template is not available."; every other state can start.
+/// [`plan_start`] refuses with the same reason, and a listing shows it on a blocked row
+/// without building the design the guide would create.
+#[must_use]
+pub fn start_block_reason(state: &StartingState, has_design: bool) -> Option<&'static str> {
+    match state {
+        StartingState::RequiresOpenDesign if !has_design => Some(NEEDS_A_DESIGN),
+        StartingState::Template(card) => {
+            let available = i32::try_from(*card).is_ok() && *card < template_card_count();
+            (!available).then_some(UNAVAILABLE_TEMPLATE)
+        }
+        _ => None,
+    }
 }
 
 /// What starting a guide with `state` does, given whether a design is open.
 #[must_use]
 pub fn plan_start(state: &StartingState, has_design: bool) -> StartPlan {
+    if let Some(reason) = start_block_reason(state, has_design) {
+        return StartPlan::Blocked(reason);
+    }
     match state {
-        StartingState::CurrentDesign => StartPlan::Begin,
-        StartingState::RequiresOpenDesign if has_design => StartPlan::Begin,
-        StartingState::RequiresOpenDesign => StartPlan::Blocked(NEEDS_A_DESIGN),
+        StartingState::CurrentDesign | StartingState::RequiresOpenDesign => StartPlan::Begin,
         StartingState::NewEmpty => StartPlan::CreateNew {
             template_index: 0,
             spec: Box::new(lesson_start_spec(0)),
         },
-        StartingState::Template(card) => match i32::try_from(*card) {
-            Ok(template_index) if *card < template_cards().len() => StartPlan::CreateNew {
+        StartingState::Template(card) => i32::try_from(*card).map_or(
+            StartPlan::Blocked(UNAVAILABLE_TEMPLATE),
+            |template_index| StartPlan::CreateNew {
                 template_index,
                 spec: Box::new(lesson_start_spec(template_index)),
             },
-            _ => StartPlan::Blocked("That starting template is not available."),
-        },
-        StartingState::LibraryDesign(entry_id) if *entry_id >= 0 => StartPlan::OpenLibrary {
-            entry_id: *entry_id,
-        },
-        StartingState::LibraryDesign(_) => {
-            StartPlan::Blocked("That library design is not available.")
-        }
+        ),
     }
 }
 
@@ -134,24 +147,15 @@ pub struct LaunchObservation {
     /// The question was answered but its action has not run yet: the editor still holds the
     /// pending New/Load, or is waiting for a Save to land before it resumes one.
     pub decision_pending: bool,
-    /// Checks made so far since the launch began (one per timer tick).
-    pub ticks: u32,
 }
 
-/// How long a launch that opens a library design keeps waiting with nothing visibly
-/// pending, in ticks: a remote design downloads in the background.
-pub const LIBRARY_GRACE_TICKS: u32 = 48;
-
-/// The status of a launch, given what the UI sees and how many ticks of grace the kind of
-/// launch gets when nothing is visibly pending (`0` for a New Design, which is synchronous).
+/// The status of a launch, given what the UI sees: it waits only while something is visibly
+/// pending (the question on screen or a save landing) and is abandoned at once otherwise.
 #[must_use]
-pub const fn launch_status(observation: &LaunchObservation, grace_ticks: u32) -> LaunchStatus {
+pub const fn launch_status(observation: &LaunchObservation) -> LaunchStatus {
     if observation.design_arrived {
         LaunchStatus::Ready
-    } else if observation.dialog_open
-        || observation.decision_pending
-        || observation.ticks < grace_ticks
-    {
+    } else if observation.dialog_open || observation.decision_pending {
         LaunchStatus::Waiting
     } else {
         LaunchStatus::Abandoned
@@ -161,7 +165,7 @@ pub const fn launch_status(observation: &LaunchObservation, grace_ticks: u32) ->
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::guide::static_guides;
+    use crate::{guide::static_guides, templates::template_cards};
     use pleochroma_cut_core::{
         DEFAULT_MIN_FACET_AREA_FRACTION_OF_W2, Design, ManufacturabilityWarning,
         check_manufacturability,
@@ -231,16 +235,39 @@ mod tests {
         ));
     }
 
+    /// The block reason a listing shows agrees with what the plan decides, for every kind
+    /// of start and both open-design states, and the plan refuses exactly when it is given.
     #[test]
-    fn a_library_guide_opens_its_catalogue_entry() {
+    fn the_block_reason_is_the_plans_and_builds_nothing() {
+        let past_the_end = template_card_count();
+        for state in [
+            StartingState::CurrentDesign,
+            StartingState::RequiresOpenDesign,
+            StartingState::NewEmpty,
+            StartingState::Template(1),
+            StartingState::Template(past_the_end),
+            StartingState::Template(usize::MAX),
+        ] {
+            for has_design in [false, true] {
+                let planned = match plan_start(&state, has_design) {
+                    StartPlan::Blocked(reason) => Some(reason),
+                    StartPlan::Begin | StartPlan::CreateNew { .. } => None,
+                };
+                assert_eq!(
+                    start_block_reason(&state, has_design),
+                    planned,
+                    "{state:?}, has_design {has_design}"
+                );
+            }
+        }
         assert_eq!(
-            plan_start(&StartingState::LibraryDesign(42), false),
-            StartPlan::OpenLibrary { entry_id: 42 }
+            start_block_reason(&StartingState::Template(past_the_end), true),
+            Some("That starting template is not available.")
         );
-        assert!(matches!(
-            plan_start(&StartingState::LibraryDesign(-1), false),
-            StartPlan::Blocked(_)
-        ));
+        assert_eq!(
+            start_block_reason(&StartingState::RequiresOpenDesign, false),
+            Some(NEEDS_A_DESIGN)
+        );
     }
 
     /// The tiers whose facets never reach the surface of `design`'s solved stone.
@@ -323,7 +350,6 @@ mod tests {
     fn a_start_that_creates_no_design_has_no_session() {
         assert!(started_session(&StartingState::CurrentDesign).is_none());
         assert!(started_session(&StartingState::RequiresOpenDesign).is_none());
-        assert!(started_session(&StartingState::LibraryDesign(7)).is_none());
         let session = started_session(&StartingState::Template(1)).expect("a template start");
         assert_eq!(
             session.design.tiers.len(),
@@ -373,36 +399,32 @@ mod tests {
         }
     }
 
-    fn seen(arrived: bool, dialog: bool, pending: bool, ticks: u32) -> LaunchObservation {
+    fn seen(arrived: bool, dialog: bool, pending: bool) -> LaunchObservation {
         LaunchObservation {
             design_arrived: arrived,
             dialog_open: dialog,
             decision_pending: pending,
-            ticks,
         }
     }
 
     #[test]
     fn a_launch_is_ready_the_moment_its_design_arrives() {
         assert_eq!(
-            launch_status(&seen(true, false, false, 0), 0),
+            launch_status(&seen(true, false, false)),
             LaunchStatus::Ready
         );
         // Even with the question still marked open: the design is what counts.
-        assert_eq!(
-            launch_status(&seen(true, true, true, 9), 0),
-            LaunchStatus::Ready
-        );
+        assert_eq!(launch_status(&seen(true, true, true)), LaunchStatus::Ready);
     }
 
     #[test]
     fn a_launch_waits_while_the_save_question_is_open_or_being_carried_out() {
         assert_eq!(
-            launch_status(&seen(false, true, false, 3), 0),
+            launch_status(&seen(false, true, false)),
             LaunchStatus::Waiting
         );
         assert_eq!(
-            launch_status(&seen(false, false, true, 3), 0),
+            launch_status(&seen(false, false, true)),
             LaunchStatus::Waiting
         );
     }
@@ -410,20 +432,7 @@ mod tests {
     #[test]
     fn a_cancelled_launch_is_abandoned() {
         assert_eq!(
-            launch_status(&seen(false, false, false, 0), 0),
-            LaunchStatus::Abandoned
-        );
-    }
-
-    #[test]
-    fn a_library_launch_gets_a_grace_period_for_a_slow_download() {
-        let grace = LIBRARY_GRACE_TICKS;
-        assert_eq!(
-            launch_status(&seen(false, false, false, grace - 1), grace),
-            LaunchStatus::Waiting
-        );
-        assert_eq!(
-            launch_status(&seen(false, false, false, grace), grace),
+            launch_status(&seen(false, false, false)),
             LaunchStatus::Abandoned
         );
     }

@@ -1,23 +1,22 @@
-//! Starting a guide: arranging the state it starts from (a new design, a library design, a
-//! design that must be open), then opening its first step.
+//! Starting a guide: arranging the state it starts from (a new design or a design that must
+//! be open), then opening its first step.
 //!
 //! The decisions are pure and live in `pleochroma_editor::guide` (`plan_start`,
-//! `launch_status`). This module is the shell around them: it asks the editor for the design
-//! through the same callbacks the New Design dialog and the Load Selected button use -- so
-//! the unsaved-changes question and every other guard apply unchanged -- and then waits for
-//! the design to arrive. When the question is on screen, or a Save is still landing, the
+//! `launch_status`). This module is the shell around them: it asks the editor for a new design
+//! through the callback the New Design dialog uses, so the unsaved-changes question and every
+//! other guard apply unchanged, and then waits for the design to arrive. When the question is on screen, or a Save is still landing, the
 //! guide opens only after the design has really been replaced; a Cancel forgets the launch.
 
-use super::runtime::{self, Launch, LaunchWant};
+use crate::gui::messages::MessageKind;
+use super::runtime::{self, Launch};
 use crate::{
-    EditorModel, GuideAllow, GuideModel, GuideStepData, LibraryModel, MainWindow,
-    gui::{editor::state::AfterSave, show_toast},
+    EditorModel, GuideAllow, GuideModel, GuidePane, GuideStepData, MainWindow, gui::show_toast,
 };
 use pleochroma_cut_core::{FreshDesignSpec, PreformShape};
 use pleochroma_editor::{
     guide::{
-        Group, Guide, GuideStep, LIBRARY_GRACE_TICKS, LaunchObservation, LaunchStatus, StartPlan,
-        launch_status, plan_start,
+        Group, Guide, GuideStep, LaunchObservation, LaunchStatus, StartPlan, TargetPlace,
+        launch_status, plan_start, target_place,
     },
     material::gear_index_from_teeth,
 };
@@ -93,6 +92,18 @@ pub(super) fn guide_allow(allow: &[Group]) -> GuideAllow {
     }
 }
 
+/// The pane and the side panel tab of `target`, as `GuideStepData` carries them.
+///
+/// The tab is -1 where the control is not in the side panel.
+fn place_of(target: &str) -> (GuidePane, i32) {
+    match target_place(target) {
+        None | Some(TargetPlace::Elsewhere) => (GuidePane::None, -1),
+        Some(TargetPlace::Picture) => (GuidePane::Picture, -1),
+        Some(TargetPlace::SidePanel(tab)) => (GuidePane::SidePanel, tab.index()),
+        Some(TargetPlace::StartCardsOrTiers) => (GuidePane::Start, 0),
+    }
+}
+
 /// One [`GuideStep`] (number `index` of its guide) as the Slint `GuideStepData` the panel
 /// renders.
 pub(super) fn step_data(index: usize, step: &GuideStep) -> GuideStepData {
@@ -101,7 +112,10 @@ pub(super) fn step_data(index: usize, step: &GuideStep) -> GuideStepData {
         .iter()
         .map(|action| SharedString::from(action.as_str()))
         .collect();
+    let (target_pane, target_tab) = place_of(&step.highlight_target);
     GuideStepData {
+        target_pane,
+        target_tab,
         title: step.title.as_str().into(),
         intro: step.intro.as_str().into(),
         actions: ModelRc::new(VecModel::from(actions)),
@@ -116,48 +130,44 @@ pub(super) fn step_data(index: usize, step: &GuideStep) -> GuideStepData {
     }
 }
 
-/// When [`open_guide`] shows the stage of the guide's first step.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum FirstStage {
-    /// At once: the guide starts on the design that is open, so nothing is being refreshed.
-    Now,
-    /// One turn of the event loop later: the guide's starting design has just landed, and its
-    /// refresh may still be waiting for that turn (`view::refresh_all_now`). Changing the view
-    /// first would size the design's first frame from a viewport that is not mounted yet.
-    AfterRefresh,
+/// The guide on screen and its step.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Running {
+    id: String,
+    step: i32,
 }
 
-/// Whether the guide `guide_id` is open and still on its first step.
-fn on_first_step(ui: &MainWindow, guide_id: &str) -> bool {
+/// The guide that is open and the step it is on, `None` while no guide is open.
+#[must_use]
+pub(super) fn running(ui: &MainWindow) -> Option<Running> {
     let model = ui.global::<GuideModel>();
-    model.get_open() && model.get_step_index() == 0 && model.get_guide_id().as_str() == guide_id
+    model.get_open().then(|| Running {
+        id: model.get_guide_id().to_string(),
+        step: model.get_step_index(),
+    })
 }
 
-/// Shows the stage of the first step of the guide that has just opened: its view, its panels
-/// and its tab (`stage_nav::apply_stage`, what "Show Me Where" does). Done once, when the guide
-/// starts, so a guide started from another page does not open on controls that are off screen.
-/// Every later step leaves the page alone and offers "Show Me Where".
-fn show_first_stage(ui: &MainWindow, guide_id: &str, when: FirstStage) {
-    match when {
-        FirstStage::Now => super::stage_nav::apply_stage(ui),
-        FirstStage::AfterRefresh => {
-            let ui_weak = ui.as_weak();
-            let guide_id = guide_id.to_owned();
-            slint::Timer::single_shot(std::time::Duration::ZERO, move || {
-                // A guide closed or moved on in that turn keeps what it shows.
-                if let Some(ui) = ui_weak.upgrade()
-                    && on_first_step(&ui, &guide_id)
-                {
-                    super::stage_nav::apply_stage(&ui);
-                }
-            });
-        }
-    }
+/// Whether a lesson asked for while `asked` ran may open by itself now: nothing has started
+/// since, and no guide waits for its design.
+#[must_use]
+pub(super) fn may_open_by_itself(
+    asked: Option<&Running>,
+    now: Option<&Running>,
+    launch_pending: bool,
+) -> bool {
+    !launch_pending && (now.is_none() || now == asked)
 }
 
-/// Pushes `guide`'s steps into `GuideModel`, opens its first step and shows that step's stage
-/// (`first_stage` says when). Any guide that was open is replaced.
-pub(super) fn open_guide(ui: &MainWindow, guide: &Guide, first_stage: FirstStage) {
+/// Pushes `guide`'s steps into `GuideModel`, opens its first step and shows that step's stage.
+///
+/// Any guide that was open is replaced, and a guide that still waits for its new design is
+/// forgotten. The stage is the step's view, panels and tab (`stage_nav::apply_stage`, what
+/// "Show Me Where" does), shown once, so a guide started from another page does not open on
+/// controls that are off screen. Every later step leaves the page alone and offers "Show Me
+/// Where". A design the guide asked for has landed and refreshed by then.
+pub(super) fn open_guide(ui: &MainWindow, guide: &Guide) {
+    runtime::set_launch(None);
+    ui.global::<GuideModel>().set_launch_pending(false);
     let steps: Vec<GuideStepData> = guide
         .steps
         .iter()
@@ -172,38 +182,25 @@ pub(super) fn open_guide(ui: &MainWindow, guide: &Guide, first_stage: FirstStage
     // The New Design dialog opens on its Empty template, as the guides describe it.
     ui.global::<EditorModel>().set_new_template_index(0);
     model.invoke_begin();
-    show_first_stage(ui, &guide.id, first_stage);
+    super::stage_nav::apply_stage(ui);
 }
 
 /// `GuideModel.start_guide`: starts the guide with this id, after arranging the state it
 /// starts from. A guide that cannot start says why in a toast.
 pub(super) fn start_guide(ui: &MainWindow, id: &str) {
     let Some(guide) = runtime::guide(id) else {
-        show_toast(ui, "That tutorial is not available.", "error");
+        show_toast(ui, "That tutorial is not available.", MessageKind::Error);
         return;
     };
     let has_design = ui.global::<EditorModel>().get_has_design();
     match plan_start(&guide.starting_state, has_design) {
-        StartPlan::Begin => open_guide(ui, &guide, FirstStage::Now),
-        StartPlan::Blocked(reason) => show_toast(ui, reason, "info"),
+        StartPlan::Begin => open_guide(ui, &guide),
+        StartPlan::Blocked(reason) => show_toast(ui, reason, MessageKind::Info),
         StartPlan::CreateNew {
             template_index,
             spec,
         } => begin_new_design(ui, &guide, template_index, spec.as_ref()),
-        StartPlan::OpenLibrary { entry_id } => begin_library_design(ui, &guide, entry_id),
     }
-}
-
-/// The id of the design open now, to tell later whether it was replaced.
-fn open_design_uuid() -> String {
-    runtime::state()
-        .and_then(|state| {
-            state
-                .try_borrow()
-                .ok()
-                .map(|st| st.design_uuid().to_owned())
-        })
-        .unwrap_or_default()
 }
 
 /// Asks the editor for the new design `spec` describes (no material), seeded from gallery card
@@ -213,10 +210,7 @@ fn open_design_uuid() -> String {
 fn begin_new_design(ui: &MainWindow, guide: &Guide, template_index: i32, spec: &FreshDesignSpec) {
     runtime::set_launch(Some(Launch {
         guide_id: guide.id.clone(),
-        want: LaunchWant::NewDesign,
-        ticks: 0,
         design_arrived: false,
-        uuid_before: open_design_uuid(),
     }));
     request_new_design(ui, spec, template_index);
     evaluate_launch(ui);
@@ -242,39 +236,15 @@ pub(super) fn request_new_design(ui: &MainWindow, spec: &FreshDesignSpec, templa
     );
 }
 
-/// Asks the editor to open library catalogue entry `entry_id`, through the Load Selected
-/// callback (which asks about unsaved changes first). The guide opens once that design is
-/// the open one.
-fn begin_library_design(ui: &MainWindow, guide: &Guide, entry_id: i64) {
-    let Ok(row) = i32::try_from(entry_id) else {
-        show_toast(ui, "That library design is not available.", "error");
-        return;
-    };
-    runtime::set_launch(Some(Launch {
-        guide_id: guide.id.clone(),
-        want: LaunchWant::Library { entry_id },
-        ticks: 0,
-        design_arrived: false,
-        uuid_before: open_design_uuid(),
-    }));
-    ui.global::<LibraryModel>().set_selected_entry_id(row);
-    ui.global::<EditorModel>().invoke_load_selected();
-    evaluate_launch(ui);
-}
-
 /// What the editor state says about the design a launch waits for.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct StateFacts {
     /// The unsaved-changes question was answered but its action has not run yet.
     decision_pending: bool,
-    /// The open design came from the catalogue entry the launch asked for.
-    source_matches: bool,
-    /// The open design is not the one that was open when the launch began.
-    uuid_changed: bool,
 }
 
 /// Reads [`StateFacts`] from the editor state, if it can be read right now.
-fn state_facts(launch: &Launch) -> StateFacts {
+fn state_facts() -> StateFacts {
     let Some(state) = runtime::state() else {
         return StateFacts::default();
     };
@@ -282,49 +252,21 @@ fn state_facts(launch: &Launch) -> StateFacts {
         // The state is being written (a save landing, a design replaced): not settled.
         return StateFacts {
             decision_pending: true,
-            ..StateFacts::default()
         };
     };
     StateFacts {
-        decision_pending: st.pending_unsaved_action.is_some()
-            || matches!(st.after_save, Some(AfterSave::Resume(_))),
-        source_matches: matches!(
-            launch.want,
-            LaunchWant::Library { entry_id } if st.source_entry_id == Some(entry_id)
-        ),
-        uuid_changed: st.design_uuid() != launch.uuid_before,
+        decision_pending: st.pending_unsaved_action.is_some() || st.has_resume_save_decision(),
     }
 }
 
 /// What the UI sees of the design a launch waits for.
 fn observe(ui: &MainWindow, launch: &Launch) -> LaunchObservation {
     let dialog_open = ui.global::<EditorModel>().get_unsaved_dialog_open();
-    let StateFacts {
-        decision_pending,
-        source_matches,
-        uuid_changed,
-    } = state_facts(launch);
-    let design_arrived = match launch.want {
-        LaunchWant::NewDesign => launch.design_arrived,
-        LaunchWant::Library { .. } => {
-            uuid_changed || (source_matches && !dialog_open && !decision_pending)
-        }
-    };
+    let facts = state_facts();
     LaunchObservation {
-        design_arrived,
+        design_arrived: launch.design_arrived,
         dialog_open,
-        decision_pending,
-        ticks: launch.ticks,
-    }
-}
-
-/// How many timer ticks a launch keeps waiting with nothing visibly pending.
-const fn grace_ticks(want: &LaunchWant) -> u32 {
-    match want {
-        // The New Design callback finishes before it returns.
-        LaunchWant::NewDesign => 0,
-        // A remote design downloads in the background.
-        LaunchWant::Library { .. } => LIBRARY_GRACE_TICKS,
+        decision_pending: facts.decision_pending,
     }
 }
 
@@ -338,18 +280,17 @@ pub(super) fn evaluate_launch(ui: &MainWindow) {
         model.set_launch_pending(false);
         return;
     };
-    match launch_status(&observe(ui, &launch), grace_ticks(&launch.want)) {
+    match launch_status(&observe(ui, &launch)) {
         LaunchStatus::Ready => {
             runtime::set_launch(None);
             model.set_launch_pending(false);
             if let Some(guide) = runtime::guide(&launch.guide_id) {
                 // The design the guide asked for has just landed (it left the page alone for
-                // the guide, `gui::editor::landing`): the first step's stage follows its refresh.
-                open_guide(ui, &guide, FirstStage::AfterRefresh);
+                // the guide, `gui::editor::landing`).
+                open_guide(ui, &guide);
             }
         }
         LaunchStatus::Waiting => {
-            runtime::count_launch_tick();
             model.set_launch_pending(true);
         }
         LaunchStatus::Abandoned => {
@@ -360,13 +301,21 @@ pub(super) fn evaluate_launch(ui: &MainWindow) {
 }
 
 #[cfg(test)]
+mod pane_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gui::editor::state::EditorState;
+    use std::{cell::RefCell, rc::Rc};
     // The very constant `EditorModel.new_design_create`'s callback passes, not a copy of it.
     use crate::gui::editor::callbacks::FIXED_CYLINDER_PREFORM_SIDES;
-    use pleochroma_cut_core::PreformSpec;
+    use pleochroma_cut_core::{ConstraintTier, Design, PreformSpec, ScheduleMeta};
     use pleochroma_editor::{
-        guide::{Goal, GuideCategory, StartingState, lesson_start_spec},
+        guide::{
+            Goal, GuideCatalog, GuideCategory, NEEDS_A_DESIGN, StartingState,
+            build_this_design_guide, lesson_start_spec,
+        },
         loading::{parse_new_design_form, parse_preform_form},
         material::gear_choice_to_teeth,
         templates::template_cards,
@@ -394,6 +343,70 @@ mod tests {
             fields.material_index,
         )
         .expect("a design")
+    }
+
+    #[test]
+    fn every_tutorial_starts_on_the_open_design_or_a_new_one() {
+        let design = Design::new(
+            PreformSpec::cylinder(96, 1.5, 1.0, 1.5),
+            ScheduleMeta::standard_round_brilliant(),
+            ConstraintTier::standard_round_brilliant(),
+        );
+        let generated = build_this_design_guide(&design, None, "Round", "start-test")
+            .expect("a lesson for the round brilliant");
+        assert_eq!(generated.starting_state, StartingState::CurrentDesign);
+        let catalog = GuideCatalog::new();
+        // Current, open, new and template starts.
+        let mut seen = [0_usize; 4];
+        for guide in catalog.all().iter().chain([&generated]) {
+            let open = plan_start(&guide.starting_state, true);
+            let closed = plan_start(&guide.starting_state, false);
+            let kind = match &guide.starting_state {
+                StartingState::CurrentDesign => {
+                    assert_eq!(open, StartPlan::Begin, "{}", guide.id);
+                    assert_eq!(closed, StartPlan::Begin, "{}", guide.id);
+                    0
+                }
+                StartingState::RequiresOpenDesign => {
+                    assert_eq!(open, StartPlan::Begin, "{}", guide.id);
+                    assert_eq!(closed, StartPlan::Blocked(NEEDS_A_DESIGN), "{}", guide.id);
+                    1
+                }
+                StartingState::NewEmpty => {
+                    for plan in [open, closed] {
+                        assert!(
+                            matches!(
+                                plan,
+                                StartPlan::CreateNew {
+                                    template_index: 0,
+                                    ..
+                                }
+                            ),
+                            "{}: {plan:?}",
+                            guide.id
+                        );
+                    }
+                    2
+                }
+                StartingState::Template(card) => {
+                    let wanted = i32::try_from(*card).expect("a gallery card");
+                    for plan in [open, closed] {
+                        assert!(
+                            matches!(
+                                plan,
+                                StartPlan::CreateNew { template_index, .. }
+                                    if template_index == wanted
+                            ),
+                            "{}: {plan:?}",
+                            guide.id
+                        );
+                    }
+                    3
+                }
+            };
+            seen[kind] += 1;
+        }
+        assert!(seen.iter().all(|&count| count > 0), "{seen:?}");
     }
 
     #[test]
@@ -441,14 +454,16 @@ mod tests {
 
     #[test]
     fn only_a_step_with_a_recipe_reaches_the_panel_as_performable() {
-        use pleochroma_editor::guide::Perform;
+        use pleochroma_editor::guide::{InspectorTab, Perform};
         let guide = sample_guide();
         assert!(!step_data(0, &guide.steps[0]).performable, "a reading step");
         assert!(
             !step_data(1, &guide.steps[1]).performable,
             "an action step without a recipe only skips"
         );
-        let with_recipe = guide.steps[1].clone().perform(Perform::InspectorTab(1));
+        let with_recipe = guide.steps[1]
+            .clone()
+            .perform(Perform::InspectorTab(InspectorTab::Preform));
         assert!(step_data(1, &with_recipe).performable);
     }
 
@@ -477,10 +492,128 @@ mod tests {
                 GuideStep::new("Show the inspector", "Open a tab.")
                     .actions(["Click the Preform tab."])
                     .check("the Preform tab.")
-                    .goal(Goal::InspectorTab(1), "the Preform tab")
+                    .goal(
+                        Goal::InspectorTab(pleochroma_editor::guide::InspectorTab::Preform),
+                        "the Preform tab",
+                    )
                     .highlight("preform_tab")
                     .allow(&[Group::PreformTab]),
             )
+    }
+
+    #[test]
+    fn a_lesson_opens_by_itself_only_when_nothing_else_was_started() {
+        let at = |id: &str, step| Running {
+            id: id.to_owned(),
+            step,
+        };
+        let rows = [
+            (None, None, false, true),
+            (Some(at("a", 1)), None, false, true),
+            (Some(at("a", 1)), Some(at("a", 1)), false, true),
+            (Some(at("a", 1)), Some(at("a", 2)), false, false),
+            (Some(at("a", 1)), Some(at("b", 1)), false, false),
+            (None, Some(at("a", 0)), false, false),
+            (None, None, true, false),
+            (Some(at("a", 1)), Some(at("a", 1)), true, false),
+        ];
+        for (asked, now, pending, answer) in rows {
+            assert_eq!(
+                may_open_by_itself(asked.as_ref(), now.as_ref(), pending),
+                answer,
+                "{asked:?} {now:?} {pending}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_running_guide_is_read_from_the_window() {
+        pleochroma_cut_ui_units::on_ui_thread(|| {
+            let ui = MainWindow::new().expect("a test window");
+            let model = ui.global::<GuideModel>();
+            model.set_guide_id("welcome-tour".into());
+            model.set_open(false);
+            assert_eq!(running(&ui), None);
+            model.set_open(true);
+            model.set_step_index(2);
+            assert_eq!(
+                running(&ui),
+                Some(Running {
+                    id: "welcome-tour".to_owned(),
+                    step: 2
+                })
+            );
+        });
+    }
+
+    #[test]
+    fn a_guide_that_opens_ends_a_waiting_start() {
+        pleochroma_cut_ui_units::on_ui_thread(|| {
+            let ui = MainWindow::new().expect("a test window");
+            let model = ui.global::<GuideModel>();
+            runtime::set_launch(Some(Launch {
+                guide_id: "worked".into(),
+                design_arrived: false,
+            }));
+            model.set_launch_pending(true);
+            open_guide(&ui, &sample_guide());
+            assert!(runtime::launch().is_none());
+            assert!(!model.get_launch_pending());
+            assert_eq!(model.get_guide_id().as_str(), "sample");
+            runtime::mark_new_design_arrived();
+            evaluate_launch(&ui);
+            assert_eq!(model.get_guide_id().as_str(), "sample");
+            crate::gui::window_local::release_all();
+        });
+    }
+
+    #[test]
+    fn a_guide_shows_its_first_stage_when_it_opens() {
+        use pleochroma_editor::guide::{InspectorTab, Perform, StageView, stage_for};
+        pleochroma_cut_ui_units::on_ui_thread(|| {
+            let ui = MainWindow::new().expect("a test window");
+            let state = Rc::new(RefCell::new(EditorState::fresh()));
+            runtime::install_state(&state);
+            let guide = Guide::new(
+                "first-stage",
+                "First stage",
+                "A guide.",
+                GuideCategory::Tiers,
+            )
+            .step(
+                GuideStep::new("Open", "Open a tab.")
+                    .actions(["Click the Preform tab."])
+                    .check("the Preform tab.")
+                    .goal(
+                        Goal::InspectorTab(InspectorTab::Preform),
+                        "the Preform tab",
+                    )
+                    .perform(Perform::InspectorTab(InspectorTab::Preform)),
+            );
+            assert_eq!(stage_for(&guide, 0).view, StageView::Tiers);
+            runtime::register_generated(guide).expect("the guide is registered");
+            let model = ui.global::<GuideModel>();
+            let shown = |how: &str| {
+                assert!(model.get_open(), "{how}");
+                assert_eq!(model.get_step_index(), 0, "{how}");
+                assert_eq!(ui.get_active_tab(), 0, "{how}");
+            };
+
+            runtime::set_launch(Some(Launch {
+                guide_id: "first-stage".into(),
+                design_arrived: true,
+            }));
+            ui.set_active_tab(1);
+            evaluate_launch(&ui);
+            shown("after a launch");
+
+            model.set_open(false);
+            ui.global::<EditorModel>().set_has_design(true);
+            ui.set_active_tab(1);
+            start_guide(&ui, "first-stage");
+            shown("on the open design");
+            crate::gui::window_local::release_all();
+        });
     }
 
     #[test]

@@ -1,0 +1,34 @@
+[package]
+name = "pleochroma-worker-console"
+version = { workspace = true }
+edition = { workspace = true }
+rust-version = { workspace = true }
+authors = { workspace = true }
+description = "The console twin of pleochroma-worker: a tiny launcher that finds the worker program next to it, runs it with the same arguments and standard streams, waits for it and returns its exit code. Packaging renames its output to the worker's name with .com, so cmd and PowerShell start it when someone types the program's name."
+license = { workspace = true }
+repository = { workspace = true }
+homepage = { workspace = true }
+# A packaging helper of the worker releases, never a crate of its own.
+publish = false
+
+[[bin]]
+name = "pleochroma-worker-console"
+path = "src/main.rs"
+
+# The standard library, and on Windows the typed system bindings (the console handler, the job
+# object and the creation flag), at the version the workspace already locks.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Console",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+# The source-tree rules that `tests/rules.rs` runs over this package.
+pleochroma-rules = { workspace = true }
+
+[lints]
+workspace = true

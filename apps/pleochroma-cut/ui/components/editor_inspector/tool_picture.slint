@@ -1,0 +1,122 @@
+import { ConcaveToolPicture } from "../../types.slint";
+import { Theme } from "../../theme.slint";
+
+// One view of the picture: the outlines in a square of 96 px and the name of the view under it.
+component PictureView inherits Rectangle {
+    in property <string> caption;
+    in property <string> stone;
+    in property <string> tool;
+    // Marks the point the tool is pressed to, at the center.
+    in property <bool> contact;
+
+    width: 96px;
+    height: 112px;
+
+    // The path of the stone runs far beyond the box: the square clips it.
+    Rectangle {
+        x: 0px;
+        y: 0px;
+        width: 96px;
+        height: 96px;
+        clip: true;
+        background: root.contact ? Theme.tint-neutral : transparent;
+
+        Path {
+            width: 100%;
+            height: 100%;
+            viewbox-width: 100;
+            viewbox-height: 100;
+            commands: root.stone;
+            fill: Theme.tint-neutral;
+            stroke: Theme.text-secondary;
+            stroke-width: 1.4px;
+        }
+        Path {
+            width: 100%;
+            height: 100%;
+            viewbox-width: 100;
+            viewbox-height: 100;
+            commands: root.tool;
+            fill: Theme.tint-cyan;
+            stroke: Theme.accent-cyan;
+            stroke-width: 1.5px;
+        }
+        if root.contact: Rectangle {
+            width: 1px;
+            height: 7px;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            background: Theme.text-secondary;
+        }
+        if root.contact: Rectangle {
+            width: 7px;
+            height: 1px;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            background: Theme.text-secondary;
+        }
+    }
+    Text {
+        x: 0px;
+        y: 98px;
+        width: parent.width;
+        text: root.caption;
+        font-size: 9px;
+        color: Theme.text-muted;
+        horizontal-alignment: center;
+        accessible-role: AccessibleRole.none;
+    }
+}
+
+// The tool of a concave tier against the stone, from the side and on the facet, with one line of
+// its values or the reason there is no tool.
+export component ToolPicture inherits Rectangle {
+    in property <ConcaveToolPicture> picture;
+    in property <string> values;
+    property <string> line: root.picture.note != "" ? root.picture.note : root.values;
+
+    height: 172px;
+    border-radius: 10px;
+    background: Theme.chart-bg;
+    border-width: 1px;
+    border-color: Theme.chart-border;
+    clip: true;
+    accessible-role: AccessibleRole.image;
+    accessible-label: "Tool on the Stone";
+    accessible-description: root.line;
+
+    Text {
+        x: 12px;
+        y: 8px;
+        text: "TOOL ON THE STONE";
+        font-size: 9px;
+        font-weight: 700;
+        letter-spacing: 0.8px;
+        color: Theme.text-muted;
+        accessible-role: AccessibleRole.none;
+    }
+    PictureView {
+        x: 12px;
+        y: 26px;
+        caption: "From the Side";
+        stone: root.picture.side_stone;
+        tool: root.picture.side_tool;
+    }
+    PictureView {
+        x: 124px;
+        y: 26px;
+        caption: "On the Facet";
+        tool: root.picture.face_tool;
+        contact: true;
+    }
+    Text {
+        x: 12px;
+        y: 148px;
+        width: parent.width - 24px;
+        text: root.line;
+        font-size: 11px;
+        color: Theme.text-secondary;
+        overflow: elide;
+        accessible-role: AccessibleRole.none;
+    }
+}

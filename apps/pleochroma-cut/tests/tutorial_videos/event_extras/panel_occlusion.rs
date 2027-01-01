@@ -5,17 +5,11 @@ use pleochroma_cut::GuideModel;
 use slint::ComponentHandle;
 use std::time::Duration;
 
-#[expect(clippy::too_many_lines, reason = "one filmed route step by step")]
-pub(super) fn ensure_guide_clear_of(film: &mut Film<'_>, target: &Spot) -> Result<(), String> {
-    let guide = film.ui.global::<GuideModel>();
-    if !guide.get_open() {
-        return Ok(());
-    }
-    let guide_id = guide.get_guide_id().to_string();
-    let step_index = guide.get_step_index();
-    let view = film.view();
-    let floating = view
-        .root
+/// The floating (draggable) mount of the guide panel, if the guide is floating.
+fn floating_guide_panel(
+    view: &crate::support::WindowView,
+) -> Option<crate::support::ElementHandle> {
+    view.root
         .query_descendants()
         .match_inherits("GuideOverlayLayer")
         .find_first()
@@ -24,7 +18,58 @@ pub(super) fn ensure_guide_clear_of(film: &mut Film<'_>, target: &Spot) -> Resul
                 .query_descendants()
                 .match_inherits("GuidePanel")
                 .find_first()
-        });
+        })
+}
+
+/// The first fully visible place for a panel of the size of `panel_spot` that clears `target`
+/// and the `parameters` panel, bottom rows first: a top-row spot parks the guide over the menu
+/// bar, title and header.
+fn clear_destination(
+    window: (f32, f32),
+    panel_spot: &Spot,
+    target: &Spot,
+    parameters: Option<&Spot>,
+) -> Result<Spot, String> {
+    let margin = 12.0;
+    let right = window.0 - panel_spot.w - margin;
+    let bottom = window.1 - panel_spot.h - margin;
+    let xs = [margin, (window.0 - panel_spot.w) / 2.0, right];
+    let ys = [bottom, (window.1 - panel_spot.h) / 2.0, margin];
+    ys.into_iter()
+        .flat_map(|y| xs.into_iter().map(move |x| (x, y)))
+        .map(|(x, y)| Spot {
+            x,
+            y,
+            w: panel_spot.w,
+            h: panel_spot.h,
+            handle: None,
+        })
+        .find(|candidate| {
+            candidate.x >= margin
+                && candidate.y >= margin
+                && candidate.x + candidate.w <= window.0 - margin
+                && candidate.y + candidate.h <= window.1 - margin
+                && !intersects(candidate, target)
+                && !parameters.is_some_and(|bounds| intersects(candidate, bounds))
+        })
+        .ok_or_else(|| {
+            format!(
+                "no fully visible GuidePanel position clears the target and ParametersPanel (window={window:?}, panel={}x{})",
+                panel_spot.w, panel_spot.h
+            )
+        })
+}
+
+/// Moves the floating guide panel off `target` by dragging its header, when it covers it.
+pub(super) fn ensure_guide_clear_of(film: &mut Film<'_>, target: &Spot) -> Result<(), String> {
+    let guide = film.ui.global::<GuideModel>();
+    if !guide.get_open() {
+        return Ok(());
+    }
+    let guide_id = guide.get_guide_id().to_string();
+    let step_index = guide.get_step_index();
+    let view = film.view();
+    let floating = floating_guide_panel(&view);
     let panel = view
         .root
         .query_descendants()
@@ -66,44 +111,13 @@ pub(super) fn ensure_guide_clear_of(film: &mut Film<'_>, target: &Spot) -> Resul
         .match_inherits("ParametersPanel")
         .find_first()
         .map(|element| Spot::of(&element));
-    let margin = 12.0;
-    let right = view.size.0 - panel_spot.w - margin;
-    let bottom = view.size.1 - panel_spot.h - margin;
-    let xs = [margin, (view.size.0 - panel_spot.w) / 2.0, right];
-    // Bottom rows first: a top-row spot parks the guide over the menu bar, title and header.
-    let ys = [bottom, (view.size.1 - panel_spot.h) / 2.0, margin];
-    let destination = ys
-        .into_iter()
-        .flat_map(|y| xs.into_iter().map(move |x| (x, y)))
-        .map(|(x, y)| Spot {
-            x,
-            y,
-            w: panel_spot.w,
-            h: panel_spot.h,
-            handle: None,
-        })
-        .find(|candidate| {
-            candidate.x >= margin
-                && candidate.y >= margin
-                && candidate.x + candidate.w <= view.size.0 - margin
-                && candidate.y + candidate.h <= view.size.1 - margin
-                && !intersects(candidate, target)
-                && !parameters
-                    .as_ref()
-                    .is_some_and(|bounds| intersects(candidate, bounds))
-        })
-        .ok_or_else(|| {
-            format!(
-                "no fully visible GuidePanel position clears the target and ParametersPanel (window={:?}, panel={}x{})",
-                view.size, panel_spot.w, panel_spot.h
-            )
-        })?;
+    let destination = clear_destination(view.size, &panel_spot, target, parameters.as_ref())?;
     let start = header.center();
     let end = (
         start.0 + destination.x - panel_spot.x,
         start.1 + destination.y - panel_spot.y,
     );
-    film.gesture(start, end, None, false, false)?;
+    film.gesture(start, end, None)?;
     film.hold(Duration::from_millis(180))?;
 
     let guide = film.ui.global::<GuideModel>();
@@ -118,18 +132,7 @@ pub(super) fn ensure_guide_clear_of(film: &mut Film<'_>, target: &Spot) -> Resul
             guide.get_open()
         ));
     }
-    let moved = film
-        .view()
-        .root
-        .query_descendants()
-        .match_inherits("GuideOverlayLayer")
-        .find_first()
-        .and_then(|layer| {
-            layer
-                .query_descendants()
-                .match_inherits("GuidePanel")
-                .find_first()
-        })
+    let moved = floating_guide_panel(&film.view())
         .map(|element| Spot::of(&element))
         .ok_or("floating GuidePanel disappeared after relocation")?;
     if intersects(&moved, target) || moved.x == panel_spot.x && moved.y == panel_spot.y {

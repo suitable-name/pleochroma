@@ -1,6 +1,16 @@
 //! `[meta]` and `[[attachments]]`: round trips, limits, integrity checks, determinism.
 
 use super::{meta::RiRangeChoice, tests::sample, *};
+use crate::native::observe::{self, Work};
+
+#[test]
+fn every_design_file_the_app_can_write_can_be_read() {
+    const {
+        assert!(
+            MAX_ATTACHMENT_BYTES.div_ceil(3) * 4 + 10 * 1024 * 1024 <= MAX_DESIGN_TEXT_BYTES
+        );
+    }
+}
 
 const UUID: &str = "0b5f0a8e-5a43-4d52-9c1f-7c8f3a1e2d90";
 
@@ -412,6 +422,7 @@ fn base64_matches_the_rfc_vectors_and_refuses_loose_input() {
     assert_eq!(decode(""), Some(Vec::new()));
 }
 
+/// The table-driven chunked encoder and decoder round-trip every length and byte pattern.
 #[test]
 fn base64_round_trips_every_length_and_byte_pattern() {
     use super::base64::{decode, encode};
@@ -425,6 +436,8 @@ fn base64_round_trips_every_length_and_byte_pattern() {
     }
 }
 
+/// An attachment role of a newer build is parked in `unknown` and written back as read,
+/// not replaced by `other`.
 #[test]
 fn an_unknown_attachment_role_is_written_back_as_read() {
     let file = sample().with_attachments(&[blob("a.bin", vec![1, 2, 3])]);
@@ -471,6 +484,8 @@ fn text_with_attachment_named(name: &str) -> String {
     text.replacen("name = \"ok.pdf\"", &format!("name = \"{name}\""), 1)
 }
 
+/// The writer refuses colons, trailing dots or spaces, `.`/`..`, device names and names
+/// equal without regard to case; the reader keeps its old rules so an older file still opens.
 #[test]
 fn attachment_names_must_be_plain_file_names_unique_without_case() {
     for name in [
@@ -502,7 +517,8 @@ fn attachment_names_must_be_plain_file_names_unique_without_case() {
         let parsed = parse(&text).unwrap_or_else(|e| panic!("{name:?} reads: {e}"));
         assert_eq!(parsed.attachments[0].name, name);
         let (_, blobs) = parse_verified(&text).expect("reads with its bytes");
-        assert_eq!(blobs[0].name, name);
+        // The blob read from it carries the writable form of the name.
+        assert_eq!(blobs[0].name, extraction_safe_name(name));
         assert_eq!(blobs[0].data, vec![1]);
     }
     // A path separator or a control character is refused in both directions.
@@ -546,7 +562,7 @@ fn attachment_names_must_be_plain_file_names_unique_without_case() {
     let text = text.replacen("name = \"B.pdf\"", "name = \"a.PDF\"", 1);
     let (_, blobs) = parse_verified(&text).expect("a file with A.pdf and a.PDF reads");
     assert_eq!(blobs.len(), 2);
-    assert_eq!(blobs[1].name, "a.PDF");
+    assert_eq!(blobs[1].name, "a (2).PDF");
     // An exact duplicate is refused on read too.
     let text = text.replacen("name = \"a.PDF\"", "name = \"A.pdf\"", 1);
     assert!(matches!(
@@ -558,18 +574,28 @@ fn attachment_names_must_be_plain_file_names_unique_without_case() {
     ));
 }
 
+/// `to_blob` compares the declared size with the data length before it decodes anything.
 #[test]
 fn a_declared_size_is_compared_with_the_data_length_before_decoding() {
     let mut table = AttachmentTable::from_blob(&blob("a.bin", vec![1, 2, 3, 4]));
-    // The data is far longer than one byte; the mismatch is found without decoding it.
+    // The data is not base64 at all, but the mismatch is found from its length alone:
+    // a decoding reader would answer BadEncoding.
     table.size = 1;
+    table.data = "!!!!!!!!".to_string();
+    observe::take();
     assert!(matches!(
         table.to_blob(),
         Err(AttachmentProblem::SizeMismatch {
             declared: 1,
-            actual: 4
+            actual: 6
         })
     ));
+    assert_eq!(
+        observe::take(),
+        [] as [(Work, Vec<u8>); 0],
+        "nothing was decoded"
+    );
+    let mut table = AttachmentTable::from_blob(&blob("a.bin", vec![1, 2, 3, 4]));
     table.size = 4;
     table.data.push('A');
     assert_eq!(table.to_blob(), Err(AttachmentProblem::BadEncoding));
@@ -620,21 +646,72 @@ fn a_hand_edited_hash_is_written_but_refused_on_read() {
     ));
 }
 
-/// Only names the writer accepts are safe to use as a path.
-#[test]
-fn extraction_safe_names_follow_the_writer_rules() {
-    for name in ["..", "a:b", "CON.pdf", "x.", "a/b", "", "tab\t.pdf"] {
-        assert!(!is_extraction_safe_name(name), "{name:?}");
-    }
-    assert!(is_extraction_safe_name("a.pdf"));
-}
-
 /// Padding is at most two characters: a run of four is not base64, whatever the size.
 #[test]
 fn a_run_of_padding_is_a_bad_encoding_not_a_size_mismatch() {
     let mut table = AttachmentTable::from_blob(&blob("a.bin", Vec::new()));
     table.data = "====".to_string();
     assert_eq!(table.to_blob(), Err(AttachmentProblem::BadEncoding));
+}
+
+/// Fails when a payload is encoded, decoded or hashed more or less often
+/// than once in a phase that needs it, or at all in one that does not. The base64 texts are
+/// written out by hand.
+#[test]
+fn each_attachment_is_processed_once_per_operation() {
+    let (first, second): (&[u8], &[u8]) = (&[1, 2, 3, 4], &[9, 8, 7]);
+    let blobs = [
+        blob("a.bin", first.to_vec()),
+        blob("b.bin", second.to_vec()),
+    ];
+    let expected = |work: &[(Work, &[u8])]| {
+        let mut all: Vec<(Work, Vec<u8>)> = work
+            .iter()
+            .map(|&(work, input)| (work, input.to_vec()))
+            .collect();
+        all.sort();
+        all
+    };
+    let build = expected(&[
+        (Work::Encode, first),
+        (Work::Encode, second),
+        (Work::Digest, first),
+        (Work::Digest, second),
+    ]);
+    let read = expected(&[
+        (Work::Decode, b"AQIDBA==".as_slice()),
+        (Work::Decode, b"CQgH".as_slice()),
+        (Work::Digest, first),
+        (Work::Digest, second),
+    ]);
+    let none = expected(&[]);
+
+    observe::take();
+    let file = sample().with_attachments(&blobs);
+    assert_eq!(observe::take(), build, "blob-to-table construction");
+
+    let text = to_string(&file).expect("serializes");
+    assert_eq!(observe::take(), none, "serializing the tables");
+
+    validate_without_attachments(&file).expect("valid");
+    parse_structure(&text).expect("parses");
+    assert_eq!(observe::take(), none, "a structure-only call");
+
+    let (_, got) = parse_verified(&text).expect("parses");
+    assert_eq!(observe::take(), read, "parse_verified");
+    assert_eq!(got, blobs);
+
+    parse(&text).expect("parses");
+    assert_eq!(observe::take(), read, "parse");
+
+    validate_without_attachments(&file).expect("valid");
+    let got = attachment_blobs(&file.attachments).expect("decodes");
+    assert_eq!(
+        observe::take(),
+        read,
+        "structure check then attachment_blobs, the path of design_from_file"
+    );
+    assert_eq!(got, blobs);
 }
 
 #[test]

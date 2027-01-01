@@ -32,7 +32,7 @@ fn sample(tiers: usize) -> GemstoneObservation {
                 constraint_kind: 1.0,
                 relation_driven: 0.0,
                 target_driven: 0.0,
-                design: Default::default(),
+                design: TierDesignFeatures::default(),
             })
             .collect(),
         global: GlobalFeature {
@@ -70,9 +70,9 @@ fn sample(tiers: usize) -> GemstoneObservation {
             scattering_sigma_s: 0.0,
             lighting_index: 0.0,
             tone_available: 1.0,
-            design: Default::default(),
-            source_material: Default::default(),
-            target_material: Default::default(),
+            design: GlobalDesignFeatures::default(),
+            source_material: MaterialFeatures::default(),
+            target_material: MaterialFeatures::default(),
             shape_table_available: 0.0,
             shape_ratio_available: 0.0,
             min_girdle_keep_ratio: 0.5,
@@ -104,6 +104,69 @@ fn flatten_is_global_token_then_tier_tokens_then_zeros() {
     assert_eq!(flat.len(), GLOBAL_DIM + 5 * TIER_DIM);
     // Two padded tier slots, all zero.
     assert!(flat[GLOBAL_DIM + 3 * TIER_DIM..].iter().all(|&v| v == 0.0));
+}
+
+#[test]
+fn reused_observation_slots_keep_padding_and_do_not_alias_retained_states() {
+    let mut a = sample(6);
+    a.tiers[0].live_centroid_x = -0.0;
+    let mut b = sample(2);
+    b.tiers[0].live_centroid_x = 0.125;
+    b.global.progress_ratio += 0.25;
+    let retained = a.try_flatten(8).unwrap();
+    let mut slot_a = Vec::new();
+    let mut slot_b = Vec::new();
+    a.try_flatten_into(8, &mut slot_a).unwrap();
+    b.try_flatten_into(8, &mut slot_b).unwrap();
+    let ptr_a = slot_a.as_ptr();
+    let ptr_b = slot_b.as_ptr();
+    assert_ne!(ptr_a, ptr_b);
+    assert_ne!(ptr_a, retained.as_ptr());
+
+    for (state, max_tiers) in [(&b, 8), (&b, 2), (&a, 6), (&a, 8)] {
+        state.try_flatten_into(max_tiers, &mut slot_a).unwrap();
+        assert_eq!(slot_a.as_ptr(), ptr_a);
+        let mut legacy = state.global_token();
+        legacy.extend(state.tier_tokens().concat());
+        legacy.resize(flat_len(max_tiers), 0.0);
+        assert!(
+            slot_a
+                .iter()
+                .zip(&legacy)
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+        );
+        assert!(
+            slot_a[flat_len(state.tiers.len())..]
+                .iter()
+                .all(|v| v.to_bits() == 0)
+        );
+    }
+    assert!(
+        slot_a
+            .iter()
+            .zip(&retained)
+            .all(|(a, b)| a.to_bits() == b.to_bits())
+    );
+    assert_eq!(slot_a[GLOBAL_DIM + 19].to_bits(), (-0.0_f32).to_bits());
+    assert_eq!(slot_b.as_ptr(), ptr_b);
+    assert_eq!(slot_b, b.flatten(8));
+
+    let error = a.try_flatten_into(2, &mut slot_a).unwrap_err();
+    assert_eq!(
+        error,
+        ObservationError {
+            tiers: 6,
+            max_tiers: 2
+        }
+    );
+    assert_eq!(slot_a.as_ptr(), ptr_a);
+    assert!(
+        slot_a
+            .iter()
+            .zip(&retained)
+            .all(|(a, b)| a.to_bits() == b.to_bits())
+    );
+    assert_eq!(a.flatten(2), retained[..flat_len(2)]);
 }
 
 #[test]
@@ -283,7 +346,7 @@ fn the_token_orders_are_the_contract_with_the_network() {
         constraint_kind: 1.0,
         relation_driven: 0.0,
         target_driven: 0.0,
-        design: Default::default(),
+        design: TierDesignFeatures::default(),
     };
     let tier_token = tier.to_feature_vector();
     assert_eq!(tier_token.len(), TIER_DIM);
@@ -378,7 +441,7 @@ fn tier_at(angle_deg: f32, block_type: f32) -> TierFeature {
         constraint_kind: 1.0,
         relation_driven: 0.0,
         target_driven: 0.0,
-        design: Default::default(),
+        design: TierDesignFeatures::default(),
     }
 }
 

@@ -2,8 +2,11 @@
 //! lit with, and the refusal of a scene whose map cannot be built; and the Tray Reflection's
 //! mirror, its refusal and its GPU routing.
 
-use super::{tests::tiny_scene, *};
-use crate::assets::{TrayPin, TrayRef, TrayStop, mirror_for_scene, resolve_tray, shadow_quality};
+use super::*;
+use crate::{
+    assets::{TrayPin, TrayRef, TrayStop, mirror_for_scene, resolve_tray, shadow_quality},
+    test_support::scene as sized_scene,
+};
 use pleochroma::{
     optics::raytracer::environment::tray_shadow::{TrayShadowOff, TrayShadowQuality},
     render_setup::TrayMirrorOff,
@@ -18,7 +21,7 @@ fn shadowed() -> SceneState {
         height: 24,
         stone_shadow: true,
         backdrop: 1.0,
-        ..tiny_scene()
+        ..sized_scene(8, 8)
     }
 }
 
@@ -55,10 +58,25 @@ fn a_shadowed_scene_is_traced_with_its_map() {
         .expect("a closed stone under a studio light has a shadow");
     assert!(tray.shadow.is_some() && tray.mirror.is_none());
     let gpu = GpuBackend::disabled();
-    let with = trace_samples_with_gpu_cancellable(&gpu, &scene, (0, 4), 2, &never, tray.view())
-        .expect("not cancelled");
-    let without = trace_samples_with_gpu_cancellable(&gpu, &plain, (0, 4), 2, &never, none.view())
-        .expect("not cancelled");
+    let mut lost = FrameSolveReport::default();
+    let with = trace_samples_with_gpu_cancellable(
+        &gpu,
+        &scene,
+        (0, 4),
+        2,
+        &never,
+        (tray.view(), &mut lost),
+    )
+    .expect("not cancelled");
+    let without = trace_samples_with_gpu_cancellable(
+        &gpu,
+        &plain,
+        (0, 4),
+        2,
+        &never,
+        (none.view(), &mut lost),
+    )
+    .expect("not cancelled");
     assert_eq!(with.len(), without.len());
     assert!(with.iter().all(|pixel| pixel.is_finite()));
     assert_ne!(with, without, "the shadow changes the picture");
@@ -104,7 +122,7 @@ fn reflective() -> SceneState {
         height: 24,
         tray_reflection: 0.5,
         backdrop: 1.0,
-        ..tiny_scene()
+        ..sized_scene(8, 8)
     }
 }
 
@@ -142,11 +160,25 @@ fn the_tray_reflection_changes_the_picture() {
     };
     let tray = resolve_tray(&scene, None, &never).unwrap();
     assert!(tray.mirror.is_some());
-    let with = trace_samples_with_gpu_cancellable(&gpu, &scene, (0, 4), 2, &never, tray.view())
-        .expect("not cancelled");
-    let without =
-        trace_samples_with_gpu_cancellable(&gpu, &plain, (0, 4), 2, &never, TrayRef::default())
-            .expect("not cancelled");
+    let mut lost = FrameSolveReport::default();
+    let with = trace_samples_with_gpu_cancellable(
+        &gpu,
+        &scene,
+        (0, 4),
+        2,
+        &never,
+        (tray.view(), &mut lost),
+    )
+    .expect("not cancelled");
+    let without = trace_samples_with_gpu_cancellable(
+        &gpu,
+        &plain,
+        (0, 4),
+        2,
+        &never,
+        (TrayRef::default(), &mut lost),
+    )
+    .expect("not cancelled");
     assert_eq!(with.len(), without.len());
     assert!(with.iter().all(|pixel| pixel.is_finite()));
     assert_ne!(with, without, "the mirror changes the picture");
@@ -197,7 +229,7 @@ fn a_reflective_scene_needs_a_gpu_that_traces_the_mirror() {
     };
     assert_eq!(
         scene_uses_gpu(&plain, &gpu),
-        scene_uses_gpu(&tiny_scene(), &gpu)
+        scene_uses_gpu(&sized_scene(8, 8), &gpu)
     );
 }
 
@@ -215,6 +247,6 @@ fn a_shadowed_scene_needs_a_gpu_that_samples_the_map() {
     };
     assert_eq!(
         scene_uses_gpu(&plain, &gpu),
-        scene_uses_gpu(&tiny_scene(), &gpu)
+        scene_uses_gpu(&sized_scene(8, 8), &gpu)
     );
 }

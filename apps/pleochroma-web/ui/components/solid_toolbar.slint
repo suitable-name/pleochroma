@@ -6,6 +6,8 @@ import { SolidModel } from "solid_model.slint";
 import { SolidPill } from "solid_pill.slint";
 import { ManipulateModel } from "manipulate_model.slint";
 import { TiltModel } from "metrics_model.slint";
+import { SurfaceModel } from "../editor/surface_model.slint";
+import { CrystalAxisModel } from "crystal_axis_model.slint";
 
 // The "Cut" slider (only with more than one cutting step). It walks the design's cutting steps in
 // cutting order, as Cutting Mode and the desktop's slider do: handle k is the stone after the first
@@ -45,6 +47,7 @@ component CutSlider inherits Rectangle {
             // the first drag, and Rust has to be able to move the handle (Cutting Mode and a new
             // design put it back).
             value <=> SolidModel.cut-position;
+            accessible-label: "Cut To";
             // The Slider's own interaction callback, not a `changed value` handler: a step-count
             // change or a move by Rust must not fire a replan. The handle snaps to a whole step
             // here; Rust maps it to the stored cutoff.
@@ -75,26 +78,28 @@ component FitPills inherits HorizontalLayout {
     SolidPill { text: "Reset"; hint: "Back to the default camera pose."; clicked => { SolidModel.reset-camera(); } }
 }
 
-// The Preform toggle, the Tilt Curve dialog and the direct-manipulation tools' pills.
+// The Tilt Chart button (Advanced), the Tint preform faces and Surface Finish toggles and
+// the direct-manipulation tools' pills.
 component ToolRow inherits HorizontalLayout {
     // `tight`: see `ViewPills`.
     in property <bool> tight: false;
     spacing: root.tight ? 4px : 8px;
-    // The tilt-performance chart: brilliance, windowing and extinction versus tilt.
-    SolidPill {
+    // The tilt-performance chart: brilliance, windowing and extinction versus tilt. It is
+    // Advanced only (`GuideModel.shows-advanced()`), like the desktop's Tilt Chart button.
+    if GuideModel.shows-advanced(): SolidPill {
         pad: root.tight ? 12px : 20px;
-        text: "Tilt Curve";
+        text: "Tilt Chart";
         hint: "Plot brilliance, windowing and extinction against tilt from table-up.";
         active: TiltModel.open;
         clicked => { TiltModel.toggle-dialog(); }
     }
     SolidPill {
         pad: root.tight ? 12px : 20px;
-        text: "Preform";
-        hint: "Show the starting rough as an outline around the stone.";
-        active: SolidModel.show-preform;
+        text: "Tint preform faces";
+        hint: "Tint the faces of the rough that are still on the stone";
+        active: SolidModel.tint-preform;
         clicked => {
-            SolidModel.show-preform = !SolidModel.show-preform;
+            SolidModel.tint-preform = !SolidModel.tint-preform;
             SolidModel.options-changed();
         }
     }
@@ -112,6 +117,20 @@ component ToolRow inherits HorizontalLayout {
             ManipulateModel.snap-toggled();
         }
     }
+    // Crystal Axis: the stone's crystal axis over the picture, with a handle to turn it.
+    // Not offered for an isotropic material.
+    SolidPill {
+        pad: root.tight ? 12px : 20px;
+        text: "Crystal Axis";
+        hint: "Show the stone's crystal axis over it, with a handle to turn it. A biaxial stone also shows its Second Axis. It switches on by itself the first time you set the axis.";
+        visible: CrystalAxisModel.available;
+        active: CrystalAxisModel.show-axis;
+        highlighted: GuideModel.highlight-target == "crystal_axis_toggle";
+        clicked => {
+            CrystalAxisModel.show-axis = !CrystalAxisModel.show-axis;
+            CrystalAxisModel.show-axis-toggled(CrystalAxisModel.show-axis);
+        }
+    }
     // Slice (shortcut S): drag a line across the stone; the part to the right of
     // the drag is cut away. Nothing is kept until Keep.
     SolidPill {
@@ -125,16 +144,45 @@ component ToolRow inherits HorizontalLayout {
             ManipulateModel.slice-toggled();
         }
     }
+    // Pick Meet (shortcut M): click the corner the selected tier should be cut to, on the
+    // stone as it is before that tier is cut. Enabled only for a tier that can take a pick
+    // (or to leave pick mode again); a refused tier shows the reason as the tooltip.
+    SolidPill {
+        pad: root.tight ? 12px : 20px;
+        text: "Pick Meet";
+        hint: ManipulateModel.pick-available || ManipulateModel.pick-mode || ManipulateModel.pick-blocked-reason == "" ? "Pick the corner the selected tier is cut to. Shortcut: M." : ManipulateModel.pick-blocked-reason;
+        active: ManipulateModel.pick-mode;
+        enabled: ManipulateModel.pick-available || ManipulateModel.pick-mode;
+        clicked => {
+            ManipulateModel.pick-mode = !ManipulateModel.pick-mode;
+            ManipulateModel.pick-toggled();
+        }
+    }
+    // Show Surface Finish: a dot on each finished facet, tinted by its grade, and a scratch
+    // tick on polished facets. Not saved with the design.
+    SolidPill {
+        pad: root.tight ? 12px : 20px;
+        text: "Surface Finish";
+        hint: "Show the surface finish of the tiers over the stone: a dot on each finished facet, tinted by its grade, and a tick along the direction of its scratches. Set the finish in the Tier tab's Surface Finish section.";
+        active: SurfaceModel.show-overlay;
+        clicked => {
+            SurfaceModel.show-overlay = !SurfaceModel.show-overlay;
+            SurfaceModel.overlay-changed();
+        }
+    }
 }
 
 // The Solid tab's overlay toolbar: the "Cut" cutting-order slider, the camera pose pills
-// (Front/Top/Bottom/Left/Right/Fit/Reset), the Tilt Curve, Preform, Snap and Slice pills
-// (`ManipulateModel`), and the status line along the bottom. The mode pills are the header's
+// (Front/Top/Bottom/Left/Right/Fit/Reset), the Tilt Chart, Tint preform faces, Snap, Crystal
+// Axis, Slice, Pick Meet and Surface Finish pills (`ManipulateModel`, `CrystalAxisModel`,
+// `SurfaceModel`), and the status line along the bottom. The mode pills are the header's
 // Render / Solid / Diagram tabs.
 //
-// The pills take about 870px in one row, so below `wide` (920px of view width) they wrap
-// into two rows, and below `narrow` (520px) into three or four. The hint strip and timing
-// readout sit under the pill rows, at `top-height` from the top.
+// The pills take about 1200px in one row (the longer "Tint preform faces", "Crystal Axis",
+// "Pick Meet" and "Surface Finish" labels included), so below `wide` (1200px of view width)
+// they wrap into two rows, and below `narrow` (700px, the Cut slider and the tool row side by
+// side need about 650px) into three or four. The hint strip and timing readout sit under the
+// pill rows, at `top-height` from the top.
 export component SolidToolbar inherits VerticalLayout {
     // Explicit geometry: an overlay must not become the view's size constraint.
     x: 0px;
@@ -147,14 +195,12 @@ export component SolidToolbar inherits VerticalLayout {
     // The pill rows' height, for the strip and the readout that go under them.
     out property <length> top-height: root.wide ? 28px : (root.narrow ? (root.has-cut ? 130px : 96px) : 62px);
 
-    property <bool> wide: root.width >= 920px;
-    property <bool> narrow: root.width < 520px;
+    property <bool> wide: root.width >= 1200px;
+    property <bool> narrow: root.width < 700px;
     property <bool> has-cut: SolidModel.has-solid && SolidModel.cut-step-count > 1;
 
-    // The desktop's status rule: stale beats the mesh status.
-    property <string> status-text: SolidModel.stale
-        ? (SolidModel.has-solid ? "Preview one edit behind -- updating." : "Not solved -- click Solve to refresh.")
-        : SolidModel.status;
+    // The status line is the frame's own status: a held-over stone says why it is held over.
+    property <string> status-text: SolidModel.status;
 
     if root.wide: HorizontalLayout {
         spacing: 8px;

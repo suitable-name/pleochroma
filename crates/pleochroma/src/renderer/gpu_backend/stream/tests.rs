@@ -16,15 +16,20 @@ use std::{
 
 use glam::Vec3;
 
+mod layouts;
+mod ownership;
+
 use super::{
-    GpuStream, StreamClosed, StreamItem, StreamOutcome, StreamStats, TrySubmitError,
+    GpuStream, StreamItem, StreamOutcome, StreamStats, TrySubmitError,
     feeder::{Fault, RingNeed, Stepper, run_stream},
 };
 use crate::{
     geometry::cuts::StandardGemCuts,
     optics::{
         materials::GemMaterial,
-        raytracer::{Camera, LightingPreset, surface::SurfaceScene},
+        raytracer::{
+            Camera, FieldSolveFailures, FrameSolveReport, LightingPreset, surface::SurfaceScene,
+        },
     },
     renderer::{
         gpu::frame::PreparedPicture,
@@ -54,6 +59,9 @@ struct Log {
     release_with_inflight: usize,
     /// Times the turn was taken.
     acquires: usize,
+    scratch_requests: Vec<usize>,
+    dispatches: Vec<(u64, usize)>,
+    releases_at: Vec<usize>,
 }
 
 /// A stepper that needs no GPU.
@@ -64,15 +72,19 @@ struct Fake {
     inflight: usize,
     chunks_of_current: usize,
     current_id: u64,
+    /// The picture whose chunk sits in each ring slot.
+    slot_ids: [u64; 4],
     log: Arc<Mutex<Log>>,
     foreign: Arc<AtomicBool>,
     gate: Option<Gate>,
     drains: usize,
+    drain_gate: Option<Gate>,
     /// `(n, lost)`: the n-th drain fails with a loss (`lost`) or a rejection.
     fail: Option<(usize, bool)>,
     /// `(id, flag, n)`: sets `flag` once picture `id` has queued `n` chunks.
     trip: Option<(u64, Arc<AtomicBool>, usize)>,
     turn: bool,
+    max_scratch: usize,
 }
 
 impl Fake {
@@ -84,13 +96,16 @@ impl Fake {
             inflight: 0,
             chunks_of_current: 0,
             current_id: 0,
+            slot_ids: [0; 4],
             log: Arc::new(Mutex::new(Log::default())),
             foreign: Arc::new(AtomicBool::new(false)),
             gate: None,
             drains: 0,
+            drain_gate: None,
             fail: None,
             trip: None,
             turn: false,
+            max_scratch: usize::MAX,
         }
     }
 
@@ -108,11 +123,19 @@ impl Stepper for Fake {
         self.ring
     }
 
-    fn scratch(&self, len: usize) -> Vec<Vec3> {
-        vec![Vec3::ZERO; len]
+    fn admit(&mut self, _item: &StreamItem) -> Result<(), Fault> {
+        Ok(())
     }
 
-    fn recycle(&self, _buffer: Vec<Vec3>) {}
+    fn scratch(&self, len: usize) -> Result<Vec<Vec3>, Fault> {
+        self.log().scratch_requests.push(len);
+        if len > self.max_scratch {
+            return Err(Fault::Picture(
+                "recording allocator refused the scratch request",
+            ));
+        }
+        Ok(vec![Vec3::ZERO; len])
+    }
 
     fn acquire(&mut self) -> Result<(), Fault> {
         if !self.turn {
@@ -125,9 +148,10 @@ impl Stepper for Fake {
     fn release(&mut self) {
         if self.turn {
             self.turn = false;
-            if self.inflight != 0 {
-                self.log().release_with_inflight += 1;
-            }
+            let mut log = self.log();
+            let dispatched = log.dispatches.len();
+            log.releases_at.push(dispatched);
+            log.release_with_inflight += usize::from(self.inflight != 0);
         }
     }
 
@@ -159,12 +183,7 @@ impl Stepper for Fake {
         f: impl FnOnce(&mut Self, &mut ()) -> R,
     ) -> Result<R, Fault> {
         if let Some(gate) = &self.gate {
-            let (lock, opened) = &**gate;
-            let mut open = lock.lock().expect("the gate");
-            while !*open {
-                open = opened.wait(open).expect("the gate");
-            }
-            drop(open);
+            wait_gate(gate);
         }
         if item.samples == DECLINED_SAMPLES {
             return Err(Fault::Picture("the fake declines this picture"));
@@ -183,10 +202,12 @@ impl Stepper for Fake {
         let slot = global_chunk % self.ring;
         let clash = self.busy[slot];
         self.busy[slot] = true;
+        self.slot_ids[slot] = self.current_id;
         self.inflight += 1;
         let inflight = self.inflight;
         {
             let mut log = self.log();
+            log.dispatches.push((self.current_id, *cursor));
             log.slot_clashes += usize::from(clash);
             log.max_inflight = log.max_inflight.max(inflight);
         }
@@ -200,7 +221,15 @@ impl Stepper for Fake {
         Ok((slot, *cursor >= self.chunks_of_current))
     }
 
-    fn drain(&mut self, chunk: &usize, _spp: u32, accum: Option<&mut [Vec3]>) -> Result<(), Fault> {
+    fn drain(
+        &mut self,
+        chunk: &usize,
+        _spp: u32,
+        accum: Option<&mut [Vec3]>,
+    ) -> Result<FrameSolveReport, Fault> {
+        if let Some(gate) = &self.drain_gate {
+            wait_gate(gate);
+        }
         self.drains += 1;
         self.busy[*chunk] = false;
         self.inflight -= 1;
@@ -215,10 +244,44 @@ impl Stepper for Fake {
                 Fault::Rejected("the fake device rejected the work")
             });
         }
+        // One lost solve per summed chunk, at the pixel numbered like the chunk's picture.
+        let mut lost = FrameSolveReport::default();
         if let Some(accum) = accum {
             accum[0].x += 1.0;
+            let mut failures = FieldSolveFailures::NONE;
+            failures.record(0);
+            let pixel = u32::try_from(self.slot_ids[*chunk]).expect("a small id");
+            lost.record(pixel, failures);
         }
-        Ok(())
+        Ok(lost)
+    }
+}
+
+/// Fails when a stream picture's report holds another picture's chunks or misses one of its
+/// own.
+#[test]
+fn every_stream_picture_reports_its_own_chunks_only() {
+    let sizes = [(4, 4), (8, 8), (2, 2), (8, 4)];
+    let stream = start(Fake::new(3), 8, None);
+    let submitter = stream.submitter();
+    for (index, &(width, height)) in sizes.iter().enumerate() {
+        submitter
+            .submit_blocking(item(id_of(index), width, height))
+            .expect("the stream is open");
+    }
+    let outcomes = collect(&stream, sizes.len());
+    for (index, outcome) in outcomes.iter().enumerate() {
+        let (width, height) = sizes[index];
+        let StreamOutcome::Done { lost, .. } = outcome else {
+            panic!("picture {index} was not traced: {outcome:?}");
+        };
+        let pixel = u32::try_from(index).expect("a small index");
+        let named: Vec<_> = lost
+            .pixels()
+            .map(|(pixel, entry)| (pixel, entry.samples))
+            .collect();
+        let expected = u32::try_from(chunks(width, height)).expect("a few chunks");
+        assert_eq!(named, [(pixel, expected)], "picture {index}");
     }
 }
 
@@ -227,10 +290,18 @@ const DECLINED_SAMPLES: u32 = 999;
 
 /// A prepared picture of `width` x `height` pixels (CPU work only).
 fn picture(width: u32, height: u32) -> PreparedPicture {
-    let camera = Camera::new(0.35, 0.28, 5.0, 18.0);
+    try_picture(width, height).expect("a plain scene prepares")
+}
+
+fn try_picture(
+    width: u32,
+    height: u32,
+) -> Result<PreparedPicture, crate::renderer::gpu::frame::DeclineReason> {
+    let camera = Camera::new(0.35, 0.28, 5.0, 18.0).expect("a fixed pose is a valid camera");
     let planes = StandardGemCuts::standard_round_brilliant();
     let material = GemMaterial::diamond();
     let scene = GpuSceneRef {
+        interior_extent: None,
         camera: &camera,
         width,
         height,
@@ -241,7 +312,7 @@ fn picture(width: u32, height: u32) -> PreparedPicture {
         environment: LightingPreset::Daylight.studio(1.0, 0.4, 0.35),
         estimator: None,
     };
-    PreparedPicture::build(&scene, &[], SurfaceScene::IDEAL).expect("a plain scene prepares")
+    PreparedPicture::build(&scene, &[], SurfaceScene::IDEAL)
 }
 
 fn item(id: u64, width: u32, height: u32) -> StreamItem {
@@ -262,6 +333,12 @@ fn closed_gate() -> Gate {
     Arc::new((Mutex::new(false), Condvar::new()))
 }
 
+fn wait_gate(gate: &Gate) {
+    let (lock, opened) = &**gate;
+    let open = lock.lock().expect("the gate");
+    drop(opened.wait_while(open, |open| !*open).expect("the gate"));
+}
+
 fn open_gate(gate: &Gate) {
     let (lock, opened) = &**gate;
     *lock.lock().expect("the gate") = true;
@@ -269,7 +346,7 @@ fn open_gate(gate: &Gate) {
 }
 
 fn start(fake: Fake, capacity: usize, hint: Option<(u32, u32, u32)>) -> GpuStream {
-    GpuStream::launch(capacity, move |rx, tx, shared| {
+    GpuStream::launch_with(capacity, None, move |rx, tx, shared| {
         let _ = run_stream(fake, hint, rx, tx, shared);
     })
     .expect("the feeder thread starts")
@@ -312,7 +389,7 @@ fn every_picture_is_reported_once_in_submission_order() {
             for index in 0..30 {
                 let (width, height) = sizes[index % sizes.len()];
                 submitter
-                    .submit(item(id_of(index), width, height))
+                    .submit_blocking(item(id_of(index), width, height))
                     .expect("the stream is open");
             }
         });
@@ -320,7 +397,7 @@ fn every_picture_is_reported_once_in_submission_order() {
         producer.join().expect("the producer finishes");
         for (index, outcome) in outcomes.iter().enumerate() {
             let (width, height) = sizes[index % sizes.len()];
-            let StreamOutcome::Done { id, accum } = outcome else {
+            let StreamOutcome::Done { id, accum, .. } = outcome else {
                 panic!("picture {index} was not traced: {outcome:?}");
             };
             assert_eq!(*id, id_of(index), "ring {ring}: submission order");
@@ -387,7 +464,7 @@ fn per_item_cancel_ends_only_that_item() {
         match (index, outcome) {
             (3 | 5, StreamOutcome::Cancelled { id }) => assert_eq!(*id, id_of(index)),
             (3 | 5, other) => panic!("picture {index} should be cancelled, got {other:?}"),
-            (_, StreamOutcome::Done { id, accum }) => {
+            (_, StreamOutcome::Done { id, accum, .. }) => {
                 assert_eq!(*id, id_of(index));
                 assert_eq!(accum[0].x.to_bits(), chunk_sum(8, 8), "picture {index}");
             }
@@ -431,7 +508,10 @@ fn a_lost_device_returns_every_id_and_closes_the_stream() {
     wait_until("the stream to close", || {
         stream.submit(item(99, 2, 2)).is_err()
     });
-    assert_eq!(stream.submit(item(100, 2, 2)), Err(StreamClosed));
+    assert!(matches!(
+        stream.submit(item(100, 2, 2)),
+        Err(TrySubmitError::Closed(_))
+    ));
 }
 
 /// A device that rejects the work fails the pictures in flight with `Declined`; the stream goes on.
@@ -468,45 +548,49 @@ fn rejected_work_declines_the_open_pictures_and_the_stream_goes_on() {
     assert!(matches!(after[0], StreamOutcome::Done { id: 100, .. }));
 }
 
-/// `try_submit` hands a refused item back intact, and `submit` blocks while the queue is full.
+/// A direct producer can keep receiving while an explicit blocking producer waits for dequeue.
 #[test]
 fn submit_blocks_at_capacity_and_try_submit_returns_the_item() {
-    let mut fake = Fake::new(3);
-    let gate = closed_gate();
-    fake.gate = Some(Arc::clone(&gate));
-    let stream = start(fake, 2, None);
+    let stream = start(Fake::new(3), 2, None);
     stream.submit(item(0, 2, 2)).expect("open");
-    wait_until("the feeder to take the first picture", || {
-        stream.shared.taken.load(Ordering::SeqCst) == 1
+    stream
+        .try_submit(item(1, 2, 2))
+        .expect("one remaining slot");
+    wait_until("both pictures to leave the input queue", || {
+        stream.shared.taken.load(Ordering::SeqCst) == 2
     });
-    stream.try_submit(item(1, 2, 2)).expect("room for one");
-    stream.try_submit(item(2, 2, 2)).expect("room for two");
-    let Err(TrySubmitError::Full(back)) = stream.try_submit(item(3, 2, 2)) else {
-        panic!("the queue must be full");
-    };
-    assert_eq!(back.id, 3, "the refused item comes back intact");
-    assert_eq!(back.samples, SAMPLES);
 
-    let finished = Arc::new(AtomicBool::new(false));
+    let Err(TrySubmitError::Full(back)) = stream.submit(item(2, 2, 2)) else {
+        panic!("queued outcomes still own both slots");
+    };
+    assert_eq!((back.id, back.samples), (2, SAMPLES));
+    assert!(matches!(
+        stream.submitter().submit(item(99, 2, 2)),
+        Err(TrySubmitError::Full(_))
+    ));
+
+    let (done, completed) = std::sync::mpsc::channel();
     let submitter = stream.submitter();
-    let flag = Arc::clone(&finished);
     let blocked = thread::spawn(move || {
-        submitter
-            .submit(*back)
-            .expect("room appears once the feeder runs");
-        flag.store(true, Ordering::SeqCst);
+        let reply = submitter.submit_blocking(*back);
+        done.send(reply).expect("a waiting test");
     });
-    thread::sleep(Duration::from_millis(100));
-    assert!(
-        !finished.load(Ordering::SeqCst),
-        "submit must block while the queue is full"
-    );
-    open_gate(&gate);
+    assert!(matches!(
+        completed.recv_timeout(Duration::from_millis(100)),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+    ));
+    let mut outcomes = collect(&stream, 1);
+    completed
+        .recv_timeout(Duration::from_secs(2))
+        .expect("dequeue wakes a producer")
+        .expect("one credit is now available");
     blocked.join().expect("the submitting thread finishes");
-    let outcomes = collect(&stream, 4);
-    for (index, outcome) in outcomes.iter().enumerate() {
-        assert_eq!(outcome.id(), id_of(index));
-    }
+    outcomes.extend(collect(&stream, 2));
+    assert_eq!(
+        outcomes.iter().map(StreamOutcome::id).collect::<Vec<_>>(),
+        [0, 1, 2]
+    );
+    assert_eq!(stream.shared.budget.outstanding(), (0, 0));
 }
 
 /// Runs a small-big-small stream and returns what the stream and the fake recorded.
@@ -605,7 +689,10 @@ fn a_closed_stream_refuses_pictures() {
     let submitter = stream.submitter();
     let stats = stream.close();
     assert_eq!(stats.pictures, 0);
-    assert_eq!(submitter.submit(item(1, 2, 2)), Err(StreamClosed));
+    assert!(matches!(
+        submitter.submit(item(1, 2, 2)),
+        Err(TrySubmitError::Closed(_))
+    ));
     match submitter.try_submit(item(2, 2, 2)) {
         Err(TrySubmitError::Closed(back)) => assert_eq!(back.id, 2),
         other => panic!("expected the item back as Closed, got {other:?}"),

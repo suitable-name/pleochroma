@@ -1,0 +1,55 @@
+import { Theme } from "../../theme.slint";
+import { LibraryModel } from "../../models/library.slint";
+import { TouchButton } from "../touch_button.slint";
+
+export component CollapsedLibraryRail inherits Rectangle {
+    width: 40px;
+    horizontal-stretch: 0;
+    background: Theme.bg-card;
+    border-radius: Theme.radius-md;
+    border-width: 1px;
+    border-color: Theme.border-subtle;
+
+    callback expand_requested();
+    expand_requested => {
+        LibraryModel.panel_collapsed = false;
+        LibraryModel.panel_collapsed_changed(false);
+    }
+
+    VerticalLayout {
+        padding-top: 10px;
+        // `start`, not the default `stretch`: a stretch layout's maximum height
+        // is the sum of its children's, so this 28px icon would otherwise cap the
+        // whole main row (and, through it, the window) at 38px -- see
+        // `app.slint`'s "Sizing notes".
+        alignment: start;
+
+        HorizontalLayout {
+            alignment: center;
+
+            Rectangle {
+                width: 28px;
+                height: 28px;
+                border-radius: Theme.radius-sm;
+                background: expand_touch.has_hover ? Theme.bg-elevated : Theme.bg-input;
+                border-width: 1px;
+                border-color: Theme.border-medium;
+
+                Image {
+                    source: @image-url("../../icons/folder.svg");
+                    colorize: Theme.text-secondary;
+                    width: 13px;
+                    height: 13px;
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                }
+
+                expand_touch := TouchButton {
+                    label: "Show the Library List";
+                    hint: "Show the library list again.";
+                    clicked => { root.expand_requested(); }
+                }
+            }
+        }
+    }
+}

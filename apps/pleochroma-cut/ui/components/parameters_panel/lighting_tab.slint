@@ -1,5 +1,6 @@
 import { Theme } from "../../theme.slint";
-import { SettingsModel } from "../../models/settings.slint";
+import { LightingRigRow } from "../../types.slint";
+import { HiddenLightingValues, SettingsModel } from "../../models/settings.slint";
 import { ViewportModel } from "../../models/viewport.slint";
 import { GuideModel } from "../../models/guide.slint";
 import { AdvancedNote } from "../advanced_note.slint";
@@ -7,10 +8,12 @@ import { EnvironmentMapSection } from "../settings_dialog/environment_map_sectio
 import { LightingPresetsSection } from "../settings_dialog/lighting_presets_section.slint";
 import { DesignLightingSection } from "../settings_dialog/design_lighting_section.slint";
 import { PhysicscolorModel } from "../../models/physics_color.slint";
-import { KitButton, KitCard, KitChip, KitFoldCard, KitIcons, KitInlineSlider, KitRigThumb, KitSection, KitSegmentBar, KitSlider, KitSwitchRow } from "../kit/kit.slint";
+import { KitButton, KitCard, KitChip, KitFoldCard, KitIcons, KitRigThumb, KitSection, KitSegmentBar, KitSlider } from "../kit/kit.slint";
+import { StoneSlider, StoneSwitchRow } from "../kit/stone.slint";
 import { TextLink } from "parts.slint";
 import { DegreeField, LightDome } from "light_dome.slint";
 import { RigChangeButton } from "rig_gallery.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
 
 // One backdrop choice: a dot of its color and its name. `as_lit` draws the dot half white, half
 // black (the lighting's own ground).
@@ -43,11 +46,10 @@ component BackdropSeg inherits Rectangle {
         }
     }
 
-    Tooltip { text: @markdown("\{root.hint}"); }
-
     seg_focus := FocusScope {
         enabled: root.enabled;
         key-pressed(event) => {
+            if !self.enabled { return reject; }
             if event.text == Key.Space || event.text == Key.Return {
                 root.picked();
                 return accept;
@@ -86,21 +88,22 @@ component BackdropSeg inherits Rectangle {
         mouse-cursor: pointer;
         clicked => { root.picked(); }
     }
+    Tooltip { TooltipText { text: @markdown("\{root.hint}"); } }
 }
 
 // One angle of the Stone Pose: a name, a slider and a typed degrees box. The slider reports every
 // step through `moved` (the stone follows while it is dragged) and the let-go through `released`;
-// the box applies on Enter or when it is left (`entered`).
+// the box applies on Enter or when it is left.
 component PoseAngleRow inherits HorizontalLayout {
     in property <string> label;
     in property <string> hint;
+    in property <string> draft_id;
     in-out property <float> value;
     in property <float> maximum: 360.0;
     callback moved(float);
     callback released(float);
-    callback entered(float);
 
-    height: 32px;
+    // No fixed height: the row is as tall as the box, and grows with a refusal under it.
     spacing: 8px;
     Text {
         width: 60px;
@@ -128,12 +131,9 @@ component PoseAngleRow inherits HorizontalLayout {
         min-width: 76px;
         max-width: 90px;
         field_label: root.label + " in Degrees";
+        draft_id: root.draft_id;
         hint: root.hint;
         value: root.value;
-        minimum: 0.0;
-        maximum: root.maximum;
-        wraps: root.maximum > 180.0;
-        applied(v) => { root.entered(v); }
     }
 }
 
@@ -153,17 +153,14 @@ component PoseAngleRow inherits HorizontalLayout {
 // it. Simple (`GuideModel.shows_advanced()` false) hides the Viewer block and the three Stone Pose
 // angle rows; a hidden setting keeps its value, and the tab says so when one is off its default.
 export component LightingTab inherits VerticalLayout {
-    // The rig gallery is open. The panel owns the popover (it must not scroll with this tab), so it
-    // binds this both ways.
-    in-out property <bool> gallery_open: false;
+    // "Change" asks for the rig gallery. The panel owns the popover (it must not scroll with this
+    // tab).
+    callback gallery_requested();
 
     property <int> sel: ViewportModel.selected_lighting_index;
-    property <string> rig_name: ViewportModel.lighting_short_names[root.sel] != ""
-        ? ViewportModel.lighting_short_names[root.sel]
-        : ViewportModel.lighting_options[root.sel];
-    property <int> rig_group: root.sel < ViewportModel.lighting_groups.length
-        ? ViewportModel.lighting_groups[root.sel]
-        : (ViewportModel.lighting_is_studio[root.sel] ? 1 : 0);
+    property <LightingRigRow> rig: ViewportModel.lighting_rigs[root.sel];
+    property <string> rig_name: root.rig.short_name != "" ? root.rig.short_name : root.rig.full_name;
+    property <int> rig_group: root.rig.group;
     property <string> rig_chip: root.rig_group == 0 ? "Lit model" : (root.rig_group == 1 ? "Studio" : (root.rig_group == 2 ? "Analysis" : "UV"));
     property <color> rig_chip_ink: root.rig_group == 0 ? Theme.accent-cyan : (root.rig_group == 1 ? Theme.accent-amber : (root.rig_group == 2 ? Theme.accent-emerald : Theme.accent-purple));
     property <color> rig_chip_fill: root.rig_group == 0 ? Theme.accent-cyan-surface : (root.rig_group == 1 ? Theme.surface-warning : Theme.bg-elevated);
@@ -173,28 +170,39 @@ export component LightingTab inherits VerticalLayout {
     // rather than looking like it does something.
     property <bool> surface_glare_enabled: !SettingsModel.env_map_loaded;
     property <int> surface_glare_shown: Math.round(SettingsModel.surface_glare_pct / 5.0) * 5;
-    // The four studio rigs are pinpoint sources with no sky for a head to hide, so they ignore
-    // the head shadow just as an HDR map does.
-    property <bool> studio_rig: ViewportModel.lighting_is_studio[ViewportModel.selected_lighting_index];
+    // The studio rigs are pinpoint sources with no sky for a head to hide, so they ignore the
+    // head shadow just as an HDR map does.
+    property <bool> studio_rig: root.rig.studio;
     property <bool> head_shadow_enabled: !SettingsModel.env_map_loaded && !root.studio_rig;
     property <int> head_shadow_shown: Math.round(SettingsModel.head_shadow_deg);
     // The Stone Shadow and the tray reflection reach the same lights: a studio light or lit
-    // model with a backdrop (not an HDR map, As Lit or the contrast and ultraviolet rigs).
+    // model with a backdrop (not an HDR map or As Lit). `rig.stone_shadow` is false for a rig
+    // the tray options do not apply to: the plane of both is fixed to the stone, so a light
+    // that turns with the camera has neither, and a UV rig has neither.
     property <bool> shadow_enabled: !SettingsModel.env_map_loaded && SettingsModel.backdrop_index != 0
-        && ViewportModel.lighting_supports_stone_shadow[ViewportModel.selected_lighting_index];
+        && root.rig.stone_shadow;
     property <string> shadow_reason: SettingsModel.env_map_loaded ? "not with HDR"
         : SettingsModel.backdrop_index == 0 ? "needs a backdrop"
-        : !ViewportModel.lighting_supports_stone_shadow[ViewportModel.selected_lighting_index] ? "not with this light" : "";
+        : !root.rig.stone_shadow ? "not with this light" : "";
+    // The light of the picture stays with the viewer, and so does its tray. A loaded HDR map
+    // replaces the rig, so a viewer light underneath it does not count.
+    property <bool> viewer_light: !SettingsModel.env_map_loaded && root.rig.stays_with_viewer;
     property <int> tray_reflection_shown: Math.round(SettingsModel.tray_reflection_pct);
     // Simple hides the Viewer block and the three pose rows, which keep their values and still
     // apply. These are true while one of them is off the default its reset uses (glare 100 %, head
     // shadow 16°, tilt, turn and spin 0); a glare or head shadow that has no effect under the
     // current light (HDR map, studio rig) does not count, as for the reset links.
-    property <bool> viewer_off_default: (root.surface_glare_shown < 100 && root.surface_glare_enabled)
-        || (root.head_shadow_shown != 16 && root.head_shadow_enabled);
-    property <bool> pose_off_default: Math.abs(SettingsModel.stone_tilt_deg) > 0.5
-        || (Math.abs(SettingsModel.stone_turn_deg) > 0.5 && Math.abs(SettingsModel.stone_turn_deg - 360.0) > 0.5)
-        || (Math.abs(SettingsModel.stone_spin_deg) > 0.5 && Math.abs(SettingsModel.stone_spin_deg - 360.0) > 0.5);
+    property <HiddenLightingValues> hidden_values: {
+        glare_pct: root.surface_glare_shown,
+        glare_counts: root.surface_glare_enabled,
+        head_shadow_deg: root.head_shadow_shown,
+        head_shadow_counts: root.head_shadow_enabled,
+        tilt_deg: SettingsModel.stone_tilt_deg,
+        turn_deg: SettingsModel.stone_turn_deg,
+        spin_deg: SettingsModel.stone_spin_deg,
+    };
+    property <bool> viewer_off_default: SettingsModel.viewer_in_use(root.hidden_values);
+    property <bool> pose_off_default: SettingsModel.pose_in_use(root.hidden_values);
     property <bool> viewer_note_visible: !GuideModel.shows_advanced() && root.viewer_off_default;
     property <bool> pose_note_visible: !GuideModel.shows_advanced() && root.pose_off_default;
     // Open from the start while a value is off its default, so a reset link is never hidden.
@@ -216,7 +224,7 @@ export component LightingTab inherits VerticalLayout {
             spacing: 12px;
             VerticalLayout {
                 alignment: center;
-                KitRigThumb { kind: ViewportModel.lighting_kinds[root.sel]; size: 56px; }
+                KitRigThumb { kind: root.rig.kind; size: 56px; }
             }
             VerticalLayout {
                 horizontal-stretch: 1;
@@ -232,7 +240,7 @@ export component LightingTab inherits VerticalLayout {
                 }
                 Text {
                     min-width: 0px;
-                    text: SettingsModel.env_map_loaded ? "An HDR map is the light." : ViewportModel.lighting_blurbs[root.sel];
+                    text: SettingsModel.env_map_loaded ? "An HDR map is the light. Picking a rig unloads it." : root.rig.blurb;
                     font-size: 11px;
                     color: Theme.text-muted;
                     wrap: word-wrap;
@@ -248,7 +256,7 @@ export component LightingTab inherits VerticalLayout {
                     hint: PhysicscolorModel.ui_enabled
                         ? "Change the lighting rig: lit models, studio rigs, the contrast view or a UV lamp (CPU only)."
                         : "Change the lighting rig: lit models, studio rigs or the contrast view.";
-                    clicked => { root.gallery_open = true; }
+                    clicked => { root.gallery_requested(); }
                 }
             }
         }
@@ -268,6 +276,9 @@ export component LightingTab inherits VerticalLayout {
             el_min: SettingsModel.light_elevation_min_deg;
             el_max: SettingsModel.light_elevation_max_deg;
             map_mode: SettingsModel.env_map_loaded;
+            hint: SettingsModel.env_map_loaded
+                ? "Drag the dot to turn the HDR map around the stone."
+                : "Drag the dot to move the main light. Its angle is the azimuth; nearer to the middle is higher.";
             edited(az, el) => {
                 if SettingsModel.env_map_loaded {
                     SettingsModel.env_map_yaw_deg = az;
@@ -286,37 +297,24 @@ export component LightingTab inherits VerticalLayout {
             spacing: 8px;
             if !SettingsModel.env_map_loaded: DegreeField {
                 name: "Azimuth";
+                draft_id: "light-azimuth";
                 field_label: "Light Azimuth in Degrees";
                 hint: "Light azimuth: the direction the main light shines from, as an angle\naround the stone (0 to 360 degrees). Dragging with the right mouse\nbutton, or Shift and the left button, in the viewport moves it too.";
                 value: SettingsModel.light_yaw_deg;
-                wraps: true;
-                applied(v) => {
-                    SettingsModel.light_yaw_deg = v;
-                    ViewportModel.light_pos_changed(v, SettingsModel.light_pitch_deg);
-                }
             }
             if !SettingsModel.env_map_loaded: DegreeField {
                 name: "Elevation";
+                draft_id: "light-elevation";
                 field_label: "Light Elevation in Degrees";
                 hint: "Light elevation: how high the main light is above the\nstone, from low and raking to nearly straight overhead.";
                 value: SettingsModel.light_pitch_deg;
-                minimum: SettingsModel.light_elevation_min_deg;
-                maximum: SettingsModel.light_elevation_max_deg;
-                applied(v) => {
-                    SettingsModel.light_pitch_deg = v;
-                    ViewportModel.light_pos_changed(SettingsModel.light_yaw_deg, v);
-                }
             }
             if SettingsModel.env_map_loaded: DegreeField {
                 name: "Map Rotation";
+                draft_id: "map-rotation";
                 field_label: "Map Rotation in Degrees";
                 hint: "Turns the HDR map around the stone, from 0 to 360 degrees. Dragging with the right mouse button, or Shift and the left button, in the viewport turns it too.";
                 value: SettingsModel.env_map_yaw_deg;
-                wraps: true;
-                applied(v) => {
-                    SettingsModel.env_map_yaw_deg = v;
-                    ViewportModel.env_map_turn_changed(v);
-                }
             }
             Text {
                 text: SettingsModel.env_map_loaded
@@ -329,16 +327,18 @@ export component LightingTab inherits VerticalLayout {
         }
     }
 
-    if SettingsModel.env_map_loaded: KitSwitchRow {
+    if SettingsModel.env_map_loaded: StoneSwitchRow {
         label: "Turns with the Camera";
+        hint: "The HDR map turns with you when you orbit the stone, so the reflections stay in place. Off: the map stands still and you move around the stone in it.";
         on: SettingsModel.env_map_follows_camera;
         toggled => { ViewportModel.env_map_follow_changed(!SettingsModel.env_map_follows_camera); }
     }
 
     // Exposure: a correction on top of the light meter. 1x shows white paper the same under every
     // lighting; under an HDR map it scales the map's own light.
-    KitInlineSlider {
+    StoneSlider {
         label: "Exposure";
+        hint: "Makes the whole picture brighter or darker. 1x is the light meter's own choice, which shows white paper the same under every lighting; under an HDR map it scales the map's light.";
         value_text: Math.round(SettingsModel.exposure_val * 100.0) / 100.0 + "x";
         minimum: SettingsModel.exposure_min;
         maximum: SettingsModel.exposure_max;
@@ -366,7 +366,7 @@ export component LightingTab inherits VerticalLayout {
                     as_lit: true;
                     hint: SettingsModel.env_map_loaded
                         ? "Not used while an HDR map is loaded: the map is the world."
-                        : "The lighting's own ground. For the Grading tray that is nothing\nbelow the girdle (the ISO/GemRay convention): windows look black.";
+                        : "The lighting's own ground. For the Grading tray that is no light\nfrom behind the stone: windows look black.";
                     enabled: !SettingsModel.env_map_loaded;
                     on: SettingsModel.backdrop_index == 0;
                     picked => {
@@ -389,7 +389,7 @@ export component LightingTab inherits VerticalLayout {
                 }
                 BackdropSeg {
                     text: "Gray";
-                    dot: Colors.gray;
+                    dot: Theme.swatch-gray;
                     hint: SettingsModel.env_map_loaded
                         ? "Not used while an HDR map is loaded: the map is the world."
                         : "An 18 % gray card.";
@@ -402,7 +402,7 @@ export component LightingTab inherits VerticalLayout {
                 }
                 BackdropSeg {
                     text: "White";
-                    dot: Colors.whitesmoke;
+                    dot: Theme.swatch-paper;
                     hint: SettingsModel.env_map_loaded
                         ? "Not used while an HDR map is loaded: the map is the world."
                         : "White paper (90 % reflectance). The light meter shows it\nas the same off-white sheet under every lighting; pick\nBlack for the dark-room look of the Studio rigs.";
@@ -416,38 +416,32 @@ export component LightingTab inherits VerticalLayout {
             }
         }
 
-        Rectangle {
-            height: 30px;
-            KitSwitchRow {
-                label: "Stone Shadow";
-                reason: root.shadow_reason;
-                enabled: root.shadow_enabled;
-                on: SettingsModel.stone_shadow;
-                toggled => {
-                    SettingsModel.stone_shadow = !SettingsModel.stone_shadow;
-                    SettingsModel.stone_shadow_changed(SettingsModel.stone_shadow);
-                }
+        StoneSwitchRow {
+            label: "Stone Shadow";
+            hint: "The stone casts its shadow and colored light onto the backdrop, as a stone on paper does. Studio lights only.";
+            reason: root.shadow_reason;
+            enabled: root.shadow_enabled;
+            on: SettingsModel.stone_shadow;
+            toggled => {
+                SettingsModel.stone_shadow = !SettingsModel.stone_shadow;
+                SettingsModel.stone_shadow_changed(SettingsModel.stone_shadow);
             }
-            Tooltip { text: @markdown("The stone casts its shadow and colored light onto the backdrop, as a stone on paper does. Studio lights only."); }
         }
 
         // Tray reflection: makes the tray under the stone glossy, 0-100 % head-on reflectance in
         // steps of 1 (0 = off). Rust snaps and applies it (`gui::render::quality::
         // setup_tray_reflection_callback`).
-        Rectangle {
-            height: 30px;
-            KitInlineSlider {
-                label: "Tray Reflection";
-                note: root.shadow_reason;
-                value_text: root.tray_reflection_shown == 0 ? "Off" : root.tray_reflection_shown + " %";
-                minimum: 0.0;
-                maximum: 100.0;
-                step: 1.0;
-                enabled: root.shadow_enabled;
-                value <=> SettingsModel.tray_reflection_pct;
-                moved(val) => { SettingsModel.tray_reflection_changed(Math.round(val)); }
-            }
-            Tooltip { text: @markdown("How mirror-like the surface under the stone is: its reflectance straight on. About 4 % looks like black acrylic or glass, 100 % is a mirror; glancing views reflect more."); }
+        StoneSlider {
+            label: "Tray Reflection";
+            hint: "How mirror-like the surface under the stone is: its reflectance straight on. About 4 % looks like black acrylic or glass, 100 % is a mirror; glancing views reflect more.";
+            note: root.shadow_reason;
+            value_text: root.tray_reflection_shown == 0 ? "Off" : root.tray_reflection_shown + " %";
+            minimum: 0.0;
+            maximum: 100.0;
+            step: 1.0;
+            enabled: root.shadow_enabled;
+            value <=> SettingsModel.tray_reflection_pct;
+            moved(val) => { SettingsModel.tray_reflection_changed(Math.round(val)); }
         }
 
         // Stone Pose: the stone stands on the tray at an angle other than the one it was designed
@@ -480,7 +474,8 @@ export component LightingTab inherits VerticalLayout {
             if root.pose_note_visible: AdvancedNote { }
             if GuideModel.shows_advanced(): PoseAngleRow {
                 label: "Tilt";
-                hint: "Tilt: how far the stone leans from lying table up, from 0 to 180 degrees.\n90 stands the table upright, 180 lays the stone on its table. Dragging in\nthe viewport with Alt, or Ctrl and Shift, held tilts it too.";
+                draft_id: "stone-tilt";
+                hint: "Tilt: how far the stone leans from lying table up, from 0 to 180 degrees.\n90 stands the table upright, 180 lays the stone on its table. Dragging in\nthe viewport of the Live tab with Alt, or Ctrl and Shift, held tilts it too.";
                 maximum: 180.0;
                 value <=> SettingsModel.stone_tilt_deg;
                 moved(v) => {
@@ -489,13 +484,11 @@ export component LightingTab inherits VerticalLayout {
                 released(v) => {
                     SettingsModel.stone_pose_changed(v, SettingsModel.stone_turn_deg, SettingsModel.stone_spin_deg, false);
                 }
-                entered(v) => {
-                    SettingsModel.stone_pose_changed(v, SettingsModel.stone_turn_deg, SettingsModel.stone_spin_deg, false);
-                }
             }
             if GuideModel.shows_advanced(): PoseAngleRow {
                 label: "Turn";
-                hint: "Turn: the direction the tilted stone leans towards, as an angle around\nthe vertical (0 to 360 degrees). Dragging sideways in the viewport with\nAlt, or Ctrl and Shift, held turns it too.";
+                draft_id: "stone-turn";
+                hint: "Turn: the direction the tilted stone leans towards, as an angle around\nthe vertical (0 to 360 degrees). Dragging sideways in the viewport of the\nLive tab with Alt, or Ctrl and Shift, held turns it too.";
                 value <=> SettingsModel.stone_turn_deg;
                 moved(v) => {
                     SettingsModel.stone_pose_changed(SettingsModel.stone_tilt_deg, v, SettingsModel.stone_spin_deg, true);
@@ -503,21 +496,16 @@ export component LightingTab inherits VerticalLayout {
                 released(v) => {
                     SettingsModel.stone_pose_changed(SettingsModel.stone_tilt_deg, v, SettingsModel.stone_spin_deg, false);
                 }
-                entered(v) => {
-                    SettingsModel.stone_pose_changed(SettingsModel.stone_tilt_deg, v, SettingsModel.stone_spin_deg, false);
-                }
             }
             if GuideModel.shows_advanced(): PoseAngleRow {
                 label: "Spin";
+                draft_id: "stone-spin";
                 hint: "Spin: turns the stone about its own table normal before it is tilted (0 to\n360 degrees). It decides which side of an oval, pear or emerald cut ends up\non the tray.";
                 value <=> SettingsModel.stone_spin_deg;
                 moved(v) => {
                     SettingsModel.stone_pose_changed(SettingsModel.stone_tilt_deg, SettingsModel.stone_turn_deg, v, true);
                 }
                 released(v) => {
-                    SettingsModel.stone_pose_changed(SettingsModel.stone_tilt_deg, SettingsModel.stone_turn_deg, v, false);
-                }
-                entered(v) => {
                     SettingsModel.stone_pose_changed(SettingsModel.stone_tilt_deg, SettingsModel.stone_turn_deg, v, false);
                 }
             }
@@ -533,12 +521,20 @@ export component LightingTab inherits VerticalLayout {
                 KitButton {
                     text: "Product Shot";
                     h: 28px;
-                    hint: "One click for a product picture: the camera drops to 15 degrees, the stone faces it, and the view is framed with room for the mirror image under the stone. Lighting stays as it is; turn the Tray Reflection on for the mirror.";
+                    // The mirror is named only where the Tray Reflection can work.
+                    hint: root.shadow_enabled
+                        ? "One click for a product picture: the camera drops to 15 degrees, the stone faces it, and the view is framed with room for the mirror image under the stone. Lighting stays as it is; turn the Tray Reflection on for the mirror."
+                        : root.viewer_light
+                        ? "One click for a product picture: the camera drops to 15 degrees, the stone faces it, and the view is framed. Lighting stays as it is. This light stays with you, and so does the tray: there is no mirror image."
+                        : "One click for a product picture: the camera drops to 15 degrees, the stone faces it, and the view is framed. Lighting stays as it is. The Tray Reflection needs a studio light with a backdrop.";
                     clicked => { SettingsModel.stone_product_shot(root.shadow_enabled); }
                 }
             }
             Text {
-                text: "The stone rests on the tray at its lowest point; the shadow and the reflection follow. Design shows the posed stone too; the design, the Diagram, the metrics and the Tilt views stay as designed.";
+                // The tray sentence only where there is a shadow or a reflection to follow.
+                text: root.shadow_enabled
+                    ? "The stone rests on the tray at its lowest point; the shadow and the reflection follow. Design shows the posed stone too; the design, the Diagram, the metrics and the Tilt views stay as designed."
+                    : "Design shows the posed stone too; the design, the Diagram, the metrics and the Tilt views stay as designed.";
                 font-size: 10px;
                 color: Theme.text-muted;
                 wrap: word-wrap;
@@ -564,20 +560,17 @@ export component LightingTab inherits VerticalLayout {
         // cross-polarised look), 0-100 % in steps of 5. Rust snaps and applies it
         // (`gui::render::quality::setup_surface_glare_callback`). It applies to the built-in
         // lighting rigs, to the path-traced view and to exports; the Solid view is unaffected.
-        Rectangle {
-            height: 30px;
-            KitInlineSlider {
-                label: "Surface Glare";
-                note: !root.surface_glare_enabled ? "not with HDR" : "";
-                value_text: root.surface_glare_shown + " %";
-                minimum: 0.0;
-                maximum: 100.0;
-                step: 5.0;
-                enabled: root.surface_glare_enabled;
-                value <=> SettingsModel.surface_glare_pct;
-                moved(val) => { SettingsModel.surface_glare_changed(Math.round(val / 5.0) * 5.0); }
-            }
-            Tooltip { text: @markdown("Surface glare: hides the white mirror image of the light on the table\nso the inner facets stay visible. 0 % keeps only light that entered the\nstone. Applies to the built-in lighting rigs, not to HDR maps, and to\nthe path-traced view and exports (the Solid view is unaffected)."); }
+        StoneSlider {
+            label: "Surface Glare";
+            hint: "Surface glare: hides the white mirror image of the light on the table\nso the inner facets stay visible. 0 % keeps only light that entered the\nstone. Applies to the built-in lighting rigs, not to HDR maps, and to\nthe path-traced view and exports (the Solid view is unaffected).";
+            note: !root.surface_glare_enabled ? "not with HDR" : "";
+            value_text: root.surface_glare_shown + " %";
+            minimum: 0.0;
+            maximum: 100.0;
+            step: 5.0;
+            enabled: root.surface_glare_enabled;
+            value <=> SettingsModel.surface_glare_pct;
+            moved(val) => { SettingsModel.surface_glare_changed(Math.round(val / 5.0) * 5.0); }
         }
         if root.surface_glare_shown < 100 && root.surface_glare_enabled: HorizontalLayout {
             alignment: end;
@@ -594,28 +587,25 @@ export component LightingTab inherits VerticalLayout {
         // Head shadow: the angular radius of the viewer's head shadow on the lit rigs, 0-30
         // degrees (0 = off). Rust rounds and applies it
         // (`gui::render::quality::setup_head_shadow_callback`).
-        Rectangle {
-            height: 30px;
-            KitInlineSlider {
-                label: "Head Shadow";
-                note: SettingsModel.env_map_loaded
-                    ? "not with HDR"
-                    : (root.studio_rig ? "not used by studio rigs" : "");
-                value_text: root.head_shadow_shown == 0 ? "Off" : root.head_shadow_shown + "°";
-                minimum: 0.0;
-                maximum: 30.0;
-                step: 1.0;
-                enabled: root.head_shadow_enabled;
-                value <=> SettingsModel.head_shadow_deg;
-                moved(val) => { SettingsModel.head_shadow_changed(Math.round(val)); }
-            }
-            Tooltip { text: @markdown("How much of the sky the viewer's head hides: the dark table\nreflections a face-up stone shows. 16 degrees is a head at\narm's length; 0 turns it off. Product-photography rigs (D65\nDaylight, Incandescent, Ring Lights, Dark Spotlight) ignore it."); }
+        StoneSlider {
+            label: "Head Shadow";
+            hint: "How much of the sky the viewer's head hides: the dark table\nreflections a face-up stone shows. 16 degrees is a head\nabout 30 cm away; 0 turns it off.\nThe rigs under STUDIO in the rig gallery are pinpoint\nlights with no sky to hide, so they ignore it.";
+            note: SettingsModel.env_map_loaded
+                ? "not with HDR"
+                : (root.studio_rig ? "not used by studio rigs" : "");
+            value_text: root.head_shadow_shown == 0 ? "Off" : root.head_shadow_shown + "°";
+            minimum: 0.0;
+            maximum: 30.0;
+            step: 1.0;
+            enabled: root.head_shadow_enabled;
+            value <=> SettingsModel.head_shadow_deg;
+            moved(val) => { SettingsModel.head_shadow_changed(Math.round(val)); }
         }
         if root.head_shadow_shown != 16 && root.head_shadow_enabled: HorizontalLayout {
             alignment: end;
             TextLink {
                 text: "Reset to 16°";
-                hint: "Put the head shadow back to 16 degrees, a head at arm's length.";
+                hint: "Put the head shadow back to 16 degrees, a head about 30 cm away.";
                 clicked => {
                     SettingsModel.head_shadow_deg = 16.0;
                     SettingsModel.head_shadow_changed(16.0);

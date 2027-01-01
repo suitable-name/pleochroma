@@ -1,0 +1,369 @@
+import { Button, Slider, Switch } from "std-widgets.slint";
+import { Theme } from "../components/theme.slint";
+import { GuideModel } from "../models/guide_model.slint";
+import { RenderModel } from "../components/render_model.slint";
+import { GuideLockTip } from "../components/guide_lock.slint";
+import { Pills, ValueRow } from "../components/render_settings_panel.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
+
+// The Stone tab's Play-of-Color card (titled Schiller for labradorite): the flashes of color
+// that precious opal and labradorite show as the stone or the light moves, saved in the design
+// (`pleochroma_editor::structure_card`). Pattern sets how big the patches of color are
+// (Pinfire, Harlequin, Broad Flash), Size overrides the pattern's own patch size, Color Range
+// is the span of colors the patches reflect, Purity how pure each color is and Coverage how
+// much of the stone flashes. The Seed fixes which patches flash; Reseed draws a new
+// arrangement. The card is drawn last under MATERIAL EFFECTS (`stone_tab.slint`), pushed by
+// `src/editor/stone/structure.rs`; every control is gated by
+// `GuideModel.allows-design-settings()` and `StructureCardModel.editable` and is never behind
+// Advanced. The words are the desktop's
+// (`apps/pleochroma-cut/ui/components/parameters_panel/structure_section.slint`).
+// A global is only a Rust type if `app.slint`'s export block names it.
+
+export global StructureCardModel {
+    // Whether the card is drawn: the material has the structure, the design's structure is
+    // switched on, or a custom material carries its own structure.
+    in property <bool> shown: false;
+    // The card's title: "Schiller" for labradorite, "Play-of-Color" otherwise.
+    in property <string> title: "";
+    // Whether the design can be edited here: a design is open and not shown view-only.
+    in property <bool> editable: false;
+    // Whether the design's own structure is offered for the material: the switch and the
+    // controls.
+    in property <bool> controls-available: false;
+    // Whether the material is a custom material with its own structure: the read-only caption.
+    in property <bool> own-structure: false;
+    // The read-only caption of a material's own structure.
+    in property <string> own-text: "";
+    // The card's fold state: folded at first as the other MATERIAL EFFECTS cards are.
+    in-out property <bool> folded: true;
+    // The design's structure choice (`pleochroma_editor::structure_card::StructureControls`).
+    in-out property <bool> on: false;
+    in-out property <int> pattern: 1;
+    // "Set Patch Size": true while the patch size is set by hand instead of the pattern's own.
+    in-out property <bool> size-set: false;
+    in-out property <float> size: 0.2;
+    in-out property <float> low-nm: 440.0;
+    in-out property <float> high-nm: 680.0;
+    in-out property <float> purity: 0.05;
+    in-out property <float> coverage: 0.8;
+    in-out property <string> seed: "";
+    // The pattern pills' labels, in control order (Pinfire, Harlequin, Broad Flash).
+    in property <[string]> pattern-labels: [];
+    // The note shown while Ray-Traced is the engine, which does not draw play-of-color:
+    // "Ray-Traced ignores {title}. Switch to Path-Traced to see it."
+    pure callback ray-traced-note(string) -> string;
+    // The Show switch, a pattern pill or Set Patch Size changed: apply the controls to the
+    // design as one undo step (switching on starts from the material's own default).
+    callback structure-edited();
+    // A slider moved during a gesture: the design follows every move, coalesced into one
+    // undo step per gesture.
+    callback structure-moved();
+    // A slider was let go: end the gesture.
+    callback structure-released();
+    // Reseed: draw a new seed with every other value kept, as one undo step.
+    callback structure-reseed();
+}
+
+// A small muted field label with the hint as its tooltip (the desktop's SettingLabel).
+component StructureLabel inherits Rectangle {
+    in property <string> text;
+    in property <string> hint;
+
+    height: label-text.preferred-height;
+    if root.hint != "": Tooltip { TooltipText { text: @markdown("\{root.hint}"); } }
+    label-text := Text {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        text: root.text;
+        font-size: 10px;
+        color: Theme.text-muted;
+        vertical-alignment: center;
+    }
+}
+
+// A switch with a tooltip: the text it shows and the hint that explains it (the locked hint
+// while the guide locks design settings).
+component StructureSwitch inherits Rectangle {
+    in property <string> text;
+    in property <string> hint;
+    in property <bool> enabled: true;
+    in-out property <bool> checked;
+    callback toggled(bool);
+
+    preferred-height: structure-switch.preferred-height;
+    preferred-width: structure-switch.preferred-width;
+    structure-switch := Switch {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        text: root.text;
+        enabled: root.enabled;
+        checked <=> root.checked;
+        toggled => { root.toggled(root.checked); }
+    }
+    if root.hint != "" || !root.enabled: Tooltip { TooltipText { text: root.enabled ? @markdown("\{root.hint}") : @markdown("\{GuideModel.locked-hint}"); } }
+}
+
+// A slider with a tooltip: `changed` fires on every move of the knob, `released` when the
+// pointer is let go.
+component StructureSlider inherits Rectangle {
+    // What a screen reader calls the slider.
+    in property <string> label;
+    in property <string> hint;
+    in property <float> minimum;
+    in property <float> maximum;
+    in property <float> step;
+    in property <bool> enabled: true;
+    in-out property <float> value;
+    callback changed(float);
+    callback released();
+
+    preferred-height: structure-slider.preferred-height;
+    preferred-width: structure-slider.preferred-width;
+    structure-slider := Slider {
+        accessible-label: root.label;
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        enabled: root.enabled;
+        minimum: root.minimum;
+        maximum: root.maximum;
+        step: root.step;
+        value <=> root.value;
+        changed(value) => { root.changed(value); }
+        released(value) => { root.released(); }
+    }
+    if root.hint != "" || !root.enabled: Tooltip { TooltipText { text: root.enabled ? @markdown("\{root.hint}") : @markdown("\{GuideModel.locked-hint}"); } }
+}
+
+// The standard button with a tooltip: the text it shows, the label a screen reader reads
+// (the text when empty) and the hint that explains it.
+component StructureButton inherits Rectangle {
+    in property <string> text;
+    in property <string> label: "";
+    in property <string> hint;
+    in property <bool> enabled: true;
+    callback clicked();
+
+    min-width: structure-button.min-width;
+    min-height: structure-button.min-height;
+    preferred-width: structure-button.preferred-width;
+    preferred-height: structure-button.preferred-height;
+
+    structure-button := Button {
+        width: root.width;
+        height: root.height;
+        text: root.text;
+        enabled: root.enabled;
+        accessible-label: root.label == "" ? root.text : root.label;
+        accessible-description: root.hint;
+        clicked => { root.clicked(); }
+    }
+    if root.hint != "" || !root.enabled: Tooltip { TooltipText { text: root.enabled ? @markdown("\{root.hint}") : @markdown("\{GuideModel.locked-hint}"); } }
+}
+
+// The Play-of-Color / Schiller card: the body `stone_tab.slint` draws under its fold header
+// when `StructureCardModel.shown` is true.
+export component StoneStructureCard inherits VerticalLayout {
+    spacing: 8px;
+
+    if StructureCardModel.controls-available: VerticalLayout {
+        spacing: 8px;
+
+        HorizontalLayout {
+            spacing: 6px;
+            StructureSwitch {
+                text: "Show " + StructureCardModel.title;
+                hint: "Draw the flashes of color this stone shows as it\nor the light moves. Off keeps the plain stone.\nSaved in the design.";
+                enabled: GuideModel.allows-design-settings() && StructureCardModel.editable;
+                checked <=> StructureCardModel.on;
+                toggled => { StructureCardModel.structure-edited(); }
+            }
+        }
+
+        if StructureCardModel.on: VerticalLayout {
+            spacing: 8px;
+
+            VerticalLayout {
+                spacing: 3px;
+                StructureLabel {
+                    text: "Pattern";
+                    hint: "Pattern: how big the patches of color are. Pinfire is many tiny\npoints, Harlequin medium patches, Broad Flash a few large flashes.\nSaved in the design.";
+                }
+                Rectangle {
+                    height: 24px;
+                    Pills {
+                        enabled: GuideModel.allows-design-settings() && StructureCardModel.editable;
+                        labels: StructureCardModel.pattern-labels;
+                        selected <=> StructureCardModel.pattern;
+                        chosen => { StructureCardModel.structure-edited(); }
+                    }
+                    GuideLockTip { locked: !(GuideModel.allows-design-settings() && StructureCardModel.editable); }
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 6px;
+                StructureSwitch {
+                    text: "Set Patch Size";
+                    hint: "Size: set the width of one patch yourself instead of the pattern's own.\nSaved in the design.";
+                    enabled: GuideModel.allows-design-settings() && StructureCardModel.editable;
+                    checked <=> StructureCardModel.size-set;
+                    toggled => { StructureCardModel.structure-edited(); }
+                }
+            }
+
+            if StructureCardModel.size-set: VerticalLayout {
+                spacing: 2px;
+                ValueRow {
+                    label: "Size";
+                    value: Math.round(StructureCardModel.size * 100.0) / 100.0 + "";
+                }
+                StructureSlider {
+                    label: "Size";
+                    hint: "Size: the width of one patch of color, in\nmodel units (the stone is about 1 across).\nSaved in the design.";
+                    enabled: GuideModel.allows-design-settings() && StructureCardModel.editable;
+                    minimum: 0.01;
+                    maximum: 5.0;
+                    step: 0.01;
+                    value <=> StructureCardModel.size;
+                    changed(value) => { StructureCardModel.structure-moved(); }
+                    released => { StructureCardModel.structure-released(); }
+                }
+            }
+
+            VerticalLayout {
+                spacing: 2px;
+                ValueRow {
+                    label: "Color Range, Low End";
+                    value: Math.round(StructureCardModel.low-nm) + " nm";
+                }
+                StructureSlider {
+                    label: "Color Range, Low End";
+                    hint: "Color Range: the shortest wavelength the patches reflect when seen\nstraight on, in nanometers. Around 450 is blue, 550 green, 650 red.\nSaved in the design.";
+                    enabled: GuideModel.allows-design-settings() && StructureCardModel.editable;
+                    minimum: 350.0;
+                    maximum: 900.0;
+                    step: 5.0;
+                    value <=> StructureCardModel.low-nm;
+                    changed(value) => { StructureCardModel.structure-moved(); }
+                    released => { StructureCardModel.structure-released(); }
+                }
+            }
+
+            VerticalLayout {
+                spacing: 2px;
+                ValueRow {
+                    label: "Color Range, High End";
+                    value: Math.round(StructureCardModel.high-nm) + " nm";
+                }
+                StructureSlider {
+                    label: "Color Range, High End";
+                    hint: "Color Range: the longest wavelength the patches reflect when seen\nstraight on, in nanometers. The low end is never above this one.\nSaved in the design.";
+                    enabled: GuideModel.allows-design-settings() && StructureCardModel.editable;
+                    minimum: 350.0;
+                    maximum: 900.0;
+                    step: 5.0;
+                    value <=> StructureCardModel.high-nm;
+                    changed(value) => { StructureCardModel.structure-moved(); }
+                    released => { StructureCardModel.structure-released(); }
+                }
+            }
+
+            VerticalLayout {
+                spacing: 2px;
+                ValueRow {
+                    label: "Purity";
+                    value: Math.round(StructureCardModel.purity * 1000.0) / 1000.0 + "";
+                }
+                StructureSlider {
+                    label: "Purity";
+                    hint: "Purity: how pure each flash of color is. A small number is\na narrow, saturated color, a large one a broad,\nwashed color.\nSaved in the design.";
+                    enabled: GuideModel.allows-design-settings() && StructureCardModel.editable;
+                    minimum: 0.01;
+                    maximum: 0.3;
+                    step: 0.01;
+                    value <=> StructureCardModel.purity;
+                    changed(value) => { StructureCardModel.structure-moved(); }
+                    released => { StructureCardModel.structure-released(); }
+                }
+            }
+
+            VerticalLayout {
+                spacing: 2px;
+                ValueRow {
+                    label: "Coverage";
+                    value: Math.round(StructureCardModel.coverage * 100.0) + "%";
+                }
+                StructureSlider {
+                    label: "Coverage";
+                    hint: "Coverage: the share of the stone that flashes, from 0 (none) to 1 (everywhere).\nSaved in the design.";
+                    enabled: GuideModel.allows-design-settings() && StructureCardModel.editable;
+                    minimum: 0.0;
+                    maximum: 1.0;
+                    step: 0.01;
+                    value <=> StructureCardModel.coverage;
+                    changed(value) => { StructureCardModel.structure-moved(); }
+                    released => { StructureCardModel.structure-released(); }
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 8px;
+                Text {
+                    text: "Seed " + StructureCardModel.seed;
+                    font-size: 11px;
+                    color: Theme.text-muted;
+                    vertical-alignment: center;
+                    accessible-role: AccessibleRole.text;
+                }
+                Rectangle { horizontal-stretch: 1; }
+                StructureButton {
+                    text: "Reseed";
+                    hint: "Draw a new arrangement of the patches. Same\nsettings, different places. One step you can undo.\nSaved in the design.";
+                    enabled: GuideModel.allows-design-settings() && StructureCardModel.editable;
+                    clicked => { StructureCardModel.structure-reseed(); }
+                }
+            }
+
+            if RenderModel.engine == 1: Text {
+                text: StructureCardModel.ray-traced-note(StructureCardModel.title);
+                font-size: 10px;
+                color: Theme.text-muted;
+                wrap: word-wrap;
+                accessible-role: AccessibleRole.text;
+            }
+        }
+    }
+
+    // A custom material's own play-of-color: shown, never edited here.
+    if StructureCardModel.own-structure && !StructureCardModel.controls-available: VerticalLayout {
+        spacing: 3px;
+        Text {
+            text: StructureCardModel.own-text;
+            font-size: 11px;
+            font-weight: 600;
+            color: Theme.text-secondary;
+            wrap: word-wrap;
+            accessible-role: AccessibleRole.text;
+        }
+        Text {
+            text: "It is part of the material and is edited in the Material Editor.";
+            font-size: 10px;
+            color: Theme.text-muted;
+            wrap: word-wrap;
+            accessible-role: AccessibleRole.text;
+        }
+        if RenderModel.engine == 1: Text {
+            text: StructureCardModel.ray-traced-note("Play-of-Color");
+            font-size: 10px;
+            color: Theme.text-muted;
+            wrap: word-wrap;
+            accessible-role: AccessibleRole.text;
+        }
+    }
+}

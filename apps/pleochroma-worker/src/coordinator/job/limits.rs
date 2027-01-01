@@ -1,16 +1,15 @@
 //! Coordinator job limits.
 //!
 //! They are a global memory budget for in-flight jobs ([`MemoryBudget`])
-//! and the per-viewer limits ([`ViewerQueues`]): one active throughput job per viewer
-//! certificate, first in first out, and a per-viewer cap on whole-image jobs.
+//! and the per-viewer limits ([`ViewerQueues`]): one active job that takes joined workers
+//! per viewer certificate (live views excepted, see `supersede`), first in first out, and a
+//! per-viewer cap on whole-image jobs. [`JobParkedBudget`] is a job's own allowance of
+//! chunks parked ahead of its merge frontier.
 
-use super::Coordinator;
 use pleochroma_dispatch::ParkedBudget;
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
-    fmt,
-    sync::{Arc, Condvar, Mutex, PoisonError},
-    time::Duration,
+    sync::{Arc, Condvar, Mutex},
 };
 
 /// Bytes of one full-resolution `Vec3` radiance pixel.
@@ -19,8 +18,8 @@ const BYTES_PER_PIXEL: u64 = 12;
 /// Full-resolution `Vec3` buffers one coordinator job holds at once regardless of how many lanes it
 /// runs: the emitter's pending delta, running total and spare, and the lane pool's merged sum.
 ///
-/// The per-lane buffers ([`FRAME_BUFFERS_PER_LANE`]) and chunks parked ahead of the merge frontier
-/// (charged through [`JobParkedBudget`]) come on top.
+/// The per-lane buffers ([`FRAME_BUFFERS_PER_LANE`]) and the job's own allowance of chunks parked
+/// ahead of the merge frontier ([`parked_bytes`], spent through [`JobParkedBudget`]) come on top.
 pub const FRAME_BUFFERS_PER_JOB: u64 = 4;
 
 /// Full-resolution `Vec3` buffers one lane of a job can hold at the same time, counted
@@ -28,17 +27,26 @@ pub const FRAME_BUFFERS_PER_JOB: u64 = 4;
 ///
 /// - a joined worker lane: the reply accumulator of the request in flight
 ///   (`lanes::chunk::Reply::new`'s `sum`), the running total the chunk's requests fold
-///   into (`lanes::JoinedWorkerLane::run_on`'s `total`, which becomes the chunk result)
-///   and the copy held back for the emitter until the merge confirms the chunk
-///   (`producer::SinkLane::render_chunk`'s `pending`, which a chunk the merger refused
-///   leaves in place while the next chunk already runs);
+///   into (`lanes::JoinedWorkerLane::run_on`'s `total`, which becomes the chunk result);
+///   the chunk is forwarded to the emitter at merge time from the merger's own buffer
+///   (`producer::SinkLane::chunk_merged`), so no copy is held back;
 /// - the coordinator's own lane: the tracer's pending delta
 ///   (`stream_emit::SharedState::new`), the returned sum (`stream_emit::trace_range`'s
-///   `sum`) and the hybrid calibration buffer (`calibrate_hybrid_split`'s `calib_buf`),
-///   with the same `pending` copy replacing the delta once the chunk returns.
+///   `sum`) and the hybrid calibration buffer (`calibrate_hybrid_split`'s `calib_buf`).
+///   While the probe traces its CPU sample it also holds that sample's own frame
+///   (`render_core::hybrid`'s `cpu_probe`), which is dropped with the probe; the tracer holds no
+///   pending delta or sum at that time, so this frame does not raise the lane's peak.
 ///
-/// Both kinds peak at three, so the estimate charges three for every lane.
-pub const FRAME_BUFFERS_PER_LANE: u64 = 3;
+/// - and for a joined lane also the lane's long-lived `PayloadDecoder` (its plane scratch
+///   is one full frame once a compressed payload was decoded, and it stays that size) and
+///   the wire payload of the frame being read (a raw frame is one frame; a compressed one
+///   is smaller than that).
+///
+/// A joined lane peaks at four (accumulator, total, scratch, and up to one frame of
+/// payload; a raw payload uses no scratch, a compressed one a payload under a frame), the own
+/// lane at three, so the estimate charges four for every lane: a charge of three had no
+/// margin for a compressed frame in flight.
+pub const FRAME_BUFFERS_PER_LANE: u64 = 4;
 
 /// Bytes the lane-independent part of a `width x height` job is charged against
 /// [`MemoryBudget`]: `width * height * 12 * FRAME_BUFFERS_PER_JOB`.
@@ -56,6 +64,19 @@ pub fn job_bytes(width: u32, height: u32) -> u64 {
 #[must_use]
 pub fn lane_bytes(width: u32, height: u32, lanes: u32) -> u64 {
     frame_bytes(width, height) * FRAME_BUFFERS_PER_LANE * u64::from(lanes)
+}
+
+/// Bytes of chunks one job may park ahead of its merge frontier, with `lanes` lanes: one
+/// full-resolution frame per lane plus one (`width * height * 12 * (lanes + 1)`).
+///
+/// A job holds this with its lane frames, so it is part of what admission checks
+/// ([`job_estimate_bytes`]). A chunk the frontier cannot fold yet is parked as one more
+/// frame; a job whose frontier chunk stalls therefore runs out of its own allowance after a
+/// few chunks and holds its other lanes back ([`JobParkedBudget`]), and never touches memory
+/// another job was promised.
+#[must_use]
+pub fn parked_bytes(width: u32, height: u32, lanes: u32) -> u64 {
+    frame_bytes(width, height) * (u64::from(lanes) + 1)
 }
 
 /// Bytes the viewer's reserved contribution holds while it is in flight: one full-resolution
@@ -77,14 +98,17 @@ pub fn hdr_bytes(encoded_len: u64, decoded_texels: Option<u64>) -> u64 {
 
 /// Everything a job is charged against [`MemoryBudget`].
 ///
-/// The lane-independent frame buffers ([`job_bytes`]), `lanes` lanes ([`lane_bytes`]) and
-/// `extra_bytes` (the [`contribution_bytes`] and [`hdr_bytes`] the job holds). The producer
-/// reserves the lane-independent part and `extra_bytes` when the job starts and the lane part once
-/// the lanes are checked out; the sum is what must fit.
+/// The lane-independent frame buffers ([`job_bytes`]), `lanes` lanes ([`lane_bytes`]), the
+/// parked-chunk allowance ([`parked_bytes`]) and `extra_bytes` (the [`contribution_bytes`] and
+/// [`hdr_bytes`] the job holds). The producer reserves the lane-independent part and
+/// `extra_bytes` when the job starts and the lane and parked parts once the lanes are checked
+/// out; the sum is what must fit.
 #[must_use]
+#[cfg(test)]
 pub fn job_estimate_bytes(width: u32, height: u32, lanes: u32, extra_bytes: u64) -> u64 {
     job_bytes(width, height)
         .saturating_add(lane_bytes(width, height, lanes))
+        .saturating_add(parked_bytes(width, height, lanes))
         .saturating_add(extra_bytes)
 }
 
@@ -96,7 +120,12 @@ fn frame_bytes(width: u32, height: u32) -> u64 {
 /// A global cap on the bytes in-flight coordinator jobs may hold.
 pub struct MemoryBudget {
     cap: u64,
-    used: Mutex<u64>,
+    /// Bytes reserved now; shared with the [`OwnedReservation`]s, which outlive any borrow
+    /// of this budget.
+    used: Arc<Mutex<u64>>,
+    /// How many reservations were asked for, granted or not (what a test observes).
+    #[cfg(test)]
+    attempts: std::sync::atomic::AtomicU64,
 }
 
 /// Bytes reserved from a [`MemoryBudget`], returned on drop.
@@ -108,11 +137,19 @@ pub struct Reservation<'a> {
 impl MemoryBudget {
     /// A budget of `cap` bytes.
     #[must_use]
-    pub const fn new(cap: u64) -> Self {
+    pub fn new(cap: u64) -> Self {
         Self {
             cap,
-            used: Mutex::new(0),
+            used: Arc::default(),
+            #[cfg(test)]
+            attempts: std::sync::atomic::AtomicU64::new(0),
         }
+    }
+
+    /// How many reservations were asked for so far, granted or not.
+    #[cfg(test)]
+    pub fn reserve_attempts(&self) -> u64 {
+        self.attempts.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// The cap in bytes.
@@ -128,7 +165,10 @@ impl MemoryBudget {
     ///
     /// `Err(in_use)` past the cap.
     pub fn try_reserve(&self, bytes: u64) -> Result<Reservation<'_>, u64> {
-        let mut used = self.used.lock().unwrap_or_else(PoisonError::into_inner);
+        #[cfg(test)]
+        self.attempts
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let mut used = crate::blocks::lock::lock(&self.used);
         if used.saturating_add(bytes) > self.cap {
             return Err(*used);
         }
@@ -143,37 +183,106 @@ impl MemoryBudget {
     /// Bytes currently reserved.
     #[must_use]
     pub fn in_use(&self) -> u64 {
-        *self.used.lock().unwrap_or_else(PoisonError::into_inner)
+        *crate::blocks::lock::lock(&self.used)
+    }
+}
+
+impl Reservation<'_> {
+    /// Carves `bytes` off this reservation into one of their own: the budget is charged
+    /// the same in total, and each part is returned when it is dropped. `None` when this
+    /// reservation holds fewer bytes.
+    pub fn split(&mut self, bytes: u64) -> Option<Self> {
+        self.bytes = self.bytes.checked_sub(bytes)?;
+        Some(Self {
+            budget: self.budget,
+            bytes,
+        })
     }
 
-    /// Charges `bytes` against the cap without an RAII guard.
-    ///
-    /// For a caller (a [`pleochroma_dispatch::Merger`]'s parked chunks, see [`JobParkedBudget`])
-    /// that reserves and releases from entirely different call sites -- not one scope a
-    /// [`Reservation`] could span. `false` past the cap; nothing is charged then.
-    pub fn charge(&self, bytes: u64) -> bool {
-        let mut used = self.used.lock().unwrap_or_else(PoisonError::into_inner);
-        if used.saturating_add(bytes) > self.cap {
-            return false;
+    /// The bytes this reservation holds.
+    #[must_use]
+    pub const fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    /// Like [`Self::split`], but the part borrows nothing from the budget, so a job's
+    /// parked allowance can hold it for as long as parked chunks need it.
+    pub fn detach(&mut self, bytes: u64) -> Option<OwnedReservation> {
+        self.bytes = self.bytes.checked_sub(bytes)?;
+        Some(OwnedReservation {
+            used: Arc::clone(&self.budget.used),
+            bytes,
+        })
+    }
+
+    /// The whole reservation, borrowing nothing from the budget, for a holder that
+    /// outlives the function that reserved it.
+    #[must_use]
+    pub fn into_owned(mut self) -> OwnedReservation {
+        let bytes = std::mem::take(&mut self.bytes);
+        OwnedReservation {
+            used: Arc::clone(&self.budget.used),
+            bytes,
         }
-        *used += bytes;
-        true
     }
+}
 
-    /// Releases `bytes` charged through [`Self::charge`].
-    pub fn uncharge(&self, bytes: u64) {
-        let mut used = self.used.lock().unwrap_or_else(PoisonError::into_inner);
-        *used = used.saturating_sub(bytes);
+/// Bytes reserved from a [`MemoryBudget`] that live with what they pay for (a job's frame
+/// buffers, a parked allowance), returned on drop.
+#[derive(Debug)]
+pub struct OwnedReservation {
+    used: Arc<Mutex<u64>>,
+    bytes: u64,
+}
+
+impl Drop for OwnedReservation {
+    fn drop(&mut self) {
+        let mut used = crate::blocks::lock::lock(&self.used);
+        *used = used.saturating_sub(self.bytes);
+    }
+}
+
+/// What a job's started lanes are charged: one reservation per lane, in lane order, so a
+/// lane that ends gives its own frames back, and the job's parked-chunk allowance.
+pub struct LaneFrames<'a> {
+    /// The frame buffers of each lane, in the order of the lane set they were charged for.
+    pub lanes: Vec<Reservation<'a>>,
+    /// The parked-chunk allowance ([`parked_bytes`]); held until the run ends.
+    pub parked: Reservation<'a>,
+}
+
+impl<'a> LaneFrames<'a> {
+    /// Charges `lanes` lanes of a `width x height` job against `budget` in one step (all or
+    /// nothing), as one reservation per lane plus the parked allowance.
+    ///
+    /// # Errors
+    ///
+    /// `Err(in_use)` when the whole charge does not fit ([`MemoryBudget::try_reserve`]).
+    pub fn charge(
+        budget: &'a MemoryBudget,
+        (width, height): (u32, u32),
+        lanes: u32,
+    ) -> Result<Self, u64> {
+        let mut all = budget.try_reserve(
+            lane_bytes(width, height, lanes).saturating_add(parked_bytes(width, height, lanes)),
+        )?;
+        let mut each = Vec::new();
+        for _ in 0..lanes {
+            let Some(one) = all.split(lane_bytes(width, height, 1)) else {
+                break;
+            };
+            each.push(one);
+        }
+        Ok(Self {
+            lanes: each,
+            parked: all,
+        })
     }
 }
 
 impl Drop for Reservation<'_> {
     fn drop(&mut self) {
-        let mut used = self
-            .budget
-            .used
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut used = crate::blocks::lock::lock(&self.budget.used);
         *used = used.saturating_sub(self.bytes);
     }
 }
@@ -239,13 +348,24 @@ impl<'a> Admission<'a> {
 }
 
 impl ViewerQueues {
-    /// How often a waiting job re-checks its cancellation.
-    const RECHECK: Duration = Duration::from_millis(50);
+    /// Wakes every waiting job so it reads its cancellation again. Whatever raises a job's
+    /// cancel flag calls this after it (the producer's stop hook does); the waits have no time
+    /// limit, so a flag set without it goes unseen until a turn or slot frees.
+    pub fn wake(&self) {
+        // Taking each lock first orders the wake-up after a waiter's last look: the waiter
+        // either has not looked yet (and sees the flag) or already sleeps (and is woken).
+        drop(crate::blocks::lock::lock(&self.queues));
+        self.changed.notify_all();
+        drop(crate::blocks::lock::lock(&self.slots));
+        self.slot_freed.notify_all();
+    }
 
     /// Queues a job for `viewer` and blocks until it is at the front, or returns `None`
-    /// (dequeued) as soon as `cancelled()` says so.
+    /// (dequeued) as soon as `cancelled()` says so. The wait sleeps on the condvar a finished
+    /// turn notifies and polls nothing: `cancelled()` is read once per wake-up, and a cancel
+    /// must call [`Self::wake`].
     pub fn wait_turn(&self, viewer: &Arc<str>, cancelled: impl Fn() -> bool) -> Option<Turn<'_>> {
-        let mut guard = self.queues.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut guard = crate::blocks::lock::lock(&self.queues);
         let ticket = guard.0;
         guard.0 += 1;
         guard
@@ -267,18 +387,15 @@ impl ViewerQueues {
                 self.changed.notify_all();
                 return None;
             }
-            guard = self
-                .changed
-                .wait_timeout(guard, Self::RECHECK)
-                .unwrap_or_else(PoisonError::into_inner)
-                .0;
+            guard = crate::blocks::lock::wait(&self.changed, guard);
         }
     }
 
     /// Takes one of `viewer`'s whole-image slots, blocking until fewer than `cap` (at least one) of
     /// its whole-image jobs are running, or returns `None` as soon as `cancelled()` says so.
     ///
-    /// Slots are not FIFO-ordered: whichever waiter re-checks first takes a freed one.
+    /// Slots are not FIFO-ordered: whichever waiter wakes first takes a freed one. Like
+    /// [`Self::wait_turn`] it sleeps until a slot frees or [`Self::wake`] is called.
     pub fn wait_slot(
         &self,
         viewer: &Arc<str>,
@@ -286,7 +403,7 @@ impl ViewerQueues {
         cancelled: impl Fn() -> bool,
     ) -> Option<SlotGuard<'_>> {
         let cap = cap.max(1);
-        let mut slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut slots = crate::blocks::lock::lock(&self.slots);
         loop {
             if slots.get(viewer).copied().unwrap_or(0) < cap {
                 *slots.entry(Arc::clone(viewer)).or_insert(0) += 1;
@@ -298,11 +415,7 @@ impl ViewerQueues {
             if cancelled() {
                 return None;
             }
-            slots = self
-                .slot_freed
-                .wait_timeout(slots, Self::RECHECK)
-                .unwrap_or_else(PoisonError::into_inner)
-                .0;
+            slots = crate::blocks::lock::wait(&self.slot_freed, slots);
         }
     }
 
@@ -310,21 +423,28 @@ impl ViewerQueues {
     #[cfg(test)]
     #[must_use]
     pub fn queued(&self, viewer: &str) -> usize {
-        self.queues
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        crate::blocks::lock::lock(&self.queues)
             .1
             .get(viewer)
             .map_or(0, VecDeque::len)
+    }
+
+    /// Jobs queued or active over every viewer.
+    #[cfg(test)]
+    #[must_use]
+    pub fn queued_total(&self) -> usize {
+        crate::blocks::lock::lock(&self.queues)
+            .1
+            .values()
+            .map(VecDeque::len)
+            .sum()
     }
 
     /// Whole-image slots `viewer` holds.
     #[cfg(test)]
     #[must_use]
     pub fn slots_held(&self, viewer: &str) -> u32 {
-        self.slots
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        crate::blocks::lock::lock(&self.slots)
             .get(viewer)
             .copied()
             .unwrap_or(0)
@@ -342,11 +462,7 @@ impl ViewerQueues {
 
 impl Drop for Turn<'_> {
     fn drop(&mut self) {
-        let mut guard = self
-            .queues
-            .queues
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut guard = crate::blocks::lock::lock(&self.queues.queues);
         ViewerQueues::remove(&mut guard.1, &self.viewer, self.ticket);
         drop(guard);
         self.queues.changed.notify_all();
@@ -355,11 +471,7 @@ impl Drop for Turn<'_> {
 
 impl Drop for SlotGuard<'_> {
     fn drop(&mut self) {
-        let mut slots = self
-            .queues
-            .slots
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut slots = crate::blocks::lock::lock(&self.queues.slots);
         if let Some(running) = slots.get_mut(&self.viewer) {
             *running = running.saturating_sub(1);
             if *running == 0 {
@@ -371,231 +483,165 @@ impl Drop for SlotGuard<'_> {
     }
 }
 
-/// Adapts [`MemoryBudget`] to [`pleochroma_dispatch::ParkedBudget`].
+/// A job's own allowance of parked chunks, as [`pleochroma_dispatch::ParkedBudget`].
 ///
-/// A job's [`pleochroma_dispatch::Merger`] charges its parked full-frame buffers against the same
-/// coordinator-wide cap. Without this, a stalled lane could park an unbounded number of
-/// buffers, since the job's fixed reservation ([`FRAME_BUFFERS_PER_JOB`]) never grows.
-pub struct JobParkedBudget(pub Arc<Coordinator>);
+/// A job's [`pleochroma_dispatch::Merger`] parks every chunk that finishes ahead of its merge
+/// frontier as one more full frame. The allowance ([`parked_bytes`]) is reserved from the
+/// coordinator's [`MemoryBudget`] with the job's lane frames, so parking charges nothing more
+/// and a park beyond the allowance is refused here: a job whose frontier chunk stalls holds its
+/// own lanes back (they defer) after a few chunks and never takes memory other jobs were
+/// promised.
+///
+/// A late lane adds the frame it was charged to the allowance ([`Self::join`]) and takes it
+/// off when it ends ([`Self::leave`]), at once: nothing parks beyond the smaller allowance.
+/// The budget bytes behind that frame ([`OwnedReservation`]) stay reserved while chunks already
+/// parked need them, and go back when those are folded or their merger is dropped.
+///
+/// The base allowance's own reservation lives here too ([`Self::backed`]). The merger that
+/// parks in it holds this budget, so the reservation cannot go back while that merger still
+/// holds a parked frame.
+#[derive(Debug, Default)]
+pub struct JobParkedBudget {
+    state: Mutex<Allowance>,
+}
 
-impl fmt::Debug for JobParkedBudget {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("JobParkedBudget").finish_non_exhaustive()
+/// The figures of a [`JobParkedBudget`], changed under one lock.
+#[derive(Debug, Default)]
+struct Allowance {
+    /// The allowance reserved with the lane frames the job started with.
+    base: u64,
+    /// The allowance of the late lanes running now.
+    active: u64,
+    /// The bytes parked now.
+    parked: u64,
+    /// The budget bytes behind the late lanes' frames, one entry per frame.
+    credits: Vec<OwnedReservation>,
+    /// The budget bytes behind the base allowance, if this budget holds them.
+    backing: Option<OwnedReservation>,
+}
+
+impl Allowance {
+    /// Takes out the credits that neither a running late lane nor a parked chunk above the
+    /// base allowance needs. The caller drops them after it released the lock.
+    fn surplus(&mut self) -> Vec<OwnedReservation> {
+        let needed = self.active.max(self.parked.saturating_sub(self.base));
+        let mut held: u64 = self.credits.iter().map(|credit| credit.bytes).sum();
+        let mut surplus = Vec::new();
+        while let Some(credit) = self
+            .credits
+            .pop_if(move |credit| held.saturating_sub(credit.bytes) >= needed)
+        {
+            held = held.saturating_sub(credit.bytes);
+            surplus.push(credit);
+        }
+        surplus
+    }
+}
+
+impl JobParkedBudget {
+    /// A budget of `allowance` bytes.
+    #[must_use]
+    pub const fn new(allowance: u64) -> Self {
+        Self {
+            state: Mutex::new(Allowance {
+                base: allowance,
+                active: 0,
+                parked: 0,
+                credits: Vec::new(),
+                backing: None,
+            }),
+        }
+    }
+
+    /// A budget whose base allowance is the bytes of `reservation`, which it holds from
+    /// now on: they go back when the last holder of this budget is gone, or at
+    /// [`Self::settle`].
+    #[must_use]
+    pub fn backed(reservation: Reservation<'_>) -> Self {
+        let budget = Self::new(reservation.bytes());
+        crate::blocks::lock::lock(&budget.state).backing = Some(reservation.into_owned());
+        budget
+    }
+
+    /// For a run that completed: with nothing parked, the base reservation goes back now (a
+    /// reclaim needs the room) and nothing parks in the base allowance afterwards. While a
+    /// chunk is parked this does nothing.
+    pub fn settle(&self) {
+        let mut state = crate::blocks::lock::lock(&self.state);
+        let backing = if state.parked == 0 {
+            state.base = 0;
+            state.backing.take()
+        } else {
+            None
+        };
+        drop(state);
+        drop(backing);
+    }
+
+    /// Changes the figures under the lock, then returns the bytes no longer needed to the
+    /// [`MemoryBudget`].
+    fn update(&self, change: impl FnOnce(&mut Allowance)) {
+        let mut state = crate::blocks::lock::lock(&self.state);
+        change(&mut state);
+        let surplus = state.surplus();
+        drop(state);
+        drop(surplus);
+    }
+
+    /// A late lane joined the run: `credit` is its frame of the allowance.
+    pub fn join(&self, credit: OwnedReservation) {
+        self.update(|state| {
+            state.active = state.active.saturating_add(credit.bytes);
+            state.credits.push(credit);
+        });
+    }
+
+    /// A late lane of `bytes` allowance ended. Chunks already parked stay, with their
+    /// budget bytes; parking resumes once they are folded below the smaller allowance.
+    pub fn leave(&self, bytes: u64) {
+        self.update(|state| state.active = state.active.saturating_sub(bytes));
+    }
+
+    /// The bytes parked now.
+    #[must_use]
+    #[cfg(test)]
+    pub fn parked(&self) -> u64 {
+        crate::blocks::lock::lock(&self.state).parked
+    }
+
+    /// The bytes the job may park now: its allowance, late lanes' frames included.
+    #[must_use]
+    #[cfg(test)]
+    pub fn allowance(&self) -> u64 {
+        let state = crate::blocks::lock::lock(&self.state);
+        let allowance = state.base.saturating_add(state.active);
+        drop(state);
+        allowance
     }
 }
 
 impl ParkedBudget for JobParkedBudget {
     fn reserve(&self, bytes: u64) -> bool {
-        self.0.budget().charge(bytes)
+        let mut state = crate::blocks::lock::lock(&self.state);
+        let limit = state.base.saturating_add(state.active);
+        let Some(next) = state
+            .parked
+            .checked_add(bytes)
+            .filter(|next| *next <= limit)
+        else {
+            return false;
+        };
+        state.parked = next;
+        drop(state);
+        true
     }
 
     fn release(&self, bytes: u64) {
-        self.0.budget().uncharge(bytes);
+        self.update(|state| state.parked = state.parked.saturating_sub(bytes));
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    #[test]
-    fn the_budget_refuses_past_its_cap_and_frees_on_drop() {
-        let budget = MemoryBudget::new(100);
-        let a = budget.try_reserve(60).unwrap();
-        assert_eq!(budget.try_reserve(50).err(), Some(60));
-        drop(a);
-        assert_eq!(budget.in_use(), 0);
-        assert!(budget.try_reserve(100).is_ok());
-        assert_eq!(job_bytes(10, 10), 100 * 12 * FRAME_BUFFERS_PER_JOB);
-    }
-
-    #[test]
-    fn charge_and_uncharge_share_the_cap_with_try_reserve() {
-        let budget = MemoryBudget::new(100);
-        let reservation = budget.try_reserve(60).unwrap();
-        assert!(budget.charge(40));
-        assert_eq!(budget.in_use(), 100);
-        assert!(!budget.charge(1), "past the shared cap");
-        budget.uncharge(40);
-        assert_eq!(budget.in_use(), 60);
-        drop(reservation);
-        assert_eq!(budget.in_use(), 0);
-    }
-
-    #[test]
-    fn one_viewer_runs_one_job_at_a_time_in_arrival_order() {
-        let queues = Arc::new(ViewerQueues::default());
-        let viewer: Arc<str> = Arc::from("laptop");
-        let other: Arc<str> = Arc::from("desktop");
-        let first = queues.wait_turn(&viewer, || false).unwrap();
-        // Another viewer is never blocked by this one.
-        drop(queues.wait_turn(&other, || false).unwrap());
-
-        let started = Arc::new(AtomicBool::new(false));
-        // The waiter reports each pass of its wait loop (`wait_turn` polls `cancelled`
-        // once per pass while it is not at the front), so the assertion below runs only
-        // after it has provably been queued behind `first` and waited through several
-        // passes -- however late the thread was scheduled.
-        let (pass_tx, pass_rx) = std::sync::mpsc::channel();
-        let waiter = {
-            let (queues, viewer, started) = (
-                Arc::clone(&queues),
-                Arc::clone(&viewer),
-                Arc::clone(&started),
-            );
-            std::thread::spawn(move || {
-                let _turn = queues
-                    .wait_turn(&viewer, || {
-                        let _ = pass_tx.send(());
-                        false
-                    })
-                    .unwrap();
-                started.store(true, Ordering::SeqCst);
-            })
-        };
-        for pass in 1..=3 {
-            pass_rx
-                .recv_timeout(Duration::from_secs(5))
-                .unwrap_or_else(|_| {
-                    panic!("the second job never reached wait pass {pass} of its viewer's queue")
-                });
-        }
-        assert!(!started.load(Ordering::SeqCst), "the second job must wait");
-        assert_eq!(queues.queued("laptop"), 2);
-        drop(first);
-        waiter.join().unwrap();
-        assert!(started.load(Ordering::SeqCst));
-        assert_eq!(queues.queued("laptop"), 0);
-    }
-
-    /// The default `--max-job-memory-mib` (2 GiB) in bytes.
-    const DEFAULT_BUDGET: u64 = 2048 * 1024 * 1024;
-
-    #[test]
-    fn the_estimate_charges_every_lane_its_frame_buffers() {
-        let (w, h) = (100, 10);
-        let frame = 100 * 10 * 12;
-        assert_eq!(lane_bytes(w, h, 1), frame * FRAME_BUFFERS_PER_LANE);
-        assert_eq!(lane_bytes(w, h, 0), 0);
-        assert_eq!(
-            job_estimate_bytes(w, h, 5, 7),
-            frame * (FRAME_BUFFERS_PER_JOB + 5 * FRAME_BUFFERS_PER_LANE) + 7
-        );
-        assert_eq!(contribution_bytes(w, h), frame);
-        assert_eq!(hdr_bytes(1000, None), 1000);
-        assert_eq!(hdr_bytes(1000, Some(10)), 1000 + 120);
-    }
-
-    #[test]
-    fn an_8k_job_on_ten_lanes_exceeds_the_default_budget_while_1080p_on_two_lanes_fits() {
-        let budget = MemoryBudget::new(DEFAULT_BUDGET);
-        let huge = job_estimate_bytes(7680, 4320, 10, 0);
-        assert!(huge > DEFAULT_BUDGET, "{huge} bytes must not fit");
-        assert!(budget.try_reserve(huge).is_err());
-
-        let small = job_estimate_bytes(1920, 1080, 2, 0);
-        assert!(small < DEFAULT_BUDGET, "{small} bytes must fit");
-        assert!(budget.try_reserve(small).is_ok());
-    }
-
-    #[test]
-    fn a_cancelled_waiter_leaves_the_queue() {
-        let queues = ViewerQueues::default();
-        let viewer: Arc<str> = Arc::from("laptop");
-        let _first = queues.wait_turn(&viewer, || false).unwrap();
-        assert!(queues.wait_turn(&viewer, || true).is_none());
-        assert_eq!(queues.queued("laptop"), 1);
-    }
-
-    /// `cap` whole-image jobs of one viewer run at once; the next one blocks until one of
-    /// them drops its slot, and another viewer's count is its own.
-    #[test]
-    fn wait_slot_admits_cap_jobs_and_blocks_the_next_until_one_drops() {
-        let queues = Arc::new(ViewerQueues::default());
-        let viewer: Arc<str> = Arc::from("laptop");
-        let other: Arc<str> = Arc::from("desktop");
-        let first = queues.wait_slot(&viewer, 2, || false).unwrap();
-        let second = queues.wait_slot(&viewer, 2, || false).unwrap();
-        assert_eq!(queues.slots_held("laptop"), 2);
-        drop(queues.wait_slot(&other, 1, || false).unwrap());
-        assert_eq!(
-            queues.slots_held("desktop"),
-            0,
-            "a dropped slot is given back"
-        );
-
-        let started = Arc::new(AtomicBool::new(false));
-        // As in the FIFO test: the waiter reports each pass of its wait loop, so the
-        // assertion below runs only after it has provably waited several passes.
-        let (pass_tx, pass_rx) = std::sync::mpsc::channel();
-        let waiter = {
-            let (queues, viewer, started) = (
-                Arc::clone(&queues),
-                Arc::clone(&viewer),
-                Arc::clone(&started),
-            );
-            std::thread::spawn(move || {
-                let _slot = queues
-                    .wait_slot(&viewer, 2, || {
-                        let _ = pass_tx.send(());
-                        false
-                    })
-                    .unwrap();
-                started.store(true, Ordering::SeqCst);
-            })
-        };
-        for pass in 1..=3 {
-            pass_rx
-                .recv_timeout(Duration::from_secs(5))
-                .unwrap_or_else(|_| {
-                    panic!("the third job never reached wait pass {pass} of its viewer's slots")
-                });
-        }
-        assert!(!started.load(Ordering::SeqCst), "the third job must wait");
-        assert_eq!(queues.slots_held("laptop"), 2);
-        drop(first);
-        waiter.join().unwrap();
-        assert!(started.load(Ordering::SeqCst));
-        assert_eq!(queues.slots_held("laptop"), 1, "only `second` is left");
-        drop(second);
-        assert_eq!(queues.slots_held("laptop"), 0);
-    }
-
-    /// A cancelled waiter gives up without taking a slot; a cap of 0 still admits one job.
-    #[test]
-    fn a_cancelled_slot_waiter_takes_nothing_and_a_zero_cap_means_one() {
-        let queues = ViewerQueues::default();
-        let viewer: Arc<str> = Arc::from("laptop");
-        let first = queues.wait_slot(&viewer, 0, || false).unwrap();
-        assert!(queues.wait_slot(&viewer, 0, || true).is_none());
-        assert_eq!(queues.slots_held("laptop"), 1);
-        drop(first);
-        assert_eq!(queues.slots_held("laptop"), 0);
-    }
-
-    /// Dropping an `Admission` gives back whatever it held, and the two kinds do not
-    /// count against each other.
-    #[test]
-    fn an_admission_releases_its_turn_or_slot_when_dropped() {
-        let queues = ViewerQueues::default();
-        let viewer: Arc<str> = Arc::from("laptop");
-        let turn = Admission::turn(queues.wait_turn(&viewer, || false).unwrap());
-        let slot = Admission::slot(queues.wait_slot(&viewer, 1, || false).unwrap());
-        assert_eq!(
-            (queues.queued("laptop"), queues.slots_held("laptop")),
-            (1, 1)
-        );
-        drop(slot);
-        assert_eq!(
-            (queues.queued("laptop"), queues.slots_held("laptop")),
-            (1, 0)
-        );
-        drop(turn);
-        assert_eq!(
-            (queues.queued("laptop"), queues.slots_held("laptop")),
-            (0, 0)
-        );
-        drop(Admission::default());
-    }
-}
+mod parked_tests;
+#[cfg(test)]
+mod tests;

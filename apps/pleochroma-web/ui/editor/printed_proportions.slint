@@ -1,0 +1,67 @@
+import { Button } from "std-widgets.slint";
+import { Theme } from "../components/theme.slint";
+import { GuideModel } from "../models/guide_model.slint";
+import { Rule, Section, TextField } from "settings_fields.slint";
+
+// The Printed Proportions section of the Design Settings dialog: the five figures printed
+// on a GemCad-style sheet (Vol/W³, L/W, C/W, P/W, H/W), saved in the .psdd file. The dialog
+// mounts this section only while GuideModel.shows-advanced() is true; the Simple interface
+// keeps the figures but hides the section, and the note at the top of the dialog says when
+// one is set.
+export component PrintedProportions inherits VerticalLayout {
+    in-out property <string> vol-w3: "";
+    in-out property <string> lw: "";
+    in-out property <string> cw: "";
+    in-out property <string> pw: "";
+    in-out property <string> hw: "";
+    in property <bool> pending: false;
+    callback edited();
+    callback apply();
+
+    spacing: 8px;
+    Rule {}
+    Section { text: "Printed Proportions"; }
+    Text {
+        text: "The figures printed on a GemCad-style sheet; blank means not typed. They are saved in the .psdd file.";
+        font-size: 10px;
+        color: Theme.text-muted;
+        wrap: word-wrap;
+    }
+    HorizontalLayout {
+        spacing: 6px;
+        TextField {
+            label: "Vol/W\u{b3}";
+            value <=> root.vol-w3;
+            edited => { root.edited(); }
+        }
+        TextField {
+            label: "L/W";
+            value <=> root.lw;
+            edited => { root.edited(); }
+        }
+        TextField {
+            label: "C/W";
+            value <=> root.cw;
+            edited => { root.edited(); }
+        }
+        TextField {
+            label: "P/W";
+            value <=> root.pw;
+            edited => { root.edited(); }
+        }
+        TextField {
+            label: "H/W";
+            value <=> root.hw;
+            edited => { root.edited(); }
+        }
+    }
+    HorizontalLayout {
+        Button {
+            text: root.pending ? "Apply Printed *" : "Apply Printed";
+            enabled: GuideModel.allows-design-settings();
+            primary: root.pending;
+            clicked => { root.apply(); }
+        }
+        Rectangle { horizontal-stretch: 1; }
+    }
+}

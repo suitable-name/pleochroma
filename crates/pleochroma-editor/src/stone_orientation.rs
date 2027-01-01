@@ -10,15 +10,30 @@
 //! (`pleochroma_cut_core::material::with_default_orientation`), so the only thing resolved
 //! here is the design's own setting. With the override off the material comes back
 //! untouched, which keeps a design that never set an axis byte-identical.
+//!
+//! The orientation step ([`with_orientation`]) mirrors the render's orientation step: the axis
+//! filters, the isotropic guard, the biaxial-only Second Axis, the zoning follow and the
+//! rebasing of a custom material's own inclusions when the stone is turned.
+//!
+//! It also measures a solved stone's width direction ([`width_azimuth_deg_of_planes`]) for the
+//! Crystal Axis section's Along the Width preset.
 
-use glam::Vec3;
-use pleochroma::optics::{
-    birefringence::alpha_axis_from_turn,
-    materials::{GemMaterial, OpticalCharacter},
+use glam::{DVec3, Vec3};
+use pleochroma::{
+    cast::f64_to_f32,
+    geometry::{
+        GpuFacetPlane,
+        stone_metrics::{caliper_frame, measure_solid_with_vertices},
+    },
+    optics::{
+        birefringence::alpha_axis_from_turn,
+        inclusions::CrystalFrame,
+        materials::{GemMaterial, OpticalCharacter},
+        zoning::ZoneFrame,
+    },
+    render_setup::materials::usable_axis,
 };
-use pleochroma_cut_core::{
-    CrystalAxis, StoneRenderEffects, material::pattern::follow_noted_pattern, stone_orientation,
-};
+use pleochroma_cut_core::{CrystalAxis, StoneRenderEffects, stone_orientation, width_azimuth_deg};
 
 /// The pair `material_for_stone_oriented` takes.
 ///
@@ -30,12 +45,13 @@ pub type Orientation = (Vec3, Option<Vec3>);
 /// own axes: the override is off, or the material is isotropic (its axis is hidden everywhere).
 ///
 /// The Crystal Axis is the slider vector ([`CrystalAxis::slider_direction`]), so a design
-/// that already carried an axis renders with the same bits. A Second Axis turn is taken
-/// about the canonical axis line (`CrystalOrientation::alpha`). Alpha is a line, so its sign
-/// does not matter, but a turn about the slider vector would run the other way round at
-/// tilt 90 and azimuth 180 or more. An axis without a turn, on a material with a baked
-/// Second Axis, gets that material's own completion (turn zero), never the alpha of a
-/// different axis.
+/// that already carried an axis renders with the same bits; an angle that is not finite
+/// counts as zero, as in the sanitised orientation, so the vector is always finite. A Second
+/// Axis turn is taken about the canonical axis line (`CrystalOrientation::alpha`). Alpha is
+/// a line, so its sign does not matter, but a turn about the slider vector would run the
+/// other way round at tilt 90 and azimuth 180 or more. An axis without a turn, on a material
+/// with a baked Second Axis, gets that material's own completion (turn zero), never the
+/// alpha of a different axis.
 #[must_use]
 pub fn orientation_override(
     effects: &StoneRenderEffects,
@@ -45,13 +61,10 @@ pub fn orientation_override(
         return None;
     }
     let orientation = stone_orientation(effects, None)?;
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "the slider angles are degrees in 0..=360, far inside f32's range"
-    )]
+    let narrow = |v: f64| if v.is_finite() { f64_to_f32(v) } else { 0.0 };
     let gamma = CrystalAxis::slider_direction(
-        effects.c_axis_tilt_deg as f32,
-        effects.c_axis_azimuth_deg as f32,
+        narrow(effects.c_axis_tilt_deg),
+        narrow(effects.c_axis_azimuth_deg),
     );
     let alpha = match orientation.alpha() {
         Some(alpha) => Some(alpha),
@@ -65,28 +78,65 @@ pub fn orientation_override(
 
 /// `material` with `orientation` applied under the render's own rules.
 ///
-/// An isotropic material ignores it, and only a biaxial one takes the Second Axis. These are
-/// the rules of `pleochroma::render_setup::apply_material_overrides` without its size step,
-/// so a scoring scene keeps the unsized material's scale.
+/// These are the orientation step of `pleochroma::render_setup::apply_material_overrides`
+/// without its scattering, inclusion-spec, edge-rounding and size steps, so a scoring scene
+/// keeps the unsized material's scale: the axes pass the render's filter ([`usable_axis`]),
+/// an isotropic material ignores them, and only a biaxial one takes the Second Axis. Zones
+/// that follow the Crystal Axis take the final axis, and a custom material's own inclusions
+/// turn with the stone, as in the render.
 #[must_use]
-pub fn with_orientation(
+pub fn with_orientation(material: GemMaterial, orientation: Option<Orientation>) -> GemMaterial {
+    let (c_axis_override, alpha_axis_override) = match orientation {
+        Some((gamma, alpha)) => (Some(gamma), alpha),
+        None => (None, None),
+    };
+    orient_by(
+        material,
+        c_axis_override.and_then(usable_axis),
+        alpha_axis_override.and_then(usable_axis),
+    )
+}
+
+/// [`with_orientation`] with the two axes already through [`usable_axis`].
+///
+/// `c_axis` is the usable Crystal Axis, `alpha_override` the usable Second Axis.
+fn orient_by(
     mut material: GemMaterial,
-    orientation: Option<Orientation>,
+    c_axis: Option<Vec3>,
+    alpha_override: Option<Vec3>,
 ) -> GemMaterial {
-    if let Some((gamma, alpha)) = orientation
+    let c_turned = if let Some(axis) = c_axis
         && material.optical_character != OpticalCharacter::Isotropic
     {
-        material.c_axis = gamma;
-        if let Some(alpha) = alpha
-            && material.biaxial_delta_beta_alpha.is_some()
-        {
-            material.alpha_axis = Some(alpha);
-        }
+        material.c_axis = axis;
+        true
+    } else {
+        false
+    };
+    let alpha_turned = if let Some(alpha) = alpha_override
+        && material.biaxial_delta_beta_alpha.is_some()
+    {
+        material.alpha_axis = Some(alpha);
+        true
+    } else {
+        false
+    };
+    if let Some(zoning) = material.zoning.as_mut()
+        && zoning.follows_axis
+    {
+        zoning.frame = ZoneFrame::along_axis(material.c_axis.as_dvec3());
     }
-    // A pattern that follows the Crystal Axis turns with the stone's axis in every scoring
-    // scene, as in the live render. The mode is read off the zones, so other materials are
-    // untouched.
-    follow_noted_pattern(&mut material);
+    if (c_turned || alpha_turned)
+        && let Some(set) = material.inclusions
+    {
+        let second = if material.biaxial_delta_beta_alpha.is_some() {
+            material.alpha_axis
+        } else {
+            alpha_override
+        };
+        let to = CrystalFrame::new(material.c_axis, second);
+        material = material.with_inclusions(set.rebased(&to));
+    }
     material
 }
 
@@ -96,6 +146,32 @@ pub fn with_orientation(
 pub fn oriented_for_effects(material: GemMaterial, effects: &StoneRenderEffects) -> GemMaterial {
     let orientation = orientation_override(effects, &material);
     with_orientation(material, orientation)
+}
+
+/// The azimuth, in degrees `[0, 180)`, of the width direction of the stone `planes` bound: the
+/// rotating-caliper minimum width of its outline (`CaliperFrame::width_dir`), or `None` without
+/// a closed stone.
+///
+/// The width direction is the direction of a facet index (`width_azimuth_deg`), the direction
+/// of `pleochroma_cut_core::AxisPreset::AlongTheWidth`.
+#[must_use]
+pub fn width_azimuth_deg_of_planes(planes: &[GpuFacetPlane]) -> Option<f64> {
+    let converted: Vec<(DVec3, f64)> = planes
+        .iter()
+        .map(|plane| {
+            (
+                DVec3::new(
+                    f64::from(plane.normal[0]),
+                    f64::from(plane.normal[1]),
+                    f64::from(plane.normal[2]),
+                ),
+                -f64::from(plane.d),
+            )
+        })
+        .collect();
+    let (_, vertices) = measure_solid_with_vertices(&converted)?;
+    let outline: Vec<(f64, f64)> = vertices.iter().map(|v| (v.x, v.z)).collect();
+    width_azimuth_deg(caliper_frame(&outline)?.width_dir)
 }
 
 #[cfg(test)]
@@ -195,15 +271,17 @@ mod tests {
     /// an axis set the stone is oriented.
     #[test]
     fn the_design_size_rule_is_plain_without_an_axis_and_oriented_with_one() {
-        use crate::material_lookup::sized_material_for_optimize;
+        use crate::material_lookup::design_stone_material;
         use pleochroma::render_setup::{material_for_stone, material_for_stone_oriented};
 
         let mut design = crate::EditorSession::fresh().design;
         design.girdle_diameter_mm = Some(8.0);
         for name in ["Tourmaline", "Sapphire", "Tanzanite", "Diamond"] {
             let material = built_in(name);
+            design.material.name = Some(name.to_owned());
+            let stone = design_stone_material(&design, &[]).expect("a built-in material");
             assert_eq!(
-                sized_material_for_optimize(material.clone(), &design, &[]),
+                stone.rated(&design, &[]),
                 material_for_stone(material.clone(), 8.0, &[]),
                 "{name}: no axis"
             );
@@ -216,7 +294,10 @@ mod tests {
 
         design.render_effects = axis_on(0.0, 0.0, None);
         let tourmaline = built_in("Tourmaline");
-        let oriented = sized_material_for_optimize(tourmaline.clone(), &design, &[]);
+        design.material.name = Some(tourmaline.name.clone());
+        let oriented = design_stone_material(&design, &[])
+            .expect("tourmaline")
+            .rated(&design, &[]);
         assert_eq!(
             oriented.c_axis,
             Vec3::Y,
@@ -301,6 +382,63 @@ mod tests {
         assert!(
             alpha.dot(completion).abs() > 1.0 - 1e-6,
             "{alpha:?} vs {completion:?}"
+        );
+    }
+
+    /// An angle that is not finite counts as zero, as in the sanitised orientation: the slider
+    /// vector stays finite and equals the one for angles 0 and the other angle.
+    #[test]
+    fn a_non_finite_angle_gives_a_finite_axis() {
+        let effects = axis_on(f64::NAN, 30.0, None);
+        let (gamma, _) =
+            orientation_override(&effects, &built_in("Sapphire")).expect("sapphire is anisotropic");
+        assert!(gamma.is_finite(), "{gamma:?}");
+        let expected = CrystalAxis::slider_direction(0.0, 30.0);
+        assert_eq!(
+            gamma.to_array().map(f32::to_bits),
+            expected.to_array().map(f32::to_bits)
+        );
+    }
+
+    /// A custom material's own inclusions turn with the stone: the oriented set equals the one
+    /// the render's full override stack gives for the same Crystal Axis.
+    #[test]
+    fn a_custom_materials_own_inclusions_turn_with_the_stone() {
+        use pleochroma::{
+            optics::inclusions::{CrystalDir, CrystalFrame, Family, FamilyKind},
+            render_setup::{MaterialOverrides, apply_material_overrides_with_inclusions},
+        };
+
+        let families = [Family {
+            kind: FamilyKind::Needle,
+            dir: CrystalDir::AlongC,
+            sigma: 0.2,
+            p: 2,
+            lobe: 0.05,
+            rho: 0.0,
+        }];
+        let stored = CrystalFrame::new(Vec3::Y, Some(Vec3::X)).resolve(&families);
+        let custom = built_in("Sapphire").with_inclusions(stored);
+        assert!(custom.inclusions.is_some(), "the custom carries a set");
+        let effects = axis_on(90.0, 0.0, None);
+        let (gamma, alpha) = orientation_override(&effects, &custom).expect("anisotropic");
+        let expected = apply_material_overrides_with_inclusions(
+            custom.clone(),
+            &MaterialOverrides {
+                inclusion_sigma_s: 0.0,
+                c_axis_override: Some(gamma),
+                alpha_axis_override: alpha,
+                edge_rounding_radius: 0.0,
+                stone_width_mm: 0.0,
+            },
+            None,
+            None,
+        );
+        let oriented = oriented_for_effects(custom.clone(), &effects);
+        assert_eq!(oriented.inclusions, expected.inclusions);
+        assert_ne!(
+            oriented.inclusions, custom.inclusions,
+            "the set turned with the stone"
         );
     }
 }

@@ -1,19 +1,23 @@
-//! The Design settings dialog: the schedule-wide material, RI override and color, index gear,
-//! symmetry and mirror, the title / header / footnote lines, and the printed proportions.
+//! The Design settings dialog: the schedule-wide index gear, symmetry and mirror, the title /
+//! header / footnote lines, and the printed proportions. The material, the refractive-index
+//! override and the body color live on the inspector's Stone tab (`crate::editor::stone`); the
+//! dialog's Material line points there.
 //!
-//! The dialog opens from Design > Design settings...; the color combo and editor are in
-//! [`colors`] and [`lch`].
+//! The dialog opens from Design > Design Settings...
 //!
 //! Every Apply is one undoable `EditorSession` edit (a gear change is one batch of the
 //! index remap and the schedule change, after a confirmation that previews the remap).
+//! The details and the printed proportions are also applied by every other action and when
+//! the dialog closes ([`settle_details`]); gear and symmetry only by their buttons.
 //! [`push`] seeds the dialog's fields from the design group by group
 //! (`pleochroma_editor::scratch`), so an unrelated edit never discards what is being
 //! typed.
+//!
+//! `machine` is the Preferences dialog's Faceting Machine preference, a per-user setting
+//! stored in the settings payload, not a design edit.
 
-mod colors;
-mod custom;
 mod gear;
-mod lch;
+pub mod machine;
 mod push;
 
 pub use push::{clear, push};
@@ -22,110 +26,20 @@ use crate::{
     AppWindow, DesignSettingsModel,
     app::{
         Ctx,
-        persist::schedule_save,
         push::{MessageKind, show_message},
     },
     editor::{
         edit::Dirty,
-        inspector::{finish, finish_no_tier, refresh},
+        inspector::{self, finish, finish_no_tier, finish_size},
     },
 };
 use pleochroma_cut_core::Edit;
 use pleochroma_editor::{
-    loading::ri_override_for_material_pick,
-    material::{design_material_options, parse_design_material_form},
     printed_proportions::parse_printed_proportions_form,
     view_model::row_format::tiers_incomplete_under_proposed_symmetry,
 };
+use pleochroma_web_core::typed_forms::{DetailsTexts, details_edit, printed_texts};
 use slint::ComponentHandle;
-
-/// Apply Material: the combo, the typed RI and the color, as one `SetMaterial`. A plain
-/// pick with no typed RI must not silently change what the exported `I` line reads, nor
-/// pin the OUTGOING material's RI onto the incoming one
-/// (`ri_override_for_material_pick`).
-fn apply_material(ctx: &Ctx) {
-    let Some(ui) = ctx.ui.upgrade() else {
-        return;
-    };
-    let model = ui.global::<DesignSettingsModel>();
-    let combo_index = model.get_material_index();
-    let ri_text = model.get_ri_override_text();
-    let color_index = model.get_color_index();
-    let result = {
-        let mut app = ctx.state.borrow_mut();
-        let options = design_material_options(&app.custom_materials);
-        let Some(design_state) = app.design.as_mut() else {
-            return;
-        };
-        let current = design_state.session.design.material.clone();
-        let legacy_ri = design_state.session.design.meta.refractive_index;
-        parse_design_material_form(combo_index, &ri_text, &options, &current).and_then(|material| {
-            // The combo row the user saw decides the color (a Custom row keeps the design's own).
-            let mut material = colors::material_for_apply(material, color_index, &current);
-            if material.refractive_index_override.is_none() {
-                material.refractive_index_override = ri_override_for_material_pick(
-                    material.name.as_deref(),
-                    current.name.as_deref(),
-                    legacy_ri,
-                );
-            }
-            design_state
-                .session
-                .apply(Edit::SetMaterial {
-                    material: Box::new(material),
-                })
-                .map(|_| ())
-                .map_err(|e| e.to_string())
-        })
-    };
-    match result {
-        Ok(()) => {
-            model.set_material_pending(false);
-            finish_no_tier(ctx);
-        }
-        Err(message) => show_message(ctx, MessageKind::Error, &message),
-    }
-}
-
-/// "Set material" on the inferred-material guess: only the NAME changes ("confirm the
-/// guess", not "reconfigure the material").
-fn set_material_from_guess(ctx: &Ctx) {
-    let Some(ui) = ctx.ui.upgrade() else {
-        return;
-    };
-    let name = ui
-        .global::<DesignSettingsModel>()
-        .get_guess_name()
-        .to_string();
-    if name.is_empty() {
-        return;
-    }
-    let result = {
-        let mut app = ctx.state.borrow_mut();
-        let Some(design_state) = app.design.as_mut() else {
-            return;
-        };
-        let mut material = design_state.session.design.material.clone();
-        material.name = Some(name.clone());
-        design_state
-            .session
-            .apply(Edit::SetMaterial {
-                material: Box::new(material),
-            })
-            .map(|_| ())
-    };
-    match result {
-        Ok(()) => {
-            finish_no_tier(ctx);
-            show_message(
-                ctx,
-                MessageKind::Success,
-                &format!("Material set to {name}."),
-            );
-        }
-        Err(e) => show_message(ctx, MessageKind::Error, &e.to_string()),
-    }
-}
 
 /// The symmetry order the field holds, if it is a positive whole number.
 fn parse_symmetry(text: &str) -> Option<u32> {
@@ -194,90 +108,87 @@ fn symmetry_edited(ctx: &Ctx) {
     model.set_symmetry_preview_text(text.into());
 }
 
-/// `text` split on `;` into trimmed, non-empty lines.
-fn split_lines(text: &str) -> Vec<String> {
-    text.split(';')
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(str::to_string)
-        .collect()
-}
-
-/// Apply Details: the title (the first header line), the further header lines, the
-/// footnotes and the gear reference angle, as one `SetMeta`.
-fn apply_meta(ctx: &Ctx) {
+/// Apply Details: the title (the first header that is no marker), the further header lines,
+/// the footnotes and the gear index offset, as one edit of what was typed. `false`: refused,
+/// and the reason is on screen.
+fn put_details(ctx: &Ctx) -> bool {
     let Some(ui) = ctx.ui.upgrade() else {
-        return;
+        return true;
     };
     let model = ui.global::<DesignSettingsModel>();
-    let gear_ref = model.get_gear_reference_angle();
-    let gear_ref_trimmed = gear_ref.trim();
-    let gear_reference_angle = match gear_ref_trimmed.parse::<f64>() {
-        Ok(angle) if angle.is_finite() => angle,
-        Ok(_) => {
-            show_message(
-                ctx,
-                MessageKind::Error,
-                "Gear reference angle must be a finite number.",
-            );
-            return;
-        }
-        Err(_) => {
-            show_message(
-                ctx,
-                MessageKind::Error,
-                &format!("Gear reference angle '{gear_ref_trimmed}' is not a number."),
-            );
-            return;
-        }
+    let typed = DetailsTexts {
+        title: model.get_title().into(),
+        headers: model.get_extra_headers().into(),
+        footnotes: model.get_footnotes().into(),
+        offset: model.get_gear_index_offset().into(),
     };
-    let mut headers = Vec::new();
-    let title = model.get_title();
-    if !title.trim().is_empty() {
-        headers.push(title.trim().to_string());
-    }
-    headers.extend(split_lines(&model.get_extra_headers()));
-    let footnotes = split_lines(&model.get_footnotes());
     let result = {
         let mut app = ctx.state.borrow_mut();
         let Some(design_state) = app.design.as_mut() else {
-            return;
+            return true;
         };
-        design_state
-            .session
-            .apply(Edit::SetMeta {
-                headers,
-                footnotes,
-                gear_reference_angle,
-            })
-            .map(|_| ())
+        let held = design_state.session.design.meta.gear_index_offset.to_bits();
+        details_edit(&design_state.session.design, &typed).and_then(|edit| {
+            let Some(edit) = edit else {
+                return Ok(None);
+            };
+            design_state
+                .session
+                .apply(edit)
+                .map_err(|e| e.to_string())?;
+            let now = design_state.session.design.meta.gear_index_offset.to_bits();
+            Ok(Some(held != now))
+        })
     };
     match result {
-        Ok(()) => {
+        Ok(turned) => {
             model.set_meta_pending(false);
-            finish_no_tier(ctx);
+            // A new offset is an input of the tiers cut to a size; the texts move nothing.
+            match turned {
+                Some(true) => finish_size(ctx),
+                Some(false) => finish_no_tier(ctx),
+                None => {}
+            }
+            true
         }
-        Err(e) => show_message(ctx, MessageKind::Error, &e.to_string()),
+        Err(message) => {
+            show_message(ctx, MessageKind::Error, &message);
+            false
+        }
     }
 }
 
-/// Apply Printed: the five figures a design file carries in its `[source]` table.
-fn apply_printed(ctx: &Ctx) {
+/// The five figures a design file carries in its `[source]` table. `pressed` is the Apply
+/// button: without it, untouched texts are left alone and success is not announced. `false`:
+/// refused, and the reason is on screen.
+fn put_printed(ctx: &Ctx, pressed: bool) -> bool {
     let Some(ui) = ctx.ui.upgrade() else {
-        return;
+        return true;
     };
     let model = ui.global::<DesignSettingsModel>();
-    let props = match parse_printed_proportions_form(
-        &model.get_printed_vol_w3(),
-        &model.get_printed_lw(),
-        &model.get_printed_cw(),
-        &model.get_printed_pw(),
-        &model.get_printed_hw(),
-    ) {
+    let texts = [
+        model.get_printed_vol_w3(),
+        model.get_printed_lw(),
+        model.get_printed_cw(),
+        model.get_printed_pw(),
+        model.get_printed_hw(),
+    ];
+    let shown = {
+        let app = ctx.state.borrow();
+        let Some(design_state) = app.design.as_ref() else {
+            return true;
+        };
+        printed_texts(design_state.session.printed_proportions().as_ref())
+    };
+    if !pressed && texts.iter().zip(&shown).all(|(typed, held)| typed.as_str() == held) {
+        return true;
+    }
+    let [volume, length, crown, pavilion, height] = &texts;
+    let props = match parse_printed_proportions_form(volume, length, crown, pavilion, height) {
         Ok(props) => props,
         Err(message) => {
             show_message(ctx, MessageKind::Error, &message);
-            return;
+            return false;
         }
     };
     let has_any = props.vol_w3.is_some()
@@ -285,47 +196,71 @@ fn apply_printed(ctx: &Ctx) {
         || props.cw.is_some()
         || props.pw.is_some()
         || props.hw.is_some();
-    {
+    let result = {
         let mut app = ctx.state.borrow_mut();
         let Some(design_state) = app.design.as_mut() else {
-            return;
+            return true;
         };
-        design_state.printed_proportions = has_any.then_some(props);
-    }
+        design_state
+            .session
+            .set_printed_proportions(has_any.then_some(props))
+    };
+    let changed = match result {
+        Ok(change) => change.is_some(),
+        Err(error) => {
+            show_message(ctx, MessageKind::Error, &error.to_string());
+            return false;
+        }
+    };
     push::seed_printed(&model, ctx.state.borrow().design.as_ref());
     model.set_printed_pending(false);
-    // Not an undoable edit (it never touches the `Design`), but it is saved with the design file.
-    schedule_save(ctx);
-    refresh(ctx);
-    show_message(
-        ctx,
-        MessageKind::Success,
-        if has_any {
-            "Printed proportions saved with the design."
-        } else {
-            "Printed proportions cleared."
-        },
-    );
+    if changed {
+        finish_no_tier(ctx);
+    }
+    if pressed {
+        show_message(
+            ctx,
+            MessageKind::Success,
+            if has_any {
+                "Printed proportions saved with the design."
+            } else {
+                "Printed proportions cleared."
+            },
+        );
+    }
+    true
+}
+
+/// Applies the typed details and printed figures without their buttons. `false`: one was
+/// refused.
+pub fn settle_details(ctx: &Ctx) -> bool {
+    put_details(ctx) && put_printed(ctx, false)
 }
 
 /// Registers the dialog's callbacks.
 pub fn wire(ui: &AppWindow, ctx: &Ctx) {
     let model = ui.global::<DesignSettingsModel>();
     let c = ctx.clone();
-    model.on_apply_material(move || apply_material(&c));
-    lch::wire(ui, ctx);
-    // The cutter's saved color variants (IndexedDB) join the combo when they have been read.
-    colors::load_saved(ctx);
-    let c = ctx.clone();
-    model.on_set_material_from_guess(move || set_material_from_guess(&c));
-    let c = ctx.clone();
-    model.on_apply_symmetry(move || apply_symmetry(&c));
+    model.on_apply_symmetry(move || {
+        if crate::editor::settle_typed(&c) {
+            apply_symmetry(&c);
+        }
+    });
     let c = ctx.clone();
     model.on_symmetry_edited(move || symmetry_edited(&c));
     let c = ctx.clone();
-    model.on_apply_meta(move || apply_meta(&c));
+    model.on_apply_meta(move || {
+        let _ = put_details(&c);
+    });
     let c = ctx.clone();
-    model.on_apply_printed(move || apply_printed(&c));
+    model.on_apply_printed(move || {
+        let _ = put_printed(&c, true);
+    });
+    let c = ctx.clone();
+    model.on_closed(move || {
+        // Texts of a design that was replaced must not reach the new one.
+        inspector::refresh(&c);
+        let _ = settle_details(&c);
+    });
     gear::wire(&model, ctx);
-    custom::wire(ui, ctx);
 }

@@ -33,7 +33,7 @@ indices at 615, 545 and 465 nm; without it, one chain uses the material's d-line
 RGB Beer-Lambert tint is calibrated to the measured spectral absorption at the face-up
 path length, with direction-sensitive uniaxial tint and a biaxial mean. Other path lengths
 are approximate. Frost uses a fixed outside-light quadrature. This engine omits
-polarization, birefringent doubling, scattering, zoning and edge rounding.
+polarization, birefringent doubling, scattering and edge rounding.
 Paths beyond the bounce cap are lost.
 Metrics, tilt sweeps and optical diagnostics retain their separate analytic tracer.
 
@@ -63,7 +63,7 @@ it must be run by the owner. Device performance and GPU comparisons require vali
   `renderer::buffers::gpu_material_decline` names (oversized band sets, some zoned
   materials).
 - **Beer–Lambert absorption with pleochroism** — directional absorption tensors
-  (isotropic / uniaxial o-ray+e-ray / biaxial alpha+beta+gamma) so a pleochroic
+  (isotropic / uniaxial o-ray+e-ray / biaxial α+β+γ) so a pleochroic
   stone's color genuinely depends on the electric-field direction relative to the
   crystal's optical axes, not just on wavelength.
 
@@ -98,36 +98,42 @@ CIE XYZ → tone-map/encode (per pixel)**, and separately: **facet planes + mate
 
 ### Rendering a sample
 
+Use the planes from the ASC import below or from
+`StandardGemCuts::standard_round_brilliant()`. For a studio-lit diamond sample,
+pass `GemMaterial::diamond()` and `LightingPreset::RingLights.studio(1.0, 0.85, 0.95)`.
+
 ```rust
+use glam::Vec3;
 use pleochroma::{
-    geometry::cuts::StandardGemCuts,
+    geometry::plane::GpuFacetPlane,
     optics::{
         materials::GemMaterial,
-        raytracer::{Ray, LightingPreset, trace_spectral_ray, xyz_to_srgb_gamma, hash_u32},
+        raytracer::{
+            EnvironmentSource, Ray, TraceRay, hash_u32, trace_spectral_ray, unit_from_u32,
+            xyz_to_srgb_gamma,
+        },
     },
 };
-use glam::Vec3;
 
-let planes = StandardGemCuts::standard_round_brilliant(); // or StandardGemCuts::from_asc_schedule(&schedule)
-let material = GemMaterial::diamond();                    // or GemMaterial::by_name("Sapphire").unwrap()
-
-let ray = Ray {
-    origin: Vec3::new(0.0, 2.5, 0.0),
-    dir: Vec3::new(0.18, -1.0, 0.07).normalize(),
-};
-let seed = 12345u32;
-
-let xyz = trace_spectral_ray(
-    ray,
-    &planes,
-    &material,
-    12,                                                    // max_bounces
-    LightingPreset::RingLights.studio(1.0, 0.85, 0.95),    // exposure, light_yaw, light_pitch
-    seed,
-    (hash_u32(seed) as f32) / 4_294_967_295.0,             // hero_rand
-    None,                                                  // primary_hit_out
-);
-let rgba: [u8; 4] = xyz_to_srgb_gamma(xyz);
+pub fn render_sample(
+    planes: &[GpuFacetPlane],
+    material: &GemMaterial,
+    environment: EnvironmentSource<'_>,
+) -> (Vec3, [u8; 4]) {
+    let seed = 12_345;
+    let trace = TraceRay {
+        initial_ray: Ray {
+            origin: Vec3::new(0.0, 2.5, 0.0),
+            dir: Vec3::new(0.18, -1.0, 0.07).normalize(),
+        },
+        max_bounces: 12,
+        environment,
+        rng_seed: seed,
+        hero_rand: unit_from_u32(hash_u32(seed)),
+    };
+    let xyz = trace_spectral_ray(trace, planes, material, None);
+    (xyz, xyz_to_srgb_gamma(xyz))
+}
 ```
 
 Real rendering accumulates many samples per pixel across `Camera::generate_ray`'s
@@ -137,48 +143,153 @@ composes across a distributed render.
 
 ### Optical metrics (brilliance / fire / scintillation)
 
-```rust
-use pleochroma::color::metrics::evaluate_gem_optical_metrics;
-
-let metrics = evaluate_gem_optical_metrics(&planes, &material, cam_yaw, cam_pitch, light_yaw, light_pitch);
-println!(
-    "brilliance {:.1}%  fire {:.2}  scintillation {:.1}%  windowing {:.1}%  extinction {:.1}%",
-    metrics.brilliance_pct, metrics.fire_index, metrics.scintillation_pct,
-    metrics.windowing_pct, metrics.extinction_pct,
-);
-```
-
-This fires an analytic ray grid (5-point sub-aperture bundles, the standard GIA
-0–6° eye cone) through the real facet geometry at the d/F/C Fraunhofer lines —
-it does not require running the Monte-Carlo path tracer at all.
-
-### From real `.asc` cutting instructions
+Pass the same planes, material and environment to evaluate face-up metrics.
+The camera angles in this example are in radians.
 
 ```rust
-use pleochroma_formats::asc::parse_asc;
-use pleochroma::geometry::cuts::StandardGemCuts;
+use pleochroma::{
+    color::metrics::{GemOpticalMetrics, evaluate_gem_optical_metrics},
+    geometry::plane::GpuFacetPlane,
+    optics::{materials::GemMaterial, raytracer::EnvironmentSource},
+};
 
-let text = std::fs::read_to_string("design.asc")?;
-let schedule = parse_asc(&text)?;
-let planes = StandardGemCuts::from_asc_schedule(&schedule); // real mast-derived planes, not fabricated
-# Ok::<(), String>(())
+pub fn measure_cut(
+    planes: &[GpuFacetPlane],
+    material: &GemMaterial,
+    environment: EnvironmentSource<'_>,
+) -> GemOpticalMetrics {
+    let cam_yaw = 0.0;
+    let cam_pitch = std::f32::consts::FRAC_PI_2;
+    evaluate_gem_optical_metrics(planes, material, cam_yaw, cam_pitch, environment)
+}
 ```
 
-`from_asc_schedule` is the non-fabricated path: it uses each tier's real `mast`
-(depth) value from the `.asc` file as a plane offset. `from_database_angles` is
-the fallback used when only angle/index data is available (e.g. scraped from a
-catalog page with no attached `.asc`) — it fabricates proportional offsets and is
-honest about that in its own name. It reads a row's side from the facet label or the index
-text (`table`, `culet`, `P<n>`, `C<n>`; see the order in `StandardGemCuts::classify_is_crown`),
-clamps an angle above 90 degrees to vertical, and skips a row whose `N girdle facets` count is
-out of range.
+One ray per cell of a square grid over the face is followed from facet to facet until its
+light has left the stone, and the figures are sums over those exits under a named sky and
+viewer's head; the Monte-Carlo path tracer is not run. The indices are read at 589.3 nm, and
+Fire follows the strong exits again at 420 and 620 nm (`docs/physics.md`, section 7).
+
+### From `.asc` cutting instructions
+
+If the schedule records mast (depth) values, import them directly as plane
+offsets with `StandardGemCuts::try_from_asc_schedule`. The checked import
+propagates file, parse and plane-construction errors. For angle-and-index data
+alone, `from_database_angles` assigns approximate proportional offsets for a
+preview.
+
+Reconstruction derives missing masts from the schedule's angle, index, gear and
+meet constraints. Keep tiers in file order and supply a positive, finite
+`ScaleReference` mast for every populated block (crown, pavilion and girdle).
+The vertical girdle sets the horizontal scale, and independent crown and pavilion
+references constrain their respective vertical positions. Stated scale
+instructions can use their recorded masts. For a schedule without those masts,
+`apply_ratio_anchors` can set a girdle unit and estimate crown and pavilion
+anchors from printed `C/W` and `P/W` ratios when supplied.
+
+The example catches a missing block reference before solving and rejects partial
+named meets using the solver's final incidence report. A successful solver call
+can return individual failed tiers or estimated masts. Inspect
+`SolvedTier::mast_observation` for their status and `SolvedTierFacts` for named
+meet provenance. `build_reconstructed_schedule` requires usable solved masts.
+`build_estimated_schedule` explicitly accepts supported estimates and labels
+them in the exported headers. Verify reconstructed instructions before cutting.
+
+```rust
+use std::{collections::BTreeSet, error::Error, io, path::Path};
+
+use pleochroma::geometry::{
+    cuts::StandardGemCuts,
+    meet_solver::{
+        MeetConstraint, SolveControl, build_reconstructed_schedule, classify_blocks,
+        meet_tier_inputs_from_asc, solve_meet_points_with_facts,
+    },
+    plane::GpuFacetPlane,
+};
+use pleochroma_formats::asc::{AscSchedule, parse_asc};
+
+pub fn import(path: &Path) -> Result<(AscSchedule, Vec<GpuFacetPlane>), Box<dyn Error>> {
+    let text = std::fs::read_to_string(path)?;
+    let schedule = parse_asc(&text)?;
+    let planes = StandardGemCuts::try_from_asc_schedule(&schedule)?;
+    Ok((schedule, planes))
+}
+
+pub fn reconstruct(
+    schedule: &AscSchedule,
+    references: &[(usize, f64)],
+) -> Result<AscSchedule, Box<dyn Error>> {
+    let mut tiers = meet_tier_inputs_from_asc(schedule);
+    let mut supplied = BTreeSet::new();
+    for &(index, mast) in references {
+        if !supplied.insert(index) {
+            return Err(
+                io::Error::new(io::ErrorKind::InvalidInput, "duplicate reference tier").into(),
+            );
+        }
+        let tier = tiers
+            .get_mut(index)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "unknown reference tier"))?;
+        tier.constraint = MeetConstraint::ScaleReference(mast);
+    }
+
+    let blocks = classify_blocks(&tiers);
+    let mut anchored = Vec::new();
+    for (block, tier) in blocks.iter().zip(&tiers) {
+        if let MeetConstraint::ScaleReference(mast) = tier.constraint {
+            if !mast.is_finite() || mast <= 0.0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "reference mast must be finite and positive",
+                )
+                .into());
+            }
+            anchored.push(block);
+        }
+    }
+    for block in &blocks {
+        if !anchored.contains(&block) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("missing scale reference for {block:?}"),
+            )
+            .into());
+        }
+    }
+
+    let (solved, facts) =
+        solve_meet_points_with_facts(schedule.gear_teeth_abs(), &tiers, &SolveControl::default())?;
+    for (index, (tier, fact)) in tiers.iter().zip(&facts).enumerate() {
+        if matches!(tier.constraint, MeetConstraint::MeetNamed(_)) && !fact.final_named_complete {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("tier {} has an unresolved named meet", index + 1),
+            )
+            .into());
+        }
+    }
+    Ok(build_reconstructed_schedule(schedule, &solved)?)
+}
+```
+
+The [synthetic ASC fixture](tests/cutting_guide/beveled_box.asc) has four tiers.
+Import reads every recorded mast. For reconstruction, supply the girdle, culet
+and table references `[(0, 1.25), (1, 0.5), (2, 0.75)]` in schedule units.
+The bevel's mast is derived from its named meet. Use the rebuilt schedule with
+`StandardGemCuts::try_from_asc_schedule` to obtain its planes. The integration
+test runs the published code with the fixture, a missing file and incomplete
+reconstruction inputs.
+
+```text
+cargo test -p pleochroma --test cutting_guide
+```
 
 ## Key types and invariants
 
 - **`geometry::GpuFacetPlane { normal: [f32;3], d: f32 }`** — the core half-space
   plane type (`#[repr(C)]`, `bytemuck::Pod`), used for both CPU intersection and
-  GPU buffer upload. `GpuFacetPlane::new` normalizes `normal` and keeps `d` as the offset
-  along the unit normal (`n . x + d <= 0`, `d < 0` with the origin inside).
+  GPU buffer upload. `GpuFacetPlane::try_new` normalizes `normal` and keeps `d` as the offset
+  along the unit normal: `n . x + d <= 0`, with `d < 0` when the origin is inside. A zero or
+  non-finite coefficient is refused as a typed `FacetPlaneError`.
 - **`geometry::GemPolyhedron`** — a validated boundary representation (vertices,
   facet polygons, triangle indices) built from a plane set by enumerating the plane
   arrangement's feasible triple intersections (the same deterministic walk
@@ -201,30 +312,35 @@ out of range.
 ## Feature flags
 
 All of these are **off by default** (color zoning is always built and has no flag). The base
-dependency set (`glam`, `bytemuck`, `tracing`, `pleochroma-formats`, `serde` and `toml`)
-is deliberately small so the crate stays lean and publishable standalone (see below).
+dependency set (`glam`, `bytemuck`, `tracing`, `pleochroma-formats`, `serde`, `toml` and
+`web-time`) is deliberately small so the crate stays lean and publishable standalone (see below).
 
 | Feature | Pulls in | Unlocks |
 |---|---|---|
-| `gpu` | `wgpu`, `pollster` | `renderer::gpu`: a verified GPU port of the spectral transport physics (`shaders/spectral_transport.wgsl`'s `transport_main` compute kernel) plus the equivalence harness that checks it against the CPU path — see below. |
-| `hdr` | `image` (default-features off, `hdr` and `png` formats only) | Radiance `.hdr` equirectangular environment-map *decoding* for `renderer::env_map::EnvironmentMap`, and the in-memory PNG encoding of `render_setup::png_encode`. The CPU-side importance-sampling machinery itself (`Distribution2D`, `radiance_at`, `sample`/`pdf`) needs no extra dependency and is always available even without this feature — only file decoding and PNG encoding are gated. |
-| `serde` | `glam/serde` only (`serde` itself is always a dependency) | `Serialize`/`Deserialize` on the scene-description types `pleochroma-net`'s wire protocol needs: `GemMaterial` and its nested types, `GpuFacetPlane`, `LightingPreset`. |
-| `beam` | nothing | Beam tracing of faceted stones (`renderer::beam`, plus `renderer::gpu::beam` with `gpu`). Retired: the code is kept compiling, and no crate turns it on by default (the apps' own `beam` features enable it). Its settings types in `renderer::accel_beam` compile in every build. |
+| `gpu` | `wgpu`, `pollster`, `futures-channel` (wasm32 only) | `renderer::gpu`: a verified GPU port of the spectral transport physics (`shaders/spectral_transport.wgsl`'s `transport_main` compute kernel) plus the equivalence harness that checks it against the CPU path — see below. |
+| `hdr` | `image` (default features off, HDR and PNG formats only) | Radiance `.hdr` equirectangular environment-map *decoding* for `renderer::env_map::EnvironmentMap`, and the in-memory PNG encoding of `render_setup::png_encode`. The CPU-side importance-sampling machinery itself (`Distribution2D`, `radiance_at`, `sample`/`pdf`) needs no extra dependency and is always available even without this feature — only file decoding and PNG encoding are gated. |
+| `serde` | `glam/serde` only (serde itself is always a dependency) | `Serialize`/`Deserialize` on the scene-description types `pleochroma-net`'s wire protocol needs: `GemMaterial` and its nested types, `GpuFacetPlane`, `LightingPreset`. |
 | `stone-shadow` | nothing | Builds the Stone Shadow map (`optics::raytracer::environment::tray_shadow`'s precompute); the precompute uses `std::thread::scope`, so only `pleochroma-cli`, `pleochroma-cut` and `pleochroma-worker` enable it. The map type and its lookups, `environment::TrayMirror` and `render_setup::tray_mirror_for` compile in every build. |
 | `path-cache-disk` | `zstd`, `lz4_flex`, `crc32fast` | `renderer::path_cache::{compress, persist}`: compressed, checksummed path-cache tiles on disk. The desktop app and the CLI enable it. |
+| `meet-resolver-probe` | nothing | Exposes the thread-local `MeetNameResolver::built_on_this_thread` counter so the facet-map tests can verify that each design builds one resolver. |
+| `solid-build-probe` | nothing | Exposes `count_solid_builds`, which counts the arrangements, rings and measurements made for one plane list, so the tests of the crates above can verify that a solid is built once. Only dev-dependencies turn it on. |
+| `figure-cell-probe` | nothing | Exposes `PoseTrace::zone_cells`, what each cell of a view adds to the zones, for the comparator of the figure golden. Only dev-dependencies turn it on. |
+| `field-solve-injection` | nothing | Exposes the per-thread `InjectedFieldSolveFailure` seam and `GpuBackend::count_channel_three_as_failed`, so the frame-path tests of the other crates can make one crystal field solve fail on the processor or count one as failed on the graphics card. Only dev-dependencies turn it on. |
+| `refuse-helpers` | nothing | Exposes `share_out::refuse_helpers`, which refuses the helper threads of the calling thread, so the tests of the other crates can run a split calculation without helpers. Only dev-dependencies turn it on. |
 | `gpu-self-test` | `gpu` | The GPU self-test code: the `*_check` modules and the `run_*_equivalence` runners the equivalence harness and the integration tests call. Never enabled by the applications. |
+| `gpu-bench-telemetry` | `gpu` | Host API timing (pipeline creation, queue submission) around the synchronous gpu_host benchmark workloads; only the gpu_host bench enables it. |
 
-`renderer::adaptive` has no feature and compiles in every build, because the path cache and the beams use it. Adaptive sampling itself is an optional build feature of the apps (`adaptive-sampling` in `pleochroma-cut`, `pleochroma-cli` and `pleochroma-worker`), not of this crate.
+`renderer::adaptive` has no feature and compiles in every build, because the path cache uses it. Adaptive sampling itself is an optional build feature of the apps (`adaptive-sampling` in `pleochroma-cut`, `pleochroma-cli` and `pleochroma-worker`), not of this crate.
 
 ## Near-zero-dependency policy
 
 This crate is meant to be publishable standalone, and its `Cargo.toml` says so at
-every optional dependency: `pleochroma-formats` is called out as "a zero-dependency format
-crate — adds nothing to pleochroma's own dependency tree beyond itself"; the `hdr`
-feature's `image` dependency is pulled in with `default-features = false` and only
-the `hdr` and `png` format features, specifically to avoid dragging in gif/webp/avif/exr
-decoders pleochroma has no use for; `serde` is feature-gated off by default "so the
-base `pleochroma` dependency count... stays publishable." Even a dev-only example
+every optional dependency: the `hdr` feature's `image` dependency is pulled in with
+`default-features = false` and only the `hdr` and `png` format features, specifically to
+avoid dragging in gif/webp/avif/exr decoders pleochroma has no use for; `serde` and `toml`
+are unconditional dependencies, because the chromophore catalogue and the recipe types derive
+`Serialize`/`Deserialize` unconditionally (the `serde` feature only turns on `glam/serde`).
+Even a dev-only example
 (`examples/meet_solver_validation/`) uses `std::thread::scope` instead of pulling
 in `rayon`, citing this same policy. If you're adding a dependency here, ask
 whether it can be feature-gated, and whether a zero-dependency alternative exists,
@@ -233,21 +349,26 @@ before adding it unconditionally.
 ## `BUILD_ID` and `SOURCE_HASH`
 
 ```rust
-pub const pleochroma::BUILD_ID: &str = env!("PLEOCHROMA_BUILD_ID");
-pub const pleochroma::SOURCE_HASH: &str = env!("PLEOCHROMA_SOURCE_HASH");
+pub const fn build_identity() -> (&'static str, &'static str) {
+    (pleochroma::BUILD_ID, pleochroma::SOURCE_HASH)
+}
 ```
 
 `BUILD_ID` is the 64-bit FNV-1a hash (16 lowercase hex chars) of the crate version, so
 builds of the same release pair across platforms; it is the identity the handshake
 enforces (together with the protocol version). `SOURCE_HASH` is the deterministic content
-hash (16 lowercase hex chars, 64-bit FNV-1a) of every file under `src/` ending in `.rs`
-**or `.wgsl`**, plus every file under `data/` and `build/`, `build.rs` and `Cargo.toml`,
-computed at build time in `build.rs`; it travels in
-the handshake but `verify_compatible` does not compare it, so it is diagnostic only.
-Files are visited in sorted, POSIX-normalized relative-path order and line endings are normalized (`\r\n` → `\n`) before hashing, so the same
-source produces the same `SOURCE_HASH` regardless of host OS or checkout line
-endings; the relative path is hashed alongside each file's contents, so a rename
-alone changes the hash.
+hash (16 lowercase hex chars, 64-bit FNV-1a) of the files the build reads: every module
+file of the library and of `build.rs`, every file a literal `include_str!` or
+`include_bytes!` names (the `data/` tables), and the WGSL sources `build.rs` reads. It is
+computed at build time in `build.rs`; it travels in the handshake but `verify_compatible`
+does not compare it, so it is diagnostic only. Files are visited in sorted, POSIX-normalized
+relative-path order and line endings are normalized (`\r\n` → `\n`) before hashing, so the
+same source produces the same `SOURCE_HASH` regardless of host OS or checkout line endings;
+the relative path is hashed alongside each file's contents, so a rename alone changes the
+hash. A file that nothing reads (a stale copy of a deleted module, a table a test reads at
+run time) is no input, and neither is `Cargo.toml` (its comments and dev-dependencies never
+reach a traced sample, and `cargo publish` rewrites it), so two machines that build the same
+source get the same `SOURCE_HASH`.
 
 `.wgsl` is included alongside `.rs` deliberately: a worker running a GPU backend
 executes WGSL as its physics, not as decoration on top of it, and two workers with
@@ -289,8 +410,9 @@ against unintended drift are in [`docs/physics.md`](docs/physics.md).
 ## Dependency policy
 
 Base (no-feature) dependencies: `glam`, `bytemuck`, `tracing`, `pleochroma-formats`,
-`serde` and `toml` — six crates; `GemPolyhedron` needs no convex-hull library (it uses the
-deterministic plane-arrangement walk). Adding a seventh, unconditionally, should be treated as a deliberate
+`serde`, `toml` and `web-time` (one clock type for native and browser builds) — seven crates;
+`GemPolyhedron` needs no convex-hull library (it uses the deterministic plane-arrangement
+walk). Adding an eighth, unconditionally, should be treated as a deliberate
 decision to be documented in `Cargo.toml`, in keeping with the near-zero-dependency
 policy above; prefer a feature gate if the functionality is not needed by every
 caller.
@@ -309,22 +431,10 @@ compiles and passes; `cargo test -p pleochroma` will report success while never 
 looked at that code. (See the workspace root README for the same warning at the
 workspace-verification level.)
 
-The retired beam tracer's tests compile only with `--cfg beam_tests` (plus the `beam`
-feature), so not even `--all-features` runs them. Run them on request with
-`bash scripts/run_beam_tests.sh`. By hand:
-
-```
-RUSTFLAGS="-C target-cpu=x86-64-v3 --cfg beam_tests" CARGO_TARGET_DIR=target/beam-tests \
-  cargo test -p pleochroma --lib --features gpu,path-cache-disk,beam,stone-shadow -- renderer::beam::
-```
-
-An explicit `RUSTFLAGS` replaces the flags of `.cargo/config.toml`, so the command restates
-them; the separate target directory keeps the regular build cache.
-
 The `--features gpu` unit tests in `renderer/gpu/furnace_check.rs` and
 `renderer/gpu/ulp.rs` are pure-logic tests of the comparison/tolerance helpers. The unit
 tests that do need an adapter (`renderer/gpu/frame/gpu_hardware_tests.rs`,
-`renderer/gpu/merge_tests.rs`, `renderer/gpu_backend/tests.rs`) print a note and pass
+`renderer/gpu/merge_tests.rs`, `renderer/gpu_backend/tests.rs`) report a skip and pass
 when no adapter exists, so a green run on a machine without a GPU tested nothing there;
 set `PLEOCHROMA_REQUIRE_GPU=1` to make a missing adapter fail them instead. The
 CPU-versus-GPU equivalence checking itself lives in `examples/gpu_equivalence_harness/`
@@ -337,18 +447,14 @@ shaders that grow one resource at a time, and prints which ones the device's dri
 rejected pipeline loses the device, so the probe takes a fresh one after each rejection; it
 dispatches nothing. Its doc comment has the commands for a run on an Android phone through `adb`.
 
-`examples/meet_solver_validation/` is corpus-scale validation tooling for
-`geometry::meet_solver` — the module that derives a facet's mast (depth)
-distance from its angle, index position, gear, and meet constraints alone, the
-inverse of the forward plane-construction path described above.
+`examples/meet_solver_validation/` compares reconstructed masts with
+recorded `.asc` masts across a catalogue. It exercises two ways to anchor each
+populated block. One uses recorded masts for missing scale references. The other
+uses printed ratios where available and reports any fallback to recorded masts.
+Supplied anchors are excluded from reconstruction scoring. The optional
+`verified` mode also uses printed proportions to score candidate solutions.
 
-It re-derives every mast in a real catalogue from angles and meets alone and
-compares against the file's own recorded values, which is perfect ground truth
-since every `.asc` already carries the answer. That needs thousands of real
-designs, so it reads a `facet_diagrams.sqlite` catalogue directly rather than
-living in the test suite — no such catalogue ships with this repository, so the
-harness only does anything if you already have one. Several constants in the
-solver cite its full-corpus runs as their provenance.
+This read-only harness requires a separate `facet_diagrams.sqlite` catalogue.
 
 ```
 cargo run --profile probe -p pleochroma --example meet_solver_validation

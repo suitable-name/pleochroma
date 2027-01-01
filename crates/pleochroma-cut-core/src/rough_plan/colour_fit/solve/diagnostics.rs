@@ -5,13 +5,13 @@
 //!
 //! For every view, the model is refitted on the other views (warm start from the full fit, at
 //! most `lovo_iterations` Levenberg-Marquardt iterations) and used to predict the held-out view.
-//! The comparison is the CIEDE2000 between the held-out view's mean colour and the prediction's
-//! mean colour over the same pixels, both read as linear sRGB relative to white (a transmittance
-//! colour). The held-out view's gain is not known, so it is estimated from that view alone in
+//! The comparison is the CIEDE2000 between the held-out view's mean color and the prediction's
+//! mean color over the same pixels, both read as linear sRGB relative to white (a transmittance
+//! color). The held-out view's gain is not known, so it is estimated from that view alone in
 //! closed form (`sum s^2 p o / sum s^2 p^2`, its logarithm bounded to three sigma of the gain
 //! prior and at most to `e^-1 .. e`); the table also carries the
 //! value with the gain of the full fit. Exposure differences between views are a nuisance, so
-//! the first number is the honest colour error and the second shows how much the gain absorbed.
+//! the first number is the honest color error and the second shows how much the gain absorbed.
 //!
 //! # Structure
 //!
@@ -23,6 +23,8 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use pleochroma::cast::f64_to_f32;
+
 use super::{
     FitConfig, FitError, GAIN_FIXED_SIGMA,
     lm::{LmSettings, run_lm},
@@ -33,12 +35,10 @@ use super::{
 };
 
 /// A whitened residual triple at the `f32` precision [`ResidualMap`] stores.
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "whitened residuals are O(1) values; the residual map is stored as f32 for display"
-)]
-pub(super) const fn whitened_f32(u: [f64; 3]) -> [f32; 3] {
-    [u[0] as f32, u[1] as f32, u[2] as f32]
+///
+/// The residuals are O(1) values; the residual map is stored as `f32` for display.
+pub(super) fn whitened_f32(u: [f64; 3]) -> [f32; 3] {
+    u.map(f64_to_f32)
 }
 
 /// Moran's I above which the residual counts as structured.
@@ -87,7 +87,7 @@ pub(super) fn lovo(
             model_priors: true,
         };
         let outcome = run_lm(problem, &*copy, x, &active, &ctx, &settings, cancel)?;
-        let stats = problem.view_stats(&*copy, &outcome.x[..np], slot)?;
+        let stats = problem.view_stats(&*copy, &outcome.x[..np], slot, cancel)?;
         let own_gain = if stats.s_pp > 0.0 {
             (stats.s_po / stats.s_pp).clamp((-gain_limit).exp(), gain_limit.exp())
         } else {
@@ -136,7 +136,9 @@ pub(super) fn moran_i(values: &[f64], valid: &[bool], width: usize, height: usiz
     let mut denominator = 0.0;
     for (v, ok) in values.iter().zip(valid) {
         if *ok {
-            denominator += (v - mean) * (v - mean);
+            let deviation = v - mean;
+            let square = deviation * deviation;
+            denominator += square;
         }
     }
     if denominator <= 0.0 {
@@ -151,11 +153,13 @@ pub(super) fn moran_i(values: &[f64], valid: &[bool], width: usize, height: usiz
             }
             let di = values[i] - mean;
             if x + 1 < width && valid[i + 1] {
-                numerator += di * (values[i + 1] - mean);
+                let product = di * (values[i + 1] - mean);
+                numerator += product;
                 pairs += 1;
             }
             if y + 1 < height && valid[i + width] {
-                numerator += di * (values[i + width] - mean);
+                let product = di * (values[i + width] - mean);
+                numerator += product;
                 pairs += 1;
             }
         }
@@ -177,8 +181,8 @@ pub(super) struct Structure {
 ///
 /// # Errors
 ///
-/// [`FitError::Cancelled`] when `cancel` is raised before the pass starts (the pass itself is one
-/// serial sweep and is not interrupted), and the forward evaluator's errors.
+/// [`FitError::Cancelled`] when `cancel` is raised (before the pass, or within one pixel of it),
+/// and the forward evaluator's errors.
 pub(super) fn structure(
     problem: &Problem<'_>,
     model: &dyn FitModel,
@@ -188,13 +192,13 @@ pub(super) fn structure(
     if cancel.load(Ordering::Relaxed) {
         return Err(FitError::Cancelled);
     }
-    let maps = problem.residual_maps(model, x)?;
+    let maps = problem.residual_maps(model, x, cancel)?;
     Ok(score_maps(maps, problem))
 }
 
 /// The scores of residual maps. A channel that has no weight in a pixel (`inv_sigma` 0) is not
 /// part of the residual: it enters neither the root mean square nor Moran's I of its channel.
-fn score_maps(mut maps: Vec<ResidualMap>, problem: &Problem<'_>) -> Structure {
+pub(super) fn score_maps(mut maps: Vec<ResidualMap>, problem: &Problem<'_>) -> Structure {
     let (mut score_sum, mut square_sum, mut weight, mut residuals) = (0.0, 0.0, 0.0, 0.0);
     for (map, view) in maps.iter_mut().zip(&problem.views) {
         let count = map.valid.iter().filter(|v| **v).count();
@@ -211,7 +215,8 @@ fn score_maps(mut maps: Vec<ResidualMap>, problem: &Problem<'_>) -> Structure {
             worst = worst.max(moran_i(&channel, &channel_valid, map.width, map.height));
             for (u, ok) in channel.iter().zip(&channel_valid) {
                 if *ok {
-                    squares += u * u;
+                    let square = u * u;
+                    squares += square;
                     used += 1;
                 }
             }
@@ -223,7 +228,8 @@ fn score_maps(mut maps: Vec<ResidualMap>, problem: &Problem<'_>) -> Structure {
             0.0
         };
         if count >= 8 {
-            score_sum += count as f64 * map.moran;
+            let weighted_moran = count as f64 * map.moran;
+            score_sum += weighted_moran;
             square_sum += squares;
             weight += count as f64;
             residuals += used as f64;
@@ -292,7 +298,9 @@ pub fn objective_at(
         return Err(FitError::BadConfig("one log-gain per view"));
     }
     let model = FixedAlpha { alpha };
-    let all = problem.whitened_with(&model, log_gains)?;
+    // `objective_at` has no cancel flag: a flag that is never raised.
+    let never = AtomicBool::new(false);
+    let all = problem.whitened_with(&model, log_gains, &never)?;
     let mut chi2 = 0.0;
     let mut data_cost = 0.0;
     let k = config.huber_k;
@@ -303,12 +311,15 @@ pub fn objective_at(
             if let Some(u) = u {
                 for c in 0..3 {
                     if view.inv_sigma[p][c] != 0.0 {
-                        chi2 += u[c] * u[c];
-                        let a = u[c].abs();
-                        data_cost += if a <= k {
-                            0.5 * a * a
+                        let square = u[c] * u[c];
+                        chi2 += square;
+                        let magnitude = u[c].abs();
+                        data_cost += if magnitude <= k {
+                            0.5 * magnitude * magnitude
                         } else {
-                            k * a - 0.5 * k * k
+                            let linear = k * magnitude;
+                            let quadratic = 0.5 * k * k;
+                            linear - quadratic
                         };
                         n_data += 1;
                     }

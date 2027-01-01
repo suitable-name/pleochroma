@@ -1,0 +1,246 @@
+// The Angle Sweep dialog's table: a row per angle, a column per figure. The best figure of
+// each column is bold and green. A click selects a row (the chart and "Use this angle"
+// follow). The columns are the same as the chart's figures; Rust fills them from `SweepModel`.
+// The desktop's `sweep_dialog/sweep_table.slint`.
+import { ListView, ScrollView } from "std-widgets.slint";
+import { Theme } from "../../components/theme.slint";
+import { GuideModel } from "../../models/guide_model.slint";
+import { SweepModel, SweepRowItem } from "../sweep_model.slint";
+import { SweepStyle } from "sweep_style.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
+
+// The height of one table row; the table scrolls a selected row into view with it.
+global SweepTableMetrics {
+    out property <length> row_height: 25px;
+    // The narrowest a figure's column and the notes column are drawn; a table with more columns
+    // than the dialog holds at these widths scrolls sideways instead of squeezing or clipping them.
+    out property <length> figure_min_width: 48px;
+    out property <length> notes_min_width: 120px;
+    // What the list's scroll bar covers at the right of the header and the rows.
+    out property <length> scrollbar_width: 14px;
+}
+
+component SweepTableRow inherits Rectangle {
+    // Not `row`: that is a built-in property of every element (the grid layout's row).
+    in property <SweepRowItem> item;
+    in property <bool> selected;
+    // The table has the keyboard focus and this is its chosen row: draw the focus ring.
+    in property <bool> ringed;
+    // The table works these out once, for the header and every row.
+    in property <length> figure_width;
+    in property <length> notes_width;
+    callback clicked();
+
+    height: SweepTableMetrics.row_height;
+
+    accessible-role: AccessibleRole.list-item;
+    accessible-label: "Angle " + root.item.angle + (root.item.status != "" ? ", " + root.item.status : "")
+        + (root.item.notes != "" ? ". " + root.item.notes : "");
+    accessible-description: "Select this angle. The chart, the readout and the Use This Angle button follow.";
+    accessible-item-selectable: true;
+    accessible-item-selected: root.selected;
+    accessible-action-default => {
+        if GuideModel.allows-advanced() {
+            root.clicked();
+        }
+    }
+
+    Rectangle {
+        height: SweepTableMetrics.row_height - 1px;
+        border-radius: Theme.radius-sm;
+        border-width: root.ringed ? 2px : 0px;
+        border-color: Theme.accent-cyan-hover;
+        background: root.selected
+            ? Theme.surface-selected
+            : (row_touch.has-hover ? Theme.surface-raised : Theme.surface-sunken);
+
+        row_touch := TouchArea {
+            enabled: GuideModel.allows-advanced();
+            mouse-cursor: pointer;
+            clicked => { root.clicked(); }
+        }
+
+        HorizontalLayout {
+            alignment: start;
+            padding-left: 8px;
+            padding-right: 12px;
+            spacing: 6px;
+            Text {
+                width: 64px;
+                text: root.item.angle;
+                font-size: 11px;
+                font-weight: 700;
+                color: root.item.is-valid ? Theme.text-primary : Theme.text-muted;
+                horizontal-alignment: right;
+                vertical-alignment: center;
+            }
+            Text {
+                width: 92px;
+                text: root.item.status;
+                font-size: 10px;
+                color: root.item.is-current ? Theme.accent-cyan : (root.item.is-valid ? Theme.text-muted : Theme.danger);
+                font-weight: root.item.is-current ? 700 : 400;
+                vertical-alignment: center;
+            }
+            for cell in root.item.cells: Text {
+                width: root.figure_width;
+                overflow: elide;
+                text: cell.text;
+                font-size: 11px;
+                font-weight: cell.best ? 700 : 400;
+                color: cell.best ? Theme.success : Theme.text-secondary;
+                horizontal-alignment: right;
+                vertical-alignment: center;
+            }
+            // A 10 px gap before the notes: the last figure is right-aligned and the notes
+            // start at the left, so the two read as one label without it (header too).
+            Rectangle { width: 10px; }
+            Text {
+                width: root.notes_width;
+                text: root.item.notes;
+                font-size: 10px;
+                color: Theme.text-muted;
+                overflow: elide;
+                vertical-alignment: center;
+            }
+        }
+    }
+    Tooltip { TooltipText { text: @markdown("Select this angle. The chart, the readout and the Use This Angle button follow."); } }
+}
+
+export component SweepTable inherits VerticalLayout {
+    spacing: 4px;
+
+    property <int> figures: SweepModel.columns.length;
+    // What every row spends besides the figures and the notes: the paddings, the Angle and
+    // Status columns, the gap before the notes and the gaps between.
+    property <length> fixed_width: 20px + 64px + 92px + 10px + (root.figures + 3) * 6px;
+
+    // The width the header and the rows need to show every column at its narrowest.
+    property <length> content_min_width: root.fixed_width
+        + root.figures * SweepTableMetrics.figure_min_width
+        + SweepTableMetrics.notes_min_width + SweepTableMetrics.scrollbar_width;
+
+    // One width for a figure column and one for the notes column, for the header and every row,
+    // whatever their texts: a figure takes one share of the room and the notes two, neither
+    // below its minimum.
+    property <length> shared_width: scroller.content-width - SweepTableMetrics.scrollbar_width
+        - root.fixed_width;
+    property <length> figure_width: max(
+        SweepTableMetrics.figure_min_width,
+        min(root.shared_width / (root.figures + 2),
+            (root.shared_width - SweepTableMetrics.notes_min_width) / max(root.figures, 1))
+    );
+    property <length> notes_width: max(
+        SweepTableMetrics.notes_min_width,
+        root.shared_width - root.figures * root.figure_width
+    );
+
+    // Keeps the selected row inside the visible part of the list, for a row picked on the
+    // chart.
+    property <int> selected: SweepModel.selected-row;
+    function reveal_selected() {
+        if root.selected < 0 {
+            return;
+        }
+        let top = SweepTableMetrics.row_height * root.selected;
+        let bottom = top + SweepTableMetrics.row_height;
+        if -list.content-y > top {
+            list.content-y = -top;
+        } else if -list.content-y + list.visible-height < bottom {
+            list.content-y = -(bottom - list.visible-height);
+        }
+    }
+    changed selected => { root.reveal_selected(); }
+
+    // The header and the rows share one sideways scroll: a short or narrow dialog keeps every
+    // column reachable. The list inside scrolls up and down on its own.
+    scroller := ScrollView {
+        vertical-stretch: 1;
+        content-width: max(root.content_min_width, self.width);
+        content-height: self.height - 14px;
+
+        VerticalLayout {
+            width: scroller.content-width;
+            height: scroller.content-height;
+            spacing: 4px;
+
+            // The column titles, in the color of their line on the chart. They stand at a fixed
+            // place in a box: that way the box takes no width from them, and they can take
+            // theirs from the scroll area around it.
+            Rectangle {
+            height: 14px;
+            HorizontalLayout {
+                x: 0px;
+                alignment: start;
+                padding-left: 8px;
+                padding-right: 12px;
+                spacing: 6px;
+                Text {
+                    width: 64px;
+                    text: "Angle";
+                    font-size: 10px;
+                    font-weight: 700;
+                    color: Theme.text-muted;
+                    horizontal-alignment: right;
+                }
+                Text { width: 92px; text: "Status"; font-size: 10px; font-weight: 700; color: Theme.text-muted; }
+                for column in SweepModel.columns: Text {
+                    width: root.figure_width;
+                    text: column.title;
+                    font-size: 10px;
+                    font-weight: 700;
+                    color: column.shown ? SweepStyle.series_color(column.series) : Theme.text-muted;
+                    horizontal-alignment: right;
+                    overflow: elide;
+                }
+                Rectangle { width: 10px; }
+                Text { width: root.notes_width; text: "Notes"; font-size: 10px; font-weight: 700; color: Theme.text-muted; }
+            }
+            }
+
+            // The table is one Tab stop; Up and Down choose the previous or next angle, Home and End the
+            // first or last, exactly as a click does (the chart follows).
+            table_focus := FocusScope {
+                vertical-stretch: 1;
+                enabled: GuideModel.allows-advanced();
+                accessible-role: AccessibleRole.list;
+                accessible-label: "Angles of the Sweep";
+                accessible-description: "Up and Down choose the previous or next angle. The chart and the readout follow.";
+                key-pressed(event) => {
+                    if !self.enabled { return reject; }
+                    if event.text == Key.DownArrow {
+                        SweepModel.step-row(1);
+                        return accept;
+                    } else if event.text == Key.UpArrow {
+                        SweepModel.step-row(0);
+                        return accept;
+                    } else if event.text == Key.Home {
+                        SweepModel.step-row(2);
+                        return accept;
+                    } else if event.text == Key.End {
+                        SweepModel.step-row(3);
+                        return accept;
+                    }
+                    return reject;
+                }
+
+                list := ListView {
+                    width: 100%;
+                    height: 100%;
+                    for entry[i] in SweepModel.rows: SweepTableRow {
+                        item: entry;
+                        figure_width: root.figure_width;
+                        notes_width: root.notes_width;
+                        selected: SweepModel.selected-row == i;
+                        ringed: table_focus.has-focus && SweepModel.selected-row == i;
+                        clicked => {
+                            table_focus.focus();
+                            SweepModel.select-row(i);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

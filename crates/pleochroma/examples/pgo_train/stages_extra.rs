@@ -11,6 +11,7 @@
 //! dependency cycle: the `pleochroma-net` payload codecs (shuffle, zstd and lz4), the
 //! `pleochroma-solid` rasterizer and mesh cache, the rough planner, and the vault search.
 
+use crate::scale_rules;
 use glam::Vec3;
 use pleochroma::{
     color::metrics::{
@@ -19,7 +20,7 @@ use pleochroma::{
     geometry::{cuts::StandardGemCuts, tool::StoneGeometry},
     optics::{
         materials::GemMaterial,
-        raytracer::{Camera, LightingPreset, hash_u32},
+        raytracer::{Camera, hash_u32},
     },
     renderer::{
         denoise::{AtrousDenoiser, AtrousParams, GBuffers},
@@ -31,18 +32,15 @@ use pleochroma::{
 use std::time::Instant;
 
 /// Reference refractive index handed to the guide prepass, as the apps do for a typical
-/// coloured corundum/garnet-range stone (`DispersionModel::n_d`); any value above 1.0 turns
+/// colored corundum/garnet-range stone (`DispersionModel::n_d`); any value above 1.0 turns
 /// the path-signature walk on, which is the branch this training exists to reach.
 pub const TRAINING_N_D: f32 = 1.76;
 
 /// Scales `base` by `scale`, as `stages::scaled` does.
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "scale is a small positive PGO_SCALE factor; the rounded product is far below u32::MAX and saturating is fine"
-)]
+///
+/// `scale` is a small positive `PGO_SCALE` factor; the rounded product is far below `u32::MAX`.
 fn scaled_dim(base: u32, scale: f32, min: u32) -> u32 {
-    ((base as f32 * scale).round() as u32).max(min)
+    pleochroma::cast::f32_to_u32((base as f32 * scale).round()).max(min)
 }
 
 /// A deterministic, real-sized equirectangular HDR panorama: sky gradient, dim ground, one
@@ -105,7 +103,7 @@ fn guide_checksum(g: &GuideBuffers) -> f32 {
 /// export path use. Goes through the `_geom` entry the apps call.
 pub fn train_guide(scale: f32) -> f32 {
     let planes = StandardGemCuts::standard_round_brilliant();
-    let camera = Camera::new(0.6, 0.45, 2.4, 42.0);
+    let camera = Camera::new(0.6, 0.45, 2.4, 42.0).expect("a fixed pose is a valid camera");
     let mut checksum = 0.0f32;
     for (w, h) in [(800u32, 600u32), (1920, 1080)] {
         let (w, h) = (scaled_dim(w, scale, 64), scaled_dim(h, scale, 48));
@@ -134,7 +132,7 @@ pub fn train_guide(scale: f32) -> f32 {
 pub fn train_denoise_signature(scale: f32) -> f32 {
     let (w, h) = (scaled_dim(800, scale, 64), scaled_dim(600, scale, 48));
     let planes = StandardGemCuts::standard_round_brilliant();
-    let camera = Camera::new(0.6, 0.45, 2.4, 42.0);
+    let camera = Camera::new(0.6, 0.45, 2.4, 42.0).expect("a fixed pose is a valid camera");
     let guides = generate_guide_buffers_geom_with_index(
         w,
         h,
@@ -186,7 +184,7 @@ pub fn train_denoise_signature(scale: f32) -> f32 {
 
 /// Stage `tilt_sweep`: the whole-stone sweep entry points the apps call
 /// (`evaluate_all_axes_profiles_geom`, parallel, and the `_stepped_geom` variant the batch
-/// tilt engine uses), once each -- 724 raytrace evaluations apiece at `scale >= 1`, spread over
+/// tilt engine uses), once each -- 721 raytrace evaluations apiece at `scale >= 1`, spread over
 /// all cores. `stages::train_tilt` covers the per-azimuth inner function; this covers the sweep
 /// wrapper, the batch scheduler and the progress hook around it.
 ///
@@ -195,13 +193,12 @@ pub fn train_denoise_signature(scale: f32) -> f32 {
 pub fn train_tilt_sweep(scale: f32) -> f32 {
     let planes = StandardGemCuts::standard_round_brilliant();
     let geom = StoneGeometry::planes_only(&planes);
-    let env = LightingPreset::RingLights.studio(1.0, 0.85, 0.95);
     let mut checksum = 0.0f32;
 
     let t0 = Instant::now();
     let diamond = GemMaterial::diamond();
-    if scale >= 0.25 {
-        for axis in evaluate_all_axes_profiles_geom(geom, &diamond, env)
+    if scale_rules::runs_parallel_sweep(scale) {
+        for axis in evaluate_all_axes_profiles_geom(geom, &diamond)
             .iter()
             .filter(|axis| axis.measured)
         {
@@ -218,24 +215,18 @@ pub fn train_tilt_sweep(scale: f32) -> f32 {
         &[],
     );
     let mut steps = 0usize;
-    let share = scale.clamp(0.0, 1.0);
+    let share = scale_rules::sweep_share(scale);
     let stepped = evaluate_all_axes_profiles_stepped_geom(
         geom,
         &alexandrite,
-        env,
         &mut |progress: SweepProgress| {
             steps += 1;
-            // Truncation is fine: the limit is a share of a few hundred evaluations.
-            #[expect(
-                clippy::cast_possible_truncation,
-                clippy::cast_sign_loss,
-                reason = "a share of the evaluation count is far below usize::MAX"
-            )]
-            let limit = (progress.total as f32 * share).ceil() as usize;
-            share >= 1.0 || progress.done < limit.max(1)
+            scale_rules::sweep_continues(progress.done, progress.total, share)
         },
     );
-    // A stopped sweep returns `None`; the stage still ran its code.
+    // A stopped sweep returns `None`; the stage still ran its code. A sweep whose pose workers
+    // could not start did not run: the training stops there.
+    let stepped = stepped.unwrap_or_else(|error| panic!("tilt_sweep: {error}"));
     for axis in stepped.iter().flatten().filter(|axis| axis.measured) {
         checksum = f32::mul_add(axis.extinction.iter().sum::<f32>(), 1e-4, checksum);
     }

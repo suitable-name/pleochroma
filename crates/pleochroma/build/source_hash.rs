@@ -1,7 +1,6 @@
 //! The FNV-1a hash and the CRLF normalizer behind `PLEOCHROMA_SOURCE_HASH`.
 //!
-//! `build.rs` includes this file as a module, and `lib.rs` includes the same file under
-//! `#[cfg(test)]` so the tests below run (a build script has no test harness).
+//! `build.rs` and the tests of `pleochroma` use it through the `pleochroma-build` crate.
 
 /// The 64-bit FNV-1a offset basis. See
 /// <https://en.wikipedia.org/wiki/Fowler%E2%80%93Noll%E2%80%93Vo_hash_function>.
@@ -11,6 +10,7 @@ pub const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 
 /// Folds `bytes` into the running FNV-1a `hash`.
+#[must_use]
 pub fn fnv1a_update(mut hash: u64, bytes: &[u8]) -> u64 {
     for &b in bytes {
         hash ^= u64::from(b);
@@ -19,10 +19,19 @@ pub fn fnv1a_update(mut hash: u64, bytes: &[u8]) -> u64 {
     hash
 }
 
+/// Adds a source path and its normalized bytes to the source fingerprint.
+#[must_use]
+pub fn hash_input(mut hash: u64, relative_path: &str, contents: &[u8]) -> u64 {
+    hash = fnv1a_update(hash, relative_path.as_bytes());
+    hash = fnv1a_update(hash, &[0]);
+    fnv1a_update(hash, &normalize_crlf(contents))
+}
+
 /// Returns `contents` with every `\r\n` replaced by `\n`.
 ///
 /// A lone `\r` stays. A Windows checkout and a Linux checkout of byte-identical source then
 /// hash identically.
+#[must_use]
 pub fn normalize_crlf(contents: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(contents.len());
     let mut i = 0;

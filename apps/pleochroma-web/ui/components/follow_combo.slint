@@ -1,0 +1,47 @@
+import { ComboBox } from "std-widgets.slint";
+
+// A drop-down that shows what the model says, also after a pick that was refused. `picked` returns when the
+// model holds what was accepted.
+export component FollowCombo inherits Rectangle {
+    in property <[string]> options;
+    in property <int> index;
+    in property <bool> enabled: true;
+    in property <string> label;
+    in property <string> hint;
+    callback picked(int);
+
+    public function take_focus() { combo.focus(); }
+
+    // The text is written with the row: the standard combo looks the row up again from a text
+    // that still names the old one.
+    function show_model() {
+        if (combo.current-index != root.index) {
+            combo.current-index = root.index;
+            combo.current-value = root.options[root.index];
+        }
+    }
+
+    // The standard combo picks a row by itself when its list changes.
+    property <int> shown: combo.current-index;
+    init => { root.show_model(); }
+    changed index => { root.show_model(); }
+    changed shown => { root.show_model(); }
+
+    min-width: 0px;
+    min-height: combo.min-height;
+    preferred-height: combo.preferred-height;
+    vertical-stretch: 0;
+
+    combo := ComboBox {
+        width: 100%;
+        height: 100%;
+        model: root.options;
+        enabled: root.enabled;
+        accessible-label: root.label;
+        accessible-description: root.hint;
+        selected => {
+            root.picked(self.current-index);
+            root.show_model();
+        }
+    }
+}

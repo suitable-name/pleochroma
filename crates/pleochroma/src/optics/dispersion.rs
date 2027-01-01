@@ -34,6 +34,17 @@ const LINE_D_NM: f32 = 589.3;
 const LINE_F_NM: f32 = 486.1;
 /// The Fraunhofer C line (hydrogen red).
 const LINE_C_NM: f32 = 656.3;
+/// The Fraunhofer F line in micrometres, as the Cauchy conversions take it.
+const LINE_F_UM: f32 = 0.4861;
+/// The Fraunhofer C line in micrometres, as the Cauchy conversions take it.
+const LINE_C_UM: f32 = 0.6563;
+/// The Cauchy `B` (um^2) of a curve `n = A + B / lambda_um^2` per unit of its F-C interval:
+/// `1 / (1/F^2 - 1/C^2)`, about 1 / 1.9105. `B = (n_F - n_C) * this`. The one conversion every
+/// F-C figure of the crate uses.
+pub(crate) const CAUCHY_B_PER_F_MINUS_C: f32 =
+    1.0 / (1.0 / (LINE_F_UM * LINE_F_UM) - 1.0 / (LINE_C_UM * LINE_C_UM));
+/// The square of the sodium D wavelength in micrometres squared.
+pub(crate) const LINE_D_UM_SQUARED: f32 = 0.5893 * 0.5893;
 /// The Fraunhofer B line (oxygen, red), the long-wavelength end of the gemological dispersion
 /// interval.
 pub const LINE_B_NM: f32 = 686.7;
@@ -124,6 +135,8 @@ impl DispersionWarnings {
 fn band_samples() -> impl Iterator<Item = f32> {
     (0..=BAND_STEPS).map(|step| f32::from(step).mul_add(BAND_STEP_NM, VISIBLE_MIN_NM))
 }
+
+mod bounds;
 
 impl DispersionModel {
     /// The shortest wavelength (nm) of the visible band the renderer samples.

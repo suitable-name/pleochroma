@@ -1,27 +1,26 @@
 //! "Save" and "Save As": writes the design's self-contained `.psdd` file, and nothing beside it.
 //!
-//! The design's catalogue row also gets its cutting instructions (`.asc`) and the design file
-//! attached ([`write_back_to_catalogue`]).
+//! The design's library row also gets its cutting instructions (`.asc`) and the design file
+//! attached (`CatalogueSaves::write`, called by `NativeWriteJob::run` after the file is on disk).
 
+use crate::gui::messages::MessageKind;
+#[cfg(test)]
+use super::save_worker::{SavePrepInput, prepare_native_save};
 use super::{
-    CURRENT_NATIVE_PATH,
-    atomic_write::{WriteGate, write_file_atomically},
     autosave::setup_autosave_timer,
-    catalogue::write_back_to_catalogue,
+    catalogue::{DesignRow, design_row},
     confirm::{
-        StatusDecision, ask_write_confirm, confirm_keys, decide_write_status,
-        setup_write_confirm_dialog_callbacks,
+        PickedDestination, StatusDecision, approve_final_path, ask_write_confirm, confirm_keys,
+        decide_write_status, setup_write_confirm_dialog_callbacks,
     },
-    design_meta::prepare_design_extras,
-    design_paths::{
-        ensure_design_extension, path_belongs_to_schedule_name, schedule_name_for_design_path,
-    },
+    design_paths::{ensure_design_extension, schedule_name_for_design_path},
     picker::{PickKind, pick_file, suggested_design_file_name},
-    save_finish::{WriteNativeOutcome, finish_save_native_success},
-    save_helpers::{
-        catalogue_asc_reusing_solve, custom_material_snapshot_for_save, degenerate_marker_header,
-        design_file_text, snapshot_custom_materials, stamp_source_entry_footnote,
-    },
+    recovery::{ContentRevision, DocumentEpoch},
+    save_decision::SaveDecision,
+    save_finish::finish_save_decision,
+    save_helpers::apply_closure_marker,
+    save_pipeline::{FollowUp, SavePipeline, SaveTicket, follow_up_of},
+    save_worker::SaveDestination,
     solve::{SolveFailure, resolve_solve_at},
 };
 use crate::{
@@ -29,50 +28,58 @@ use crate::{
     bridge::{library::source::LibrarySource, render_thread::RenderContext},
     gui::{
         editor::state::{DesignFileExtras, EditorState},
+        pickers::save_dialog_asks,
         show_toast,
     },
+    publish::{FinalTarget, write_queue::WriteRequest},
 };
 use pleochroma::{
     geometry::{meet_solver::SolvedTier, stone_metrics::ExternalProportions},
     optics::materials::GemMaterial,
 };
-use pleochroma_cut_core::{
-    Design,
-    native::{CatalogueAsc, DesignExtras},
-};
+use pleochroma_cut_core::Design;
+use pleochroma_editor::session::SavePoint;
 use pleochroma_vault::db::sqlite::Database;
+use preparation::{PendingPreparation, SaveContent};
 use slint::ComponentHandle;
 use std::{
     cell::RefCell,
     path::{Path, PathBuf},
     rc::Rc,
-    sync::{Arc, Mutex, atomic::Ordering},
-    time::Instant,
+    sync::{Arc, Mutex},
+    time::Duration,
 };
 
-/// The remembered `.psdd` file of this design ([`CURRENT_NATIVE_PATH`]), when it belongs to
-/// the design: its stem must match the recorded name `asc_filename`. Otherwise a design loaded
-/// over another one (a catalogue Load Selected) would overwrite that other file.
-///
-/// `None` falls back to the Save As dialog, for a new, catalogue or bare `.asc` design, or a
-/// recovered autosave.
-fn known_save_target(st: &EditorState) -> Option<PathBuf> {
-    let path = CURRENT_NATIVE_PATH.with(|cell| cell.borrow().clone())?;
-    let name = st.asc_filename.as_deref()?;
-    path_belongs_to_schedule_name(&path, name).then_some(path)
-}
+mod preparation;
+mod writing;
 
-/// What one Save needs: the state snapshot, the destination and the shared handles. It is one
-/// `Clone` struct so each continuation, and the background write, can take an owned copy.
+#[cfg(test)]
+pub(super) use row_tests::replaced_row;
+
+/// What every save of this window needs.
 #[derive(Clone)]
-struct NativeSaveContext {
+pub(super) struct SaveHandles {
     state: Rc<RefCell<EditorState>>,
-    /// The `.psdd` file being written.
-    native_path: PathBuf,
     db: Arc<Mutex<Database>>,
     source: Arc<Mutex<LibrarySource>>,
     render_ctx: Arc<Mutex<RenderContext>>,
-    /// The design's recorded schedule name (`<stem>.asc`): the catalogue row's file
+    pipeline: Rc<SavePipeline>,
+}
+
+fn known_save_target(st: &EditorState) -> Option<PathBuf> {
+    st.native_path().map(Path::to_path_buf)
+}
+
+/// What one Save needs: the state snapshot, the destination and the shared handles. It is one
+/// context owned by each stage until publication finishes.
+struct NativeSaveContext {
+    state: Rc<RefCell<EditorState>>,
+    /// The `.psdd` file being written.
+    destination: SaveDestination,
+    db: Arc<Mutex<Database>>,
+    source: Arc<Mutex<LibrarySource>>,
+    custom_materials: Arc<Vec<GemMaterial>>,
+    /// The design's recorded schedule name (`<stem>.asc`): the library row's file
     /// name and the editor's default export name; no such file is written here.
     asc_filename: String,
     original_asc_text: Option<String>,
@@ -83,60 +90,29 @@ struct NativeSaveContext {
     /// overlays the library row onto, see `design_meta`.
     file_extras: DesignFileExtras,
     /// `EditorState::generation` when `design` was cloned out of `state`, before the solve
-    /// and the write. [`finish_save_native_success`] marks the design clean at this value.
+    /// and the write. `finish_save_native_success` marks the design clean at this value.
     /// The live generation would mark edits made during the save as clean.
-    snapshot_generation: u64,
+    revision: ContentRevision,
+    save_point: SavePoint,
+    epoch: Arc<DocumentEpoch>,
+    request: WriteRequest,
+    decision: Option<SaveDecision>,
+    source_entry_id: Option<i64>,
+    /// The library row the title, marks and files come from.
+    row: DesignRow,
+    /// The save counts as running while the context lives.
+    ticket: SaveTicket,
 }
 
-thread_local! {
-    /// The `Rc<RefCell<EditorState>>` that the background write hands back to
-    /// [`finish_save_native_success`]. An `Rc` cannot cross into a spawned thread, so it is
-    /// kept here on the UI thread and only its key crosses.
-    static PENDING_NATIVE_SAVE_STATE: RefCell<std::collections::HashMap<u64, Rc<RefCell<EditorState>>>> =
-        RefCell::new(std::collections::HashMap::new());
-    static NEXT_NATIVE_SAVE_KEY: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-    /// Saves whose preparation ([`prepare_native_save`]) is still running, by sequence
-    /// number. The context stays on the UI thread, and only the number crosses.
-    static PENDING_NATIVE_PREPARE: RefCell<std::collections::HashMap<u64, NativeSaveContext>> =
-        RefCell::new(std::collections::HashMap::new());
-    /// The sequence number of the newest Save started; numbers begin at 1.
-    static PREPARE_SEQ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-    /// The sequence number of the newest prepared Save that reached the writer gate, so an
-    /// older preparation finishing late is dropped instead of overwriting a newer file.
-    static LAST_LANDED_PREPARE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-    /// The single-writer gate in front of [`start_native_write_thread`]: a Save that
-    /// reaches the disk write while an earlier one is still writing is parked here
-    /// (the newest wins) and started when the earlier one reports in, instead of
-    /// racing it on the same files.
-    static NATIVE_WRITE_GATE: RefCell<WriteGate<(NativeSaveContext, CatalogueAsc, String)>> =
-        const { RefCell::new(WriteGate::new()) };
-}
-
-/// Forgets the saves a previous main window left in flight: the editor states parked for a
-/// running write, the prepared-save contexts (each holds the design library handle) and the
-/// write gate's parked request. A write thread still running only finds nothing to report to.
-/// See `gui::window_release`.
-pub(super) fn release_window_state() {
-    let states = PENDING_NATIVE_SAVE_STATE.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
-    let prepared = PENDING_NATIVE_PREPARE.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
-    let gate =
-        NATIVE_WRITE_GATE.with(|cell| std::mem::replace(&mut *cell.borrow_mut(), WriteGate::new()));
-    // Dropped with every cell released.
-    drop(states);
-    drop(prepared);
-    drop(gate);
-}
-
-/// Names this module's holders in `out` while they are still set. See
-/// `gui::window_release::live_holders`.
-#[cfg(feature = "ui-harness")]
-pub(super) fn note_holders(out: &mut Vec<&'static str>) {
-    if PENDING_NATIVE_PREPARE.with(|cell| !cell.borrow().is_empty()) {
-        out.push("editor::native_io::save PENDING_NATIVE_PREPARE (vault)");
+impl NativeSaveContext {
+    fn is_installed(&self) -> bool {
+        is_open_document(&self.state, &self.epoch)
     }
-    if PENDING_NATIVE_SAVE_STATE.with(|cell| !cell.borrow().is_empty()) {
-        out.push("editor::native_io::save PENDING_NATIVE_SAVE_STATE");
-    }
+}
+
+/// Whether `state` is the open editor and still holds the document of `epoch`.
+fn is_open_document(state: &Rc<RefCell<EditorState>>, epoch: &Arc<DocumentEpoch>) -> bool {
+    super::is_live_editor_state(state) && Arc::ptr_eq(state.borrow().document_epoch(), epoch)
 }
 
 /// The shared tail of [`quick_save_native`] and [`save_native_via_dialog`], once the target
@@ -144,38 +120,56 @@ pub(super) fn note_holders(out: &mut Vec<&'static str>) {
 /// UI thread ([`resolve_solve_at`] and `decide_write_status`), asks [`ask_write_confirm`] only
 /// when there is a problem, then calls [`write_native_save`].
 ///
-/// A solve displaced by a newer request ([`SolveFailure::Superseded`]) says nothing about the
-/// geometry, so the save is abandoned with a toast and nothing is written.
+/// A solve displaced by a newer request ([`SolveFailure::Superseded`]) or ended by the window
+/// closing ([`SolveFailure::WindowClosed`]) says nothing about the geometry, so the save is
+/// abandoned with a toast, nothing is written and no question is asked.
 fn finish_native_save(ui: &MainWindow, design: Design, ctx: NativeSaveContext) {
+    if !ctx.is_installed() {
+        return;
+    }
     // Tagged with the snapshot generation, so an older cached solve is never used.
-    let snapshot_generation = ctx.snapshot_generation;
+    let snapshot_generation = ctx.revision.geometry;
     resolve_solve_at(
         ui,
         Arc::new(design),
         snapshot_generation,
         move |ui, design, solved_result| {
             crate::gui::editor::stall_guard::stall_guard("native_save_status_resolved", || {
+                if !ctx.is_installed() {
+                    return;
+                }
                 let solved_result = match solved_result {
                     Ok(solved) => Ok(solved),
                     Err(SolveFailure::Failed(message)) => Err(message),
+                    Err(SolveFailure::WindowClosed) => {
+                        show_toast(
+                            ui,
+                            "Save was not finished because the window was closed. Nothing was \
+                             written.",
+                            MessageKind::Error,
+                        );
+                        return;
+                    }
+                    Err(SolveFailure::NotStarted(sentence)) => {
+                        let text = format!("{sentence} Nothing was written; save again.");
+                        show_toast(ui, &text, MessageKind::Error);
+                        return;
+                    }
                     Err(SolveFailure::Superseded) => {
-                        // Clears any `after_save` continuation, so a later unrelated save
-                        // cannot run it.
-                        ctx.state.borrow_mut().after_save = None;
                         show_toast(
                             ui,
                             "Save was interrupted by a newer save or export. Nothing was \
                              written; save again.",
-                            "error",
+                            MessageKind::Error,
                         );
                         return;
                     }
                 };
-                let solved = solved_result.as_ref().ok().cloned();
+
                 match decide_write_status(&design, solved_result.as_deref().map_err(String::as_str))
                 {
                     StatusDecision::Fine => {
-                        write_native_save(ui, &design, solved.as_deref(), None, &ctx);
+                        write_native_save(ui, design, solved_result.ok(), None, ctx);
                     }
                     StatusDecision::NeedsConfirm(message) => {
                         let heading_message = format!(
@@ -191,10 +185,10 @@ fn finish_native_save(ui: &MainWindow, design: Design, ctx: NativeSaveContext) {
                             move |ui| {
                                 write_native_save(
                                     ui,
-                                    &design,
-                                    solved.as_deref(),
+                                    design,
+                                    solved_result.ok(),
                                     Some(&message),
-                                    &ctx,
+                                    ctx,
                                 );
                             },
                         );
@@ -205,320 +199,64 @@ fn finish_native_save(ui: &MainWindow, design: Design, ctx: NativeSaveContext) {
     );
 }
 
-/// Parks `state` in [`PENDING_NATIVE_SAVE_STATE`] under a fresh key and returns that key.
-/// `Rc<RefCell<EditorState>>` is not `Send`, so only the `u64` key crosses into the write thread.
-fn stash_native_save_state(state: &Rc<RefCell<EditorState>>) -> u64 {
-    let state_key = NEXT_NATIVE_SAVE_KEY.with(|c| {
-        let key = c.get();
-        c.set(key + 1);
-        key
-    });
-    PENDING_NATIVE_SAVE_STATE.with(|cell| {
-        cell.borrow_mut().insert(state_key, Rc::clone(state));
-    });
-    state_key
-}
-
-/// The input of [`prepare_native_save`], as plain `Send` data. The UI thread only takes this
-/// snapshot: reading the library row with its attachments and serialising can take seconds,
-/// under a DB mutex that other workers wait on.
-struct SavePrepInput {
-    design: Design,
-    solved: Option<Vec<SolvedTier>>,
-    placeholder_note: Option<&'static str>,
-    db: Arc<Mutex<Database>>,
-    source_entry_id: Option<i64>,
-    file_extras: DesignFileExtras,
-    original_asc_text: Option<String>,
-    printed_proportions: Option<ExternalProportions>,
-    history_entries: Vec<String>,
-    custom_materials: Arc<Vec<GemMaterial>>,
-}
-
-/// What [`prepare_native_save`] hands back to the UI thread.
-struct PreparedNativeSave {
-    /// The catalogue row's cutting instructions and the draft verdict.
-    asc: CatalogueAsc,
-    design_text: String,
-    /// Remembered on the editor state so the next Save starts from what this one wrote --
-    /// above all the generated `id`, which must not change from one Save to the next.
-    file_extras: DesignFileExtras,
-}
-
-/// The worker half of a Save: reads the custom-material row and the library row (locking the
-/// DB mutex here, never on the UI thread), then builds the `.asc` and the design file's text.
-/// It does not write to disk.
-///
-/// # Errors
-///
-/// A ready-to-toast message: the row could not be read, the attachments exceed the file's
-/// limit, or the serialiser refused a value.
-fn prepare_native_save(input: SavePrepInput) -> Result<PreparedNativeSave, String> {
-    let SavePrepInput {
-        design,
-        solved,
-        placeholder_note,
-        db,
-        source_entry_id,
-        file_extras,
-        original_asc_text,
-        printed_proportions,
-        history_entries,
-        custom_materials,
-    } = input;
-    // See `custom_material_snapshot_for_save`'s own doc comment.
-    let custom_material = custom_material_snapshot_for_save(&design, &db);
-    // The `[meta]` table and attachments: the design's loaded ones overlaid with its
-    // library row. Oversize attachments end the save here with a message.
-    let prepared_extras = prepare_design_extras(&db, source_entry_id, &file_extras)?;
-    let design_extras = DesignExtras {
-        custom_material: custom_material.as_ref(),
-        history_entries: &history_entries,
-        metadata: Some(&prepared_extras.metadata),
-        attachments: &prepared_extras.attachments,
-    };
-    let asc = catalogue_asc_reusing_solve(
-        &design,
-        solved.as_deref(),
-        original_asc_text.as_deref(),
-        placeholder_note,
-        &custom_materials,
-    )
-    .map_err(|e| e.to_string())?;
-    let design_text = design_file_text(
-        &design,
-        printed_proportions.as_ref(),
-        &design_extras,
-        asc.draft_reason.is_some(),
-    )?;
-    Ok(PreparedNativeSave {
-        asc,
-        design_text,
-        file_extras: DesignFileExtras::new(prepared_extras.metadata, prepared_extras.attachments),
-    })
-}
-
 /// The write half of a Save. The UI thread snapshots the state, a worker builds the `.asc` and
-/// the design file's text ([`prepare_native_save`]), and then a second background thread
-/// writes the file ([`write_file_atomically`]) and the catalogue row
-/// ([`write_back_to_catalogue`]), with the files written first.
+/// the design file's text ([`preparation::prepare`]), and then a second worker publishes the
+/// file and then writes the library row.
 ///
 /// `header_message` is set only when the cutter confirmed a "not a closed solid" write. It is
 /// stamped into `design.meta.headers` before serialising, so the file matches the bytes
 /// written. The file's `draft` flag is set when the design did not solve.
 ///
-/// If two Saves are issued back to back, a preparation that finishes after a newer one has
-/// landed is dropped (see [`land_prepared_native_save`]).
+/// Saves of one document run one after the other ([`SavePipeline`]), and the queue of the
+/// destination orders the writes of a Save and a Save As: it drops a request that is older than
+/// a published one (`write_queue`).
 fn write_native_save(
     ui: &MainWindow,
-    design: &Design,
-    solved: Option<&[SolvedTier]>,
+    design: Arc<Design>,
+    solved: Option<Vec<SolvedTier>>,
     header_message: Option<&str>,
-    ctx: &NativeSaveContext,
+    ctx: NativeSaveContext,
 ) {
-    let mut design = design.clone();
-    if let Some(message) = header_message
-        && let Some(header) = degenerate_marker_header(&design.meta.headers, message)
-    {
-        design.meta.headers.insert(0, header);
-    }
-    let input = SavePrepInput {
-        design,
-        solved: solved.map(<[SolvedTier]>::to_vec),
-        // A design reconstructed from a catalogue's bare angle table has every mast
-        // fabricated as `0.0`. `catalogue_asc` stamps
-        // `pleochroma_formats::asc::mark_reconstructed` when told so, which is what stops
-        // the catalogue's `.asc` from passing for a real cut instruction.
-        placeholder_note: ctx
-            .used_placeholder
-            .then_some("angle-table reconstruction, no attached .asc"),
-        db: Arc::clone(&ctx.db),
-        source_entry_id: ctx.state.borrow().source_entry_id,
-        file_extras: ctx.file_extras.clone(),
-        original_asc_text: ctx.original_asc_text.clone(),
-        printed_proportions: ctx.printed_proportions,
-        history_entries: ctx.history_entries.clone(),
-        // So a custom material writes its own refractive index (see `snapshot_custom_materials`).
-        custom_materials: snapshot_custom_materials(&ctx.render_ctx),
-    };
-    let seq = PREPARE_SEQ.with(|c| {
-        let seq = c.get() + 1;
-        c.set(seq);
-        seq
-    });
-    PENDING_NATIVE_PREPARE.with(|cell| {
-        cell.borrow_mut().insert(seq, ctx.clone());
-    });
-    let ui_weak = ui.as_weak();
-    std::thread::spawn(move || {
-        let result = prepare_native_save(input);
-        let _ = ui_weak.upgrade_in_event_loop(move |ui| {
-            land_prepared_native_save(&ui, seq, result);
-        });
-    });
-}
-
-/// [`write_native_save`]'s UI-thread tail: starts the disk write for a prepared save, or
-/// toasts why none can be written. A result older than one that already landed is dropped.
-fn land_prepared_native_save(
-    ui: &MainWindow,
-    seq: u64,
-    result: Result<PreparedNativeSave, String>,
-) {
-    let Some(ctx) = PENDING_NATIVE_PREPARE.with(|cell| cell.borrow_mut().remove(&seq)) else {
-        return;
-    };
-    if LAST_LANDED_PREPARE.with(std::cell::Cell::get) > seq {
+    if !ctx.is_installed() {
         return;
     }
-    LAST_LANDED_PREPARE.with(|c| c.set(seq));
-    match result {
-        Ok(prepared) => {
-            ctx.state.borrow_mut().file_extras = prepared.file_extras;
-            spawn_native_save_write(ui, &ctx, prepared.asc, prepared.design_text);
-        }
-        Err(e) => {
-            // Clears any `after_save` continuation, so a later unrelated save cannot run it.
-            ctx.state.borrow_mut().after_save = None;
-            show_toast(ui, &format!("Cannot save: {e}"), "error");
-        }
-    }
-}
-
-/// The background-thread tail of [`write_native_save`], split out to keep that function under
-/// clippy's `too_many_lines` limit. It hands the save to the single-writer gate
-/// ([`NATIVE_WRITE_GATE`]): the write starts now, or waits, and the newest waiting save wins.
-/// Two quick saves therefore never race on the same file.
-fn spawn_native_save_write(
-    ui: &MainWindow,
-    ctx: &NativeSaveContext,
-    asc: CatalogueAsc,
-    design_text: String,
-) {
-    let admitted = NATIVE_WRITE_GATE.with(|gate| {
-        gate.borrow_mut()
-            .admit((ctx.clone(), asc, design_text), Instant::now())
-    });
-    if let Some((ctx, asc, design_text)) = admitted {
-        start_native_write_thread(ui, &ctx, asc, design_text);
-    }
-}
-
-/// Runs on the UI thread when a save's writer reports in: frees the gate and starts
-/// the save parked behind it, if any.
-fn release_native_write_gate(ui: &MainWindow) {
-    let next = NATIVE_WRITE_GATE.with(|gate| gate.borrow_mut().release(Instant::now()));
-    if let Some((ctx, asc, design_text)) = next {
-        start_native_write_thread(ui, &ctx, asc, design_text);
-    }
-}
-
-/// Spawns the thread that does the actual disk write ([`write_file_atomically`]) and
-/// catalogue write-back ([`write_back_to_catalogue`]), then reports the outcome back on
-/// the UI thread via [`finish_save_native_success`] or an error toast, and finally
-/// frees the writer gate.
-fn start_native_write_thread(
-    ui: &MainWindow,
-    ctx: &NativeSaveContext,
-    asc: CatalogueAsc,
-    design_text: String,
-) {
-    let native_path = ctx.native_path.clone();
-    let asc_filename = ctx.asc_filename.clone();
-    let snapshot_generation = ctx.snapshot_generation;
-    let db = Arc::clone(&ctx.db);
-    let db_for_finish = Arc::clone(&ctx.db);
-    let source_for_finish = Arc::clone(&ctx.source);
-    let source_entry_id = ctx.state.borrow().source_entry_id;
-    let state_key = stash_native_save_state(&ctx.state);
-    let ui_weak = ui.as_weak();
-    std::thread::spawn(move || {
-        if let Some(parent) = native_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let write_result = write_file_atomically(&native_path, &design_text);
-        let outcome = write_result.map(|()| {
-            let design_filename = native_path
-                .file_name()
-                .map_or_default(|n| n.to_string_lossy().into_owned());
-            // The file is written first. A catalogue failure is reported with the outcome
-            // and never undoes the file write.
-            let catalogue = write_back_to_catalogue(
-                &db,
-                source_entry_id,
-                &asc_filename,
-                &asc.asc_text,
-                &design_filename,
-                &design_text,
-            );
-            WriteNativeOutcome {
-                native_path: native_path.clone(),
-                asc_filename: asc_filename.clone(),
-                asc,
-                catalogue,
-                // Carried through to the UI thread unchanged.
-                snapshot_generation,
-            }
-        });
-        let _ = ui_weak.upgrade_in_event_loop(move |ui| {
-            report_native_save_outcome(&ui, state_key, outcome, &db_for_finish, &source_for_finish);
-            release_native_write_gate(&ui);
-        });
-    });
-}
-
-/// [`start_native_write_thread`]'s UI-thread tail: hands a landed write to
-/// [`finish_save_native_success`], or toasts the failure.
-fn report_native_save_outcome(
-    ui: &MainWindow,
-    state_key: u64,
-    outcome: Result<WriteNativeOutcome, String>,
-    db: &Arc<Mutex<Database>>,
-    source: &Arc<Mutex<LibrarySource>>,
-) {
-    let Some(state) = PENDING_NATIVE_SAVE_STATE.with(|cell| cell.borrow_mut().remove(&state_key))
-    else {
-        return;
+    let mut design = Arc::unwrap_or_clone(design);
+    apply_closure_marker(&mut design, header_message);
+    let content = SaveContent {
+        design: Arc::new(design),
+        solved: solved.map(Arc::new),
     };
-    match outcome {
-        Ok(outcome) => {
-            crate::gui::editor::stall_guard::stall_guard("native_save_write_complete", || {
-                finish_save_native_success(ui, &state, outcome, db, source);
-            });
-        }
-        Err(message) => {
-            // Clears any `after_save` continuation, so a later unrelated save cannot run it.
-            state.borrow_mut().after_save = None;
-            show_toast(ui, &message, "error");
-        }
-    }
+    preparation::prepare(ui, PendingPreparation { ctx, content });
+}
+
+/// A save whose thread the system refused: nothing was written, so the design stays as it is.
+fn report_refused_save(ui: &MainWindow, error: &std::io::Error) {
+    show_toast(
+        ui,
+        &format!("Could not start saving ({error}). Nothing was saved."),
+        MessageKind::Error,
+    );
 }
 
 /// Quick save: writes straight to the known `native_path` ([`known_save_target`]) with no
 /// dialog. Quick and dialog saves both go through [`finish_native_save`].
 fn quick_save_native(
     ui: &MainWindow,
-    state: &Rc<RefCell<EditorState>>,
+    handles: &SaveHandles,
     native_path: &Path,
-    db: &Arc<Mutex<Database>>,
-    source: &Arc<Mutex<LibrarySource>>,
-    render_ctx: &Arc<Mutex<RenderContext>>,
+    decision: Option<SaveDecision>,
 ) {
-    let (mut design, saved) = {
-        let st = state.borrow();
-        (st.design.clone(), SavedState::capture(&st))
+    let (design, saved) = {
+        let mut st = handles.state.borrow_mut();
+        (st.design.clone(), SavedState::capture(&mut st, decision))
     };
-    // The source row id, so a re-import links back to it (see `stamp_source_entry_footnote`).
-    stamp_source_entry_footnote(&mut design.meta.footnotes, saved.source_entry_id);
     finish_native_save(
         ui,
         design,
         saved.into_context(
-            state,
-            native_path.to_path_buf(),
-            db,
-            source,
-            render_ctx,
+            handles,
+            SaveDestination::Own(native_path.to_path_buf()),
+            RenderContext::custom_catalog(&handles.render_ctx),
             None,
         ),
     );
@@ -527,62 +265,74 @@ fn quick_save_native(
 /// The `state` data a save snapshots before its (asynchronous) solve and write start.
 struct SavedState {
     asc_filename: Option<String>,
-    suggested_name: String,
     original_asc_text: Option<String>,
     printed_proportions: Option<ExternalProportions>,
     source_entry_id: Option<i64>,
+    row: DesignRow,
     used_placeholder: bool,
     history_entries: Vec<String>,
     file_extras: DesignFileExtras,
-    /// `generation` when the design was cloned (see [`NativeSaveContext::snapshot_generation`]).
-    snapshot_generation: u64,
+    /// The geometry and metadata revisions when the design was cloned.
+    revision: ContentRevision,
+    save_point: SavePoint,
+    epoch: Arc<DocumentEpoch>,
+    request: WriteRequest,
+    decision: Option<SaveDecision>,
 }
 
 impl SavedState {
     /// Snapshots everything a save reads from `st`.
-    fn capture(st: &EditorState) -> Self {
+    fn capture(st: &mut EditorState, decision: Option<SaveDecision>) -> Self {
         Self {
             asc_filename: st.asc_filename.clone(),
-            suggested_name: suggested_design_file_name(st),
             original_asc_text: st.original_asc_text.clone(),
-            printed_proportions: st.printed_proportions,
+            printed_proportions: st.session.printed_proportions(),
             source_entry_id: st.source_entry_id,
+            row: design_row(st),
             used_placeholder: st.used_placeholder,
             // Written into every native save (see `DesignExtras::history_entries`).
-            history_entries: st.history.description_log().to_vec(),
+            history_entries: st.history().description_log().to_vec(),
             // The `[meta]` states the design's RI range choice, so a Save after an Undo writes
             // the reverted one.
             file_extras: st.file_extras_for_write(),
-            snapshot_generation: st.generation.load(Ordering::Relaxed),
+            revision: st.content_revision(),
+            save_point: st.session.save_point(),
+            epoch: Arc::clone(st.document_epoch()),
+            request: WriteRequest::new(st.document_epoch().id(), decision.is_none()),
+            decision,
         }
     }
 
-    /// The write context for saving to `native_path`. `schedule_name` overrides the
-    /// recorded schedule name (a Save As names the design after the new file); `None`
-    /// keeps the design's own, which a quick save always has (`known_save_target`
-    /// requires it).
+    /// The write context for saving to `destination`; the save counts as running from here on.
+    /// `schedule_name` overrides the recorded schedule name (a Save As names the design after the
+    /// new file); `None` keeps the design's own name.
     fn into_context(
         self,
-        state: &Rc<RefCell<EditorState>>,
-        native_path: PathBuf,
-        db: &Arc<Mutex<Database>>,
-        source: &Arc<Mutex<LibrarySource>>,
-        render_ctx: &Arc<Mutex<RenderContext>>,
+        handles: &SaveHandles,
+        destination: SaveDestination,
+        custom_materials: Arc<Vec<GemMaterial>>,
         schedule_name: Option<String>,
     ) -> NativeSaveContext {
         NativeSaveContext {
-            state: Rc::clone(state),
-            native_path,
-            db: Arc::clone(db),
-            source: Arc::clone(source),
-            render_ctx: Arc::clone(render_ctx),
+            ticket: handles.pipeline.begin(&self.epoch),
+            state: Rc::clone(&handles.state),
+            destination,
+            db: Arc::clone(&handles.db),
+            source: Arc::clone(&handles.source),
+            custom_materials,
             asc_filename: schedule_name.or(self.asc_filename).unwrap_or_default(),
             original_asc_text: self.original_asc_text,
             printed_proportions: self.printed_proportions,
             used_placeholder: self.used_placeholder,
             history_entries: self.history_entries,
             file_extras: self.file_extras,
-            snapshot_generation: self.snapshot_generation,
+            revision: self.revision,
+            save_point: self.save_point,
+            epoch: self.epoch,
+            request: self.request,
+            decision: self.decision,
+            source_entry_id: self.source_entry_id,
+            row: self.row,
         }
     }
 }
@@ -591,59 +341,110 @@ impl SavedState {
 /// when [`known_save_target`] has no answer, and the body of `EditorModel.save_native_as`,
 /// which saves to a different file.
 ///
-/// The OS dialog asks before replacing a file, and the replaced copy is kept as a `.bak`. The
-/// design is recorded under the chosen file's name from then on.
-fn save_native_via_dialog(
-    ui: &MainWindow,
-    state: &Rc<RefCell<EditorState>>,
-    db: &Arc<Mutex<Database>>,
-    source: &Arc<Mutex<LibrarySource>>,
-    render_ctx: &Arc<Mutex<RenderContext>>,
-) {
-    let (mut design, saved) = {
-        let st = state.borrow();
-        (st.design.clone(), SavedState::capture(&st))
+/// The dialog asks before it replaces a file; the window asks only about a backup, or about a
+/// name the dialog did not show. The disk is looked at on a worker ([`approve_final_path`]).
+/// The replaced copy is kept as a `.bak`, and the design is recorded under the chosen file's
+/// name from then on.
+///
+/// The design is copied when the destination is settled ([`save_to_approved`]), so the file
+/// holds what is on screen then.
+fn save_native_via_dialog(ui: &MainWindow, handles: &SaveHandles, decision: Option<SaveDecision>) {
+    let (default_name, asked_for) = {
+        let st = handles.state.borrow();
+        (
+            suggested_design_file_name(&st),
+            Arc::clone(st.document_epoch()),
+        )
     };
-    // See `stamp_source_entry_footnote`'s own doc comment.
-    stamp_source_entry_footnote(&mut design.meta.footnotes, saved.source_entry_id);
 
-    // The picker runs on a background thread; `state` is not borrowed across it.
-    let state_for_pick = Rc::clone(state);
-    let db_for_pick = Arc::clone(db);
-    let source_for_pick = Arc::clone(source);
-    let render_ctx_for_pick = Arc::clone(render_ctx);
-    let default_name = saved.suggested_name.clone();
+    // The picker runs on a background thread; the editor state is not borrowed across it.
+    let handles_for_pick = handles.clone();
     pick_file(
         ui,
         PickKind::SaveDesign { default_name },
         move |ui, picked| {
             // A dismissed dialog needs no toast.
             let Some(picked) = picked else {
-                // No save lands after all: clear any `after_save` continuation, so a later
-                // unrelated save cannot run it.
-                state_for_pick.borrow_mut().after_save = None;
                 return;
             };
-            let native_path = ensure_design_extension(picked);
-            let schedule_name = schedule_name_for_design_path(&native_path);
-            finish_native_save(
-                ui,
-                design,
-                saved.into_context(
-                    &state_for_pick,
-                    native_path,
-                    &db_for_pick,
-                    &source_for_pick,
-                    &render_ctx_for_pick,
-                    Some(schedule_name),
-                ),
-            );
+            approve_final_path(ui, picked_design(picked), move |ui, target| {
+                save_to_approved(ui, &handles_for_pick, &asked_for, target, decision);
+            });
         },
     );
 }
 
-/// `db`/`source`: Save's own catalogue write-back needs them (see
-/// [`write_back_to_catalogue`]), threaded in from
+/// The destination a Save As asks about: the name as the dialog gave it, and the design file
+/// that is written for it.
+pub(super) fn picked_design(picked: PathBuf) -> PickedDestination {
+    PickedDestination {
+        path: ensure_design_extension(picked.clone()),
+        picked,
+        native_backup: true,
+        library: None,
+        dialog_asked: save_dialog_asks(),
+    }
+}
+
+/// What a Save As does once its destination is settled.
+#[derive(Debug, PartialEq, Eq)]
+enum AfterDialog {
+    WindowGone,
+    OtherDesign,
+    GoOn,
+}
+
+/// Whether the window is still there and holds the design the dialog was opened for.
+const fn after_dialog(live: bool, same_document: bool) -> AfterDialog {
+    match (live, same_document) {
+        (false, _) => AfterDialog::WindowGone,
+        (true, false) => AfterDialog::OtherDesign,
+        (true, true) => AfterDialog::GoOn,
+    }
+}
+
+/// The rest of a Save As: takes the design as it is now and saves it to `target`.
+fn save_to_approved(
+    ui: &MainWindow,
+    handles: &SaveHandles,
+    asked_for: &Arc<DocumentEpoch>,
+    target: FinalTarget,
+    decision: Option<SaveDecision>,
+) {
+    match after_dialog(
+        super::is_live_editor_state(&handles.state),
+        super::is_live_document_epoch(asked_for),
+    ) {
+        AfterDialog::WindowGone => return,
+        AfterDialog::OtherDesign => {
+            show_toast(
+                ui,
+                "Another design was opened while the Save dialog was open. Nothing was saved.",
+                MessageKind::Warning,
+            );
+            return;
+        }
+        AfterDialog::GoOn => {}
+    }
+    if !crate::gui::editor::drain_pending_edits(ui) {
+        return;
+    }
+    let (design, saved) = {
+        let mut st = handles.state.borrow_mut();
+        (st.design.clone(), SavedState::capture(&mut st, decision))
+    };
+    let custom_materials = RenderContext::custom_catalog(&handles.render_ctx);
+    let schedule_name = schedule_name_for_design_path(target.path());
+    let ctx = saved.into_context(
+        handles,
+        SaveDestination::Approved(target),
+        custom_materials,
+        Some(schedule_name),
+    );
+    finish_native_save(ui, design, ctx);
+}
+
+/// `db` and `source` are for the library row that a Save writes. They are threaded in from
 /// `gui::editor::setup_editor_callbacks`'s call site.
 pub(in crate::gui::editor) fn setup_save_native_callback(
     ui: &MainWindow,
@@ -657,72 +458,132 @@ pub(in crate::gui::editor) fn setup_save_native_callback(
     super::remember_editor_state(state);
     setup_dirty_tracking(ui, state);
     setup_autosave_timer(ui, state, db);
-    setup_write_confirm_dialog_callbacks(ui, state);
-    let state_save = Rc::clone(state);
-    let db_save = Arc::clone(db);
-    let source_save = Arc::clone(source);
-    let render_ctx_save = Arc::clone(render_ctx);
+    setup_write_confirm_dialog_callbacks(ui);
+    let handles = SaveHandles {
+        state: Rc::clone(state),
+        db: Arc::clone(db),
+        source: Arc::clone(source),
+        render_ctx: Arc::clone(render_ctx),
+        pipeline: Rc::new(SavePipeline::default()),
+    };
+    wake_follow_ups(ui, &handles);
+    let handles_save = handles.clone();
     let ui_weak = ui.as_weak();
     ui.global::<EditorModel>().on_save_native(move || {
         let Some(ui) = ui_weak.upgrade() else {
             return;
         };
         crate::gui::editor::stall_guard::stall_guard("save_native", || {
-            // Quick save to the known location when there is one, else the dialog.
-            let known = {
-                let st = state_save.borrow();
-                known_save_target(&st)
-            };
-            match known {
-                Some(native_path) => {
-                    quick_save_native(
-                        &ui,
-                        &state_save,
-                        &native_path,
-                        &db_save,
-                        &source_save,
-                        &render_ctx_save,
-                    );
-                }
-                None => {
-                    save_native_via_dialog(
-                        &ui,
-                        &state_save,
-                        &db_save,
-                        &source_save,
-                        &render_ctx_save,
-                    );
-                }
+            if super::design_is_open(&ui, &handles_save.state)
+                && crate::gui::editor::drain_pending_edits(&ui)
+            {
+                press_save(&ui, &handles_save);
             }
         });
     });
 
     // Save As always shows the dialog, even with a known location.
-    let state_save_as = Rc::clone(state);
-    let db_save_as = Arc::clone(db);
-    let source_save_as = Arc::clone(source);
-    let render_ctx_save_as = Arc::clone(render_ctx);
     let ui_weak_as = ui.as_weak();
     ui.global::<EditorModel>().on_save_native_as(move || {
         let Some(ui) = ui_weak_as.upgrade() else {
             return;
         };
         crate::gui::editor::stall_guard::stall_guard("save_native_as", || {
-            save_native_via_dialog(
+            if !super::design_is_open(&ui, &handles.state)
+                || !crate::gui::editor::drain_pending_edits(&ui)
+            {
+                return;
+            }
+            handles.state.borrow_mut().invalidate_close_save_decision();
+            save_native_via_dialog(&ui, &handles, None);
+        });
+    });
+}
+
+/// One press of Save: waits behind a running save of the open design, else starts one.
+fn press_save(ui: &MainWindow, handles: &SaveHandles) {
+    let claimed = handles.state.borrow_mut().take_native_save_decision();
+    let decision = claimed.map(|claimed| SaveDecision::claim(ui, claimed));
+    let epoch = Arc::clone(handles.state.borrow().document_epoch());
+    if handles.pipeline.is_running(&epoch) {
+        // A decision this press replaces is dropped, which answers it.
+        drop(handles.pipeline.wait(&epoch, decision));
+    } else {
+        start_save(ui, handles, decision);
+    }
+}
+
+/// Quick save to the known location when there is one, else the dialog.
+fn start_save(ui: &MainWindow, handles: &SaveHandles, decision: Option<SaveDecision>) {
+    let known = {
+        let st = handles.state.borrow();
+        known_save_target(&st)
+    };
+    if let Some(native_path) = known {
+        quick_save_native(ui, handles, &native_path, decision);
+    } else {
+        save_native_via_dialog(ui, handles, decision);
+    }
+}
+
+/// Lets the end of a save start the one that waits for it, in a later turn of the event loop: a
+/// ticket can drop while the editor state is borrowed.
+fn wake_follow_ups(ui: &MainWindow, handles: &SaveHandles) {
+    let ui_weak = ui.as_weak();
+    // Weak: the pipeline owns this closure.
+    let pipeline = Rc::downgrade(&handles.pipeline);
+    let state = Rc::clone(&handles.state);
+    let db = Arc::clone(&handles.db);
+    let source = Arc::clone(&handles.source);
+    let render_ctx = Arc::clone(&handles.render_ctx);
+    handles.pipeline.set_wake(move || {
+        let ui_weak = ui_weak.clone();
+        let pipeline = pipeline.clone();
+        let state = Rc::clone(&state);
+        let db = Arc::clone(&db);
+        let source = Arc::clone(&source);
+        let render_ctx = Arc::clone(&render_ctx);
+        slint::Timer::single_shot(Duration::ZERO, move || {
+            let (Some(ui), Some(pipeline)) = (ui_weak.upgrade(), pipeline.upgrade()) else {
+                return;
+            };
+            follow_up(
                 &ui,
-                &state_save_as,
-                &db_save_as,
-                &source_save_as,
-                &render_ctx_save_as,
+                &SaveHandles {
+                    state,
+                    db,
+                    source,
+                    render_ctx,
+                    pipeline,
+                },
             );
         });
     });
 }
 
-/// Wires `EditorModel.recompute_dirty`, which the `changed tiers` handler in
-/// `ui/models/editor.slint` calls after any edit that rebuilds the tier list (including Deep
-/// Solve, Optimize, Adopt and Retarget). This keeps [`EditorState::is_dirty`] current without
-/// a `set_is_dirty` call at each site. Called by [`setup_save_native_callback`].
+/// Does what the press that waited for a save asked for.
+fn follow_up(ui: &MainWindow, handles: &SaveHandles) {
+    let Some((epoch, decision)) = handles.pipeline.take_waiting() else {
+        return;
+    };
+    let (installed, dirty) = {
+        let st = handles.state.borrow();
+        (Arc::ptr_eq(st.document_epoch(), &epoch), st.is_dirty())
+    };
+    let installed = installed && super::is_live_editor_state(&handles.state);
+    match follow_up_of(installed, dirty, decision.is_some()) {
+        FollowUp::Nothing => {}
+        FollowUp::SaveAgain => start_save(ui, handles, decision),
+        FollowUp::AnswerDecision => {
+            let revision = handles.state.borrow().content_revision();
+            finish_save_decision(ui, &handles.state, revision, decision);
+        }
+    }
+}
+
+/// Wires `EditorModel.recompute_dirty`, which `push_tiers` invokes after any edit that rebuilds
+/// the tier list (including Deep Solve, Optimize, Adopt and Retarget). This keeps
+/// [`EditorState::is_dirty`] current. Called by [`setup_save_native_callback`].
 fn setup_dirty_tracking(ui: &MainWindow, state: &Rc<RefCell<EditorState>>) {
     let state = Rc::clone(state);
     let ui_weak = ui.as_weak();
@@ -730,13 +591,25 @@ fn setup_dirty_tracking(ui: &MainWindow, state: &Rc<RefCell<EditorState>>) {
         let Some(ui) = ui_weak.upgrade() else {
             return;
         };
-        // `try_borrow`, never `borrow`: this handler can run while a caller still holds
-        // `state.borrow_mut()` (Slint queues it to the next pass, but a caller that pumps the
-        // event loop can still hit it), and `borrow()` would panic. Skipping is safe:
-        // `view::push_tier_list_and_undo_redo` already pushes `is_dirty` on every path that
-        // calls `set_tiers`.
+        // A caller can still hold a mutable borrow of the state during the push.
+        // `view::push_tier_list_and_undo_redo` also pushes `is_dirty` from the state it holds.
         if let Ok(st) = state.try_borrow() {
             ui.global::<EditorModel>().set_is_dirty(st.is_dirty());
         }
     });
 }
+
+#[cfg(test)]
+mod binding_tests;
+#[cfg(test)]
+mod drive_tests;
+#[cfg(test)]
+mod library_tests;
+#[cfg(test)]
+mod overlap_tests;
+#[cfg(test)]
+mod queue_tests;
+#[cfg(test)]
+mod row_tests;
+#[cfg(test)]
+mod schedule_tests;

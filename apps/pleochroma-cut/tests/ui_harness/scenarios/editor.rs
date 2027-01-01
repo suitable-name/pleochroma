@@ -1,32 +1,65 @@
 //! Scenarios: the Design place's Tiers tab -- New Design from a template, tier edits with undo and redo, Solve,
 //! Edit as Text, the unsaved-changes guard and click-everything over the editor.
 //!
-//! The design-creation helpers here (`create_template`, `start_template`, `tier_signature`) are
-//! shared with `files.rs`. They take the app or the window, not the scenario context, so the
-//! click-everything engine can call them from its `prepare` closure.
+//! The design-creation helpers (`template_design`, `try_template`, `start_template`, ...)
+//! stand in `editor/setup.rs` and are shared with other scenario files. All but
+//! `template_design` take the app, not the scenario context, so the click-everything engine
+//! can call them from its `prepare` closure.
 
 use super::{
-    Scenario, existing_install,
-    main_window::{click, select_render_view},
+    Scenario,
+    design_helpers::{ANGLE_FIELD, raise_inspector, tier_row, type_into},
+    existing_install,
+    main_window::select_render_view,
+    presses::press_and_see,
 };
-use crate::support::{
-    Ctx, HarnessApp,
-    app::{pump, wait_until},
-};
+use crate::support::{Ctx, HarnessApp, app::pump, driving};
 use pleochroma_cut::{
-    EditorModel, HistoryModel, MainWindow, RawTextModel, TemplateGalleryModel, VerdictModel,
+    EditorModel, HistoryModel, MainWindow, SolverState,
+    harness_effects::judges::{solving::SolveShown, verdicts::pavilion_angle_problem},
+    harness_routes::control::Control,
+    harness_support,
 };
 use slint::{ComponentHandle, Model};
 use std::time::Duration;
 use uiprobe::AccessibleRole;
 
-/// Which gallery card of the "Shapes" section to pick.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Card {
-    /// The first card (the round brilliant).
-    First,
-    /// The last card of the section (a different outline).
-    Last,
+mod angles;
+mod notice_and_text;
+mod setup;
+
+pub(super) use angles::set_pavilion_angle;
+pub(super) use setup::{
+    Card, duplicate_first_tier, expect_template_replacement, install_template_replacement,
+    open_new_design_dialog, reach_tier_row, replace_template, request_template_on_another_gear,
+    solved_template, solved_template_within, start_template, template_design, template_design_waiting_for,
+    try_template,
+};
+
+/// The angle that makes the first pavilion tier cut the girdle facets away.
+const STEEP_PAVILION_DEG: f64 = 85.0;
+
+/// Cuts facets of the open design away: the first pavilion tier is set near vertical.
+///
+/// # Errors
+///
+/// The design has no pavilion tier, or the angle did not arrive.
+pub(super) fn cut_facets_away(ui: &MainWindow) -> Result<(), String> {
+    let editor = ui.global::<EditorModel>();
+    let tiers = editor.get_tiers();
+    let place = (0..tiers.row_count())
+        .find(|&i| {
+            tiers
+                .row_data(i)
+                .is_some_and(|row| row.name.to_lowercase().contains("pavilion"))
+        })
+        .ok_or("the design has no pavilion tier")?;
+    let row = i32::try_from(place).map_err(|error| error.to_string())?;
+    editor.invoke_inline_set_angle(row, format!("{STEEP_PAVILION_DEG}").into());
+    // The stored tiers are flat and in the order of the table's rows.
+    let stored = harness_support::editor_tiers()
+        .and_then(|(_, flat)| flat.get(place).map(|tier| tier.angle_deg));
+    pavilion_angle_problem(stored, STEEP_PAVILION_DEG).map_or(Ok(()), Err)
 }
 
 /// Shows the Design place with the editor's design on the picture and the Tiers tab open.
@@ -39,7 +72,15 @@ pub(super) fn tier_count(ui: &MainWindow) -> usize {
     ui.global::<EditorModel>().get_tiers().row_count()
 }
 
-/// The unrounded angle text of tier row `index`, empty when there is no such row.
+/// The signed angle of every tier of the live design.
+pub(in crate::scenarios) fn signed_angles() -> Vec<f64> {
+    harness_support::editor_tiers()
+        .map_or_default(|(_, tiers)| tiers.iter().map(|tier| tier.angle_deg).collect())
+}
+
+/// The angle as the table shows it: without a sign.
+///
+/// Unrounded, and empty when there is no such row.
 pub(super) fn tier_angle(ui: &MainWindow, index: usize) -> String {
     ui.global::<EditorModel>()
         .get_tiers()
@@ -47,165 +88,113 @@ pub(super) fn tier_angle(ui: &MainWindow, index: usize) -> String {
         .map_or_default(|row| row.angle_full.to_string())
 }
 
-/// Name, angle and indices of every tier row, joined: two designs with the same signature have
-/// the same tier table.
+/// Name, angle, indices and constraint (kind and text) of every tier row, joined: two designs
+/// with the same signature have the same tier table (a name, angle and
+/// indices signature missed a changed constraint).
 pub(super) fn tier_signature(ui: &MainWindow) -> String {
     let tiers = ui.global::<EditorModel>().get_tiers();
     (0..tiers.row_count())
         .filter_map(|i| tiers.row_data(i))
-        .map(|row| format!("{}|{}|{}", row.name, row.angle_full, row.indices_full))
+        .map(|row| {
+            format!(
+                "{}|{}|{}|{}|{}",
+                row.name,
+                row.angle_full,
+                row.indices_full,
+                row.constraint_kind,
+                row.constraint_text
+            )
+        })
         .collect::<Vec<_>>()
         .join(";")
 }
 
-/// Opens the New Design dialog (the command bar's File menu, then "New Design...") and waits
-/// until the template gallery has its cards, gears and materials. Returns whether it got that far.
-pub(super) fn open_new_design_dialog(app: &HarnessApp) -> bool {
-    let ui = app.ui();
+/// What the window shows of the design: the tier table and the design's settings.
+///
+/// The settings are title, extra headers, footnotes, gear and symmetry, index offset, the
+/// preform, the girdle width, the specific gravity and refractive index overrides and the
+/// chosen material: a recovered or reopened design with the right tiers can still have lost
+/// its material, its preform or its notes.
+pub(super) fn shown_design(ui: &MainWindow) -> String {
     let editor = ui.global::<EditorModel>();
-    if !(editor.get_new_dialog_open() || (click(app, "File") && click(app, "New Design..."))) {
-        // GAP: the File menu item is not reachable by label; the flag it sets is driven.
-        editor.set_new_dialog_open(true);
-        pump(100);
-    }
-    let gallery = ui.global::<TemplateGalleryModel>();
-    wait_until(Duration::from_secs(8), || {
-        gallery.get_shapes().row_count() > 0
-            && gallery.get_gear_options().row_count() > 0
-            && gallery.get_material_options().row_count() > 0
-    })
-}
-
-/// Picks a card of the "Shapes" section by clicking it (its radio button is labelled
-/// "<name>, <shape>"); drives the model when the card cannot be found. Returns whether a card
-/// was picked.
-fn pick_card(app: &HarnessApp, card: Card) -> bool {
-    let ui = app.ui();
-    let gallery = ui.global::<TemplateGalleryModel>();
-    let shapes = gallery.get_shapes();
-    let count = shapes.row_count();
-    if count == 0 {
-        return false;
-    }
-    let index = match card {
-        Card::First => 0,
-        Card::Last => count - 1,
-    };
-    let Some(item) = shapes.row_data(index) else {
-        return false;
-    };
-    let label = if item.shape.is_empty() {
-        item.name.to_string()
-    } else {
-        format!("{}, {}", item.name, item.shape)
-    };
-    let radio = app
-        .main_view()
-        .by_label(&label)
-        .into_iter()
-        .find(|e| e.accessible_role() == Some(AccessibleRole::RadioButton));
-    if let Some(element) = radio {
-        element.invoke_accessible_default_action();
-    } else {
-        // GAP: the card is not reachable by label; the two calls the card makes are driven.
-        ui.global::<EditorModel>()
-            .set_new_template_index(item.template_index);
-        gallery.invoke_template_chosen(item.template_index);
-    }
-    pump(100);
-    true
-}
-
-/// Opens the New Design dialog, picks `card` and clicks Create, without waiting for the result
-/// (the unsaved-changes guard may answer instead of a new design). Returns whether Create was
-/// clicked.
-pub(super) fn start_template(app: &HarnessApp, card: Card) -> bool {
-    open_new_design_dialog(app) && pick_card(app, card) && click(app, "Create")
-}
-
-/// [`start_template`] and waits for the new design: the dialog closed, a design installed with at
-/// least one tier. Returns false when the guard asked about unsaved changes, or on timeout.
-pub(super) fn create_template(app: &HarnessApp, card: Card) -> bool {
-    if !start_template(app, card) {
-        return false;
-    }
-    let ui = app.ui();
-    let editor = ui.global::<EditorModel>();
-    let _ = wait_until(Duration::from_secs(15), || {
-        editor.get_unsaved_dialog_open()
-            || (!editor.get_new_dialog_open()
-                && editor.get_has_design()
-                && editor.get_tiers().row_count() > 0)
-    });
-    pump(300);
-    !editor.get_unsaved_dialog_open()
-        && !editor.get_new_dialog_open()
-        && editor.get_has_design()
-        && editor.get_tiers().row_count() > 0
-}
-
-/// Selects tier row 0 and adds a tier next to it the way the tier row's Duplicate button and
-/// Ctrl+D do (the command bar has no Duplicate button).
-pub(super) fn duplicate_first_tier(app: &HarnessApp) {
-    let ui = app.ui();
-    let editor = ui.global::<EditorModel>();
-    editor.set_selected_tier_index(0);
-    pump(80);
-    // GAP: the row's Duplicate button is icon-only and not reachable by label; the callback it
-    // fires is driven.
-    editor.invoke_duplicate_tier(0);
-    pump(100);
+    let extras = [
+        editor.get_design_title().to_string(),
+        editor.get_design_extra_headers().to_string(),
+        editor.get_design_footnotes().to_string(),
+        editor.get_design_gear_index_offset().to_string(),
+        editor.get_gear_teeth().to_string(),
+        editor.get_gear_custom_text().to_string(),
+        editor.get_symmetry_order_text().to_string(),
+        editor.get_preform_shape_index().to_string(),
+        editor.get_preform_half_width().to_string(),
+        editor.get_preform_length_over_width().to_string(),
+        editor.get_preform_depth().to_string(),
+        editor.get_design_girdle_diameter_text().to_string(),
+        editor.get_design_specific_gravity_text().to_string(),
+        editor.get_design_ri_override_text().to_string(),
+        editor.get_material_combo_index().to_string(),
+    ];
+    format!("{}#{}", tier_signature(ui), extras.join("|"))
 }
 
 /// `EditorModel.inspector_tab` of the History tab.
 const HISTORY_TAB: i32 = 4;
-/// The window the tier-form scenario uses: tall enough that the dock shows the whole Tier form.
-/// Slint's `is_visible` is clip-aware, so a control scrolled out of the dock is not in the tree a
-/// lookup searches.
-const TALL: (u32, u32) = (1366, 3200);
-/// `EditorModel.inspector_height` that lets the inspector grow into that window (the stored height
-/// is also the inspector's maximum, 260 px at the start).
-const TALL_INSPECTOR: f32 = 2400.0;
-
-/// Makes the Inspector's History tab the showing one (its pill, then the model when the click did
-/// not take) and waits until its list holds the "Start" row. The list is only filled while the
-/// tab is on screen (`gui::editor::history_panel::refresh`), so every History check opens the
-/// tab first. Returns whether the list got a row.
-fn open_history_tab(app: &HarnessApp) -> bool {
-    let ui = app.ui();
+/// Makes the Inspector's History tab the showing one (its pill) and waits until its list holds
+/// the "Start" row. The list is only filled while the tab is on screen
+/// (`gui::editor::history_panel::refresh`), so every History check opens the tab first. Returns
+/// whether the list got a row.
+fn open_history_tab(ctx: &mut Ctx<'_>) -> bool {
+    let ui = ctx.app.ui().clone_strong();
     let editor = ui.global::<EditorModel>();
-    click(app, "History");
-    if editor.get_inspector_tab() != HISTORY_TAB || editor.get_inspector_collapsed() {
-        // GAP: the History pill did not select the tab; the two properties it sets are driven.
-        editor.set_inspector_collapsed(false);
-        editor.set_inspector_tab(HISTORY_TAB);
-        pump(100);
-    }
     let history = ui.global::<HistoryModel>();
-    wait_until(Duration::from_secs(3), || {
-        history.get_rows().row_count() >= 1
-    })
+    press_and_see(
+        ctx,
+        Control::named("History").role(AccessibleRole::Tab),
+        "history-pill",
+        |ui| {
+            let editor = ui.global::<EditorModel>();
+            editor.set_inspector_collapsed(false);
+            editor.set_inspector_tab(HISTORY_TAB);
+        },
+        || editor.get_inspector_tab() == HISTORY_TAB && !editor.get_inspector_collapsed(),
+    );
+    ctx.wait_for(
+        "History lists its first row",
+        Duration::from_secs(3),
+        || history.get_rows().row_count() >= 1,
+    )
 }
 
-/// Clicks Undo (or fires the callback when the button cannot be found).
-fn undo(app: &HarnessApp) {
-    if !click(app, "Undo") {
-        app.ui().global::<EditorModel>().invoke_undo();
-        pump(100);
-    }
+/// Presses Undo and waits until `seen` holds.
+pub(super) fn undo(ctx: &mut Ctx<'_>, seen: impl FnMut() -> bool) -> bool {
+    press_and_see(
+        ctx,
+        Control::named("Undo"),
+        "undo-button",
+        |ui| ui.global::<EditorModel>().invoke_undo(),
+        seen,
+    )
 }
 
-/// Clicks Redo (or fires the callback when the button cannot be found).
-fn redo(app: &HarnessApp) {
-    if !click(app, "Redo") {
-        app.ui().global::<EditorModel>().invoke_redo();
-        pump(100);
-    }
+/// Presses Redo and waits until `seen` holds.
+pub(super) fn redo(ctx: &mut Ctx<'_>, seen: impl FnMut() -> bool) -> bool {
+    press_and_see(
+        ctx,
+        Control::named("Redo"),
+        "redo-button",
+        |ui| ui.global::<EditorModel>().invoke_redo(),
+        seen,
+    )
 }
 
 /// The scenarios of this file.
 pub fn scenarios() -> Vec<Scenario> {
     vec![
+        Scenario {
+            name: "template_readiness_reports_failures",
+            seed: existing_install,
+            run: setup::template_readiness_reports_failures,
+        },
         Scenario {
             name: "new_design_from_template",
             seed: existing_install,
@@ -229,12 +218,12 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             name: "vanished_facet_notice",
             seed: existing_install,
-            run: vanished_facet_notice,
+            run: notice_and_text::vanished_facet_notice,
         },
         Scenario {
             name: "edit_as_text_round_trip",
             seed: existing_install,
-            run: edit_as_text_round_trip,
+            run: notice_and_text::edit_as_text_round_trip,
         },
         Scenario {
             name: "unsaved_changes_guard",
@@ -253,22 +242,14 @@ pub fn scenarios() -> Vec<Scenario> {
 /// a design with at least one tier and the dialog closes; sweeps the dialog and the result.
 fn new_design_from_template(ctx: &mut Ctx<'_>) {
     show_edit_tab(ctx.app);
-    let opened = open_new_design_dialog(ctx.app);
-    ctx.expect(
-        opened,
-        "new-design-dialog",
-        "the New Design dialog did not open with template cards, gears and materials",
-    );
+    if let Err(why) = open_new_design_dialog(ctx.app) {
+        ctx.expect(false, "new-design-dialog", why);
+    }
     pump(300);
     ctx.check_health("New Design dialog open");
     ctx.sweep_main_at_sizes("New Design overlay");
 
-    let created = create_template(ctx.app, Card::First);
-    ctx.expect(
-        created,
-        "template-created",
-        "Create from the first template did not install a design",
-    );
+    template_design(ctx, Card::First);
     let ui = ctx.app.ui().clone_strong();
     let editor = ui.global::<EditorModel>();
     ctx.expect(
@@ -295,32 +276,42 @@ fn new_design_from_template(ctx: &mut Ctx<'_>) {
     ctx.sweep_main_at_sizes("Design place with a template design");
 }
 
+/// Waits for the "Start" row's picture and checks that it was drawn for the height of its box
+/// and the window's scale.
+fn check_history_picture_size(ctx: &mut Ctx<'_>, ui: &MainWindow) {
+    let history = ui.global::<HistoryModel>();
+    ctx.wait_for("the start step's picture", Duration::from_secs(20), || {
+        !history
+            .invoke_thumbnail(0, history.get_thumb_version())
+            .waiting
+    });
+    let drawn = history
+        .invoke_thumbnail(0, history.get_thumb_version())
+        .picture
+        .size()
+        .height;
+    let wanted = (history.get_picture_height() * 1.5 * ui.window().scale_factor()).round();
+    ctx.expect(
+        (f64::from(drawn) - f64::from(wanted)).abs() < 0.5,
+        "history-picture-size",
+        format!("the picture is {drawn} px high, wanted {wanted}"),
+    );
+}
+
 /// Adds a tier, nudges an angle, then undoes twice and redoes once, watching the History tab.
 /// Proves the tier count, the angle, the undo/redo flags and the History position follow.
 fn edit_tiers_undo_redo(ctx: &mut Ctx<'_>) {
     show_edit_tab(ctx.app);
-    let created = create_template(ctx.app, Card::First);
-    if !ctx.expect(
-        created,
-        "template-design",
-        "no design could be created from a template",
-    ) {
+    if !template_design(ctx, Card::First) {
         return;
     }
-    let shown = open_history_tab(ctx.app);
+    open_history_tab(ctx);
     let ui = ctx.app.ui().clone_strong();
     let editor = ui.global::<EditorModel>();
     let history = ui.global::<HistoryModel>();
     let tiers0 = tier_count(&ui);
     let angle0 = tier_angle(&ui, 0);
     let rows0 = history.get_rows().row_count();
-    if !shown {
-        ctx.report.note(format!(
-            "edit_tiers_undo_redo: History tab selected = {}, inspector collapsed = {}, rows = {rows0}",
-            editor.get_inspector_tab() == HISTORY_TAB,
-            editor.get_inspector_collapsed()
-        ));
-    }
     ctx.expect(
         rows0 >= 1 && history.get_current_position() == 0,
         "history-start",
@@ -329,22 +320,24 @@ fn edit_tiers_undo_redo(ctx: &mut Ctx<'_>) {
             history.get_current_position()
         ),
     );
+    check_history_picture_size(ctx, &ui);
 
-    duplicate_first_tier(ctx.app);
-    ctx.wait_for("a tier is added", Duration::from_secs(5), || {
-        tier_count(&ui) == tiers0 + 1
-    });
+    if let Err(why) = duplicate_first_tier(ctx.app) {
+        ctx.expect(false, "duplicate-tier", why);
+        return;
+    }
     ctx.expect(
         editor.get_can_undo(),
         "undo-enabled",
         "Undo is not available after adding a tier",
     );
+    let nudge = crate::support::effects::Credit::callback("EditorModel.nudge_angle");
     editor.invoke_nudge_angle(0, 0.5);
-    if ctx.wait_for("the angle changes", Duration::from_secs(5), || {
-        tier_angle(&ui, 0) != angle0
-    }) {
-        crate::support::coverage::record_callback("EditorModel.nudge_angle");
-    }
+    nudge.judge(
+        ctx.wait_for("the angle changes", Duration::from_secs(5), || {
+            tier_angle(&ui, 0) != angle0
+        }),
+    );
     ctx.wait_for("History reaches step 2", Duration::from_secs(5), || {
         history.get_current_position() == 2
     });
@@ -359,16 +352,8 @@ fn edit_tiers_undo_redo(ctx: &mut Ctx<'_>) {
     ctx.check_health("two edits");
     ctx.sweep_main_at_sizes("History tab after two edits");
 
-    undo(ctx.app);
-    ctx.wait_for("undo restores the angle", Duration::from_secs(5), || {
-        tier_angle(&ui, 0) == angle0
-    });
-    undo(ctx.app);
-    ctx.wait_for(
-        "undo removes the added tier",
-        Duration::from_secs(5),
-        || tier_count(&ui) == tiers0,
-    );
+    undo(ctx, || tier_angle(&ui, 0) == angle0);
+    undo(ctx, || tier_count(&ui) == tiers0);
     ctx.wait_for(
         "History is back at the start",
         Duration::from_secs(5),
@@ -379,10 +364,7 @@ fn edit_tiers_undo_redo(ctx: &mut Ctx<'_>) {
         "redo-enabled",
         "Redo is not available after two undos",
     );
-    redo(ctx.app);
-    ctx.wait_for("redo brings the tier back", Duration::from_secs(5), || {
-        tier_count(&ui) == tiers0 + 1
-    });
+    redo(ctx, || tier_count(&ui) == tiers0 + 1);
     ctx.wait_for("History is at step 1", Duration::from_secs(5), || {
         history.get_current_position() == 1
     });
@@ -390,50 +372,18 @@ fn edit_tiers_undo_redo(ctx: &mut Ctx<'_>) {
     ctx.sweep_main_at_sizes("History tab after undo and redo");
 }
 
-/// The text of the Tier form's "Angle in Degrees" field, `None` when the field is not shown.
-fn angle_field_text(app: &HarnessApp) -> Option<String> {
-    app.main_view()
-        .by_label("Angle in Degrees")
-        .into_iter()
-        .find(|e| e.accessible_role() == Some(AccessibleRole::TextInput))
-        .and_then(|field| field.accessible_value())
-        .map(|text| text.to_string())
-}
-
-/// Types `text` into the Tier form's "Angle in Degrees" field without leaving it. Returns whether
-/// the field was found.
-fn type_angle(app: &HarnessApp, text: &str) -> bool {
-    let field = app
-        .main_view()
-        .by_label("Angle in Degrees")
-        .into_iter()
-        .find(|e| e.accessible_role() == Some(AccessibleRole::TextInput));
-    field.is_some_and(|field| {
-        field.set_accessible_value(text);
-        pump(150);
-        true
-    })
-}
-
 /// Types a valid new angle into a saved tier's form and moves the selection to another tier.
 /// Proves the change is applied first (no "Keep Draft" notice, the angle in the table, the form on
 /// the other tier) and that one Undo puts the angle back.
 fn tier_change_applied_on_moving_on(ctx: &mut Ctx<'_>) {
     show_edit_tab(ctx.app);
-    let created = create_template(ctx.app, Card::First);
-    if !ctx.expect(
-        created,
-        "template-design",
-        "no design could be created from a template",
-    ) {
+    if !template_design(ctx, Card::First) {
         return;
     }
     let ui = ctx.app.ui().clone_strong();
     let editor = ui.global::<EditorModel>();
-    ctx.app.set_size(TALL.0, TALL.1);
-    editor.set_inspector_collapsed(false);
+    raise_inspector(ctx.app);
     editor.set_inspector_tab(0);
-    editor.set_inspector_height(TALL_INSPECTOR);
     editor.set_selected_tier_index(0);
     pump(300);
     let angle0 = tier_angle(&ui, 0);
@@ -447,7 +397,7 @@ fn tier_change_applied_on_moving_on(ctx: &mut Ctx<'_>) {
     };
     let typed = if old > 0.0 { old - 1.5 } else { old + 1.5 };
     let typed_text = format!("{typed:.2}");
-    let typed_ok = type_angle(ctx.app, &typed_text);
+    let typed_ok = type_into(ctx, ANGLE_FIELD, &typed_text);
     if !ctx.expect(
         typed_ok && tier_count(&ui) >= 2,
         "angle-typed",
@@ -469,7 +419,7 @@ fn tier_change_applied_on_moving_on(ctx: &mut Ctx<'_>) {
         .parse::<f64>()
         .is_ok_and(|now| (now - typed).abs() < 1e-6);
     let notice_up = !ctx.app.main_view().by_label("Keep Draft").is_empty();
-    let form_text = angle_field_text(ctx.app).unwrap_or_default();
+    let form_text = driving::field_text(ctx.app, ANGLE_FIELD).unwrap_or_default();
     let form_state = format!(
         "selected = {}, tier 0 angle in the table = {table_angle:?} (typed {typed_text:?}, was {angle0:?}), \
          tier 1 angle = {:?}, form shows {form_text:?}, notice up = {notice_up}, form error = {:?}",
@@ -488,41 +438,22 @@ fn tier_change_applied_on_moving_on(ctx: &mut Ctx<'_>) {
         format!("the typed angle was not applied to tier 0: {form_state}"),
     );
     ctx.expect(
+        // Both sides must parse: `None == None` would pass for an empty form and an empty row.
         editor.get_selected_tier_index() == 1
+            && form_text.parse::<f64>().is_ok()
             && form_text.parse::<f64>().ok() == tier_angle(&ui, 1).parse::<f64>().ok(),
         "move-on-form-loaded",
         format!("the form does not show tier 1: {form_state}"),
     );
     ctx.check_health("angle applied on moving on");
-    expect_one_undo_restores(ctx, &ui, &angle0);
-}
-
-/// Presses Undo once and expects tier 0's angle text to be `angle0` again.
-fn expect_one_undo_restores(ctx: &mut Ctx<'_>, ui: &MainWindow, angle0: &str) {
-    undo(ctx.app);
-    ctx.wait_for(
-        "one undo restores the angle",
-        Duration::from_secs(5),
-        || tier_angle(ui, 0) == angle0,
-    );
-    ctx.expect(
-        tier_angle(ui, 0) == angle0,
-        "move-on-undo-one-step",
-        format!(
-            "tier 0's angle after one Undo is {:?}, expected {angle0:?}",
-            tier_angle(ui, 0)
-        ),
-    );
+    // One Undo puts the angle back.
+    undo(ctx, || tier_angle(&ui, 0) == angle0);
 }
 
 /// Activates the tier table's second row, the way a row click does (a programmatic selection is
 /// not the cutter's and keeps the notice), and expects the row to exist.
 fn click_second_tier_row(ctx: &mut Ctx<'_>, ui: &MainWindow) {
-    let row = ctx.app.main_view().elements().into_iter().find(|e| {
-        e.accessible_role() == Some(AccessibleRole::ListItem)
-            && e.accessible_label()
-                .is_some_and(|label| label.starts_with("Tier 2,"))
-    });
+    let row = tier_row(ctx.app, 2);
     let row_found = row.is_some();
     if let Some(row) = row {
         row.invoke_accessible_default_action();
@@ -538,51 +469,59 @@ fn click_second_tier_row(ctx: &mut Ctx<'_>, ui: &MainWindow) {
     );
 }
 
-/// Makes the design stale (auto-solve off, a small angle nudge), presses Solve and waits for the
-/// result. Proves the solve finishes in the "solved" state with facets and raises no error toast.
-fn solve_and_verdict(ctx: &mut Ctx<'_>) {
-    show_edit_tab(ctx.app);
-    let created = create_template(ctx.app, Card::First);
-    if !ctx.expect(
-        created,
-        "template-design",
-        "no design could be created from a template",
-    ) {
-        return;
+/// The name of a solver state, as [`SolveShown`] takes it.
+fn state_name(state: SolverState) -> &'static str {
+    if state == SolverState::Solved {
+        "solved"
+    } else if state == SolverState::Solving {
+        "solving"
+    } else if state == SolverState::Stale {
+        "stale"
+    } else {
+        "failed"
     }
-    let ui = ctx.app.ui().clone_strong();
+}
+
+/// Makes the design stale (auto-solve off, a small angle nudge), presses Solve and waits for the
+/// result. Proves that the press starts a solve which finishes in the "solved" state with facets
+/// and raises no error toast.
+fn solve_and_verdict(ctx: &mut Ctx<'_>) {
+    // The new design's first solve must be over: Solve does nothing while one runs.
+    let Some(ui) = solved_template(ctx) else {
+        return;
+    };
     let editor = ui.global::<EditorModel>();
-    // A new template design is solved on a worker (it has more planes than the inline solve
-    // admits). Its solve must be over before the design is edited: an edit that lands while it
-    // runs makes its result stale (nothing re-solves with auto-solve off) and, worse, leaves the
-    // button reading "Abandon Solve" and `EditorModel.solve` a no-op until it ends, so the Solve
-    // below would do nothing and the wait would run out.
-    ctx.wait_for(
-        "the new design's first solve ends",
-        Duration::from_secs(30),
-        || !editor.get_solve_running(),
-    );
     editor.set_auto_solve_budget_ms(0);
     pump(100);
     editor.invoke_nudge_angle(0, 0.1);
     pump(300);
-    ctx.report.note(format!(
-        "solve_and_verdict: state before Solve = {:?}, solve running = {}",
-        editor.get_solve_state().to_string(),
-        editor.get_solve_running()
-    ));
+    let shown = || SolveShown {
+        started: harness_support::solve_entries().background,
+        running: editor.get_solve_running(),
+        state: state_name(editor.get_solve_state()),
+    };
+    if let Some(why) = shown().unsolved_problem() {
+        ctx.expect(false, "unsolved-before-solve", why);
+        return;
+    }
     ctx.check_health("edit before Solve");
 
-    if !click(ctx.app, "Solve") {
-        // GAP: the Solve button is not reachable by label; the callback F5 fires is driven.
-        editor.invoke_solve();
-    }
-    ctx.wait_for("Solve finishes", Duration::from_secs(30), || {
-        !editor.get_solve_running() && editor.get_solve_state().as_str() == "solved"
-    });
-    let state = editor.get_solve_state().to_string();
+    let before = shown().started;
+    press_and_see(
+        ctx,
+        Control::named("Solve"),
+        "solve-button",
+        |ui| ui.global::<EditorModel>().invoke_solve(),
+        || shown().solved_since(before),
+    );
     ctx.expect(
-        state == "solved",
+        harness_support::solved_masts_match_design(),
+        "solve-masts",
+        "the solved masts are not the design's after Solve",
+    );
+    let state = editor.get_solve_state();
+    ctx.expect(
+        state == SolverState::Solved,
         "solve-verdict",
         format!(
             "solve_state is {state:?} after Solve; status: {}",
@@ -598,254 +537,17 @@ fn solve_and_verdict(ctx: &mut Ctx<'_>) {
     ctx.sweep_main_at_sizes("Design place after Solve");
 }
 
-/// An edit that cuts facets away shows the notice in the problem banner's slot; Undo hides it, and
-/// so does its cross. Proves the notice appears once the verdict lands, names a tier, leaves on
-/// Undo, comes back on Redo and leaves on its cross.
-///
-/// The edit sets the first pavilion tier near vertical: it is cut after the girdle tiers, so its
-/// plane takes their facets away.
-#[expect(
-    clippy::too_many_lines,
-    reason = "one sequential UI scenario: edit, notice, Undo, Redo and the cross"
-)]
-fn vanished_facet_notice(ctx: &mut Ctx<'_>) {
-    show_edit_tab(ctx.app);
-    let created = create_template(ctx.app, Card::First);
-    if !ctx.expect(
-        created,
-        "template-design",
-        "no design could be created from a template",
-    ) {
-        return;
-    }
-    let ui = ctx.app.ui().clone_strong();
-    let editor = ui.global::<EditorModel>();
-    let verdict = ui.global::<VerdictModel>();
-    ctx.wait_for(
-        "the new design's first solve ends",
-        Duration::from_secs(30),
-        || !editor.get_solve_running(),
-    );
-    // The first verdict of the document only sets the baseline.
-    ctx.wait_for("the first verdict lands", Duration::from_secs(30), || {
-        verdict.get_level() >= 0 && !verdict.get_stale()
-    });
-    ctx.expect(
-        !verdict.get_vanish_notice_shown(),
-        "notice-not-at-open",
-        "the notice is showing for a design that was just opened",
-    );
-
-    let tiers = editor.get_tiers();
-    let pavilion = (0..tiers.row_count())
-        .filter_map(|i| tiers.row_data(i).map(|row| (i, row)))
-        .find(|(_, row)| row.name.to_lowercase().contains("pavilion"))
-        .map(|(i, _)| i);
-    let Some(row) = pavilion else {
-        ctx.expect(
-            false,
-            "notice-tier",
-            "the template has no tier named Pavilion",
-        );
-        return;
-    };
-    let steep = if tier_angle(&ui, row).starts_with('-') {
-        "-85"
-    } else {
-        "85"
-    };
-    editor.invoke_inline_set_angle(i32::try_from(row).unwrap_or(0), steep.into());
-    pump(100);
-    ctx.expect(
-        !verdict.get_vanish_notice_shown(),
-        "notice-waits-for-verdict",
-        "the notice showed before the verdict of the edit landed",
-    );
-    let shown = ctx.wait_for("the notice appears", Duration::from_secs(30), || {
-        verdict.get_vanish_notice_shown()
-    });
-    if !ctx.expect(
-        shown,
-        "notice-shown",
-        "an edit that cut facets away raised no notice",
-    ) {
-        return;
-    }
-    ctx.expect(
-        verdict
-            .get_vanish_notice_text()
-            .starts_with("This cut away")
-            && verdict.get_vanish_notice_tier() >= 0
-            && !verdict.get_vanish_notice_tier_label().is_empty(),
-        "notice-words",
-        format!(
-            "text {:?}, tier {}, label {:?}",
-            verdict.get_vanish_notice_text(),
-            verdict.get_vanish_notice_tier(),
-            verdict.get_vanish_notice_tier_label()
-        ),
-    );
-    pump(200);
-    ctx.check_health("vanished-facet notice");
-    ctx.sweep_main_at_sizes("Design place with the vanished-facet notice");
-
-    // Undo takes the edit back and hides the notice at once.
-    undo(ctx.app);
-    ctx.expect(
-        !verdict.get_vanish_notice_shown(),
-        "notice-hidden-by-undo",
-        "the notice is still showing after Undo",
-    );
-    ctx.wait_for(
-        "the verdict after Undo lands",
-        Duration::from_secs(30),
-        || !verdict.get_stale(),
-    );
-    ctx.expect(
-        !verdict.get_vanish_notice_shown(),
-        "notice-not-raised-by-undo",
-        "Undo raised the notice",
-    );
-
-    // Redo cuts the facets away again; the cross dismisses the notice.
-    redo(ctx.app);
-    let again = ctx.wait_for("the notice returns", Duration::from_secs(30), || {
-        verdict.get_vanish_notice_shown()
-    });
-    if ctx.expect(
-        again,
-        "notice-after-redo",
-        "Redo of the edit raised no notice",
-    ) {
-        verdict.invoke_vanish_notice_dismiss();
-        pump(100);
-        ctx.expect(
-            !verdict.get_vanish_notice_shown(),
-            "notice-hidden-by-cross",
-            "the notice is still showing after its cross",
-        );
-    }
-    ctx.check_health("vanished-facet notice dismissed");
-}
-
-/// Edit as Text: opens it, applies the unchanged text, then a broken text. Proves the unchanged
-/// apply changes nothing and raises no error, the broken text is reported inside the dialog and
-/// refused, and closing asks before dropping the edit.
-fn edit_as_text_round_trip(ctx: &mut Ctx<'_>) {
-    show_edit_tab(ctx.app);
-    let created = create_template(ctx.app, Card::First);
-    if !ctx.expect(
-        created,
-        "template-design",
-        "no design could be created from a template",
-    ) {
-        return;
-    }
-    let ui = ctx.app.ui().clone_strong();
-    let raw = ui.global::<RawTextModel>();
-    let signature = tier_signature(&ui);
-    raw.invoke_open();
-    // The text is written after a background solve (`native_io::resolve_solved_then`),
-    // so the dialog is open and busy first. A load error ends the wait too: it is the finding.
-    let ready = ctx.wait_for(
-        "Edit as Text shows the text",
-        Duration::from_secs(30),
-        || {
-            raw.get_is_open()
-                && !raw.get_busy()
-                && (!raw.get_text().is_empty() || !raw.get_load_error().is_empty())
-        },
-    );
-    if !ready {
-        ctx.report.note(format!(
-            "edit_as_text_round_trip: is_open={}, busy={}, load_error={:?}",
-            raw.get_is_open(),
-            raw.get_busy(),
-            raw.get_load_error()
-        ));
-        return;
-    }
-    crate::support::coverage::record_callback("RawTextModel.open");
-    if !ctx.expect(
-        raw.get_load_error().is_empty(),
-        "raw-text-load",
-        format!("the text could not be shown: {}", raw.get_load_error()),
-    ) {
-        return;
-    }
-    ctx.check_health("Edit as Text open");
-    ctx.sweep_main_at_sizes("Edit as Text dialog");
-
-    raw.invoke_apply();
-    pump(300);
-    ctx.expect(
-        tier_signature(&ui) == signature,
-        "raw-text-unchanged",
-        "applying the unchanged text changed the design",
-    );
-    ctx.check_health("apply unchanged text");
-
-    let broken = "this is not a cutting design\n";
-    raw.set_text(broken.into());
-    raw.invoke_text_edited(broken.into());
-    if ctx.wait_for("the broken text is flagged", Duration::from_secs(8), || {
-        raw.get_status_kind() == 2
-    }) {
-        crate::support::coverage::record_callback("RawTextModel.text_edited");
-    }
-    ctx.expect(
-        !raw.get_can_apply() && !raw.get_status().is_empty(),
-        "raw-text-problem",
-        format!(
-            "broken text: can_apply={}, status {:?}",
-            raw.get_can_apply(),
-            raw.get_status()
-        ),
-    );
-    ctx.sweep_main_at_sizes("Edit as Text dialog with a problem");
-    raw.invoke_apply();
-    pump(300);
-    ctx.expect(
-        raw.get_is_open() && tier_signature(&ui) == signature,
-        "raw-text-refused",
-        "applying a broken text closed the dialog or changed the design",
-    );
-
-    // Closing with an unapplied edit asks first; "Discard Edits" then closes.
-    raw.invoke_request_close();
-    pump(100);
-    ctx.expect(
-        raw.get_confirm_discard(),
-        "raw-text-close-asks",
-        "closing with an unapplied edit did not ask",
-    );
-    if !click(ctx.app, "Discard Edits") {
-        // GAP: the dialog's Discard Edits button is not reachable by label.
-        raw.set_confirm_discard(false);
-        raw.invoke_close();
-        pump(100);
-    }
-    ctx.expect(
-        !raw.get_is_open(),
-        "raw-text-closed",
-        "Edit as Text is still open after Discard Edits",
-    );
-    ctx.check_health("Edit as Text closed");
-}
-
 /// Makes the design dirty, then starts New Design. Proves the unsaved-changes confirm appears,
 /// Cancel keeps the design untouched and Discard replaces it.
 fn unsaved_changes_guard(ctx: &mut Ctx<'_>) {
     show_edit_tab(ctx.app);
-    let created = create_template(ctx.app, Card::First);
-    if !ctx.expect(
-        created,
-        "template-design",
-        "no design could be created from a template",
-    ) {
+    if !template_design(ctx, Card::First) {
         return;
     }
-    duplicate_first_tier(ctx.app);
+    if let Err(why) = duplicate_first_tier(ctx.app) {
+        ctx.expect(false, "duplicate-tier", why);
+        return;
+    }
     let ui = ctx.app.ui().clone_strong();
     let editor = ui.global::<EditorModel>();
     pump(300);
@@ -859,7 +561,10 @@ fn unsaved_changes_guard(ctx: &mut Ctx<'_>) {
     }
 
     // Cancel keeps the design.
-    start_template(ctx.app, Card::Last);
+    if let Err(why) = start_template(ctx.app, Card::Last) {
+        ctx.expect(false, "guard-start", why);
+        return;
+    }
     let asked = ctx.wait_for(
         "the unsaved-changes confirm",
         Duration::from_secs(5),
@@ -869,8 +574,17 @@ fn unsaved_changes_guard(ctx: &mut Ctx<'_>) {
         return;
     }
     ctx.sweep_main_at_sizes("Unsaved changes confirm");
-    editor.set_unsaved_dialog_open(false);
-    editor.invoke_unsaved_dialog_cancel();
+    press_and_see(
+        ctx,
+        Control::named("Cancel").inside_component("ConfirmActionDialog"),
+        "guard-cancel-button",
+        |ui| {
+            let editor = ui.global::<EditorModel>();
+            editor.invoke_unsaved_dialog_cancel();
+            editor.set_unsaved_dialog_open(false);
+        },
+        || !editor.get_unsaved_dialog_open(),
+    );
     pump(300);
     ctx.expect(
         tier_signature(&ui) == edited && editor.get_is_dirty(),
@@ -882,17 +596,20 @@ fn unsaved_changes_guard(ctx: &mut Ctx<'_>) {
     // Discard replaces it.
     editor.set_new_dialog_open(false);
     pump(100);
-    start_template(ctx.app, Card::Last);
+    if let Err(why) = start_template(ctx.app, Card::Last) {
+        ctx.expect(false, "guard-start", why);
+        return;
+    }
     ctx.wait_for("the confirm again", Duration::from_secs(5), || {
         editor.get_unsaved_dialog_open()
     });
-    if !click(ctx.app, "Discard") {
-        // GAP: the confirm's Discard button is not reachable by label.
-        editor.invoke_unsaved_dialog_discard();
-    }
-    ctx.wait_for("the confirm closes", Duration::from_secs(10), || {
-        !editor.get_unsaved_dialog_open() && !editor.get_new_dialog_open()
-    });
+    press_and_see(
+        ctx,
+        Control::named("Discard").inside_component("ConfirmActionDialog"),
+        "guard-discard-button",
+        |ui| ui.global::<EditorModel>().invoke_unsaved_dialog_discard(),
+        || !editor.get_unsaved_dialog_open() && !editor.get_new_dialog_open(),
+    );
     pump(300);
     ctx.expect(
         tier_signature(&ui) != edited,
@@ -905,11 +622,11 @@ fn unsaved_changes_guard(ctx: &mut Ctx<'_>) {
 
 /// The click-everything pass over the Design place holding a template design.
 fn editor_click_everything(ctx: &mut Ctx<'_>) {
-    let _stats = ctx.smoke_main(
+    ctx.smoke_main(
         "Design place with a template design",
         &mut |app: &mut HarnessApp| {
             show_edit_tab(app);
-            let _ = create_template(app, Card::First);
+            try_template(app, Card::First)
         },
     );
     ctx.check_health("editor click-everything");

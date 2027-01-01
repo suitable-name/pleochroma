@@ -7,8 +7,9 @@
 //!
 //! - `pose`: one of the four poses of a box stone (a half turn about one of its own axes). The
 //!   piece, the stone's box and the yield do not change; only the axis angle does.
-//! - `free_pose`: a pose the cutter placed by hand for a single-stone exact fit ("Free
-//!   Orientation"; `rescale_pose` re-scales the stone for it at once).
+//! - `free_pose`: a pose fixed by the cutter: placed by hand for an exact single-stone fit ("Free
+//!   Orientation"; `rescale_pose` re-scales the stone for it at once), or the planner's own pose
+//!   kept against the color wizard's.
 //! - `locked`: the stone is kept; a re-plan leaves its piece out (see `lock`).
 //! - `reason`: why the cutter overrode the rule, shown as "overridden (reason)" and printed on
 //!   the cutting sheet.
@@ -31,11 +32,12 @@ use crate::rough_plan::{
 };
 
 /// The cutter's choice for one stone (all defaults: no choice).
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Default, serde::Serialize, serde::Deserialize)]
 pub struct StoneChoice {
     /// The box-symmetric pose, `0..POSE_COUNT`; `0` is the planner's own.
     pub pose: u8,
-    /// A pose placed by hand (an exact single-stone fit only); it replaces `pose`.
+    /// A pose fixed by the cutter: placed by hand for an exact single-stone fit, or the planner's
+    /// own pose kept against the color wizard's. It replaces `pose`.
     pub free_pose: Option<StonePose>,
     /// The stone is locked: the next plan keeps its piece out.
     pub locked: bool,

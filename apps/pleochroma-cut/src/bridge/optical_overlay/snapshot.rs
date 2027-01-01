@@ -1,10 +1,5 @@
 //! Immutable resolved scene used by the local analytical pass for every beauty backend.
-use crate::bridge::{
-    frame_cache::stone_width::StoneWidthCache,
-    render_thread::{
-        MaterialOverrides, RenderContext, apply_material_overrides, resolve_material_with_override,
-    },
-};
+use crate::bridge::render_thread::{MaterialOverrides, RenderContext, apply_optics_overrides};
 use pleochroma::{
     geometry::{
         facet_finishes_with_frosted,
@@ -13,24 +8,106 @@ use pleochroma::{
     },
     optics::{
         materials::GemMaterial,
-        raytracer::{Camera, DEFAULT_FOV_DEG, EnvironmentSource, FacetFinish, LightingPreset},
+        raytracer::{
+            Camera, CameraError, DEFAULT_FOV_DEG, EnvironmentSource, FacetFinish, LightingPreset,
+        },
     },
+    render_setup::find_material,
     renderer::env_map::{EnvRotation, EnvironmentMap},
 };
+use pleochroma_editor::optical_view::{
+    patterns::NOTE_NO_STONE,
+    text::{optical_limitations, optical_refusal},
+};
 use std::sync::Arc;
-/// The reason shown while the stone is posed on the tray.
-pub const STONE_POSE_REASON: &str = "Not with a Stone Pose";
+/// The stone in the window: what the map and the rock layers trace. Handles and one material,
+/// nothing measured.
+#[derive(Clone)]
+pub struct StoneInputs {
+    /// The facet planes.
+    pub planes: Arc<Vec<GpuFacetPlane>>,
+    /// The concave tools cut out of the planes.
+    pub tools: Arc<Vec<ToolPrimitive>>,
+    /// The authored frosted facets.
+    pub frosted: Arc<Vec<u32>>,
+    /// Whether the girdle is frosted.
+    pub girdle_frosted: bool,
+    /// The traced material, without a width scale.
+    pub material: GemMaterial,
+}
+impl StoneInputs {
+    /// Why there is no stone to look at, if there is none.
+    #[must_use]
+    pub fn refusal(ctx: &RenderContext) -> Option<String> {
+        ctx.material_unresolved.clone().or_else(|| {
+            ctx.active_planes
+                .is_empty()
+                .then(|| NOTE_NO_STONE.to_owned())
+        })
+    }
+    /// Captures the stone of the window.
+    ///
+    /// # Errors
+    ///
+    /// The sentence of [`Self::refusal`], or that the material cannot be resolved.
+    pub fn capture(ctx: &RenderContext) -> Result<Self, String> {
+        if let Some(reason) = Self::refusal(ctx) {
+            return Err(reason);
+        }
+        let base = ctx
+            .tinted_material_override()
+            .or_else(|| find_material(&ctx.custom_materials, &ctx.material_name).cloned())
+            .ok_or_else(|| "Material cannot be resolved".to_owned())?;
+        let material = apply_optics_overrides(
+            base,
+            &MaterialOverrides {
+                inclusion_sigma_s: ctx.inclusion_sigma_s,
+                c_axis_override: ctx.c_axis_override,
+                alpha_axis_override: ctx.alpha_axis_override,
+                edge_rounding_radius: ctx.edge_rounding_radius,
+                stone_width_mm: ctx.stone_width_mm,
+            },
+        );
+        Ok(Self {
+            planes: Arc::clone(&ctx.active_planes),
+            tools: Arc::clone(&ctx.active_tools),
+            frosted: Arc::clone(&ctx.active_frosted),
+            girdle_frosted: ctx.switches.girdle_frosted,
+            material,
+        })
+    }
+    /// Whether `other` is the same stone for a trace.
+    #[must_use]
+    pub fn same_stone(&self, other: &Self) -> bool {
+        (Arc::ptr_eq(&self.planes, &other.planes) || self.planes == other.planes)
+            && (Arc::ptr_eq(&self.tools, &other.tools) || self.tools == other.tools)
+            && (Arc::ptr_eq(&self.frosted, &other.frosted) || self.frosted == other.frosted)
+            && self.girdle_frosted == other.girdle_frosted
+            && self.material == other.material
+    }
+    /// The finish of each facet. Call it on a worker: it classifies every facet.
+    #[must_use]
+    pub fn finishes(&self) -> Vec<FacetFinish> {
+        facet_finishes_with_frosted(&self.planes, self.girdle_frosted, &self.frosted)
+    }
+    /// The planes and the tools.
+    #[must_use]
+    pub fn geometry(&self) -> StoneGeometry<'_> {
+        StoneGeometry {
+            planes: &self.planes,
+            tools: &self.tools,
+        }
+    }
+}
+/// What the workers of the overlay read of a scene. A capture clones handles and one material;
+/// it measures nothing.
 #[derive(Clone)]
 pub struct OpticalSnapshot {
     pub generation: u64,
     pub owner: crate::bridge::render_thread::PlanesOwner,
     pub labels: Option<Arc<Vec<String>>>,
-    pub planes: Arc<Vec<GpuFacetPlane>>,
-    pub tools: Arc<Vec<ToolPrimitive>>,
-    /// The facet finishes the viewport draws: the authored frosted facets and the frosted
-    /// girdle. Empty for a polished stone.
-    pub finishes: Arc<Vec<FacetFinish>>,
-    pub material: GemMaterial,
+    /// The stone that is traced.
+    pub stone: Arc<StoneInputs>,
     pub pose: [f32; 3],
     pub camera_roll: f32,
     /// The live view's pan (`RenderContext::view_pan`: the cutter's pan and the app's framing
@@ -49,87 +126,40 @@ impl OpticalSnapshot {
     /// Why the diagnostic pass cannot run for this scene, if it cannot. Cheap: the
     /// controller asks every tick, before it decides whether a cached capture is reusable.
     pub fn refusal(ctx: &RenderContext) -> Option<String> {
-        if let Some(reason) = &ctx.material_unresolved {
-            return Some(reason.clone());
-        }
-        if ctx.active_planes.is_empty() {
-            return Some("No solved geometry".into());
-        }
-        // The analytic map is pixel-aligned to the traced picture and describes the stone as
-        // designed, so it is off while the stone is posed, on either tab.
-        if !ctx.effective_stone_pose().is_identity() {
-            return Some(STONE_POSE_REASON.into());
-        }
-        if ctx.env_map.is_none() && ctx.lighting_preset == LightingPreset::Aset {
-            return Some(
-                "ASET already uses diagnostic colors; select another lighting preset".into(),
-            );
-        }
-        None
+        optical_refusal(
+            ctx.material_unresolved.as_deref(),
+            !ctx.active_planes.is_empty(),
+            !ctx.effective_stone_pose().is_identity(),
+            ctx.env_map.is_some(),
+            ctx.lighting_preset,
+        )
     }
-    /// Captures the scene. `width_cache` is the controller's persistent cache: a
-    /// per-millimeter material measures the stone once per design, not once per capture.
-    pub fn capture(
-        ctx: &mut RenderContext,
-        width_cache: &mut StoneWidthCache,
-    ) -> Result<Self, String> {
+    /// Captures the scene.
+    ///
+    /// # Errors
+    ///
+    /// The refusal of the map, or why there is no stone.
+    #[cfg(test)]
+    pub fn capture(ctx: &mut RenderContext) -> Result<Self, String> {
         if let Some(reason) = Self::refusal(ctx) {
             return Err(reason);
         }
-        let base = resolve_material_with_override(
-            GemMaterial::built_in(),
-            &ctx.custom_materials,
-            ctx.tinted_material_override().as_ref(),
-            &ctx.material_name,
-        )
-        .ok_or("Material cannot be resolved")?;
-        let material = apply_material_overrides(
-            base,
-            &MaterialOverrides {
-                inclusion_sigma_s: ctx.inclusion_sigma_s,
-                c_axis_override: ctx.c_axis_override,
-                alpha_axis_override: ctx.alpha_axis_override,
-                edge_rounding_radius: ctx.edge_rounding_radius,
-                stone_width_mm: ctx.stone_width_mm,
-            },
-            &ctx.active_planes,
-            width_cache,
+        let stone = Arc::new(StoneInputs::capture(ctx)?);
+        Ok(Self::of_stone(ctx, stone))
+    }
+    /// The scene around `stone`; the caller has asked [`Self::refusal`].
+    pub fn of_stone(ctx: &mut RenderContext, stone: Arc<StoneInputs>) -> Self {
+        let limitations = optical_limitations(
+            &stone.material,
+            ctx.env_map.is_some(),
+            ctx.lighting_preset,
+            ctx.active_fluorescence().is_some(),
         );
-        let mut notices =
-            vec!["Analytical light paths; ten-bounce estimate. Not spectral pixel attribution."];
-        if !material.absorption.o_ray.is_empty()
-            || !material.absorption.e_ray.is_empty()
-            || material.zoning.is_some()
-        {
-            notices.push("Body absorption and color zoning are not included.");
-        }
-        if material.birefringence_delta != 0.0 || material.biaxial_delta_beta_alpha.is_some() {
-            notices.push("Scalar dispersion; polarization and birefringence are not included.");
-        }
-        if material.scattering_sigma_s > 0.0 || ctx.active_fluorescence().is_some() {
-            notices.push("Scattering and fluorescence are not included.");
-        }
-        if material.edge_rounding_radius > 0.0 {
-            notices.push("Sharp interfaces; rounding is not included.");
-        }
-        if ctx.env_map.is_some()
-            || ctx.lighting_preset.model() == pleochroma::optics::raytracer::LightingModel::Studio
-        {
-            notices.push("The analytical observer shadow uses the standard cone for Studio/HDR.");
-        }
-        notices.push("Surface glare is not part of these internal light-path classes.");
-        Ok(Self {
+        Self {
             generation: ctx.scene_generation(),
             owner: ctx.planes_owner,
             labels: super::labels::captured_labels(ctx),
-            planes: ctx.active_planes.clone(),
-            tools: ctx.active_tools.clone(),
-            finishes: Arc::new(facet_finishes_with_frosted(
-                &ctx.active_planes,
-                ctx.girdle_frosted,
-                &ctx.active_frosted,
-            )),
-            material,
+            stone,
             pose: [ctx.yaw, ctx.pitch, ctx.distance],
             camera_roll: ctx.camera_roll,
             camera_pan: ctx.view_pan(),
@@ -140,23 +170,27 @@ impl OpticalSnapshot {
             hdr_rotation: ctx.env_map.as_ref().map_or(EnvRotation::IDENTITY, |_| {
                 ctx.hdr_orientation().rotation_for(ctx.yaw)
             }),
-            limitations: notices.join(" "),
-        })
+            limitations,
+        }
     }
-    pub fn camera(&self) -> Camera {
-        Camera::new(self.pose[0], self.pose[1], self.pose[2], DEFAULT_FOV_DEG)
-            .with_roll(self.camera_roll)
-            .with_pan(self.camera_pan)
+    /// The camera of the snapshot's pose, roll and pan.
+    ///
+    /// # Errors
+    ///
+    /// [`CameraError`] when the pose does not make a camera.
+    pub fn camera(&self) -> Result<Camera, CameraError> {
+        Ok(
+            Camera::new(self.pose[0], self.pose[1], self.pose[2], DEFAULT_FOV_DEG)?
+                .with_roll(self.camera_roll)
+                .with_pan(self.camera_pan),
+        )
     }
     pub fn geometry(&self) -> StoneGeometry<'_> {
-        StoneGeometry {
-            planes: &self.planes,
-            tools: &self.tools,
-        }
+        self.stone.geometry()
     }
     /// Unit exposure: illumination qualification is relative to environment ambient.
     /// Backdrop and surface glare are left at their defaults: the metrics ignore both
-    /// (`color::metrics::lighting`), so they are not part of the optical input either.
+    /// (`metric_sky`), so they are not part of the optical input either.
     pub fn environment(&self) -> EnvironmentSource<'_> {
         self.hdr.as_deref().map_or_else(
             || {
@@ -169,18 +203,15 @@ impl OpticalSnapshot {
     }
     /// Optical identity excludes presentation, exposure, beauty sample and bounce targets.
     pub fn same_input(&self, other: &Self) -> bool {
-        self.owner == other.owner
+        self.owner.same_stone(other.owner)
             && self.pose.map(f32::to_bits) == other.pose.map(f32::to_bits)
             && self.camera_roll.to_bits() == other.camera_roll.to_bits()
             && self.camera_pan.map(f32::to_bits) == other.camera_pan.map(f32::to_bits)
-            && self.material == other.material
             && self.lighting == other.lighting
             && self.light_pose.map(f32::to_bits) == other.light_pose.map(f32::to_bits)
             && self.head_shadow.to_bits() == other.head_shadow.to_bits()
             && self.hdr_rotation == other.hdr_rotation
-            && (Arc::ptr_eq(&self.planes, &other.planes) || self.planes == other.planes)
-            && (Arc::ptr_eq(&self.tools, &other.tools) || self.tools == other.tools)
-            && (Arc::ptr_eq(&self.finishes, &other.finishes) || self.finishes == other.finishes)
+            && (Arc::ptr_eq(&self.stone, &other.stone) || self.stone.same_stone(&other.stone))
             && match (&self.hdr, &other.hdr) {
                 (None, None) => true,
                 (Some(a), Some(b)) => Arc::ptr_eq(a, b),
@@ -192,8 +223,119 @@ impl OpticalSnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bridge::render_thread::PictureSwitches;
     fn capture(ctx: &mut RenderContext) -> OpticalSnapshot {
-        OpticalSnapshot::capture(ctx, &mut StoneWidthCache::new()).unwrap()
+        OpticalSnapshot::capture(ctx).unwrap()
+    }
+    #[test]
+    fn a_capture_shares_the_stone_and_measures_nothing() {
+        let mut ctx = RenderContext {
+            material_override: Some(
+                GemMaterial::sapphire().with_body_color_bands(&[[550.0, 60.0, 0.3]], 1.0),
+            ),
+            ..RenderContext::default()
+        };
+        let first = capture(&mut ctx);
+        ctx.stone_width_mm = 9.0;
+        let wider = capture(&mut ctx);
+        assert!(Arc::ptr_eq(&first.stone.planes, &ctx.active_planes));
+        assert!(Arc::ptr_eq(&first.stone.tools, &ctx.active_tools));
+        assert!(Arc::ptr_eq(&first.stone.frosted, &ctx.active_frosted));
+        assert!(first.same_input(&wider));
+        assert_eq!(
+            first.stone.material.absorption_path_scale.to_bits(),
+            wider.stone.material.absorption_path_scale.to_bits()
+        );
+    }
+    #[test]
+    fn a_stone_is_captured_under_contrast_light_and_in_a_stone_pose() {
+        let mut ctx = RenderContext {
+            lighting_preset: LightingPreset::Aset,
+            ..RenderContext::default()
+        };
+        ctx.stone_pose.tilt_deg = 40.0;
+        assert!(OpticalSnapshot::refusal(&ctx).is_some());
+        assert_eq!(StoneInputs::refusal(&ctx), None);
+        let stone = StoneInputs::capture(&ctx).expect("a stone");
+        assert!(Arc::ptr_eq(&stone.planes, &ctx.active_planes));
+        assert!(Arc::ptr_eq(&stone.tools, &ctx.active_tools));
+        assert!(Arc::ptr_eq(&stone.frosted, &ctx.active_frosted));
+        assert!(!stone.girdle_frosted);
+    }
+    #[test]
+    fn a_stone_capture_says_why_there_is_no_stone() {
+        let no_planes = RenderContext {
+            active_planes: Arc::new(Vec::new()),
+            ..RenderContext::default()
+        };
+        let unresolved = RenderContext {
+            material_unresolved: Some("Citrine X is not in the library.".to_owned()),
+            ..RenderContext::default()
+        };
+        let both = RenderContext {
+            active_planes: Arc::new(Vec::new()),
+            material_unresolved: Some("Citrine X is not in the library.".to_owned()),
+            ..RenderContext::default()
+        };
+        let unknown = RenderContext {
+            material_name: "No Such Stone".to_owned(),
+            material_override: None,
+            material_unresolved: None,
+            ..RenderContext::default()
+        };
+        let no_stone = Some("There is no solved stone to look at. Solve the design first.");
+        let citrine = Some("Citrine X is not in the library.");
+        let rows = [
+            (&no_planes, no_stone, no_stone),
+            (&unresolved, citrine, citrine),
+            (&both, citrine, citrine),
+            (&unknown, Some("Material cannot be resolved"), None),
+        ];
+        for (ctx, capture, refusal) in rows {
+            assert_eq!(StoneInputs::capture(ctx).err().as_deref(), capture);
+            assert_eq!(StoneInputs::refusal(ctx).as_deref(), refusal);
+        }
+    }
+    #[test]
+    fn the_same_stone_is_told_by_planes_tools_frosting_and_material_and_not_by_its_width() {
+        let base = || RenderContext {
+            material_override: Some(
+                GemMaterial::sapphire().with_body_color_bands(&[[550.0, 60.0, 0.3]], 1.0),
+            ),
+            ..RenderContext::default()
+        };
+        let first = StoneInputs::capture(&base()).expect("a stone");
+        let next = |change: &dyn Fn(&mut RenderContext)| {
+            let mut ctx = base();
+            change(&mut ctx);
+            first.same_stone(&StoneInputs::capture(&ctx).expect("a stone"))
+        };
+        assert!(next(&|ctx| {
+            ctx.exposure *= 2.0;
+            ctx.light_yaw += 0.5;
+            ctx.yaw += 0.4;
+            ctx.lighting_preset = LightingPreset::Aset;
+            ctx.stone_pose.tilt_deg = 40.0;
+        }));
+        assert!(next(&|ctx| ctx.stone_width_mm = 9.0));
+        assert!(next(&|ctx| {
+            ctx.active_planes = Arc::new((*ctx.active_planes).clone());
+        }));
+        assert!(!next(&|ctx| ctx.material_override = Some(GemMaterial::sapphire())));
+        assert!(!next(&|ctx| {
+            ctx.active_tools = Arc::new(vec![ToolPrimitive::cylinder(
+                glam::Vec3::ZERO,
+                glam::Vec3::X,
+                0.1,
+                1.0,
+            )]);
+        }));
+        assert!(!next(&|ctx| ctx.switches.girdle_frosted = true));
+        assert!(!next(&|ctx| ctx.active_frosted = Arc::new(vec![1, 3])));
+        let mut narrow = base();
+        let mut wide = base();
+        wide.stone_width_mm = 9.0;
+        assert!(capture(&mut narrow).same_input(&capture(&mut wide)));
     }
     #[test]
     fn exposure_and_sample_targets_reuse_data_but_lighting_material_and_geometry_do_not() {
@@ -231,8 +373,10 @@ mod tests {
         assert_eq!(panned.camera_pan, [0.3, -0.2]);
         assert!(!centred.same_input(&panned));
         assert!(panned.same_input(&capture(&mut ctx)));
-        assert_ne!(centred.camera().origin, panned.camera().origin);
-        assert_eq!(centred.camera().forward, panned.camera().forward);
+        let centred = centred.camera().expect("the test pose is a valid camera");
+        let panned = panned.camera().expect("the test pose is a valid camera");
+        assert_ne!(centred.origin, panned.origin);
+        assert_eq!(centred.forward, panned.forward);
     }
     /// The overlay is scored under the turned map: another yaw is another optical input, and a
     /// map that follows the camera carries the camera's yaw in.
@@ -249,35 +393,51 @@ mod tests {
         assert!(!turned.hdr_rotation.is_identity());
         assert!(!plain.same_input(&turned));
         ctx.hdr_yaw = 0.0;
-        ctx.hdr_follows_camera = true;
+        ctx.follows.hdr_follows_camera = true;
         ctx.yaw = 0.7;
         let following = capture(&mut ctx);
         assert_eq!(following.hdr_rotation, turned.hdr_rotation);
+    }
+    #[test]
+    fn a_capture_of_a_newer_edit_of_the_same_stone_is_the_same_input() {
+        use crate::bridge::render_thread::PlanesOwner;
+        let mut ctx = RenderContext {
+            planes_owner: PlanesOwner::Editor { generation: 1 },
+            ..RenderContext::default()
+        };
+        let a = capture(&mut ctx);
+        ctx.restamp_editor_generation(2);
+        let b = capture(&mut ctx);
+        ctx.planes_owner = PlanesOwner::Catalogue { entry_id: 1 };
+        let c = capture(&mut ctx);
+        assert!(a.same_input(&b));
+        assert_eq!(a.generation, b.generation);
+        assert!(!a.same_input(&c));
     }
     #[test]
     fn the_snapshot_carries_the_finishes_the_viewport_draws() {
         let mut ctx = RenderContext::default();
         let polished = capture(&mut ctx);
         assert!(
-            polished.finishes.is_empty(),
+            polished.stone.finishes().is_empty(),
             "no frosting, the all-polished form"
         );
-        ctx.girdle_frosted = true;
+        ctx.switches.girdle_frosted = true;
         let girdle = capture(&mut ctx);
         assert_eq!(
-            *girdle.finishes,
+            girdle.stone.finishes(),
             facet_finishes_with_frosted(&ctx.active_planes, true, &[])
         );
-        assert!(girdle.finishes.contains(&FacetFinish::Frosted));
-        ctx.girdle_frosted = false;
+        assert!(girdle.stone.finishes().contains(&FacetFinish::Frosted));
+        ctx.switches.girdle_frosted = false;
         ctx.active_frosted = Arc::new(vec![1, 3]);
         let facets = capture(&mut ctx);
         assert_eq!(
-            *facets.finishes,
+            facets.stone.finishes(),
             facet_finishes_with_frosted(&ctx.active_planes, false, &[1, 3])
         );
-        assert_eq!(facets.finishes[1], FacetFinish::Frosted);
-        assert_eq!(facets.finishes[3], FacetFinish::Frosted);
+        assert_eq!(facets.stone.finishes()[1], FacetFinish::Frosted);
+        assert_eq!(facets.stone.finishes()[3], FacetFinish::Frosted);
         assert!(
             !polished.same_input(&girdle),
             "a frosted girdle is another stone"
@@ -291,7 +451,10 @@ mod tests {
     #[test]
     fn frosting_is_scored_so_only_rounding_is_listed_as_not_included() {
         let mut ctx = RenderContext {
-            girdle_frosted: true,
+            switches: PictureSwitches {
+                girdle_frosted: true,
+                ..PictureSwitches::default()
+            },
             active_frosted: Arc::new(vec![2]),
             ..RenderContext::default()
         };
@@ -316,28 +479,6 @@ mod tests {
             "the metrics read neither backdrop nor glare"
         );
     }
-    #[test]
-    fn capture_reuses_the_width_cache() {
-        let mut ctx = RenderContext::default();
-        let banded = GemMaterial::sapphire().with_body_color_bands(&[[550.0, 60.0, 0.3]], 1.0);
-        ctx.material_override = Some(banded);
-        let mut cache = StoneWidthCache::new();
-        let fresh = format!("{cache:?}");
-        let first = OpticalSnapshot::capture(&mut ctx, &mut cache).unwrap();
-        let measured = format!("{cache:?}");
-        assert_ne!(
-            measured, fresh,
-            "a per-millimeter material measures the stone into the controller's cache"
-        );
-        ctx.exposure *= 2.0;
-        let second = OpticalSnapshot::capture(&mut ctx, &mut cache).unwrap();
-        assert_eq!(
-            format!("{cache:?}"),
-            measured,
-            "the same planes are served from the cache"
-        );
-        assert!(first.same_input(&second));
-    }
     /// A posed stone has no overlay on either tab: the reason is the chip text, and standing the
     /// stone as designed again brings the overlay back.
     #[test]
@@ -350,7 +491,7 @@ mod tests {
             Some("Not with a Stone Pose")
         );
         assert!(
-            OpticalSnapshot::capture(&mut ctx, &mut StoneWidthCache::new()).is_err(),
+            OpticalSnapshot::capture(&mut ctx).is_err(),
             "the capture is refused as well, whichever tab asks"
         );
         ctx.stone_pose = pleochroma::render_setup::StonePose::IDENTITY;

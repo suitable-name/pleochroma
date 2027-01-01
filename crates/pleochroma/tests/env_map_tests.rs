@@ -5,7 +5,10 @@
 //! strictly inside `(0, 1)`: a direction at exactly `v == 0.0` sits on the equirectangular
 //! pole, where `sin(theta) == 0` and the pdf would be `inf`.
 
-use std::f32::consts::PI;
+use std::{
+    f32::consts::PI,
+    io::{self, Write},
+};
 
 use glam::Vec3;
 use pleochroma::{
@@ -146,6 +149,8 @@ fn pdf_integrates_to_one_over_the_sphere() {
 /// A small, very bright region in an otherwise dark map must capture the overwhelming
 /// majority of importance-sampled directions -- the entire point of importance sampling
 /// over uniform direction sampling.
+///
+/// The hit rate is held to 0.998 (expectation about 0.9999), not 0.95.
 #[test]
 fn bright_spot_dominates_sampling() {
     let (width, height) = (128, 64);
@@ -166,18 +171,9 @@ fn bright_spot_dominates_sampling() {
         let (u0, u1) = stratified_pair(i.wrapping_add(0x1234_5678));
         let (dir, _rgb, _pdf) = env.sample(u0, u1);
         let (u, v) = EnvironmentMap::direction_to_uv(dir);
-        #[expect(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "u is in [0, 1], so the texel index is non-negative and clamped to the map size"
-        )]
-        let col = ((u * width as f32) as usize).min(width - 1);
-        #[expect(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "v is in [0, 1], so the texel index is non-negative and clamped to the map size"
-        )]
-        let row = ((v * height as f32) as usize).min(height - 1);
+        // `u` and `v` are in [0, 1], so the texel index is non-negative and clamped to the map size.
+        let col = pleochroma::cast::f32_to_usize(u * width as f32).min(width - 1);
+        let row = pleochroma::cast::f32_to_usize(v * height as f32).min(height - 1);
         if (bx0..bx1).contains(&col) && (by0..by1).contains(&row) {
             hits += 1;
         }
@@ -439,5 +435,89 @@ fn upsampled_mixed_colors_match_their_srgb_color() {
                 2e-3 * scale
             );
         }
+    }
+}
+
+const SPHERE_BATCHES: usize = 32;
+const SPHERE_BATCH_DRAWS: u32 = 16_384;
+const SPHERE_SEED: u64 = 0xa2f9_68d1_5500_0000;
+// Normalized by sphere area. The odd moments use an absolute bound at zero.
+const SPHERE_EXPECTED: [f64; 5] = [1.0, 0.0, 0.0, 0.0, 1.0 / 3.0];
+const SPHERE_TOLERANCE: f64 = 0.015;
+const SPHERE_RANGES: [f64; 5] = [2.0, 4.0, 4.0, 4.0, 2.0];
+
+fn spherical_batch(env: &EnvironmentMap, batch: usize) -> [f64; 5] {
+    let seed = SPHERE_SEED
+        + u64::try_from(batch).expect("fixed batch index") * u64::from(SPHERE_BATCH_DRAWS);
+    let mut sum = [0.0; 5];
+    for draw in 0..SPHERE_BATCH_DRAWS {
+        let (u_sample, v_sample) = stratified_pair(seed + u64::from(draw));
+        let (direction, rgb, pdf) = env.sample(u_sample, v_sample);
+        assert!(direction.is_finite() && (direction.length_squared() - 1.0).abs() <= 2e-6);
+        assert!(pdf.is_finite() && pdf > 0.0, "sampled density {pdf}");
+        let weight = f64::from(rgb[0]) / (4.0 * std::f64::consts::PI * f64::from(pdf));
+        assert!((0.0..=2.0).contains(&weight), "unsupported weight {weight}");
+        let [x, y, z] = direction.as_dvec3().to_array();
+        for (total, sample) in
+            sum.iter_mut()
+                .zip([weight, weight * x, weight * y, weight * z, weight * y * y])
+        {
+            *total += sample;
+        }
+    }
+    sum.map(|value| value / f64::from(SPHERE_BATCH_DRAWS))
+}
+
+fn sphere_means(batches: &[[f64; 5]]) -> [f64; 5] {
+    let n = f64::from(u32::try_from(batches.len()).expect("fixed batch count"));
+    std::array::from_fn(|i| batches.iter().map(|batch| batch[i]).sum::<f64>() / n)
+}
+
+fn sphere_intervals_hold(mean: [f64; 5], radius: [f64; 5]) -> bool {
+    mean.into_iter()
+        .zip(radius)
+        .zip(SPHERE_EXPECTED)
+        .all(|((m, r), want)| (m - want).abs() + r <= SPHERE_TOLERANCE)
+}
+
+#[test]
+fn environment_spherical_moments_reject_shared_bias() {
+    let env = EnvironmentMap::uniform(64, 32, [1.0; 3]);
+    let batches: [[f64; 5]; SPHERE_BATCHES] = std::array::from_fn(|i| spherical_batch(&env, i));
+    let observed = sphere_means(&batches);
+    let prefix = sphere_means(&batches[..SPHERE_BATCHES / 2]);
+    let n =
+        f64::from(u32::try_from(SPHERE_BATCHES).expect("fixed batch count") * SPHERE_BATCH_DRAWS);
+    // Two-sided Hoeffding, with per-moment error 0.01 / 5 (Bonferroni).
+    let error = (1000.0_f64.ln() / (2.0 * n)).sqrt();
+    let radius = SPHERE_RANGES.map(|range| range * error);
+    let intervals: [(f64, f64); 5] =
+        std::array::from_fn(|i| (observed[i] - radius[i], observed[i] + radius[i]));
+    writeln!(
+        io::stdout().lock(),
+        "sphere: draws={n}, first-half means={prefix:?}, full means={observed:?}, simultaneous 99% intervals={intervals:?}"
+    )
+    .expect("write fixture evidence");
+    let excludes = observed
+        .into_iter()
+        .zip(radius)
+        .zip(SPHERE_EXPECTED)
+        .any(|((mean, bound), want)| (mean - want).abs() - bound > SPHERE_TOLERANCE);
+    assert!(
+        !excludes,
+        "sphere: an interval excludes the physical acceptance band"
+    );
+    assert!(
+        sphere_intervals_hold(observed, radius),
+        "sphere: inconclusive precision for {SPHERE_EXPECTED:?} within {SPHERE_TOLERANCE}"
+    );
+
+    let mut directional_bias = observed;
+    directional_bias[2] += 0.10;
+    for shared_fault in [observed.map(|value| 0.9 * value), directional_bias] {
+        let (reference, candidate) = (shared_fault, shared_fault);
+        assert_eq!(reference.map(f64::to_bits), candidate.map(f64::to_bits));
+        assert!(!sphere_intervals_hold(reference, radius));
+        assert!(!sphere_intervals_hold(candidate, radius));
     }
 }

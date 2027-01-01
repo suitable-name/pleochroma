@@ -20,7 +20,11 @@ use super::{
     objective::{ObjectiveComponents, ToneGoal},
     search::{AngleChange, OptimizeOutcome},
 };
-use crate::{design::Design, meet_preservation::PreservationPolicy};
+use crate::{
+    design::Design,
+    explore::sense::{S5_SEVERITY_SCALE_PCT, S5_TILT_LIMIT_PCT},
+    meet_preservation::PreservationPolicy,
+};
 use glam::DVec3;
 use pleochroma::{
     color::metrics::{FaceUpTone, PATTERN_MODEL_VERSION, PatternRequest},
@@ -31,14 +35,14 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// How many distinct `Fast`-good states a run keeps beyond the candidates it was asked
 /// for, as fallbacks for the full-fidelity gate (see [`OptimizeOptions::pool_capacity`]).
-/// Six is the most full-fidelity scorings (about 1.3 s each on a small design) a run
-/// whose every state fails the gate spends on its fallbacks. Such a run then takes the
-/// state nearest to passing back toward the start, at most three more scorings, before it
-/// reports no change.
+/// Each fallback can add one full-fidelity score. The slowest median in the Linux
+/// optical-model-2 calibration on 12-tier designs was 30.08 s per full score. If the
+/// gate rejects every state, the search backs the closest state toward the start and
+/// can attempt up to three more full scores before giving up.
 pub const FULL_GATE_RESERVE: usize = 6;
 
 /// The most ranked alternatives a run keeps, whatever [`OptimizeOptions::keep_candidates`]
-/// asks for. Each costs a full-fidelity scoring; the apps ask for five at most.
+/// asks for. The apps ask for at most five; the gate checks each proposed alternative.
 pub const MAX_KEPT_CANDIDATES: usize = 64;
 
 /// What [`super::optimize_design_with`] may vary beyond the search knobs of
@@ -62,17 +66,18 @@ pub struct OptimizeOptions {
     /// search otherwise never varies. When this is on, a `ScaleReference` tier that has
     /// an entry in [`Self::anchor_hinges`] joins the free set, and whenever its angle
     /// changes its mast is recomputed so the plane keeps passing through its hinge.
-    /// Tiers with a tier target are never varied this way: the solver derives their
-    /// mast from the target, not from the stored one.
+    /// A tier with a target varies by angle only. The solver resolves its depth
+    /// from the target, so its stored mast never moves and no hinge is needed.
     pub vary_anchored: bool,
     /// Per tier index, the point (in design units) the tier's first facet turns about
-    /// when its angle changes. Only read when [`Self::vary_anchored`] is on. A tier
-    /// without an entry is never varied as an anchored tier.
+    /// when its angle changes. Only read for explicit pins with [`Self::vary_anchored`]
+    /// on. An entry for a tier with a target is ignored.
     pub anchor_hinges: BTreeMap<usize, DVec3>,
     /// Per tier index, the signed angle range in degrees (inclusive) the tier may be
     /// searched in. A candidate outside its range is rejected, and a coordinate step
     /// that overshoots is clamped to the range edge as long as it still moves the
-    /// tier. A reversed pair is read as `(low, high)`; a non-finite pair is ignored.
+    /// tier. A reversed pair is read as `(low, high)`. Non-finite pairs are ignored.
+    /// Equal finite ends lock the angle without removing independent mast freedom.
     pub angle_bounds: BTreeMap<usize, (f64, f64)>,
     /// Keeps the girdle: when `Some(fraction)`, a candidate whose girdle band vanishes
     /// or is thinner than `fraction` times the starting design's band is rejected,
@@ -92,10 +97,9 @@ pub struct OptimizeOptions {
     pub min_girdle_thinnest_fraction: Option<f64>,
     /// How many ranked alternatives to return in [`OptimizeResult::candidates`].
     /// `0` and `1` (the default) both mean the best one only; a request above
-    /// [`MAX_KEPT_CANDIDATES`] is read as that cap. Each alternative beyond
-    /// the first costs one more full-fidelity scoring (about 1.3 s on a small design)
-    /// when the search's states pass the full-fidelity gate; a run whose states fail it
-    /// scores up to [`Self::pool_capacity`] of them before it gives up.
+    /// [`MAX_KEPT_CANDIDATES`] is read as that cap. Each additional alternative that
+    /// passes the gate normally adds a full-fidelity score. Rejections may use more of
+    /// the states kept in [`Self::pool_capacity`] or trigger backoff.
     pub keep_candidates: usize,
     /// Two alternatives count as different only when some free angle differs by at
     /// least this many degrees. `None` uses [`super::OptimizeConfig::min_step_deg`].
@@ -106,8 +110,8 @@ pub struct OptimizeOptions {
     /// score, so scores stay comparable. `None` (the default) adds nothing and every
     /// result is bit-for-bit what it was before this field existed. The reported
     /// [`ObjectiveComponents`] stay the raw optical figures; the penalty is in the
-    /// score only. A target whose weight is not positive adds nothing either and counts as
-    /// `None` everywhere, the run's provenance included.
+    /// score only. A target whose weight is not positive and finite adds nothing either and
+    /// counts as `None` everywhere, the run's provenance included.
     pub shape_target: Option<ShapeTarget>,
     /// The facet turn a projection is judged by, when it differs from the proposal's own: one
     /// slope-tangent change per tier ([`crate::meet_preservation::tangent_changes`] of the
@@ -206,10 +210,10 @@ impl PatternTerm {
 
     /// The term as the text its run's scoring identity carries: the goal, the weight's bits,
     /// the request's fields (floats by their bits) and the pattern model version, in a fixed
-    /// order.
+    /// order. The small-tilt goal also names the exact cutoff and scale used in its penalty.
     pub(super) fn identity(&self) -> String {
         let request = &self.request;
-        format!(
+        let identity = format!(
             "{:?}/w{:08x}/g{}/r{:08x},{:08x},{:08x}/a{:08x},{:08x}/h{}/v{PATTERN_MODEL_VERSION}",
             self.goal,
             self.weight.to_bits(),
@@ -220,7 +224,16 @@ impl PatternTerm {
             request.rock_axes_deg[0].to_bits(),
             request.rock_axes_deg[1].to_bits(),
             u8::from(request.half_cell_shift),
-        )
+        );
+        if self.goal == PatternGoal::SmallTiltWindow {
+            format!(
+                "{identity}/s5:{:08x},{:08x}",
+                S5_TILT_LIMIT_PCT.to_bits(),
+                S5_SEVERITY_SCALE_PCT.to_bits(),
+            )
+        } else {
+            identity
+        }
     }
 }
 
@@ -237,19 +250,20 @@ pub struct ShapeTarget {
     pub table_percent: Option<f64>,
     /// The crown height over the pavilion depth, to stay near.
     pub crown_to_pavilion: Option<f64>,
-    /// The score points one unit of relative drift costs per hundred; `0.0` or less
-    /// switches the penalty off.
+    /// The score points one unit of relative drift costs per hundred; `0.0` or less, and
+    /// a weight that is not finite, switch the penalty off.
     pub weight: f32,
 }
 
 impl ShapeTarget {
-    /// Whether the weight is positive, so the penalty can be anything but zero.
+    /// Whether the weight is positive and finite, so the penalty can be anything but zero.
     ///
     /// A target that is not active is the same request as no target at all, see
-    /// [`OptimizeOptions::shape_target`].
+    /// [`OptimizeOptions::shape_target`]. An infinite weight would make the penalty of a
+    /// stone on its target `NaN`, so it is not active either.
     #[must_use]
     pub const fn is_active(&self) -> bool {
-        self.weight > 0.0
+        self.weight.is_finite() && self.weight > 0.0
     }
 
     /// The relative drift `d` of a stone with these figures from the target: `0.0` on the
@@ -270,17 +284,18 @@ impl ShapeTarget {
     }
 
     /// The score penalty for a stone with these figures: `weight * 100 * d`, `0.0` when
-    /// the weight is not positive.
+    /// the target is not active ([`Self::is_active`]).
     #[must_use]
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "the shape distance is a small non-negative figure; f32 is the score precision"
-    )]
     pub fn penalty(&self, table_percent: Option<f64>, crown_to_pavilion: Option<f64>) -> f32 {
         if !self.is_active() {
             return 0.0;
         }
-        self.weight * 100.0 * self.distance(table_percent, crown_to_pavilion) as f32
+        // In f64, where `weight * 100.0` is finite for every finite weight: in f32 it can
+        // overflow, and an infinite product times a zero drift is `NaN`. A penalty beyond
+        // `f32` is infinite, and a score that is not finite certifies nothing.
+        pleochroma::cast::f64_to_f32(
+            f64::from(self.weight) * 100.0 * self.distance(table_percent, crown_to_pavilion),
+        )
     }
 }
 
@@ -308,6 +323,11 @@ impl Default for OptimizeOptions {
     }
 }
 
+/// A zero-width interval locks the angle, including opposite signs of zero.
+const fn fixed_angle((low, high): (f64, f64)) -> bool {
+    low.is_finite() && low == high
+}
+
 impl OptimizeOptions {
     /// Switches keep-look mode on or off.
     ///
@@ -331,6 +351,34 @@ impl OptimizeOptions {
         self
     }
 
+    /// Whether this request lets an independent angle move. A target takes precedence
+    /// over any stored constraint or hinge. Its depth remains solver-owned.
+    #[must_use]
+    pub fn may_vary(&self, design: &Design, index: usize) -> bool {
+        let Some(tier) = design.tiers.get(index) else {
+            return false;
+        };
+        if !super::candidate::angle_is_variable(tier.angle_deg)
+            || self
+                .only_tiers
+                .as_ref()
+                .is_some_and(|set| !set.contains(&index))
+            || self
+                .angle_bounds
+                .get(&index)
+                .copied()
+                .is_some_and(fixed_angle)
+            || design.is_tier_driven(index)
+        {
+            return false;
+        }
+        if design.tier_target(index).is_some() {
+            return self.vary_anchored;
+        }
+        !matches!(tier.constraint, MeetConstraint::ScaleReference(_))
+            || self.anchored_hinge(design, index).is_some()
+    }
+
     /// The hinge `design`'s tier `index` turns about, if this request lets that tier
     /// vary as an anchored tier: [`Self::vary_anchored`] is on, the tier is a
     /// `ScaleReference` tier with a finite hinge, and the tier has no tier target.
@@ -352,7 +400,7 @@ impl OptimizeOptions {
 
     /// This request with the values that would break a run made usable for `design`: the
     /// look guard's tolerance and floor and the row search's share through their own
-    /// `sanitised`, and every finite angle range widened to hold its tier's starting angle (a
+    /// `sanitised`, and every finite nonzero angle range widened to hold its tier's starting angle (a
     /// tier whose angle lies outside its own range could otherwise move nowhere; the editor
     /// widens its ranges the same way). A valid request comes back equal.
     pub(super) fn sanitised_for(&self, design: &Design) -> Self {
@@ -364,7 +412,7 @@ impl OptimizeOptions {
             let Some(tier) = design.tiers.get(index) else {
                 continue;
             };
-            if !(first.is_finite() && second.is_finite()) {
+            if !(first.is_finite() && second.is_finite()) || fixed_angle(*bounds) {
                 continue;
             }
             let start = tier.angle_deg;
@@ -410,7 +458,7 @@ impl OptimizeOptions {
         self.candidate_capacity() + FULL_GATE_RESERVE
     }
 
-    /// [`Self::shape_target`] unless its weight is not positive.
+    /// [`Self::shape_target`] unless its weight is not positive and finite.
     ///
     /// That switches the penalty off, so the request is `None` and the search, its scores
     /// and its provenance treat it as `None`.
@@ -441,6 +489,28 @@ pub struct MastChange {
     pub to_mast: f64,
 }
 
+impl MastChange {
+    /// Whether this change starts at the exact stored pin on an editable tier and
+    /// keeps its storage sign. The solver consumes the magnitude of either sign.
+    /// Geometry and operation provenance still need their own checks.
+    #[must_use]
+    pub fn is_valid_for(&self, design: &Design) -> bool {
+        let Some(tier) = design.tiers.get(self.index) else {
+            return false;
+        };
+        let MeetConstraint::ScaleReference(stored) = tier.constraint else {
+            return false;
+        };
+        stored.to_bits() == self.from_mast.to_bits()
+            && stored.is_finite()
+            && stored != 0.0
+            && self.to_mast.is_finite()
+            && self.to_mast != 0.0
+            && stored.is_sign_negative() == self.to_mast.is_sign_negative()
+            && design.tier_target(self.index).is_none()
+    }
+}
+
 /// One ranked alternative of an [`OptimizeResult`]: a complete set of changes and
 /// what the design measures like after them, scored at full fidelity.
 #[derive(Debug, Clone, PartialEq)]
@@ -460,9 +530,10 @@ pub struct OptimizeCandidate {
     pub score: f32,
     /// `100.0 -` the yield percentage after the changes.
     pub yield_loss_pct: f32,
-    /// The face-up tone after the changes (table-up pose, under the run's lighting
-    /// preset), measured at full fidelity whether or not the tone was weighted. `None`
-    /// only for a hand-built candidate.
+    /// The face-up tone after the changes (table-up pose, under the lighting the run
+    /// toned under), measured at full fidelity whether or not the tone was weighted. `None` =
+    /// not measured (a hand-built candidate) or unavailable (the tone could not be taken: an
+    /// invalid lighting spectrum or no geometry); never a black swatch.
     pub tone: Option<FaceUpTone>,
     /// How the design after the changes compares with the starting design's look. `Some`
     /// only in free mode with [`OptimizeOptions::look_badges`].
@@ -484,14 +555,14 @@ pub struct OptimizeResult {
     /// design; empty when the search found nothing better.
     pub candidates: Vec<OptimizeCandidate>,
     /// The face-up tone of the starting design (table-up pose, under
-    /// [`Self::lighting`]), always measured. `None` only when the search stopped before
-    /// measuring (a result built by hand).
+    /// [`Self::lighting`]), measured at the start. `None` = not measured (a result built by
+    /// hand) or unavailable (the tone could not be taken); never a black swatch.
     pub tone_before: Option<FaceUpTone>,
     /// The tone goal the run optimized for: `Some` iff the weights carried a tone term
     /// (`tone_weight > 0.0`).
     pub tone_goal: Option<ToneGoal>,
-    /// The lighting preset the run scored and toned under
-    /// ([`super::OptimizeConfig::lighting`]), so a front end can label the swatches.
+    /// The lighting the run toned under ([`super::OptimizeConfig::lighting`]), so a front
+    /// end can label the swatches.
     pub lighting: LightingPreset,
     /// How many starts the search ran: `1` for a single descent (the default
     /// [`super::OptimizeConfig::starts`]), more for a multi-start run (possibly fewer
@@ -499,10 +570,10 @@ pub struct OptimizeResult {
     /// the stone may descend twice ([`RowSearch`](super::RowSearch)); the starts of both
     /// descents count.
     pub starts_run: usize,
-    /// Which start the search ended best on, by its `Fast` score; `0` is the design's own
-    /// descent (always `0` for a single-start run). The first of [`Self::candidates`] is
-    /// the best state at `Full` fidelity and may be a pool state of another start. In a
-    /// keep-look run that descended twice the starts of the descent from the rows come
+    /// The start the first (best) of [`Self::candidates`] was found on, the one that passed
+    /// the final `Full` gate; `0` is the design's own descent (always `0` for a single-start
+    /// run, and for a result with no candidate). That candidate may be a pool state of a start
+    /// other than the one with the best `Fast` score. In a keep-look run that descended twice the starts of the descent from the rows come
     /// first, then those of the descent from the starting design.
     pub best_start: usize,
     /// Whether the run searched with [`OptimizeOptions::look_guard`]. The front ends read

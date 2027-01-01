@@ -1,4 +1,4 @@
-//! The segmentation of the views into colour clusters: steps 1 and 2 of the suggestion pipeline
+//! The segmentation of the views into color clusters: steps 1 and 2 of the suggestion pipeline
 //! described in [`super::suggest`] (k-means, then smoothing with a Potts prior).
 
 use pleochroma::{
@@ -62,22 +62,39 @@ fn validate(views: &[SuggestView], options: &SuggestOptions) -> Result<SuggestKi
 
 /// The clustering feature of a pixel.
 fn feature(kind: SuggestKind, rgb: [f32; 3]) -> [f64; 3] {
-    let clean = |x: f32| if x.is_finite() { f64::from(x) } else { 0.0 };
-    let (r, g, b) = (clean(rgb[0]), clean(rgb[1]), clean(rgb[2]));
+    let clean = |value: f32| {
+        if value.is_finite() {
+            f64::from(value)
+        } else {
+            0.0
+        }
+    };
+    let (red, green, blue) = (clean(rgb[0]), clean(rgb[1]), clean(rgb[2]));
     match kind {
-        SuggestKind::Residual => [r, g, b],
+        SuggestKind::Residual => [red, green, blue],
         SuggestKind::Transmittance => {
-            let (r, g, b) = (r.max(0.0), g.max(0.0), b.max(0.0));
-            let x = 0.412_456_4 * r + 0.357_576_1 * g + 0.180_437_5 * b;
-            let y = 0.212_672_9 * r + 0.715_152_2 * g + 0.072_175_0 * b;
-            let z = 0.019_333_9 * r + 0.119_192_0 * g + 0.950_304_1 * b;
-            xyz_to_lab([x, y, z], [0.950_47, 1.0, 1.088_83])
+            let (red, green, blue) = (red.max(0.0), green.max(0.0), blue.max(0.0));
+            // Named products keep the sums plain adds (no fused multiply-add: same bits as before).
+            let row = |weights: [f64; 3]| {
+                let (from_red, from_green, from_blue) =
+                    (weights[0] * red, weights[1] * green, weights[2] * blue);
+                from_red + from_green + from_blue
+            };
+            let big_x = row([0.412_456_4, 0.357_576_1, 0.180_437_5]);
+            let big_y = row([0.212_672_9, 0.715_152_2, 0.072_175_0]);
+            let big_z = row([0.019_333_9, 0.119_192_0, 0.950_304_1]);
+            xyz_to_lab([big_x, big_y, big_z], [0.950_47, 1.0, 1.088_83])
         }
     }
 }
 
 fn dist2(a: [f64; 3], b: [f64; 3]) -> f64 {
-    (a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)
+    let (dx, dy, dz) = (
+        (a[0] - b[0]).powi(2),
+        (a[1] - b[1]).powi(2),
+        (a[2] - b[2]).powi(2),
+    );
+    dx + dy + dz
 }
 
 struct KMeans {
@@ -99,9 +116,24 @@ fn nearest(centres: &[[f64; 3]], f: [f64; 3]) -> u8 {
     u8::try_from(best).expect("a cluster index fits in u8 (labels are bytes)")
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread sorted pixels for the seeds (once per input, not
+    /// once per cluster count).
+    static SORTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The number of pixel sorts this thread made so far.
+#[cfg(test)]
+pub(super) fn sorts_run() -> usize {
+    SORTS.with(std::cell::Cell::get)
+}
+
 /// The indices of the features sorted by their three channels (ties by index): the order the
 /// quantile seeds are taken from. It does not depend on the cluster count.
 fn sorted_order(features: &[[f64; 3]]) -> Vec<usize> {
+    #[cfg(test)]
+    SORTS.with(|count| count.set(count.get() + 1));
     let mut order: Vec<usize> = (0..features.len()).collect();
     order.sort_by(|&i, &j| {
         features[i][0]
@@ -118,12 +150,7 @@ fn kmeans(features: &[[f64; 3]], order: &[usize], k: usize, iterations: usize) -
     let n = features.len();
     let mut centres: Vec<[f64; 3]> = (0..k)
         .map(|j| {
-            #[expect(
-                clippy::cast_possible_truncation,
-                clippy::cast_sign_loss,
-                reason = "the quantile position is non-negative and below n; truncation to an index is the intent"
-            )]
-            let pos = (((j as f64 + 0.5) / k as f64) * n as f64) as usize;
+            let pos = pleochroma::cast::f64_to_usize(((j as f64 + 0.5) / k as f64) * n as f64);
             features[order[pos.min(n - 1)]]
         })
         .collect();
@@ -246,36 +273,36 @@ fn smooth_labels(
         u8::try_from(centres.len()).expect("a cluster count fits in u8 (labels are bytes)");
     for _ in 0..options.icm_sweeps {
         let mut changed = false;
-        for (slot, v) in views.iter().enumerate() {
-            let (w, h) = (v.grid.width, v.grid.height);
-            for y in 0..h {
-                for x in 0..w {
-                    let p = y * w + x;
-                    let current = labels[slot][p];
+        for (slot, view) in views.iter().enumerate() {
+            let (width, height) = (view.grid.width, view.grid.height);
+            for row in 0..height {
+                for col in 0..width {
+                    let pixel = row * width + col;
+                    let current = labels[slot][pixel];
                     if current == NO_LABEL {
                         continue;
                     }
-                    let f = per_view[slot][p];
-                    let neighbours = neighbour_labels(&labels[slot], w, h, x, y);
-                    let energy = |l: u8| -> f64 {
+                    let feature = per_view[slot][pixel];
+                    let neighbours = neighbour_labels(&labels[slot], width, height, col, row);
+                    let energy = |label: u8| -> f64 {
                         let differing = neighbours
                             .iter()
-                            .filter(|n| **n != NO_LABEL && **n != l)
+                            .filter(|n| **n != NO_LABEL && **n != label)
                             .count();
-                        dist2(f, centres[usize::from(l)]) / (2.0 * sigma2)
-                            + options.smoothness * differing as f64
+                        let penalty = options.smoothness * differing as f64;
+                        dist2(feature, centres[usize::from(label)]) / (2.0 * sigma2) + penalty
                     };
                     let mut best = current;
-                    let mut best_e = energy(current);
-                    for l in 0..cluster_count {
-                        let e = energy(l);
-                        if e < best_e - 1e-12 {
-                            best_e = e;
-                            best = l;
+                    let mut best_energy = energy(current);
+                    for label in 0..cluster_count {
+                        let candidate = energy(label);
+                        if candidate < best_energy - 1e-12 {
+                            best_energy = candidate;
+                            best = label;
                         }
                     }
                     if best != current {
-                        labels[slot][p] = best;
+                        labels[slot][pixel] = best;
                         changed = true;
                     }
                 }
@@ -287,7 +314,7 @@ fn smooth_labels(
     }
 }
 
-/// Segments the views into colour clusters (module docs of [`super::suggest`], steps 1 and 2).
+/// Segments the views into color clusters (module docs of [`super::suggest`], steps 1 and 2).
 ///
 /// A count of 1 is a valid result: when two clusters do not explain enough more of the variance
 /// than one (the elbow rule), the images show no structure and there is nothing to suggest.

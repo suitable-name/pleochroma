@@ -6,6 +6,9 @@ import { WarningLine } from "../warning_line.slint";
 import { CompactIcon, TipButton } from "../compact_controls.slint";
 import { SurfaceFinishSection } from "surface_finish_section.slint";
 import { ChoiceSeg } from "choice_seg.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
+import { TypedField } from "../typed_field.slint";
+import { TipBox } from "../tip_box.slint";
 
 // A `TipButton` in a fixed-width cell, for the Clear button beside a text field.
 component FixedTip inherits Rectangle {
@@ -27,7 +30,7 @@ component FixedTip inherits Rectangle {
     }
 }
 
-// The index wheel as a picture, for display only (Fable E8): a ring with the gear's zero marked and
+// The index wheel as a picture, for display only: a ring with the gear's zero marked and
 // a dot on every facet position of the tier. Chips and buttons do the editing; a dial with 120 teeth
 // has under 4 px per tooth, too small to click or drag safely.
 component IndexDial inherits Rectangle {
@@ -94,36 +97,30 @@ component IndexDial inherits Rectangle {
 // Shown only for a saved tier (`TierFormTab` instantiates it under `has_loaded_tier`). Everything
 // here applies immediately rather than being staged in the form: the facet chips, the position and
 // rotate boxes, the finish, the cheater offset (Advanced only) and the note. A text field applies on
-// Enter or when it is left, never per key.
+// Enter, when it is left and before an action, never per key. The offset and the note belong to the
+// tier the form shows, whatever the table selection does.
 //
-// Keyboard: the facet chips are one Tab stop: Left and Right move along them, Enter detaches or
-// reattaches the chosen facet (Advanced) and Delete removes it.
+// Keyboard: the facet chips are one Tab stop: Left and Right move along them, Home and End go to
+// the first and the last one, Enter detaches or reattaches the chosen facet and F toggles its frost
+// (both Advanced), and Delete removes it.
 export component TierFacetsSection inherits VerticalLayout {
     // `false` while the worked-example guide locks the Tier tab; ANDed into every `enabled:`.
     in property <bool> unlocked: true;
     // Whether the Advanced controls show (`GuideModel.shows_advanced()` in `TierFormTab`).
     in property <bool> advanced: false;
     in property <int> loaded_tier_index: -1;
-    // Whether the selection-fed parts (the chips, the cheater offset and the note) describe the tier
-    // the form shows. False while a kept draft of one tier stays in the form after the table
-    // selection moved to another: those controls would then write the selected tier's facets or text
-    // onto the drafted tier, so they are disabled and a line above the chips says why.
+    // Whether the selection-fed parts (the chips and the finish) describe the tier the form shows.
+    // False while a kept draft of one tier stays in the form after the table selection moved to
+    // another: those controls would then write the selected tier's facets onto the drafted tier, so
+    // they are disabled and a line above the chips says why.
     in property <bool> selection_is_loaded: true;
     // Per-facet scratch fields: typed position for "+ Add" and tooth count for "Rotate".
     in-out property <string> new_facet_position;
     in-out property <string> rotate_by_text;
 
-    // The gear's tooth count, for the dial.
-    property <float> teeth: EditorModel.gear_index == 0 ? 96.0
-        : (EditorModel.gear_index == 1 ? 80.0
-        : (EditorModel.gear_index == 2 ? 77.0
-        : (EditorModel.gear_index == 3 ? 72.0
-        : (EditorModel.gear_index == 4 ? 64.0
-        : (EditorModel.gear_index == 5 ? 120.0 : EditorModel.gear_custom_text.to-float())))));
-
     // The chip the keyboard cursor is on (kept inside the strip as the number of chips changes).
     property <int> chip_cursor: 0;
-    property <int> chip_count: EditorModel.selected_tier_chips.length;
+    property <int> chip_count: root.selection_is_loaded ? EditorModel.selected_tier_chips.length : 0;
     property <int> chip_at: Math.max(0, Math.min(root.chip_cursor, root.chip_count - 1));
     // The chips lie in a grid that wraps at the strip's width (Slint layouts have no flow wrap, so
     // the cells are placed by hand). A chip holds up to three 20 px buttons in the Advanced interface
@@ -150,25 +147,13 @@ export component TierFacetsSection inherits VerticalLayout {
     // "+ Add" and Enter in the position box: the text is read in Rust (a plain number or a small
     // calculation, with a plain message when it cannot be read) and the box clears once the facet is in.
     function add_facet() {
-        if TierTableModel.add_facet(root.loaded_tier_index, root.new_facet_position) {
+        if root.selection_is_loaded && root.unlocked
+            && TierTableModel.add_facet(root.loaded_tier_index, root.new_facet_position) {
             root.new_facet_position = "";
         }
     }
-    // What a field held when it gained focus, so leaving it unchanged applies nothing.
-    property <string> cheater_at_focus;
-    property <string> note_at_focus;
-    function apply_cheater() {
-        if root.selection_is_loaded && EditorModel.selected_tier_cheater_offset_text != root.cheater_at_focus {
-            root.cheater_at_focus = EditorModel.selected_tier_cheater_offset_text;
-            EditorModel.apply_cheater_offset(root.loaded_tier_index, EditorModel.selected_tier_cheater_offset_text);
-        }
-    }
-    function apply_note() {
-        if root.selection_is_loaded && EditorModel.selected_tier_note_text != root.note_at_focus {
-            root.note_at_focus = EditorModel.selected_tier_note_text;
-            EditorModel.apply_tier_note(root.loaded_tier_index, EditorModel.selected_tier_note_text);
-        }
-    }
+    // The entry of `EditorModel.tier_form_identities` of the tier the form shows.
+    in property <string> annotation_identity;
 
     spacing: 12px;
     // One chip per facet, with detach, frost and remove actions. Adding, mirroring and rotating are
@@ -184,8 +169,8 @@ export component TierFacetsSection inherits VerticalLayout {
         }
         if !root.selection_is_loaded: WarningLine {
             text: (EditorModel.selected_tier_index < 0
-                    ? "No tier is selected in the table, so the facets, cheater offset and note are not shown."
-                    : "These facets, the cheater offset and the note belong to Tier #" + (EditorModel.selected_tier_index + 1)
+                    ? "No tier is selected in the table, so the facets and the finish are not shown."
+                    : "These facets and the finish belong to Tier #" + (EditorModel.selected_tier_index + 1)
                         + ", the tier selected in the table.")
                 + " Leave the draft of Tier #" + (root.loaded_tier_index + 1) + " to edit them.";
         }
@@ -205,9 +190,10 @@ export component TierFacetsSection inherits VerticalLayout {
             accessible-role: AccessibleRole.list;
             accessible-label: "Facets of This Tier";
             accessible-description: root.advanced
-                ? "Left and Right choose a facet. Enter detaches or reattaches it. Delete removes it."
+                ? "Left and Right choose a facet. Enter detaches or reattaches it. F toggles frost. Delete removes it."
                 : "Left and Right choose a facet. Delete removes it.";
             key-pressed(event) => {
+                if !self.enabled { return reject; }
                 if event.text == Key.RightArrow {
                     root.chip_cursor = Math.min(root.chip_at + 1, root.chip_count - 1);
                     return accept;
@@ -222,6 +208,9 @@ export component TierFacetsSection inherits VerticalLayout {
                     return accept;
                 } else if event.text == Key.Return && root.advanced && root.selection_is_loaded {
                     EditorModel.facet_toggle_detach(root.loaded_tier_index, EditorModel.selected_tier_chips[root.chip_at].position);
+                    return accept;
+                } else if event.text.to-lowercase() == "f" && root.advanced && root.selection_is_loaded {
+                    EditorModel.toggle_facet_frosted(root.loaded_tier_index, EditorModel.selected_tier_chips[root.chip_at].position);
                     return accept;
                 } else if event.text == Key.Delete && root.selection_is_loaded {
                     EditorModel.facet_remove(root.loaded_tier_index, EditorModel.selected_tier_chips[root.chip_at].position);
@@ -318,16 +307,16 @@ export component TierFacetsSection inherits VerticalLayout {
                             }
                         }
                     }
-                    Tooltip { text: @markdown("\{chip_tooltip}"); }
+                    Tooltip { TooltipText { text: @markdown("\{chip_tooltip}"); } }
                 }
             }
         }
         // The dial on the left (a picture), the editing controls on the right.
-        HorizontalLayout {
+        if root.selection_is_loaded: HorizontalLayout {
             spacing: 12px;
             IndexDial {
-                teeth: root.teeth;
-                summary: "Index wheel of " + Math.round(root.teeth) + " teeth, " + root.chip_count + " facets of this tier marked";
+                teeth: EditorModel.gear_teeth;
+                summary: "Index wheel of " + Math.round(EditorModel.gear_teeth) + " teeth, " + root.chip_count + " facets of this tier marked";
             }
             VerticalLayout {
                 horizontal-stretch: 1;
@@ -336,17 +325,21 @@ export component TierFacetsSection inherits VerticalLayout {
                 // Row one: add one position, or mirror the whole tier.
                 HorizontalLayout {
                     spacing: 4px;
-                    LineEdit {
-                        enabled: root.unlocked;
-                        text <=> root.new_facet_position;
-                        placeholder-text: "Add index...";
-                        accessible-label: "Position of the Facet to Add";
+                    position_box := TipBox {
+                        hint: "An index position: a number or a small calculation, for example 24 or 96/4.";
                         horizontal-stretch: 1;
                         min-width: 60px;
-                        changed has-focus => { EditorModel.text_focus = self.has-focus; }
-                        accepted => {
-                            if root.new_facet_position != "" {
-                                root.add_facet();
+                        LineEdit {
+                            enabled: root.unlocked;
+                            text <=> root.new_facet_position;
+                            placeholder-text: "Add index...";
+                            accessible-label: "Position of the Facet to Add";
+                            accessible-description: position_box.hint;
+                            min-width: 0px;
+                            accepted => {
+                                if root.new_facet_position != "" {
+                                    root.add_facet();
+                                }
                             }
                         }
                     }
@@ -370,20 +363,25 @@ export component TierFacetsSection inherits VerticalLayout {
                 // Row two (Advanced): rotate every position of the tier by a number of teeth.
                 if root.advanced: HorizontalLayout {
                     spacing: 4px;
-                    LineEdit {
-                        enabled: root.unlocked;
-                        text <=> root.rotate_by_text;
-                        placeholder-text: "teeth";
-                        accessible-label: "Number of Teeth to Rotate By";
+                    teeth_box := TipBox {
+                        hint: "How many teeth to turn the tier by: a number or a small calculation.";
                         horizontal-stretch: 1;
                         min-width: 44px;
-                        changed has-focus => { EditorModel.text_focus = self.has-focus; }
+                        LineEdit {
+                            enabled: root.unlocked;
+                            text <=> root.rotate_by_text;
+                            placeholder-text: "teeth";
+                            accessible-label: "Number of Teeth to Rotate By";
+                            accessible-description: teeth_box.hint;
+                            min-width: 0px;
+                        }
                     }
                     TipButton {
                         enabled: root.unlocked;
                         text: "Rotate Up";
                         reader_label: "Rotate Up";
-                        icon: @image-url("../../icons/rotate-ccw.svg");
+                        // Index numbers rise clockwise as seen from above the table.
+                        icon: @image-url("../../icons/rotate-cw.svg");
                         hint: "Move every facet of this tier up by that many teeth (to higher\nindex numbers). You can type a number or a small calculation.";
                         clicked => { TierTableModel.rotate_tier(root.loaded_tier_index, root.rotate_by_text, 1); }
                     }
@@ -391,7 +389,7 @@ export component TierFacetsSection inherits VerticalLayout {
                         enabled: root.unlocked;
                         text: "Rotate Down";
                         reader_label: "Rotate Down";
-                        icon: @image-url("../../icons/rotate-cw.svg");
+                        icon: @image-url("../../icons/rotate-ccw.svg");
                         hint: "Move every facet of this tier down by that many teeth (to lower\nindex numbers). You can type a number or a small calculation.";
                         clicked => { TierTableModel.rotate_tier(root.loaded_tier_index, root.rotate_by_text, -1); }
                     }
@@ -406,7 +404,7 @@ export component TierFacetsSection inherits VerticalLayout {
         spacing: 4px;
         Rectangle {
             height: frost_lbl.preferred-height;
-            Tooltip { text: @markdown("A frosted tier is cut with a matte, light-scattering finish\ninstead of a polished one. The renders show it frosted,\nthe cutting sheet says so, and it is saved in the design\nfile and in a Gem Cut Studio export. See the glossary."); }
+            Tooltip { TooltipText { text: @markdown("A frosted tier is cut with a matte, light-scattering finish\ninstead of a polished one. The renders show it frosted,\nthe cutting sheet says so, and it is saved in the design\nfile and in a Gem Cut Studio export. See the glossary."); } }
             frost_lbl := Text { x: 0px; text: "Finish"; font-size: 11px; font-weight: 700; color: Theme.text-muted; }
         }
         ChoiceSeg {
@@ -415,11 +413,18 @@ export component TierFacetsSection inherits VerticalLayout {
             reader_labels: ["Polished Tier", "Frosted Tier"];
             group_label: "Finish";
             hint: "Cut every facet of this tier with a frosted finish instead of a polished one.";
-            picked: EditorModel.selected_tier_frosted ? 1 : 0;
+            // A ground tier lights no segment; the line below names its grade.
+            picked: EditorModel.selected_tier_finish == 2 ? -1 : EditorModel.selected_tier_finish;
             selected(i) => {
-                EditorModel.selected_tier_frosted = i == 1;
                 EditorModel.set_tier_frosted(root.loaded_tier_index, i == 1);
             }
+        }
+        if EditorModel.selected_tier_ground_note != "": Text {
+            text: EditorModel.selected_tier_ground_note;
+            font-size: 10px;
+            color: Theme.text-muted;
+            wrap: word-wrap;
+            accessible-role: AccessibleRole.text;
         }
         if EditorModel.selected_tier_frosted_partly: Text {
             text: "Some facets of this tier are frosted; they are marked on the facet chips.";
@@ -442,38 +447,45 @@ export component TierFacetsSection inherits VerticalLayout {
         spacing: 4px;
         Rectangle {
             height: cheater_lbl.preferred-height;
-            Tooltip { text: @markdown("Cheater/azimuth offset in degrees -- compensates cutting an\noff-tooth index or a known machine error. Positive moves the\nfacet toward higher index numbers. Blank clears it. You can\ntype arithmetic, for example 12+0.5. It applies on Enter or when you\nleave the field. See the glossary."); }
+            Tooltip { TooltipText { text: @markdown("Cheater/azimuth offset in degrees -- compensates cutting an\noff-tooth index or a known machine error. Positive moves the\nfacet toward higher index numbers. Blank clears it. You can\ntype arithmetic, for example 12+0.5. It applies on Enter or when you\nleave the field. See the glossary."); } }
             cheater_lbl := Text { x: 0px; text: "Cheater Offset (deg)"; font-size: 11px; font-weight: 700; color: Theme.text-muted; }
         }
         HorizontalLayout {
             spacing: 4px;
-            LineEdit {
-                enabled: root.unlocked && root.selection_is_loaded;
+            cheater_field := TypedField {
                 horizontal-stretch: 1;
-                text <=> EditorModel.selected_tier_cheater_offset_text;
-                placeholder-text: "none";
-                accessible-label: "Cheater Offset in Degrees";
-                accepted => { root.apply_cheater(); }
-                changed has-focus => {
-                    EditorModel.text_focus = self.has-focus;
-                    if self.has-focus {
-                        root.cheater_at_focus = EditorModel.selected_tier_cheater_offset_text;
-                    } else {
-                        root.apply_cheater();
-                    }
-                }
+                draft_id: "tier-cheater:" + root.annotation_identity;
+                saved: EditorModel.saved_tier_annotation(root.annotation_identity, true, EditorModel.tier_form_revision);
+                label: "Cheater Offset in Degrees";
+                placeholder: "none";
+                hint: "Cheater/azimuth offset in degrees -- compensates cutting an off-tooth index or a known machine error. Positive moves the facet toward higher index numbers. Blank clears it. You can type arithmetic, for example 12+0.5. It applies on Enter or when you leave the field. See the glossary.";
+                show_hint: false;
+                enabled: root.unlocked && root.annotation_identity != "";
             }
             FixedTip {
-                enabled: root.unlocked && root.selection_is_loaded;
+                enabled: root.unlocked && root.annotation_identity != "";
                 text: "Clear";
                 reader_label: "Clear Cheater Offset";
                 hint: "Remove the cheater offset from this tier.";
                 clicked => {
-                    EditorModel.selected_tier_cheater_offset_text = "";
-                    root.cheater_at_focus = "";
-                    EditorModel.apply_cheater_offset(root.loaded_tier_index, "");
+                    cheater_field.set_text("");
+                    cheater_field.commit();
                 }
             }
+            if cheater_field.unapplied: TipButton {
+                text: "Revert";
+                reader_label: "Revert Cheater Offset Draft";
+                hint: "Put back the text the design holds.";
+                enabled: root.unlocked;
+                clicked => { cheater_field.revert(); }
+            }
+        }
+        if cheater_field.problem != "": Text {
+            text: cheater_field.problem;
+            font-size: 10px;
+            color: Theme.danger;
+            wrap: word-wrap;
+            accessible-role: AccessibleRole.text;
         }
     }
 
@@ -482,38 +494,45 @@ export component TierFacetsSection inherits VerticalLayout {
         spacing: 4px;
         Rectangle {
             height: note_lbl.preferred-height;
-            Tooltip { text: @markdown("A cutter-authored note for this tier, e.g.\n\"check meet here\" or \"grind slowly\". Blank clears it. It applies\non Enter or when you leave the field."); }
+            Tooltip { TooltipText { text: @markdown("A cutter-authored note for this tier, e.g.\n\"check meet here\" or \"grind slowly\". Blank clears it. It applies\non Enter or when you leave the field."); } }
             note_lbl := Text { x: 0px; text: "Note"; font-size: 11px; font-weight: 700; color: Theme.text-muted; }
         }
         HorizontalLayout {
             spacing: 4px;
-            LineEdit {
-                enabled: root.unlocked && root.selection_is_loaded;
+            note_field := TypedField {
                 horizontal-stretch: 1;
-                text <=> EditorModel.selected_tier_note_text;
-                placeholder-text: "none";
-                accessible-label: "Note for This Tier";
-                accepted => { root.apply_note(); }
-                changed has-focus => {
-                    EditorModel.text_focus = self.has-focus;
-                    if self.has-focus {
-                        root.note_at_focus = EditorModel.selected_tier_note_text;
-                    } else {
-                        root.apply_note();
-                    }
-                }
+                draft_id: "tier-note:" + root.annotation_identity;
+                saved: EditorModel.saved_tier_annotation(root.annotation_identity, false, EditorModel.tier_form_revision);
+                label: "Note for This Tier";
+                placeholder: "none";
+                hint: "A cutter-authored note for this tier, e.g. \"check meet here\" or \"grind slowly\". Blank clears it. It applies on Enter or when you leave the field.";
+                show_hint: false;
+                enabled: root.unlocked && root.annotation_identity != "";
             }
             FixedTip {
-                enabled: root.unlocked && root.selection_is_loaded;
+                enabled: root.unlocked && root.annotation_identity != "";
                 text: "Clear";
                 reader_label: "Clear Note";
                 hint: "Remove the note from this tier.";
                 clicked => {
-                    EditorModel.selected_tier_note_text = "";
-                    root.note_at_focus = "";
-                    EditorModel.apply_tier_note(root.loaded_tier_index, "");
+                    note_field.set_text("");
+                    note_field.commit();
                 }
             }
+            if note_field.unapplied: TipButton {
+                text: "Revert";
+                reader_label: "Revert Note Draft";
+                hint: "Put back the text the design holds.";
+                enabled: root.unlocked;
+                clicked => { note_field.revert(); }
+            }
+        }
+        if note_field.problem != "": Text {
+            text: note_field.problem;
+            font-size: 10px;
+            color: Theme.danger;
+            wrap: word-wrap;
+            accessible-role: AccessibleRole.text;
         }
     }
 }

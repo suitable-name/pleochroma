@@ -1,13 +1,13 @@
 //! The raw text view of a design's cutting instructions ("Edit as Text").
 //!
-//! It holds the design as the `.asc` text Export writes, a parser that tells the cutter
+//! It holds the design's editable `.asc` text, a parser that tells the cutter
 //! which line is wrong, a merge that applies an edited text back to the design in one undo
-//! step, and a plain line diff for comparing two texts.
+//! step, a plain line diff for comparing two texts, and the pure half of the "Edit as Text"
+//! dialog ([`view`]).
 //!
-//! - [`generate_text`] writes exactly what Export .asc writes (the effective refractive
-//!   index, the solved masts, concave tiers as footnotes), with line feeds only, so the
-//!   text box never has to guess a line ending. [`omitted_line`] says in one sentence what
-//!   that text cannot carry.
+//! - [`generate_text`] writes the design's unshifted indices, effective refractive index,
+//!   solved masts and concave tier footnotes. It uses line feeds only, so the text box
+//!   never has to guess a line ending. [`omitted_line`] says what that text cannot carry.
 //! - [`parse_text`] reads text back and reports a problem with its line number
 //!   ([`TextProblem`]).
 //! - [`plan_apply`] compares the edited text with the text the design produced and builds
@@ -15,28 +15,39 @@
 //!   [`ApplyReport`] listing what changes and what is lost. A line that was not touched
 //!   leaves the design data behind it exactly as it was, so a tier keeps its id, note,
 //!   cheater offset, target, relation and meet rule unless the text changes something that
-//!   contradicts them. [`apply_plan`] applies it through the session.
+//!   contradicts them. [`apply_plan`] applies it through the session, and refuses a plan
+//!   made for an older design state with [`ApplyError::DesignMoved`].
 //! - [`diff_lines`] compares two texts line by line (longest common subsequence).
+//! - [`follow`] decides what an open dialog does when the design moves under it.
+//! - [`view`] holds the live check of an edited text, the sentences and labels the dialog
+//!   shows, the comparison rows and the input a comparison with the saved file reads.
 //!
-//! The text carries no tier ids, so tiers are matched by name (then by angle and indices
-//! for a renamed line, then by position when the tier count is unchanged). This module is
-//! pure: no toolkit, no file access, no threads.
+//! The text carries no tier ids, so tiers are matched in four passes: a line equal in every
+//! field first, then a line by its non-empty name (preferring the same angle and indices),
+//! then by angle and indices for a renamed line, then by position when the tier count is
+//! unchanged. This module is pure: no toolkit, no file access, no threads.
 
 use pleochroma::{geometry::meet_solver::SolvedTier, optics::materials::GemMaterial};
 use pleochroma_cut_core::{ConstraintTier, Design};
 use pleochroma_formats::asc::{
-    AscLineEnding, AscParseError, AscSchedule, parse_asc, parse_asc_with_gear_line, to_asc_string,
+    AscLineEnding, AscParseError, AscSchedule, parse_asc, parse_asc_with_locations, to_asc_string,
 };
 use std::fmt;
 
 mod diff;
+pub mod follow;
+#[cfg(test)]
+mod name_tests;
 mod pairing;
 mod plan;
 #[cfg(test)]
 mod tests;
+pub mod view;
 
 pub use diff::{DiffKind, DiffRow, TextDiff, diff_lines};
-pub use plan::{ApplyPlan, ApplyReport, apply_plan, plan_apply};
+pub use plan::{
+    ApplyError, ApplyPlan, ApplyReport, TextBase, apply_plan, apply_plan_mapped, plan_apply,
+};
 
 /// The most names a one-line summary lists before it says "and N more".
 const MAX_LISTED_NAMES: usize = 4;
@@ -79,32 +90,6 @@ impl fmt::Display for TextProblem {
 
 impl std::error::Error for TextProblem {}
 
-/// The line an `.asc` parse error is on, when it names one.
-const fn error_line(error: &AscParseError) -> Option<usize> {
-    match error {
-        AscParseError::GearLineMissingFields { line, .. }
-        | AscParseError::GearTeethNotNumeric { line, .. }
-        | AscParseError::GearReferenceAngleNotNumeric { line, .. }
-        | AscParseError::SymmetryLineMissingFields { line, .. }
-        | AscParseError::SymmetryOrderNotNumeric { line, .. }
-        | AscParseError::RefractiveIndexMissing { line }
-        | AscParseError::RefractiveIndexNotNumeric { line, .. }
-        | AscParseError::NotWholeNumber { line, .. }
-        | AscParseError::GearTeethZero { line }
-        | AscParseError::GearTeethTooLarge { line, .. }
-        | AscParseError::MirrorFlagInvalid { line, .. }
-        | AscParseError::TierRecordTooShort { line, .. }
-        | AscParseError::AngleNotNumeric { line, .. }
-        | AscParseError::MastNotNumeric { line, .. }
-        | AscParseError::NonFiniteValue { line, .. }
-        | AscParseError::SymmetryOrderZero { line }
-        | AscParseError::SymmetryOrderTooLarge { line, .. }
-        | AscParseError::RefractiveIndexOutOfRange { line, .. } => Some(*line),
-        // The whole-text errors have no line of their own.
-        _ => None,
-    }
-}
-
 /// `text` with its first letter in upper case.
 fn capitalise(text: &str) -> String {
     let mut chars = text.chars();
@@ -113,11 +98,9 @@ fn capitalise(text: &str) -> String {
     })
 }
 
-/// A parse error as a [`TextProblem`]: the parser's message without its "line N:" prefix
-/// (the line goes in [`TextProblem::line`]), and a plain sentence for the errors that name
-/// no line.
+/// Keep the parser's line separate from its explanation. For whole-input problems,
+/// suggest how the cutter can complete the text.
 fn problem_from(error: &AscParseError) -> TextProblem {
-    let line = error_line(error);
     let message = match error {
         AscParseError::EmptyInput => "The text is empty.".to_owned(),
         AscParseError::MissingGearLine => {
@@ -133,16 +116,14 @@ fn problem_from(error: &AscParseError) -> TextProblem {
             "There are no facet tiers. Every tier is a line that starts with a.".to_owned()
         }
         other => {
-            let full = other.to_string();
-            let prefix = line.map(|number| format!("line {number}: "));
-            let stripped = prefix
-                .as_deref()
-                .and_then(|prefix| full.strip_prefix(prefix))
-                .unwrap_or(&full);
-            capitalise(stripped)
+            let mut message = capitalise(&other.message());
+            if !message.ends_with('.') {
+                message.push('.');
+            }
+            message
         }
     };
-    TextProblem::at(line, message)
+    TextProblem::at(error.line(), message)
 }
 
 // --- parsing -----------------------------------------------------------------------------
@@ -160,27 +141,11 @@ pub struct ParsedText {
 }
 
 impl ParsedText {
-    /// The line tier `index` starts on, when the parser and the line scan agree on the
-    /// tier count (they always do for text the parser accepts).
+    /// The 1-based start line of the tier at zero-based `index`, if present.
     #[must_use]
     pub fn tier_line(&self, index: usize) -> Option<usize> {
         self.tier_lines.get(index).copied()
     }
-}
-
-/// The 1-based lines that start a facet tier, found the way the `.asc` reader finds them:
-/// a line whose first word is `a`, ignoring blank and comment lines.
-fn tier_line_numbers(text: &str) -> Vec<usize> {
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    text.lines()
-        .enumerate()
-        .filter(|(_, raw)| {
-            let line = raw.trim();
-            !(line.is_empty() || line.starts_with(';') || line.starts_with('#'))
-                && line.split_whitespace().next() == Some("a")
-        })
-        .map(|(index, _)| index + 1)
-        .collect()
 }
 
 /// Reads `text` as `.asc` cutting instructions.
@@ -191,12 +156,17 @@ fn tier_line_numbers(text: &str) -> Vec<usize> {
 /// non-numeric field, a zero gear or symmetry order, a refractive index of 1 or less, a
 /// number that is not finite, or no gear, symmetry, refractive index or tier line at all.
 pub fn parse_text(text: &str) -> Result<ParsedText, TextProblem> {
-    let (schedule, gear_line) =
-        parse_asc_with_gear_line(text).map_err(|error| problem_from(&error))?;
+    let (schedule, locations) =
+        parse_asc_with_locations(text).map_err(|error| problem_from(&error))?;
+    if locations.tier_lines.len() != schedule.tiers.len() {
+        return Err(TextProblem::general(
+            "Could not match each facet tier to its line in the text.",
+        ));
+    }
     Ok(ParsedText {
         schedule,
-        tier_lines: tier_line_numbers(text),
-        gear_line,
+        tier_lines: locations.tier_lines,
+        gear_line: locations.gear_line,
     })
 }
 
@@ -209,17 +179,18 @@ pub fn parse_text(text: &str) -> Result<ParsedText, TextProblem> {
 /// A [`TextProblem`] when the text cannot be read or written back.
 pub fn normalize_text(text: &str) -> Result<String, TextProblem> {
     let mut schedule = parse_asc(text).map_err(|error| problem_from(&error))?;
-    schedule.line_ending = AscLineEnding::Lf;
     schedule.warnings.clear();
-    to_asc_string(&schedule).map_err(|error| TextProblem::general(error.to_string()))
+    schedule_text(schedule).map_err(TextProblem::general)
 }
 
 // --- generating --------------------------------------------------------------------------
 
-/// The design as the text Export .asc writes.
+/// Writes editable `.asc` text with the design's own tier indices and LF line endings.
 ///
-/// That is the effective refractive index (with `custom` catalogue materials taken into
-/// account), the already-solved masts, and the concave tiers as footnotes. Line feeds only.
+/// Export shifts indices by each tier's cheater offset. [`plan_apply`] keeps that offset
+/// separately and matches detached marks against the unshifted indices. Both formats use
+/// the effective refractive index (including `custom` materials), the solved masts and
+/// generated footnotes for concave tiers.
 ///
 /// # Errors
 ///
@@ -234,6 +205,11 @@ pub fn generate_text(
         .try_to_asc_schedule_from_solved_with(solved, custom)
         .map_err(|error| error.to_string())?;
     design.append_concave_footnotes(&mut schedule);
+    schedule_text(schedule)
+}
+
+/// Writes the chosen schedule with LF line endings for editing or comparison.
+pub(crate) fn schedule_text(mut schedule: AscSchedule) -> Result<String, String> {
     schedule.line_ending = AscLineEnding::Lf;
     to_asc_string(&schedule).map_err(|error| error.to_string())
 }
@@ -326,8 +302,10 @@ fn list(names: &[String]) -> String {
     }
 }
 
-/// `prefix` and the listed names as one sentence; `None` for no names.
-fn sentence(prefix: &str, names: &[String]) -> Option<String> {
+/// The sentence for `names`, led by `one` when there is exactly one name and by `many`
+/// otherwise; `None` for no names.
+fn sentence(one: &str, many: &str, names: &[String]) -> Option<String> {
+    let prefix = if names.len() == 1 { one } else { many };
     (!names.is_empty()).then(|| format!("{prefix} {}.", list(names)))
 }
 

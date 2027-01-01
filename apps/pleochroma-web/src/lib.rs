@@ -13,47 +13,65 @@
 //!   Worker), diagnostics.
 //! - `io`: file input (picker + drag-and-drop), per-kind loaders, the HDR cap, and
 //!   file output (`Blob` downloads).
-//! - `render`: the CPU-worker live render loop, its settings panel, the PNG export
-//!   and the viewport-size tracking.
+//! - `render`: the CPU-worker live render loop, its settings panel, the PNG export, the
+//!   still-picture queue of the Paths cards (`stills`) and the viewport-size tracking.
 //! - `workers`: the one lazily created Worker pool (render Workers + solve Worker, and
 //!   the analysis Worker on first use).
-//! - `library`: the Design Library screen -- the designs kept in the browser (`IndexedDB`),
+//! - `library`: the Library screen -- the designs kept in the browser (`IndexedDB`),
 //!   their Solid-raster thumbnails, search, the detail pane, Import Designs, Save to Library
 //!   and Export `.psdd`.
+//! - `planner`: the Rough Planner screen -- the rough model, its step cards, Plan Settings and
+//!   the Plan run on the planner lane of the Worker pool.
 //! - `metrics`: the Render tab's gemological-metrics HUD and the Tilt Performance dialog,
 //!   both computed in the analysis Worker.
-//!
+//! - `figures`: the figures jobs on the figures Worker -- the Baseline card and trial
+//!   scores, "Measure the Pattern" and the compare strip -- submitted through the pool's
+//!   lanes.
 //! - `views`: the Solid and Diagram tabs.
 //! - `editor`: the CAD panels of the Design dock -- the tier table, its command bar and
 //!   editing actions, and the unsaved-changes dialog.
+//! - `platform`: everything the app asks of the browser, with a native half for the page
+//!   tests.
+//! - `harness` (feature `ui-harness`): a browser and its pages for the page tests
+//!   (`tests/page`).
 //!
-//! # Why everything is `#[cfg(target_arch = "wasm32")]`
+//! # When the app is built
 //!
-//! This crate exists for one target: it drives a Slint UI through `wasm-bindgen`
-//! and reads files through the DOM. A native build compiles to nothing, so
+//! For `wasm32`, where it runs, and natively with the feature `ui-harness`, where its page
+//! tests drive it. A native build without the feature compiles to nothing, so
 //! `cargo check --workspace` on a native host costs the desktop apps nothing.
-//! Pure logic that deserves native tests lives in the shared crates instead
-//! (`pleochroma-editor`'s `files` module, for one).
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(target_arch = "wasm32", feature = "ui-harness"))]
 mod app;
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(target_arch = "wasm32", feature = "ui-harness"))]
 mod editor;
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(target_arch = "wasm32", feature = "ui-harness"))]
+mod figures;
+#[cfg(all(feature = "ui-harness", not(target_arch = "wasm32")))]
+pub mod harness;
+#[cfg(any(target_arch = "wasm32", feature = "ui-harness"))]
 mod io;
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(target_arch = "wasm32", feature = "ui-harness"))]
 mod library;
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(target_arch = "wasm32", feature = "ui-harness"))]
 mod metrics;
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(target_arch = "wasm32", feature = "ui-harness"))]
+mod planner;
+#[cfg(any(target_arch = "wasm32", feature = "ui-harness"))]
+mod platform;
+#[cfg(any(target_arch = "wasm32", feature = "ui-harness"))]
 mod render;
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(target_arch = "wasm32", feature = "ui-harness"))]
 mod storage;
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(target_arch = "wasm32", feature = "ui-harness"))]
 mod views;
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(target_arch = "wasm32", feature = "ui-harness"))]
 mod workers;
 
+// The still-picture queue's request and tag types.
+#[cfg(any(target_arch = "wasm32", feature = "ui-harness"))]
+pub use render::stills::{PicKind, StillRequest, StillTag};
+
 // Must run in the crate root: it `include!`s build.rs's generated module.
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(target_arch = "wasm32", feature = "ui-harness"))]
 slint::include_modules!();

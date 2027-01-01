@@ -39,31 +39,41 @@
 //! The child modules `runner_*.rs` hold the rest of the runner; they see this module's private
 //! items. Each one's module doc names its part.
 
-// The GUI and the CLI binary both include this file; each uses a different subset of the setters.
-#![allow(dead_code, reason = "shared by two binaries that each use a subset")]
-
-use std::{fmt, sync::Arc};
+use std::{
+    fmt,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use pleochroma_ai::{
-    env::{EnvError, EnvExecution, GLOBAL_DIM, ObservationError, TIER_DIM},
-    model::{GemstoneSetAttentionNetwork, ModelError, ModelTier, Prng, TrainingMode, WeightError},
+    env::{EnvError, EnvExecution, GLOBAL_DIM, ObservationError, StagedWorkError, TIER_DIM},
+    model::{GemstoneSetAttentionNetwork, ModelError, ModelTier, Prng, WeightError},
     training::{
         BurnSetAttention, BurnTrainer, ModelShape, PpoConfig, RolloutBuffer, TrainError,
         buffer::ReturnNormalizer,
     },
 };
-use pleochroma_cut_core::optimize::ObjectiveFidelity;
 
 use crate::dataset::{DatasetError, DatasetSplit};
-use envs::{EpisodePosition, Slot, build_env, pick_target, sampled_source_material};
+#[cfg(test)]
+use config::resumed_schedule;
+#[cfg(feature = "gui")]
+use envs::sampled_source_material;
+use envs::{EpisodePosition, Slot, build_env, pick_target};
 use eval::OracleCache;
 use imitation::LabelledStates;
+#[cfg(any(feature = "gui", test))]
+use pleochroma_ai::model::TrainingMode;
 use update::{BuildArgs, InstalledUpdate, Updater};
 
 #[path = "runner_bootstrap.rs"]
 mod bootstrap;
 #[path = "runner_config.rs"]
 pub mod config;
+#[path = "runner_construct.rs"]
+mod construct;
 #[cfg(test)]
 #[path = "runner_device_tests.rs"]
 mod device_tests;
@@ -77,6 +87,12 @@ mod export;
 mod imitation;
 #[path = "runner_label_cache.rs"]
 mod label_cache;
+#[cfg(test)]
+#[path = "runner_measurement.rs"]
+pub mod measurement;
+#[cfg(test)]
+#[path = "runner_measurement_instrumentation.rs"]
+mod measurement_instrumentation;
 #[path = "runner_objective.rs"]
 pub mod objective;
 #[path = "runner_pool.rs"]
@@ -93,6 +109,11 @@ mod rollout;
 mod rollout_stream;
 #[path = "runner_setters.rs"]
 mod setters;
+#[path = "runner_slots.rs"]
+mod slot_build;
+#[cfg(test)]
+#[path = "runner_slots_tests.rs"]
+pub mod slot_tests;
 #[path = "runner_teacher.rs"]
 mod teacher;
 #[cfg(test)]
@@ -108,15 +129,17 @@ mod update_tests;
 #[path = "runner_validation.rs"]
 mod validation;
 
-// Only what both binaries use is re-exported; the CLI and the tests take the rest from
-// `config` directly (an unused re-export is a warning in a binary crate).
-pub use config::{
-    DeviceChoice, Hyperparams, MAX_WORKERS, MIN_GAP_DESIGNS, RunConfig, resumed_schedule,
-};
+// The runner is a library module shared by the three binaries. These re-exports are the names
+// the binaries and the tests use; the rest are reached through `config` or `objective` directly.
+#[cfg(any(feature = "gui", test))]
+pub use config::Hyperparams;
+pub use config::{DeviceChoice, MAX_WORKERS, MIN_GAP_DESIGNS, RunConfig};
 pub use objective::{Algorithm, ObjectiveSampling, draw_weights, draws_same_material};
+#[cfg(feature = "gui")]
+pub use types::MaterialLabel;
 pub use types::{
-    EpisodeSummary, EvalCase, EvalFidelity, EvalPasses, EvalReport, IterationReport, MaterialLabel,
-    Optics, RolloutStats, RunnerStats,
+    EpisodeSummary, EvalCase, EvalFidelity, EvalPasses, EvalReport, EvaluationMeanCounts,
+    IterationReport, Optics, RolloutStats, RunnerStats,
 };
 
 /// First design to try at this worker's scheduled position, or the focus stone.
@@ -127,7 +150,13 @@ fn scheduled_entry(
     start: usize,
 ) -> Result<(EpisodePosition, usize), RunnerError> {
     if !corpus_mode {
-        return Ok((EpisodePosition::scheduled(0), focus_entry));
+        let pos = train
+            .iter()
+            .position(|&entry| entry == focus_entry)
+            .ok_or_else(|| {
+                RunnerError::Data("the training focus is outside the train split".into())
+            })?;
+        return Ok((EpisodePosition::scheduled(pos), focus_entry));
     }
     let pos = start
         .checked_rem(train.len())
@@ -149,6 +178,11 @@ fn build_slot(
     seed: u64,
     execution: Option<&Arc<EnvExecution>>,
 ) -> Result<Result<Slot, EnvError>, RunnerError> {
+    if split.train.get(position.selected) != Some(&entry) {
+        return Err(RunnerError::Data(
+            "training slot is outside the train split".into(),
+        ));
+    }
     let item = &split.entries[entry];
     let design = &item.design;
     let authored = item.authored_material.as_ref();
@@ -171,24 +205,30 @@ fn build_slot(
         Err(error) => return Ok(Err(error)),
     };
     let obs = env.reset(seed);
-    let (source_name, _, _) = sampled_source_material(seed, design, authored)?;
-    let src = MaterialLabel {
-        name: source_name,
-        n_d: env.source_material().n_d,
+    #[cfg(feature = "gui")]
+    let (src, tgt) = {
+        let (source_name, _, _) = sampled_source_material(seed, design, authored)?;
+        let src = MaterialLabel {
+            name: source_name,
+            n_d: env.source_material().n_d,
+        };
+        let tgt = target.as_ref().map_or_else(
+            || src.clone(),
+            |t| MaterialLabel {
+                name: t.name.clone(),
+                n_d: t.material.n_d,
+            },
+        );
+        (src, tgt)
     };
-    let tgt = target.as_ref().map_or_else(
-        || src.clone(),
-        |t| MaterialLabel {
-            name: t.name.clone(),
-            n_d: t.material.n_d,
-        },
-    );
     Ok(Ok(Slot {
         seed,
         env,
         position,
         entry,
+        #[cfg(feature = "gui")]
         src,
+        #[cfg(feature = "gui")]
         tgt,
         obs,
         label_cache: label_cache::LabelCache::default(),
@@ -248,6 +288,10 @@ pub enum RunnerError {
     Weights(WeightError),
     /// A design has more tiers than the observation layout holds.
     Observation(ObservationError),
+    /// A staged work item lost its original environment generation.
+    StagedWork(StagedWorkError),
+    /// Update service stopped or lost its request/reply sequence.
+    UpdaterUnavailable(&'static str),
 }
 
 impl fmt::Display for RunnerError {
@@ -260,6 +304,8 @@ impl fmt::Display for RunnerError {
             Self::Train(e) => write!(f, "{e}"),
             Self::Weights(e) => write!(f, "{e}"),
             Self::Observation(e) => write!(f, "{e}"),
+            Self::StagedWork(e) => write!(f, "{e}"),
+            Self::UpdaterUnavailable(message) => f.write_str(message),
         }
     }
 }
@@ -280,9 +326,11 @@ runner_from!(
     TrainError => Train,
     WeightError => Weights,
     ObservationError => Observation,
+    StagedWorkError => StagedWork,
 );
 
 /// The file name a checkpoint gets when the caller names none.
+#[cfg(feature = "gui")]
 #[must_use]
 pub fn checkpoint_file_name(mode: TrainingMode, tier: ModelTier, iteration: usize) -> String {
     format!(
@@ -353,6 +401,7 @@ fn device_of_label(label: &str) -> DeviceChoice {
 pub struct TrainingRunner {
     cfg: RunConfig,
     split: DatasetSplit,
+    corpus_identity: recovery_identity::SemanticIdentity,
     /// The update thread, which owns the Burn trainer that updates the model.
     updater: Updater,
     /// A second, never-trained trainer on the same device, kept only to turn `net` into the
@@ -377,8 +426,8 @@ pub struct TrainingRunner {
     free_masks: Vec<Vec<bool>>,
     /// Imitation only: labelled states retained by full recovery, but not weight-only exports.
     aggregate: LabelledStates,
-    /// Rollout passes finished so far; rotates which slots a pass labels.
-    label_phase: usize,
+    /// Teacher cadence of each logical slot, retained across episodes and overlapping widths.
+    label_phases: Vec<usize>,
     /// Scale of the discounted return the rewards are divided by. Persists across iterations
     /// and is saved by full recovery; weight-only warm starts re-estimate it.
     normalizer: ReturnNormalizer,
@@ -386,10 +435,15 @@ pub struct TrainingRunner {
     focus_entry: usize,
     warnings: Vec<String>,
     stats: RunnerStats,
+    holdout_lineage: crate::stats::HoldoutLineage,
+    weight_source: Option<crate::stats::WeightSource>,
+    legacy_evaluation_counts: bool,
     /// The oracle's validation drop, kept while nothing it depends on changes.
     oracle_cache: Option<OracleCache>,
+    diagnostic_configuration_match: std::sync::Mutex<Option<(String, bool)>>,
     device_label: &'static str,
     execution: Option<Arc<EnvExecution>>,
+    cancellation: Arc<AtomicBool>,
     /// Shared read-only snapshots for a CLI observer or other caller.
     progress: progress::TrainingProgress,
     /// False while an iteration or recovery install can leave partially mutated state.
@@ -399,98 +453,21 @@ pub struct TrainingRunner {
     /// Whether [`Self::restore_recovery`] may discard labels made with other environment
     /// arithmetic (another device or revision) and relabel; refused by default.
     allow_environment_relabel: bool,
+    /// Original normalized settings used solely to verify an older pending validation journal.
+    legacy_validation_inputs: Option<(String, String, recovery_identity::SemanticIdentity)>,
 }
 
 impl TrainingRunner {
-    /// Builds the run: trainer on the requested device, seeded network, one environment per
-    /// worker. Warnings (for example a GPU fallback) are available from
-    /// [`Self::take_warnings`].
-    ///
-    /// # Errors
-    ///
-    /// [`RunnerError`] for an invalid configuration, an unavailable explicit device, or when no
-    /// training design builds an environment.
-    pub fn new(cfg: RunConfig, split: DatasetSplit) -> Result<Self, RunnerError> {
-        let mut runner = Self::new_for_recovery(cfg, split)?;
-        runner.rebuild_slots()?;
-        Ok(runner)
-    }
-
-    /// Builds the device and model owners without constructing throwaway initial episodes.
-    ///
-    /// Call [`Self::restore_recovery`] before iterating. The recovered slots each reconstruct
-    /// their immutable geometry once and reuse saved optical measurements and material features.
-    ///
-    /// # Errors
-    /// As [`Self::new`], excluding environment construction (deferred to recovery).
-    pub fn new_for_recovery(cfg: RunConfig, split: DatasetSplit) -> Result<Self, RunnerError> {
-        cfg.validate()?;
-        if split.train.is_empty() {
-            return Err(RunnerError::Data("the train split is empty".into()));
-        }
-        let net = cfg.tier.init_network(cfg.seed);
-        let (updater, built) = Updater::spawn(BuildArgs {
-            ppo: cfg.ppo.clone(),
-            tier: cfg.tier,
-            max_tiers: split.max_tiers,
-            device: cfg.device,
-            seed: cfg.seed,
-            net: net.clone(),
-        })?;
-        let (device_label, warning) = (built.label, built.warning);
-        let execution = if device_label == CUDA_LABEL {
-            Some(EnvExecution::new_cuda(0).map_err(RunnerError::Data)?)
-        } else {
-            None
-        };
-        let progress = progress::TrainingProgress::default();
-        progress.set_execution(execution.clone());
-        let (mut rollout_trainer, _, _) = build_trainer(
-            &cfg.ppo,
-            cfg.tier,
-            split.max_tiers,
-            device_of_label(device_label),
-            cfg.seed,
-        )?;
-        rollout_trainer.load_weights(&net)?;
-        let focus_entry = split.train[0];
-        let rollout_model = rollout_trainer.rollout_model();
-        let runner = Self {
-            rng: Prng::from_stream(cfg.seed, 1),
-            aggregate: LabelledStates::with_budget(
-                cfg.label_capacity,
-                cfg.label_memory_mib * 1024 * 1024,
-            ),
-            cfg,
-            split,
-            updater,
-            rollout_trainer,
-            net,
-            rollout_model,
-            installed_update: None,
-            slots: Vec::new(),
-            buffer: RolloutBuffer::default(),
-            n_tiers: Vec::new(),
-            free_masks: Vec::new(),
-            label_phase: 0,
-            normalizer: ReturnNormalizer::new(),
-            focus_entry,
-            warnings: warning.into_iter().collect(),
-            stats: RunnerStats::new(),
-            oracle_cache: None,
-            device_label,
-            execution,
-            progress,
-            recovery_safe: true,
-            allow_environment_relabel: false,
-        };
-        Ok(runner)
-    }
-
     /// The configuration in effect.
     #[must_use]
     pub const fn config(&self) -> &RunConfig {
         &self.cfg
+    }
+
+    /// The cancellation scope owned by this run's generation.
+    #[cfg(all(feature = "gui", test))]
+    pub(crate) const fn cancellation_token(&self) -> &Arc<AtomicBool> {
+        &self.cancellation
     }
 
     /// The data set.
@@ -529,6 +506,7 @@ impl TrainingRunner {
     }
 
     /// Source and target material of the displayed stone (worker 0).
+    #[cfg(feature = "gui")]
     #[must_use]
     pub fn display_materials(&self) -> Option<(&MaterialLabel, &MaterialLabel)> {
         self.slots.first().map(|s| (&s.src, &s.tgt))
@@ -541,6 +519,7 @@ impl TrainingRunner {
     }
 
     /// The objective weights the displayed stone (worker 0) is scored with.
+    #[cfg(test)]
     #[must_use]
     pub fn display_weights(&self) -> Option<&pleochroma_cut_core::ObjectiveWeights> {
         self.slots.first().map(|s| s.env.weights())
@@ -555,6 +534,7 @@ impl TrainingRunner {
     /// run inconsistent. [`Self::iterate`] and [`Self::save_recovery`] refuse such a run until
     /// [`Self::restore_recovery`], [`Self::resync_after_failure`], [`Self::reset`] or
     /// [`Self::load_checkpoint`] makes it consistent again.
+    #[cfg(any(feature = "gui", test))]
     #[must_use]
     pub const fn needs_resync(&self) -> bool {
         !self.recovery_safe
@@ -573,6 +553,7 @@ impl TrainingRunner {
     ///
     /// [`RunnerError`] when the trainers cannot be reloaded or no environment builds (a latched
     /// accelerator failure, for example); the run then stays failed.
+    #[cfg(any(feature = "gui", test))]
     pub fn resync_after_failure(&mut self) -> Result<(), RunnerError> {
         if self.recovery_safe {
             return Ok(());
@@ -594,6 +575,7 @@ impl TrainingRunner {
     }
 
     /// The editable hyperparameters in effect (the imitation settings in imitation mode).
+    #[cfg(any(feature = "gui", test))]
     #[must_use]
     pub const fn hyperparams(&self) -> Hyperparams {
         let (mini_batch, ppo_epochs, learning_rate) = match self.cfg.algo {
@@ -624,56 +606,16 @@ impl TrainingRunner {
     /// Tries the remaining entries after the scheduled design failed for this seed.
     fn retry_slot(
         &mut self,
-        mut pos: EpisodePosition,
-        mut entry: usize,
+        pos: EpisodePosition,
+        entry: usize,
         seed: u64,
-        mut error: EnvError,
+        error: EnvError,
     ) -> Result<Slot, RunnerError> {
-        self.progress.phase(
-            "serial respawn retry",
-            self.split.train.len().saturating_sub(1),
-        );
-        loop {
-            self.skip_entry(entry, &error)?;
-            pos = pos.fallback(self.split.train.len());
-            if pos.selected == pos.scheduled {
-                return Err(RunnerError::Data(format!(
-                    "no sampled training design builds an environment for this target/objective: {error}"
-                )));
-            }
-            entry = self.split.train[pos.selected];
-            let attempt = {
-                let _task = self
-                    .progress
-                    .task(format!("serial slot retry entry {entry}"));
-                build_slot(
-                    &self.cfg,
-                    &self.split,
-                    pos,
-                    entry,
-                    seed,
-                    self.execution.as_ref(),
-                )?
-            };
-            match attempt {
-                Ok(slot) => return Ok(slot),
-                Err(next_error) => error = next_error,
-            }
-        }
-    }
-
-    /// Records that the environment of `entry` failed to build with `error`. In
-    /// single-stone mode there is nothing to continue with: the error is hard.
-    fn skip_entry(&mut self, entry: usize, error: &dyn fmt::Display) -> Result<(), RunnerError> {
-        let title = self.split.entries[entry].title.clone();
-        if !self.cfg.corpus_mode {
-            return Err(RunnerError::Data(format!(
-                "the selected design '{title}' cannot be trained: {error}"
-            )));
-        }
-        self.warnings
-            .push(format!("{SKIPPED_PREFIX}'{title}': {error}"));
-        Ok(())
+        let mut warnings = Vec::new();
+        let build = slot_build::SlotBuild::new(self, &self.cfg);
+        let result = build.retry(pos, entry, seed, error, &mut warnings);
+        self.warnings.extend(warnings);
+        result
     }
 
     fn install_slot(&mut self, w: usize, slot: Slot) {
@@ -688,48 +630,9 @@ impl TrainingRunner {
         }
     }
 
-    /// Builds a fresh environment per worker. The new slots replace the old ones only when every
-    /// one built, so a failure leaves the run exactly as it was.
     fn rebuild_slots(&mut self) -> Result<(), RunnerError> {
-        let n = self.cfg.effective_workers();
-        let starts = (0..n)
-            .map(|w| {
-                let seed = self.rng.next_u64();
-                let (pos, entry) =
-                    scheduled_entry(self.cfg.corpus_mode, &self.split.train, self.focus_entry, w)?;
-                Ok((pos, entry, seed))
-            })
-            .collect::<Result<Vec<_>, RunnerError>>()?;
-        let cfg = &self.cfg;
-        let split = &self.split;
-        let execution = self.execution.as_ref();
-        let first_attempts = pool::run_indexed(n, pool::pass_threads(n), |i| {
-            let (pos, entry, seed) = starts[i];
-            (
-                pos,
-                entry,
-                seed,
-                build_slot(cfg, split, pos, entry, seed, execution),
-            )
-        });
-        let mut fresh = Vec::with_capacity(n);
-        for (pos, entry, seed, attempt) in first_attempts {
-            match attempt? {
-                Ok(slot) => fresh.push(slot),
-                Err(error) => {
-                    fresh.push(self.retry_slot(pos, entry, seed, error)?);
-                }
-            }
-        }
-        self.slots = fresh;
-        self.clear_rollout();
-        // The in-flight episodes are gone and the next rewards come from other environments (new
-        // task, targets, worker set, model), so the scale estimated on the old ones does not apply.
-        self.normalizer.reset();
-        if let Some(first) = self.slots.first() {
-            self.stats.baseline = Some(Optics::from_global(&first.obs.global));
-            self.stats.current = self.stats.baseline;
-        }
+        let staged = self.stage_slots(&self.cfg, self.focus_entry)?;
+        self.install_rebuilt_slots(staged);
         Ok(())
     }
 
@@ -745,44 +648,46 @@ impl TrainingRunner {
     fn refresh_rollout_model(&mut self) -> Result<(), RunnerError> {
         self.progress.phase("rollout model refresh", 1);
         let _refresh = self.progress.task("install rollout weights".into());
-        self.rollout_trainer.load_weights(&self.net)?;
-        self.rollout_model = self.rollout_trainer.rollout_model();
+        self.rollout_model = BurnSetAttention::inference_from_set_attention(
+            &self.net,
+            &self.rollout_trainer.device,
+        )?;
         Ok(())
     }
 
     /// Drains the update thread and points both trainers at `net`. A failed update in flight is
     /// consumed; its error becomes a warning, since `net` never received its weights.
+    #[cfg(any(feature = "gui", test))]
     fn resync_trainers(&mut self) -> Result<(), RunnerError> {
         if let Err(error) = self.sync_update() {
             self.warnings.push(format!(
                 "the update in flight failed and was discarded: {error}"
             ));
         }
+        let generation = self.stats.telemetry.next_adam_generation()?;
         self.updater.load_weights(self.net.clone())?;
+        self.stats.telemetry.start_if_legacy();
+        self.stats.telemetry.adam_generation = generation;
         self.refresh_rollout_model()
     }
 
-    /// Rebuilds the environments, then starts the statistics over and empties the labelled
-    /// aggregate. The update in flight finishes first and is installed (the weights are kept);
-    /// its figures belong to the statistics that start over and are dropped. When no
-    /// environment can be built nothing changes (statistics and aggregate included).
-    ///
-    /// After a failure ([`Self::needs_resync`]) the trainers are re-synchronised first (a
-    /// failed update in flight is dropped, the update thread is reloaded from `net` and its
-    /// Adam moments start over), and a successful restart makes the run trainable again. When
-    /// the environments then fail to build, the reloaded trainers stay and the run stays failed.
-    fn restart_run(&mut self) -> Result<(), RunnerError> {
+    /// Rebuilds the environments and starts the run's counters over at the next update boundary.
+    #[cfg(any(feature = "gui", test))]
+    fn restart_run(&mut self, cfg: RunConfig) -> Result<(), RunnerError> {
+        let staged = self.stage_slots(&cfg, self.focus_entry)?;
         if self.recovery_safe {
             self.sync_update()?;
             self.refresh_rollout_model()?;
         } else {
             self.resync_trainers()?;
         }
-        let previous = std::mem::replace(&mut self.stats, RunnerStats::new());
-        self.rebuild_slots().inspect_err(|_| {
-            self.stats = previous;
-        })?;
+        self.cfg = cfg;
+        self.stats = RunnerStats::new();
+        self.diagnostic_configuration_match = std::sync::Mutex::default();
         self.aggregate.clear();
+        self.label_phases.clear();
+        self.install_rebuilt_slots(staged);
+        self.oracle_cache = None;
         self.installed_update = None;
         self.recovery_safe = true;
         Ok(())

@@ -1,11 +1,13 @@
 //! Color patterns scoped to the stone currently shown in the library preview.
 //!
-//! The material preset is never mutated. A different stone or material drops the preview
-//! override, whereas camera, lighting, size and crystal-axis changes keep it.
+//! The material preset is never mutated. An edit of the open design keeps the pattern;
+//! another design, library row, job or material drops it. Camera, lighting, size and
+//! crystal-axis changes keep it.
 
 use super::{ColorTarget, PlanesOwner, RenderContext};
 use pleochroma::optics::materials::GemMaterial;
 use pleochroma_cut_core::material::pattern::{ColorPattern, apply_color_pattern};
+use pleochroma_editor::{DesignWatch, HistoryDesignId};
 
 /// A preview pattern and the stone it belongs to.
 ///
@@ -13,6 +15,8 @@ use pleochroma_cut_core::material::pattern::{ColorPattern, apply_color_pattern};
 /// material makes a same-named edited custom material a new source too.
 pub struct ViewColorPattern {
     owner: PlanesOwner,
+    /// The editor's design it was made for; `None` under every other owner.
+    document: Option<HistoryDesignId>,
     source: GemMaterial,
     pattern: ColorPattern,
 }
@@ -32,27 +36,35 @@ fn same_source(a: &GemMaterial, b: &GemMaterial) -> bool {
     a == b
 }
 
+/// Whether two records of the editor's design name the same document.
+fn same_document(a: Option<&HistoryDesignId>, b: Option<&HistoryDesignId>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => a.same_document(b),
+        _ => false,
+    }
+}
+
 impl RenderContext {
+    /// The editor's design while it is the stone shown; `None` under every other owner.
+    fn shown_document(&self) -> Option<HistoryDesignId> {
+        match self.planes_owner {
+            PlanesOwner::Editor { .. } => self.editor_document.as_ref().map(DesignWatch::now),
+            _ => None,
+        }
+    }
+
     /// The underlying material, before a view-only color or pattern override.
     #[must_use]
     pub fn base_pattern_material(&self) -> Option<GemMaterial> {
-        self.base_pattern_material_ref().cloned()
+        self.base_material().cloned()
     }
 
     /// Whether `material` still names the same pattern source after size/axis updates.
     #[must_use]
     pub fn matches_pattern_material(&self, material: &GemMaterial) -> bool {
-        self.base_pattern_material_ref()
+        self.base_material()
             .is_some_and(|current| same_source(current, material))
-    }
-
-    fn base_pattern_material_ref(&self) -> Option<&GemMaterial> {
-        self.material_override.as_ref().or_else(|| {
-            self.custom_materials
-                .iter()
-                .chain(GemMaterial::built_in())
-                .find(|material| material.name.eq_ignore_ascii_case(&self.material_name))
-        })
     }
 
     /// The pattern that applies to the current preview stone, if one was set.
@@ -62,7 +74,8 @@ impl RenderContext {
         (self.color_target() == ColorTarget::View
             && !self.physics_color()
             && self.material_unresolved.is_none()
-            && stored.owner == self.planes_owner
+            && stored.owner.same_stone(self.planes_owner)
+            && same_document(stored.document.as_ref(), self.shown_document().as_ref())
             && self.matches_pattern_material(&stored.source))
         .then_some(&stored.pattern)
     }
@@ -87,6 +100,7 @@ impl RenderContext {
                 .map_err(|error| error.to_string())?;
             Some(ViewColorPattern {
                 owner: self.planes_owner,
+                document: self.shown_document(),
                 source,
                 pattern,
             })
@@ -108,7 +122,7 @@ impl RenderContext {
             self.view_color_pattern = None;
             self.dirty = true;
         } else if let Some(stored) = self.view_color_pattern.as_ref()
-            && self.base_pattern_material_ref() != Some(&stored.source)
+            && self.base_material() != Some(&stored.source)
         {
             // Keep the fast equality path after the source's own zones were reframed/resized.
             let source = self.base_pattern_material();
@@ -133,5 +147,4 @@ impl RenderContext {
 }
 
 #[cfg(test)]
-#[path = "view_pattern_tests.rs"]
 mod tests;

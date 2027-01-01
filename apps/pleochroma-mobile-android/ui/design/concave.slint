@@ -70,9 +70,9 @@ export component ConcaveScreen inherits Rectangle {
                     VerticalLayout {
                         spacing: Theme.space-md;
                         Field { label: "Name"; value <=> ConcaveModel.name; }
-                        Field { label: "Facet Angle (Signed Degrees)"; value <=> ConcaveModel.angle; }
-                        Field { label: "Index Positions"; value <=> ConcaveModel.indices; }
-                        Field { label: "Cutting Instructions"; value <=> ConcaveModel.instructions; }
+                        Field { label: "Angle (Signed Degrees)"; value <=> ConcaveModel.angle; }
+                        Field { label: "Indices"; value <=> ConcaveModel.indices; }
+                        Field { label: "Note"; value <=> ConcaveModel.instructions; }
                     }
                 }
                 GroupHeader { text: "TOOL"; }
@@ -88,13 +88,13 @@ export component ConcaveScreen inherits Rectangle {
                                 current-index <=> ConcaveModel.tool;
                             }
                         }
-                        Field { label: "Tool Azimuth θ (Degrees; Blank = 0)"; value <=> ConcaveModel.azimuth; }
-                        Field { label: "X / Stone Width (Blank = 0)"; value <=> ConcaveModel.x; }
-                        Field { label: "Y / Stone Width (Blank = 0)"; value <=> ConcaveModel.y; }
-                        Field { label: "Z / Stone Width (Blank = 0)"; value <=> ConcaveModel.z; }
-                        Field { label: "Tool Diameter / Stone Width (D/W)"; value <=> ConcaveModel.diameter; }
+                        Field { label: "Turn (Degrees; Blank = 0)"; value <=> ConcaveModel.azimuth; }
+                        Field { label: "Position X / Girdle Width (Blank = 0)"; value <=> ConcaveModel.x; }
+                        Field { label: "Position Y / Girdle Width (Blank = 0)"; value <=> ConcaveModel.y; }
+                        Field { label: "Position Z / Girdle Width (Blank = 0)"; value <=> ConcaveModel.z; }
+                        Field { label: "D/W (Tool Diameter / Girdle Width)"; value <=> ConcaveModel.diameter; }
                         if ConcaveModel.tool == 1 || ConcaveModel.tool == 3: Field {
-                            label: "Included Tool Angle (Degrees)";
+                            label: "Tool Angle (Degrees)";
                             value <=> ConcaveModel.tool-angle;
                         }
                         ToggleRow { text: "Reciprocating (Off = Plunge)"; checked <=> ConcaveModel.reciprocating; }
@@ -105,7 +105,7 @@ export component ConcaveScreen inherits Rectangle {
                     PrimaryButton { text: "Save Tier"; clicked => { ConcaveModel.save(); } }
                     TextButton { text: "Cancel Draft"; clicked => { ConcaveModel.close(); } }
                     if ConcaveModel.existing: TextButton {
-                        text: root.confirm-delete ? "Confirm Remove Tier" : "Remove Tier…";
+                        text: root.confirm-delete ? "Confirm Remove Tier" : "Remove Tier...";
                         clicked => {
                             if (root.confirm-delete) { ConcaveModel.remove(); }
                             else { root.confirm-delete = true; }

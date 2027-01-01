@@ -1,4 +1,4 @@
-//! The built-in Ametrine: bicolour quartz with an amethyst half and a citrine half.
+//! The built-in Ametrine: bicolor quartz with an amethyst half and a citrine half.
 //!
 //! Both halves are colored from the chromophore catalogue's quartz iron recipes (the citrine
 //! half at about 0.4 times the amethyst half's iron, see [`AMETRINE_CITRINE_FE_PPMA`]).
@@ -103,7 +103,7 @@ pub fn ametrine_zoning() -> ZonedAbsorption {
 }
 
 impl GemMaterial {
-    /// The built-in Ametrine: Anahi-type bicolour quartz with one straight boundary, amethyst on
+    /// The built-in Ametrine: Anahi-type bicolor quartz with one straight boundary, amethyst on
     /// `x < 0` and citrine on `x >= 0` (see [`ametrine_zoning`]).
     ///
     /// The optics are Citrine's, bit for bit (it is taken from

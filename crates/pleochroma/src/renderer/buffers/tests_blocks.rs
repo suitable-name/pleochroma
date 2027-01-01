@@ -20,9 +20,9 @@ use crate::optics::{
 #[test]
 fn appended_blocks_sit_at_the_documented_offsets() {
     assert_eq!(offset_of!(GpuGemMaterial, zones), 592);
-    assert_eq!(offset_of!(GpuGemMaterial, biaxial_curves), 2720);
-    assert_eq!(offset_of!(GpuGemMaterial, inclusions), 2800);
-    assert_eq!(size_of::<GpuGemMaterial>(), 3104);
+    assert_eq!(offset_of!(GpuGemMaterial, biaxial_curves), 3168);
+    assert_eq!(offset_of!(GpuGemMaterial, inclusions), 3248);
+    assert_eq!(size_of::<GpuGemMaterial>(), 3552);
     assert_eq!(size_of::<GpuBiaxialCurves>(), 80);
     assert_eq!(size_of::<GpuInclusionBlock>(), 304);
     assert_eq!(offset_of!(GpuInclusionBlock, fam_dir), 16);
@@ -43,9 +43,9 @@ fn the_build_script_comments_state_the_pinned_offsets() {
     let text = include_str!("../../../build/zoning.rs");
     for needle in [
         "byte offset 592",
-        "byte offset 2720",
-        "byte offset 2800",
-        "is 3104 bytes",
+        "byte offset 3168",
+        "byte offset 3248",
+        "is 3552 bytes",
     ] {
         assert!(text.contains(needle), "build/zoning.rs lost `{needle}`");
     }
@@ -54,13 +54,15 @@ fn the_build_script_comments_state_the_pinned_offsets() {
 /// `docs/gpu.md` states the material size and the inclusion block's size and range.
 #[test]
 fn the_gpu_doc_states_the_block_sizes() {
-    let doc = include_str!("../../../docs/gpu.md");
+    // Read at run time: a literal include would make the doc a source hash input.
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/gpu.md");
+    let doc = std::fs::read_to_string(path).expect("docs/gpu.md");
     let material = format!("`GpuGemMaterial` is {} bytes", size_of::<GpuGemMaterial>());
     assert!(doc.contains(&material), "docs/gpu.md lacks `{material}`");
     let block = format!(
-        "`GpuInclusionBlock` ({} B, 2800..{}",
+        "`GpuInclusionBlock` ({} B, 3248..{}",
         size_of::<GpuInclusionBlock>(),
-        2800 + size_of::<GpuInclusionBlock>()
+        3248 + size_of::<GpuInclusionBlock>()
     );
     assert!(doc.contains(&block), "docs/gpu.md lacks `{block}`");
 }
@@ -70,10 +72,19 @@ fn the_gpu_doc_states_the_block_sizes() {
 #[test]
 fn a_posed_structure_encodes_its_lattice_columns() {
     use super::structure_rows;
-    use crate::optics::inclusions::bragg::BraggStructure;
+    use crate::optics::inclusions::bragg::{BraggParams, BraggStructure};
     use glam::Mat3;
 
-    let opal = BraggStructure::new(3, 0.2, (450.0, 650.0), 0.05, 0.8, 0.5, 0.03, Vec3::ZERO);
+    let opal = BraggStructure::new(BraggParams {
+        seed: 3,
+        cell_size: 0.2,
+        lambda_range_nm: (450.0, 650.0),
+        purity: 0.05,
+        coverage: 0.8,
+        peak_reflectance: 0.5,
+        mosaic: 0.03,
+        normal: Vec3::ZERO,
+    });
     let plain = GpuInclusionBlock::encode(&GemMaterial::diamond().with_structure(opal));
     assert_eq!(plain.header, [0, 1, 3, 0]);
     assert_eq!(plain.lattice, [[0.0; 4]; 3]);
@@ -104,7 +115,7 @@ fn a_plain_material_encodes_both_new_blocks_as_zero() {
         assert_eq!(gpu.biaxial_curves, GpuBiaxialCurves::default(), "{name}");
         assert_eq!(gpu.inclusions, GpuInclusionBlock::default(), "{name}");
         let bytes = bytemuck::bytes_of(&gpu);
-        assert!(bytes[2720..].iter().all(|&b| b == 0), "{name}");
+        assert!(bytes[3168..].iter().all(|&b| b == 0), "{name}");
     }
 }
 
@@ -206,6 +217,60 @@ fn inclusion_families_round_trip_into_the_block() {
     assert_eq!(block.haze, [0.2, 0.4, 0.0, 0.0]);
     assert_eq!(block.structure, [[0.0; 4]; STRUCTURE_ROWS]);
     assert_eq!(block.edge, [0.0; 4]);
+}
+
+/// The GPU block carries a needle's lobe floored like the CPU's `needle_lobe`, since the
+/// shader has no floor of its own; a platelet's width is written as it is.
+#[test]
+fn the_encoded_needle_lobe_is_floored_like_the_cpu_reads_it() {
+    use super::inclusions::encoded_lobe;
+    use crate::optics::inclusions::NEEDLE_LOBE_FLOOR;
+    for lobe in [0.0, -1.0, f32::NAN] {
+        assert_eq!(encoded_lobe(FamilyKind::Needle, lobe), NEEDLE_LOBE_FLOOR);
+        assert_eq!(
+            encoded_lobe(FamilyKind::RandomNeedle, lobe),
+            NEEDLE_LOBE_FLOOR
+        );
+    }
+    assert_eq!(encoded_lobe(FamilyKind::Needle, 0.1), 0.1);
+    assert_eq!(encoded_lobe(FamilyKind::Platelet, 0.0), 0.0);
+}
+
+/// Through the production `GpuInclusionBlock::encode`, a needle family handed over with an
+/// ideal-cone, negative or NaN lobe lands in the lobe slot as `NEEDLE_LOBE_FLOOR`, a random needle
+/// likewise, and a platelet's width is written unchanged. The mutation caught is a set or an encode
+/// that lets a lobe below the floor reach the slot (the set floors it first, `encoded_lobe` is the
+/// second guard).
+#[test]
+fn the_encoded_block_carries_a_needle_lobe_at_or_above_the_floor() {
+    use crate::optics::inclusions::NEEDLE_LOBE_FLOOR;
+    for lobe in [0.0, -1.0, f32::NAN] {
+        let set = InclusionSet::new(&[
+            needle(Vec3::X, 0.5, 2, lobe, 0.0),
+            ResolvedFamily {
+                kind: FamilyKind::RandomNeedle,
+                dir: Vec3::ZERO,
+                sigma: 0.25,
+                p: 1,
+                lobe,
+                rho: 0.0,
+            },
+            ResolvedFamily {
+                kind: FamilyKind::Platelet,
+                dir: Vec3::Z,
+                sigma: 0.25,
+                p: 0,
+                lobe: 0.2,
+                rho: 0.0,
+            },
+        ]);
+        let material = GemMaterial::diamond().with_inclusions(set);
+        let block = GpuInclusionBlock::encode(&material);
+        assert_eq!(block.header[0], 3, "lobe {lobe}");
+        assert_eq!(block.fam_params[0][2], NEEDLE_LOBE_FLOOR, "lobe {lobe}");
+        assert_eq!(block.fam_params[1][2], NEEDLE_LOBE_FLOOR, "lobe {lobe}");
+        assert_eq!(block.fam_params[2][2], 0.2, "lobe {lobe}");
+    }
 }
 
 /// The reserved parts are filled through their own setters and touch nothing else.

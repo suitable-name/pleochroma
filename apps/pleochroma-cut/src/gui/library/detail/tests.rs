@@ -2,133 +2,110 @@
 //! logic shared across the detail module's local/remote load paths.
 
 use super::{
-    planes::{
-        ConcaveRow, DesignFileMaterial, apply_catalogue_material, claim_catalogue_stone,
-        planes_gear_and_reference_angle, remote_tools,
-    },
-    shared::{count_angles_for_mode, parse_catalogue_angle_deg, sides_from_rows, standard_codes},
+    planes::{DesignFileMaterial, claim_catalogue_stone},
+    shared::{count_angles_for_mode, sides_from_rows, standard_codes},
 };
 use crate::{
     AngleItem,
     bridge::render_thread::RenderContext,
     gui::{
         batch::test_records::angle_table_record,
-        editor::{material_lookup::material_for_refractive_index, resolve_catalogue_planes},
+        editor::resolve_catalogue_planes,
     },
 };
-use pleochroma::{geometry::plane::GpuFacetPlane, optics::materials::GemMaterial};
-use pleochroma_cut_core::{
-    material::MaterialSelection,
-    native::{CustomMaterialSnapshot, try_gem_material_from_custom_snapshot},
-};
 use pleochroma_solid::preview::StoneGeometryBuf;
-use slint::{ModelRc, VecModel};
 
-// --- parse_catalogue_angle_deg / sides_from_rows ---
-
-/// Stored angle texts end in the degree sign, which a bare `str::parse` rejects.
-#[test]
-fn parse_catalogue_angle_deg_strips_the_degree_sign() {
-    assert_eq!(parse_catalogue_angle_deg("42.70\u{b0}"), Some(42.70));
-}
-
-#[test]
-fn parse_catalogue_angle_deg_also_accepts_plain_text_with_no_degree_sign() {
-    assert_eq!(parse_catalogue_angle_deg("42.70"), Some(42.70));
-}
-
-/// Some stored rows use U+FFFD in place of the degree sign. These must still parse,
-/// rather than report neither side.
-#[test]
-fn parse_catalogue_angle_deg_strips_a_mangled_degree_sign_too() {
-    assert_eq!(parse_catalogue_angle_deg("43.00\u{fffd}"), Some(43.00));
-}
-
-#[test]
-fn parse_catalogue_angle_deg_is_none_for_unparsable_text() {
-    assert_eq!(parse_catalogue_angle_deg("not a number"), None);
-}
+// --- sides_from_rows ---
 
 /// Builds a schedule row, so tests need not write a 3-tuple literal.
 fn row<'a>(facet: &'a str, angle: &'a str, index_val: &'a str) -> (&'a str, &'a str, &'a str) {
     (facet, angle, index_val)
 }
 
-/// Schedule of catalogue design 16 (`G(90) 1(47) 2(43) A(50) B(35) C(15) T(0,'Table')`):
-/// digit facets are pavilion, letter facets are crown, `G` is the girdle, and the table
-/// row is crown even though it is listed last.
+/// A girdle row first, digits below the girdle, letters above it, the table last.
+fn girdle_first_rows() -> [(&'static str, &'static str, &'static str); 7] {
+    [
+        row("G", "90.00\u{b0}", "03-09-15"),
+        row("1", "44.00\u{b0}", "03-09-15"),
+        row("2", "40.00\u{b0}", "06-12-18"),
+        row("A", "48.00\u{b0}", "03-09-15"),
+        row("B", "33.00\u{b0}", "06-12-18"),
+        row("C", "18.00\u{b0}", "12-24-36"),
+        row("T", "0.00\u{b0}", "Table"),
+    ]
+}
+
+/// A girdle row listed first does not turn the sides round.
 #[test]
-fn classifies_real_detail_16() {
+fn digits_are_pavilion_letters_crown_and_the_table_is_crown() {
+    let sides = sides_from_rows(girdle_first_rows().into_iter());
+    assert_eq!(sides, vec![0, -1, -1, 1, 1, 1, 1]);
+}
+
+/// The angle alone marks a girdle row without a label, and the other rows without a label are
+/// placed from it.
+#[test]
+fn an_empty_label_at_ninety_degrees_is_the_girdle() {
     let rows = [
-        row("G", "90.00\u{b0}", "04-12-20"),
-        row("1", "47.00\u{b0}", "04-12-20"),
-        row("2", "43.00\u{b0}", "08-24-40"),
-        row("A", "50.00\u{b0}", "04-12-20"),
-        row("B", "35.00\u{b0}", "96-16-32"),
-        row("C", "15.00\u{b0}", "08-24-40"),
+        row("", "90.00\u{b0}", "03-09-15"),
+        row("1", "44.00\u{b0}", "03-09-15"),
+        row("2", "40.00\u{b0}", "03-09-15"),
+        row("A", "48.00\u{b0}", "03-09-15"),
+        row("B", "33.50\u{b0}", "03-09-15"),
+        row("", "30.00\u{b0}", "03-09-15"),
         row("T", "0.00\u{b0}", "Table"),
     ];
     let sides = sides_from_rows(rows.into_iter());
     assert_eq!(sides, vec![0, -1, -1, 1, 1, 1, 1]);
 }
 
-/// Schedule of catalogue design 47 (`''(90) 1(43) 2(41) A(36) B(34.16) T(0)`): an empty
-/// facet label at the girdle angle is still read as the girdle, since the angle alone decides.
+/// Lower-case letters are crown, and `g` is the table when its index says so.
 #[test]
-fn classifies_real_detail_47_with_an_empty_girdle_label() {
+fn lower_case_letters_are_crown_and_g_can_be_the_table() {
     let rows = [
-        row("", "90.00\u{b0}", "96-08-16"),
-        row("1", "43.00\u{b0}", "96-08-16"),
-        row("2", "41.00\u{b0}", "02-06-10"),
-        row("A", "36.00\u{b0}", "96-08-16"),
-        row("B", "34.16\u{b0}", "02-06-10"),
-        row("T", "0.00\u{b0}", "Table"),
-    ];
-    let sides = sides_from_rows(rows.into_iter());
-    assert_eq!(sides, vec![0, -1, -1, 1, 1, 1]);
-}
-
-/// Schedule of catalogue design 1001 (`a..f` crown letters, `g` table, `1..5` pavilion
-/// digits, `G1 G2` girdle): lowercase letters are crown, and both girdle rows report `0`.
-#[test]
-fn classifies_real_detail_1001() {
-    let rows = [
-        row("a", "44.00\u{b0}", "02-22-26"),
-        row("b", "44.00\u{b0}", "08-16-32"),
-        row("c", "34.00\u{b0}", "02-22-26"),
-        row("d", "34.00\u{b0}", "08-16-32"),
-        row("e", "24.00\u{b0}", "02-22-26"),
-        row("f", "24.00\u{b0}", "08-16-32"),
+        row("a", "45.00\u{b0}", "03-09-15"),
+        row("b", "45.00\u{b0}", "03-09-15"),
+        row("c", "36.00\u{b0}", "03-09-15"),
+        row("d", "36.00\u{b0}", "03-09-15"),
+        row("e", "22.00\u{b0}", "03-09-15"),
+        row("f", "22.00\u{b0}", "03-09-15"),
         row("g", "0.00\u{b0}", "Table"),
-        row("1", "41.00\u{b0}", "96-24-48"),
-        row("2", "42.74\u{b0}", "03-21-27"),
-        row("3", "43.33\u{b0}", "06-18-30"),
-        row("4", "43.00\u{b0}", "08-16-32"),
-        row("5", "60.00\u{b0}", "02-22-26"),
-        row("G1", "90.00\u{b0}", "02-22-26"),
-        row("G2", "90.00\u{b0}", "08-16-32"),
+        row("1", "40.00\u{b0}", "03-09-15"),
+        row("2", "41.50\u{b0}", "03-09-15"),
+        row("3", "42.00\u{b0}", "03-09-15"),
+        row("4", "42.50\u{b0}", "03-09-15"),
+        row("5", "62.00\u{b0}", "03-09-15"),
+        row("G1", "90.00\u{b0}", "03-09-15"),
+        row("G2", "90.00\u{b0}", "03-09-15"),
     ];
     let sides = sides_from_rows(rows.into_iter());
     assert_eq!(sides, vec![1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1, 0, 0]);
+
+    // With no girdle and no table beside it, only its letter can place a row.
+    let alone = sides_from_rows([row("b", "30.00\u{b0}", "06")].into_iter());
+    assert_eq!(alone, vec![1]);
 }
 
-/// Schedule of catalogue design 2001 (`a..e` crown, `f` table, `1 2` pavilion, `G1` girdle),
-/// with the same conventions as design 1001.
+/// A row whose index says "Table" is the table whatever its letter: crown, and not numbered.
 #[test]
-fn classifies_real_detail_2001() {
+fn the_table_is_told_by_its_index_text() {
     let rows = [
-        row("a", "37.00\u{b0}", "64-09-18"),
-        row("b", "45.00\u{b0}", "02-07-11"),
-        row("c", "27.00\u{b0}", "02-07-11"),
-        row("d", "24.48\u{b0}", "29-35"),
-        row("e", "27.00\u{b0}", "39-44-48"),
+        row("a", "38.00\u{b0}", "03-09-15"),
+        row("b", "46.00\u{b0}", "03-09-15"),
+        row("c", "28.00\u{b0}", "03-09-15"),
+        row("d", "23.75\u{b0}", "03-09-15"),
+        row("e", "28.00\u{b0}", "03-09-15"),
         row("f", "0.00\u{b0}", "Table"),
-        row("1", "43.00\u{b0}", "64-09-18"),
-        row("2", "44.00\u{b0}", "02-07-11"),
-        row("G1", "90.00\u{b0}", "02-07-11"),
+        row("1", "42.00\u{b0}", "03-09-15"),
+        row("2", "43.00\u{b0}", "03-09-15"),
+        row("G1", "90.00\u{b0}", "03-09-15"),
     ];
     let sides = sides_from_rows(rows.into_iter());
     assert_eq!(sides, vec![1, 1, 1, 1, 1, 1, -1, -1, 0]);
+    assert_eq!(
+        codes_of(&rows),
+        ["C1", "C2", "C3", "C4", "C5", "f", "P1", "P2", "G1"]
+    );
 }
 
 /// The `P<n>`/`C<n>` facet convention: `P`/`PF` prefixed labels are pavilion and `C`
@@ -255,98 +232,6 @@ fn sides_from_rows_reports_zero_with_no_girdle_marker_and_no_usable_label() {
     assert_eq!(sides, vec![0, 0]);
 }
 
-/// With no `real_design` (the remote route, or a local resolution failure), the planes
-/// come from the placeholder `reconstruct_planes` path. The gear is read from the text
-/// column, and the reference angle is `0.0`, since library records carry none.
-#[test]
-fn falls_back_to_the_placeholder_reconstruction_with_no_real_design() {
-    let angle_items = [AngleItem {
-        order_idx: 0,
-        side: -1,
-        facet: "P1".into(),
-        code: "P1".into(),
-        angle: "-41.0".into(),
-        index_val: "0, 24, 48, 72".into(),
-        notes: "".into(),
-        second_line: "".into(),
-    }];
-    let (planes, gear_teeth, reference_angle) =
-        planes_gear_and_reference_angle(None, Some("Round"), Some("96"), &angle_items);
-    assert_ne!(planes.len(), 0);
-    assert_eq!(gear_teeth, 96);
-    assert_eq!(reference_angle, 0.0);
-}
-
-/// With a resolved `real_design`, its planes, gear and reference angle are used as they
-/// are. The placeholder inputs here are deliberately wrong (gear "999") and must be ignored.
-#[test]
-fn prefers_the_real_designs_own_planes_and_reference_angle_when_resolved() {
-    let resolved_planes = vec![GpuFacetPlane::new(glam::Vec3::Y, -1.0)];
-    let (planes, gear_teeth, reference_angle) = planes_gear_and_reference_angle(
-        Some((resolved_planes.clone(), 12, 2.5)),
-        Some("Round"),
-        Some("999"),
-        &[],
-    );
-
-    assert_eq!(planes.len(), resolved_planes.len());
-    assert_eq!(gear_teeth, 12);
-    assert_eq!(reference_angle, 2.5);
-}
-
-/// The remote route places the tools its concave rows describe on the stone it rebuilds
-/// from the flat rows; a flat row (no tool line) is no concave row, and a record without any
-/// has no tools.
-#[test]
-fn the_remote_route_places_the_tools_of_its_concave_rows_on_the_rebuilt_stone() {
-    let design = pleochroma_cut_core::Design::concave_fixture();
-    let owned: Vec<(String, String, String, String, String)> = design
-        .concave_tiers
-        .iter()
-        .map(|tier| {
-            (
-                tier.name.clone(),
-                format!("{}\u{b0}", tier.angle_deg),
-                tier.indices
-                    .iter()
-                    .map(f64::to_string)
-                    .collect::<Vec<_>>()
-                    .join(", "),
-                tier.instructions.clone(),
-                tier.second_line_fields().join("  "),
-            )
-        })
-        .collect();
-    let rows = ConcaveRow::from_wire(
-        owned
-            .iter()
-            .map(|(f, a, i, n, t)| {
-                (
-                    f.as_str(),
-                    a.as_str(),
-                    i.as_str(),
-                    n.as_str(),
-                    Some(t.as_str()),
-                )
-            })
-            .chain([("P1", "-41.0\u{b0}", "0", "", None)]),
-    );
-    assert_eq!(
-        rows.len(),
-        design.concave_tiers.len(),
-        "the flat row is left out"
-    );
-
-    let record = angle_table_record();
-    let planes = resolve_catalogue_planes(&record);
-    let (tools, placements) = remote_tools(&rows, &planes.planes, planes.gear_teeth);
-    assert!(!tools.is_empty(), "the concave rows are tools of the stone");
-    assert_eq!(tools.len(), placements.len());
-
-    let (none, none_placements) = remote_tools(&[], &planes.planes, planes.gear_teeth);
-    assert!(none.is_empty() && none_placements.is_empty());
-}
-
 // --- standard_codes ---
 
 /// The codes the Cutting Instructions tab shows for `rows`, classified the way the load
@@ -375,20 +260,11 @@ fn old_style_labels_become_standard_codes_numbered_per_block() {
     assert_eq!(codes_of(&rows), ["P1", "G1", "P2", "C1", "C2", "T"]);
 }
 
-/// Schedule of catalogue design 16 (`G 1 2 A B C T`): the girdle is listed first, the table last.
+/// Each block is numbered on its own, so a girdle row listed first does not shift the codes.
 #[test]
-fn real_detail_16_reads_as_standard_codes() {
-    let rows = [
-        row("G", "90.00\u{b0}", "04-12-20"),
-        row("1", "47.00\u{b0}", "04-12-20"),
-        row("2", "43.00\u{b0}", "08-24-40"),
-        row("A", "50.00\u{b0}", "04-12-20"),
-        row("B", "35.00\u{b0}", "96-16-32"),
-        row("C", "15.00\u{b0}", "08-24-40"),
-        row("T", "0.00\u{b0}", "Table"),
-    ];
+fn a_girdle_listed_first_does_not_shift_the_codes() {
     assert_eq!(
-        codes_of(&rows),
+        codes_of(&girdle_first_rows()),
         ["G1", "P1", "P2", "C1", "C2", "C3", "T"],
         "the original labels stay on the rows themselves; only the shown code changes"
     );
@@ -449,8 +325,10 @@ fn angle_item(side: i32) -> AngleItem {
         code: "P1".into(),
         angle: "0.0".into(),
         index_val: "".into(),
+        index_list: "".into(),
         notes: "".into(),
         second_line: "".into(),
+        table_row: -1,
     }
 }
 
@@ -458,173 +336,55 @@ fn angle_item(side: i32) -> AngleItem {
 /// rows (`side == 0`).
 #[test]
 fn mode_all_counts_every_row() {
-    let angles = ModelRc::new(VecModel::from(vec![
+    let angles = [
         angle_item(-1),
         angle_item(1),
         angle_item(0),
-    ]));
+    ];
     assert_eq!(count_angles_for_mode(&angles, 0), 3);
 }
 
-/// Mode 1 (Pavilion) counts only `side < 0` rows -- exactly
-/// `cutting_table.slint`'s own `row_shown` predicate.
+/// Mode 1 (Pavilion) counts only `side < 0` rows, the rule the page asks for each row.
 #[test]
 fn mode_pavilion_counts_only_negative_side_rows() {
-    let angles = ModelRc::new(VecModel::from(vec![
+    let angles = [
         angle_item(-1),
         angle_item(-1),
         angle_item(1),
         angle_item(0),
-    ]));
+    ];
     assert_eq!(count_angles_for_mode(&angles, 1), 2);
 }
 
 /// Mode 2 (Crown) counts only `side > 0` rows.
 #[test]
 fn mode_crown_counts_only_positive_side_rows() {
-    let angles = ModelRc::new(VecModel::from(vec![
+    let angles = [
         angle_item(-1),
         angle_item(1),
         angle_item(1),
         angle_item(0),
-    ]));
+    ];
     assert_eq!(count_angles_for_mode(&angles, 2), 2);
 }
 
 /// An empty angle list counts to zero under every mode, rather than panicking.
 #[test]
 fn empty_angle_list_counts_to_zero_under_every_mode() {
-    let angles: ModelRc<AngleItem> = ModelRc::new(VecModel::from(Vec::<AngleItem>::new()));
     for mode in [0, 1, 2] {
-        assert_eq!(count_angles_for_mode(&angles, mode), 0);
+        assert_eq!(count_angles_for_mode(&[], mode), 0);
     }
 }
 
-/// End to end: the sides from [`sides_from_rows`], loaded into `AngleItem`s, must agree
-/// with [`count_angles_for_mode`], which matches `cutting_table.slint`'s `row_shown`
-/// predicate. Uses the schedule of catalogue design 16 (`G 1 2 A B C T`): one girdle row,
-/// two pavilion facets, and four crown rows (three letters and the table).
+/// The sides from [`sides_from_rows`], loaded into `AngleItem`s, give the counts behind the
+/// three filter segments of the page.
 #[test]
-fn filtered_row_count_agrees_with_sides_from_rows_on_a_real_schedule() {
-    let rows = [
-        row("G", "90.00\u{b0}", ""),
-        row("1", "47.00\u{b0}", ""),
-        row("2", "43.00\u{b0}", ""),
-        row("A", "50.00\u{b0}", ""),
-        row("B", "35.00\u{b0}", ""),
-        row("C", "15.00\u{b0}", ""),
-        row("T", "0.00\u{b0}", "Table"),
-    ];
-    let sides = sides_from_rows(rows.into_iter());
-    let angles = ModelRc::new(VecModel::from(
-        sides.into_iter().map(angle_item).collect::<Vec<_>>(),
-    ));
+fn the_filter_counts_agree_with_the_sides() {
+    let sides = sides_from_rows(girdle_first_rows().into_iter());
+    let angles: Vec<_> = sides.into_iter().map(angle_item).collect();
     assert_eq!(count_angles_for_mode(&angles, 0), 7); // All
     assert_eq!(count_angles_for_mode(&angles, 1), 2); // Pavilion: 1, 2
     assert_eq!(count_angles_for_mode(&angles, 2), 4); // Crown: A, B, C, T
-}
-
-// --- apply_catalogue_material ---
-
-/// A design file naming `name`.
-fn file_naming(name: &str, girdle_mm: Option<f64>) -> DesignFileMaterial {
-    DesignFileMaterial {
-        selection: Some(MaterialSelection {
-            name: Some(name.to_string()),
-            ..MaterialSelection::none()
-        }),
-        custom_snapshot: None,
-        girdle_mm,
-    }
-}
-
-/// The design file's material, with its overrides, comes before the persisted preview
-/// material and the refractive index, and the stone is drawn at the file's girdle diameter.
-#[test]
-fn the_design_files_material_and_size_come_before_the_persisted_material() {
-    let mut ctx = RenderContext::default();
-    let selection = MaterialSelection {
-        name: Some("Sapphire".to_string()),
-        ..MaterialSelection::none()
-    }
-    .with_body_color(Some([0.2, 0.4, 2.8]));
-    let design = DesignFileMaterial {
-        selection: Some(selection.clone()),
-        custom_snapshot: None,
-        girdle_mm: Some(9.0),
-    };
-
-    let name = apply_catalogue_material(&mut ctx, Some("1.54"), Some("Quartz"), &design);
-
-    assert_eq!(name.as_deref(), Some("Sapphire"));
-    assert_eq!(ctx.material_name, "Sapphire");
-    assert!(ctx.material_unresolved.is_none());
-    assert_eq!(
-        ctx.material_override,
-        Some(selection.apply_overrides(GemMaterial::by_name("Sapphire").expect("a built-in")))
-    );
-    assert_eq!(ctx.stone_width_mm, 9.0);
-}
-
-/// With no design file (the remote route) or a file that names no material, the persisted
-/// preview material answers first, then the refractive index; the width stays the default.
-#[test]
-fn without_a_file_material_the_persisted_material_then_the_refractive_index_apply() {
-    for design in [DesignFileMaterial::default(), file_naming("  ", None)] {
-        let mut ctx = RenderContext::default();
-        let name = apply_catalogue_material(&mut ctx, Some("1.54"), Some("Quartz"), &design);
-        assert_eq!(name.as_deref(), Some("Quartz"));
-        assert_eq!(ctx.stone_width_mm, 0.0);
-
-        let by_index = apply_catalogue_material(&mut ctx, Some("1.76"), None, &design);
-        assert_eq!(
-            by_index,
-            material_for_refractive_index(1.76).map(|(name, _)| name)
-        );
-        assert!(by_index.is_some());
-        assert!(ctx.material_unresolved.is_none());
-        assert_eq!(ctx.stone_width_mm, 0.0);
-    }
-}
-
-/// A file naming a material that resolves nowhere (no such custom material, no snapshot) is
-/// not refused here: the persisted material answers, and the size still follows the file.
-#[test]
-fn a_file_material_that_resolves_nowhere_falls_through_to_the_persisted_one() {
-    let mut ctx = RenderContext::default();
-    let design = file_naming("Deleted Custom Garnet", Some(8.0));
-
-    let name = apply_catalogue_material(&mut ctx, Some("1.54"), Some("Quartz"), &design);
-
-    assert_eq!(name.as_deref(), Some("Quartz"));
-    assert_eq!(ctx.stone_width_mm, 8.0);
-}
-
-/// A custom material of the render context answers to the file's name (case-insensitively,
-/// over the built-ins); one it lacks is rebuilt from the file's own snapshot.
-#[test]
-fn a_file_naming_a_custom_material_uses_the_contexts_one_or_its_own_snapshot() {
-    let garnet = GemMaterial::new_custom("My Garnet", 1.74, 0.02, 0.0, [0.0; 3]);
-    let mut ctx = RenderContext {
-        custom_materials: std::sync::Arc::new(vec![garnet.clone()]),
-        ..RenderContext::default()
-    };
-    let name = apply_catalogue_material(&mut ctx, None, None, &file_naming("my garnet", None));
-    assert_eq!(name.as_deref(), Some("my garnet"));
-    assert_eq!(ctx.material_override, Some(garnet));
-
-    let snapshot = CustomMaterialSnapshot::new(1.74, 0.02, 0.0, None, "Cubic", "Isotropic");
-    let mut ctx = RenderContext::default();
-    let design = DesignFileMaterial {
-        custom_snapshot: Some(snapshot.clone()),
-        ..file_naming("Lost Garnet", None)
-    };
-    let name = apply_catalogue_material(&mut ctx, None, None, &design);
-    assert_eq!(name.as_deref(), Some("Lost Garnet"));
-    assert_eq!(
-        ctx.material_override,
-        try_gem_material_from_custom_snapshot("Lost Garnet", &snapshot).ok()
-    );
 }
 
 /// A Library row's claim carries the planes its design frosts, and a following claim of a
@@ -660,3 +420,135 @@ fn the_angle_table_resolution_carries_no_file_material() {
     assert!(design.custom_snapshot.is_none());
     assert_eq!(design.stone_width_mm(), 0.0);
 }
+
+/// A window whose pane shows the design 7 at revision 5: title "Old", shape "Round".
+fn pane_of_an_old_design() -> crate::MainWindow {
+    use crate::{FileItem, LibraryModel};
+    use slint::{ComponentHandle, ModelRc, VecModel};
+
+    let ui = crate::MainWindow::new().expect("the window is built");
+    let file = FileItem {
+        name: "pane.asc".into(),
+        ..FileItem::default()
+    };
+    super::target::CommittedDetail::show_for_test(&ui, 7, "local://7", vec![file]);
+    let model = ui.global::<LibraryModel>();
+    let mut detail = model.get_current_detail();
+    detail.title = "Old".into();
+    detail.shape = "Round".into();
+    model.set_current_detail(detail);
+    let options = vec!["Oval".into(), "Round".into()];
+    model.set_shape_picker_options(ModelRc::new(VecModel::from(options)));
+    model.set_shape_picker_current_index(1);
+    model.set_detail_status("x".into());
+    ui
+}
+
+/// An own edit changes the pane in place; the design is loaded again only where the pane cannot
+/// know the answer.
+#[test]
+fn an_own_edit_changes_the_pane_and_not_the_picture() {
+    use super::target::{CommittedDetail, PaneChange, follow_edit};
+    use crate::{LibraryModel, gui::library::row_write::RowRevision};
+    use slint::{ComponentHandle, Model};
+
+    pleochroma_cut_ui_units::on_ui_thread(|| {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("pane.db");
+        let db = pleochroma_vault::db::sqlite::Database::new(path.to_str()).unwrap();
+        let id = db
+            .save_diagram_entry(
+                &pleochroma_vault::model::entry::FacetingDiagramEntry {
+                    title: "Old".to_owned(),
+                    url: "local://pane.asc".to_owned(),
+                    design_id: String::new(),
+                },
+                pleochroma_vault::local::LOCAL_SOURCE_ID,
+            )
+            .unwrap();
+        let row: RowRevision = crate::gui::library::own_writes::loaded(&db, id);
+        let title = || PaneChange::Title("New".to_owned());
+        let shape = |text: &str| PaneChange::Shape(text.to_owned());
+
+        // The change, the stamp after it, the picture (ready, failed, measured); then the
+        // answer, title, shape, its index and the revision.
+        for (change, stamp, picture, answer, pane) in [
+            (
+                PaneChange::Nothing,
+                6,
+                (false, false, false),
+                true,
+                ("Old", "Round", 1, "5"),
+            ),
+            (title(), 6, (true, false, true), true, ("New", "Round", 1, "6")),
+            (title(), 6, (false, true, false), true, ("New", "Round", 1, "6")),
+            (title(), 6, (false, false, false), false, ("Old", "Round", 1, "5")),
+            (title(), 5, (false, false, false), true, ("Old", "Round", 1, "5")),
+            (shape("Oval"), 6, (true, false, true), true, ("Old", "Oval", 0, "6")),
+            (shape(""), 6, (true, false, true), true, ("Old", "", -1, "6")),
+            (shape("Oval"), 6, (true, false, false), false, ("Old", "Round", 1, "5")),
+            (shape("Heart"), 6, (true, false, true), false, ("Old", "Round", 1, "5")),
+        ] {
+            let case = format!("{change:?} {stamp} {picture:?}");
+            let ui = pane_of_an_old_design();
+            let model = ui.global::<LibraryModel>();
+            let (ready, failed, measured) = picture;
+            model.set_detail_geometry_ready(ready);
+            model.set_detail_geometry_failed(failed);
+            model.set_detail_geometry_measured(measured);
+            let request = model.get_detail_request();
+            let mut after = row.clone();
+            after.updated_at = Some(stamp);
+
+            assert_eq!(follow_edit(&ui, &change, &after), answer, "{case}");
+
+            let detail = model.get_current_detail();
+            let index = model.get_shape_picker_current_index();
+            let revision = model.get_detail_revision();
+            let shown = (
+                detail.title.as_str(),
+                detail.shape.as_str(),
+                index,
+                revision.as_str(),
+            );
+            assert_eq!(shown, pane, "{case}");
+            assert_eq!(model.get_current_files().row_count(), 1, "{case}");
+            assert_eq!(model.get_detail_status().as_str(), "x", "{case}");
+            assert_eq!(model.get_detail_request(), request, "{case}");
+            assert_eq!(model.get_detail_geometry_ready(), ready, "{case}");
+            assert_eq!(model.get_detail_geometry_failed(), failed, "{case}");
+            assert_eq!(model.get_detail_geometry_measured(), measured, "{case}");
+            let captured = CommittedDetail::capture(&ui).expect("the detail stays committed");
+            assert_eq!(captured.revision.as_str(), pane.3, "{case}");
+        }
+    });
+}
+
+/// Some stored rows hold U+FFFD in place of the degree sign: the angle still counts.
+#[test]
+fn a_mangled_degree_sign_does_not_lose_the_girdle() {
+    let alone = sides_from_rows([row("", "90.00\u{fffd}", "")].into_iter());
+    assert_eq!(alone, vec![0]);
+    let rows = [
+        row("", "90.00\u{fffd}", ""),
+        row("", "40", ""),
+        row("T", "0", "Table"),
+    ];
+    assert_eq!(sides_from_rows(rows.into_iter()), vec![0, 1, 1]);
+}
+
+/// No test name and no comment here speaks of a design by number.
+#[test]
+fn the_tests_name_no_published_design() {
+    let source =
+        pleochroma_cut_test_support::app_source::source("src/gui/library/detail/tests.rs");
+    for phrase in [
+        concat!("real_", "detail"),
+        concat!("cata", "logue design "),
+    ] {
+        assert!(!source.text().contains(phrase), "{phrase}");
+    }
+}
+
+mod cards;
+mod loading;

@@ -1,0 +1,287 @@
+import { EditorTierItem } from "../../types.slint";
+import { Theme } from "../../theme.slint";
+import { EditorModel } from "../../models/editor.slint";
+import { ManipulateModel } from "../../models/manipulate.slint";
+import { FormRow, FormRowMetrics } from "form_row.slint";
+import { WarningLine } from "../warning_line.slint";
+import { TipButton } from "../compact_controls.slint";
+import { WrapNote, WrapWarning } from "wrap_note.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
+
+// The chip of the Meet Point row. `tone`: 0 plain muted text (no pick, or the row waits for a
+// solve), 1 plain cyan text (pick mode is on),
+// 2 green pill (a corner is picked), 3 amber pill with a warning mark (the pick is lost or cut
+// away), 4 neutral pill (the pick is not in use).
+export component MeetChip inherits Rectangle {
+    in property <string> text;
+    in property <int> tone: 0;
+
+    property <bool> pill: root.tone >= 2;
+    property <color> ink: root.tone == 1 ? Theme.accent-cyan : (root.tone == 2 ? Theme.success : (root.tone == 3 ? Theme.accent-amber : Theme.text-secondary));
+
+    horizontal-stretch: 1;
+    min-width: 0px;
+    height: 26px;
+    border-radius: 13px;
+    border-width: root.pill ? 1px : 0px;
+    border-color: root.tone == 4 ? Theme.border-subtle : root.ink;
+    background: root.tone == 2 ? root.ink.transparentize(0.85) : (root.tone == 3 ? Theme.surface-warning : transparent);
+
+    accessible-role: AccessibleRole.text;
+    accessible-label: root.text;
+
+    HorizontalLayout {
+        padding-left: root.pill ? 10px : 0px;
+        padding-right: root.pill ? 10px : 0px;
+        spacing: 6px;
+        alignment: root.pill ? center : start;
+        if root.tone == 3: VerticalLayout {
+            alignment: center;
+            Image {
+                source: @image-url("../../icons/warning.svg");
+                colorize: root.ink;
+                width: 12px;
+                height: 12px;
+                image-fit: contain;
+            }
+        }
+        if root.tone == 2: VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 6px;
+                height: 6px;
+                border-radius: 3px;
+                background: root.ink;
+            }
+        }
+        Text {
+            text: root.text;
+            font-size: 11px;
+            font-weight: root.pill ? 600 : 400;
+            color: root.ink;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+}
+
+// The Meet Point row of the selected saved tier: which corner of the stone it is cut to. The chip,
+// the state and the note are pushed by Rust for the selected tier (`EditorModel.meet_pick_*`); the
+// buttons arm pick mode in the Solid view or forget the pick.
+export component TierMeetPick inherits VerticalLayout {
+    in property <bool> unlocked;
+    in property <int> loaded_tier_index;
+
+    // Pick mode is on. The row only shows for the selected tier.
+    property <bool> picking: ManipulateModel.pick_mode;
+    // The pick does not hold: its corner is cut away (3) or lost (4). Not while the row waits for a
+    // solve (5), which says nothing about the corner yet.
+    property <bool> pick_failed: EditorModel.meet_pick_state == 3 || EditorModel.meet_pick_state == 4;
+    // The loaded tier's name for the row's tooltips; "tier N" while it has none.
+    property <string> pick_tier_name: EditorModel.tiers[root.loaded_tier_index].name != ""
+        ? EditorModel.tiers[root.loaded_tier_index].name
+        : "tier \{root.loaded_tier_index + 1}";
+    property <string> pick_hint: "Show the stone as it is before \{root.pick_tier_name} is cut and click the corner \{root.pick_tier_name} should meet. Shortcut: M.";
+
+    spacing: 8px;
+    FormRow {
+        label: "Meet Point";
+        tooltip: "Which corner this facet is cut to. Pick it in the view when the named facets meet in more than one corner. See the glossary.";
+        MeetChip {
+            text: root.picking ? "Picking in the view..." : EditorModel.meet_pick_chip;
+            tone: root.picking ? 1 : (EditorModel.meet_pick_state == 1 ? 2 : (root.pick_failed ? 3 : (EditorModel.meet_pick_state == 2 ? 4 : 0)));
+        }
+        if root.picking: TipButton {
+            enabled: root.unlocked;
+            text: "Cancel Pick";
+            hint: "Leave pick mode. Nothing changes. Shortcut: Escape.";
+            primary: true;
+            clicked => {
+                ManipulateModel.pick_mode = false;
+                ManipulateModel.pick_toggled();
+            }
+        }
+        if !root.picking: TipButton {
+            enabled: root.unlocked && ManipulateModel.pick_available;
+            text: EditorModel.meet_pick_state == 0 ? "Pick in View" : (root.pick_failed ? "Pick Again" : "Pick...");
+            reader_label: EditorModel.meet_pick_state == 0 ? "Pick Meet Point in View" : (root.pick_failed ? "Pick Meet Point Again" : "Pick Meet Point");
+            hint: ManipulateModel.pick_available ? root.pick_hint : ManipulateModel.pick_blocked_reason;
+            primary: root.pick_failed;
+            clicked => {
+                ManipulateModel.pick_mode = true;
+                ManipulateModel.pick_toggled();
+            }
+        }
+        if !root.picking && EditorModel.meet_pick_state != 0: TipButton {
+            enabled: root.unlocked;
+            text: "Clear";
+            reader_label: "Clear Picked Meet Point";
+            hint: "Forget the picked corner. \{root.pick_tier_name} keeps its named facets and meets their shallowest point.";
+            clicked => { EditorModel.meet_pick_clear(root.loaded_tier_index); }
+        }
+    }
+    if EditorModel.meet_pick_note != "": HorizontalLayout {
+        padding-left: FormRowMetrics.field_start;
+        WrapNote {
+            text: EditorModel.meet_pick_note;
+            ink: root.pick_failed ? Theme.accent-amber : Theme.text-muted;
+        }
+    }
+}
+
+export component TierDraftWarnings inherits VerticalLayout {
+    in property <bool> unlocked;
+    in property <bool> show_dirty_warning;
+    in property <bool> dirty_warning_refused;
+    in property <bool> show_external_change;
+    in property <int> loaded_tier_index;
+    in property <int> pending_load_index;
+    callback keep_draft();
+    callback confirm_discard_and_load();
+    callback reload_from_design();
+    callback dismiss_external_change();
+
+    // Shown while the table selection has moved away from the draft.
+    if root.show_dirty_warning: Rectangle {
+        background: Theme.bg-input;
+        border-radius: Theme.radius-sm;
+        border-width: 1px;
+        border-color: Theme.accent-amber;
+        VerticalLayout {
+            padding: 6px;
+            spacing: 4px;
+            WarningLine {
+                text: root.dirty_warning_refused
+                    ? "Your change to Tier #" + (root.loaded_tier_index + 1)
+                        + " cannot be applied (see the marked field). The table's selection has moved on, but this form still shows your draft."
+                    : (root.loaded_tier_index < 0 && root.pending_load_index < 0)
+                        ? "You have unsaved changes to the new tier draft."
+                        : "You have unsaved changes to "
+                            + (root.loaded_tier_index < 0 ? "the new tier draft" : "Tier #" + (root.loaded_tier_index + 1))
+                            + ". The table's selection has moved on, but this form still shows your draft.";
+            }
+            HorizontalLayout {
+                spacing: 6px;
+                TipButton {
+                    enabled: root.unlocked;
+                    text: "Keep Draft";
+                    hint: "Keep your unsaved changes in this form. The table's selection stays where it is.";
+                    clicked => { root.keep_draft(); }
+                }
+                TipButton {
+                    enabled: root.unlocked;
+                    text: root.pending_load_index < 0
+                        ? "Discard Draft, Start New"
+                        : "Discard Draft, Load #" + (root.pending_load_index + 1);
+                    hint: root.pending_load_index < 0
+                        ? "Throw away your unsaved changes and start a blank new tier."
+                        : "Throw away your unsaved changes and show the tier you selected in the table.";
+                    clicked => { root.confirm_discard_and_load(); }
+                }
+            }
+        }
+    }
+    // A drag, nudge or pin moved this tier while the draft below was being typed:
+    // the draft is kept (the form's commit would write it over that edit), and the cutter
+    // chooses. Hidden again once the draft matches its baseline or is reloaded.
+    if root.show_external_change && !root.show_dirty_warning: Rectangle {
+        background: Theme.bg-input;
+        border-radius: Theme.radius-sm;
+        border-width: 1px;
+        border-color: Theme.accent-amber;
+        VerticalLayout {
+            padding: 6px;
+            spacing: 4px;
+            WarningLine {
+                text: "Tier #" + (root.loaded_tier_index + 1)
+                    + " changed in the design after you started this draft. Saving writes your draft over that change.";
+            }
+            HorizontalLayout {
+                spacing: 6px;
+                TipButton {
+                    enabled: root.unlocked;
+                    text: "Reload From Design";
+                    hint: "Drop your unsaved changes and show the tier as the design now has it.";
+                    clicked => { root.reload_from_design(); }
+                }
+                TipButton {
+                    enabled: root.unlocked;
+                    text: "Keep Draft";
+                    hint: "Keep your unsaved changes and hide this notice.\nSaving writes them over the change in the design.";
+                    clicked => { root.dismiss_external_change(); }
+                }
+            }
+        }
+    }
+}
+
+// Read-only solved figures follow the loaded tier's row.
+export component TierSolvedDetails inherits VerticalLayout {
+    in property <bool> advanced;
+    in property <EditorTierItem> tier_row;
+    spacing: 4px;
+    Rectangle { height: 1px; background: Theme.border-subtle; }
+    Text { text: "Solved"; font-size: 11px; font-weight: 700; color: Theme.text-primary; accessible-role: AccessibleRole.text; }
+    HorizontalLayout {
+        spacing: 12px;
+        Rectangle {
+            height: mast_txt.preferred-height;
+            width: mast_txt.preferred-width;
+            Tooltip { TooltipText { text: @markdown("The depth at which this facet's plane sits, worked out by Solve, in the\ndesign's own model units (girdle half-width = 1). See the glossary."); } }
+            mast_txt := Text { x: 0px; text: "Mast: " + tier_row.mast; font-size: 10px; color: Theme.text-secondary; accessible-role: AccessibleRole.text; }
+        }
+        Rectangle {
+            height: block_txt.preferred-height;
+            width: block_txt.preferred-width;
+            Tooltip { TooltipText { text: @markdown("Which block of the stone this tier belongs to: crown, pavilion\nor girdle. It follows from the angle. See the glossary."); } }
+            block_txt := Text { x: 0px; text: "Block: " + tier_row.block; font-size: 10px; color: Theme.text-secondary; accessible-role: AccessibleRole.text; }
+        }
+    }
+    if root.advanced: Rectangle {
+        height: strategy_txt.preferred-height;
+        if tier_row.strategy_detail != "": Tooltip { TooltipText { text: @markdown("\{tier_row.strategy_detail}"); } }
+        strategy_txt := Text { x: 0px;
+            text: "Strategy: " + tier_row.strategy;
+            font-size: 10px;
+            font-weight: tier_row.strategy_is_uncertain ? 700 : 400;
+            color: tier_row.strategy_is_uncertain ? Theme.accent-amber : Theme.text-secondary;
+            accessible-role: AccessibleRole.text;
+        }
+    }
+    if tier_row.margin_text != "": Rectangle {
+        height: margin_txt.preferred-height;
+        Tooltip { TooltipText { text: @markdown("How far this pavilion angle is above the critical angle,\nthe angle below which light leaks out instead of bouncing\nback. A small margin risks a window. See the glossary."); } }
+        margin_txt := Text { x: 0px;
+            text: "Margin over Critical Angle: " + tier_row.margin_text;
+            font-size: 10px;
+            font-weight: tier_row.risk_level >= 1 ? 700 : 400;
+            color: tier_row.risk_level == 2 ? Theme.accent-ruby : (tier_row.risk_level == 1 ? Theme.accent-amber : Theme.accent-emerald);
+            accessible-role: AccessibleRole.text;
+        }
+    }
+    if root.advanced && tier_row.orbit_status != "": Rectangle {
+        height: orbit_txt.preferred-height;
+        Tooltip { TooltipText { text: @markdown("Whether this tier is one complete orbit of the gear's\nsymmetry, several folded together, or partial. Amber means\nsome facets of the orbit are missing. See the glossary."); } }
+        orbit_txt := Text { x: 0px;
+            text: "Orbit: " + tier_row.orbit_status;
+            font-size: 10px;
+            color: tier_row.orbit_incomplete ? Theme.accent-amber : Theme.accent-emerald;
+            accessible-role: AccessibleRole.text;
+        }
+    }
+    if tier_row.meet_partners_text != "": WrapNote {
+        text: tier_row.meet_partners_text;
+        font_size: 10px;
+        ink: Theme.text-secondary;
+    }
+    // The imported-meet details (and the Adopt button they point to) are Advanced; the
+    // Simple interface shows the "advanced settings are in use" note instead.
+    if root.advanced && tier_row.imported_meet_text != "": WrapNote {
+        text: "File says this tier " + tier_row.imported_meet_text + " -- use Adopt in the table to switch to it.";
+        font_size: 10px;
+        ink: Theme.accent-cyan;
+    }
+    if tier_row.warning_text != "": WrapWarning {
+        text: tier_row.warning_text;
+    }
+}

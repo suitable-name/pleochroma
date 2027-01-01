@@ -16,7 +16,7 @@
 //! - [`session`]: the request writes ([`session::send_render_request_for_peer`],
 //!   [`session::send_cancel`], ...), whose replies the caller reads itself with
 //!   [`crate::messages::read_stream_event`] and applies to an [`accumulate::Accumulator`].
-//!   Also carries [`session::send_tilt_curves_request`]/
+//!   Also carries [`session::send_tilt_curves_request_for_peer`]/
 //!   [`session::recv_tilt_curves_response`], which are a single request/response family, not
 //!   a stream.
 
@@ -25,16 +25,20 @@ pub mod handshake;
 /// Request writes and the reply stream of one render session.
 pub mod session;
 
-pub use accumulate::{Accumulator, ApplyOutcome, PictureSnapshot, PreviewSnapshot};
-pub use handshake::{ConnectionInfo, handshake_with_hello, test_connection, verify_render_peer};
+pub use accumulate::{Accumulator, ApplyOutcome, LentBuffers, PictureSnapshot, PreviewSnapshot};
+pub use handshake::{
+    ConnectionInfo, PeerServices, apply_capability_change, apply_capability_change_with,
+    handshake_with_hello, test_connection, verify_render_peer,
+};
+pub use session::{recv_library_response, send_cancel, send_library_request};
 #[cfg(feature = "render")]
 pub use session::{
     recv_pattern_score_response, recv_ri_range_response, recv_tilt_curves_response, send_asset,
     send_asset_with_hash, send_contribution, send_contribution_with_link,
-    send_final_image_request_for_peer, send_pattern_score_request, send_ping,
-    send_render_request_for_peer, send_ri_range_request, send_tilt_curves_request,
+    send_final_image_request_for_peer, send_pattern_score_request_for_peer, send_ping,
+    send_render_request_for_peer, send_ri_range_request_for_peer,
+    send_tilt_curves_request_for_peer,
 };
-pub use session::{send_cancel, send_library_request};
 
 use crate::messages::{ErrorMsg, NetError};
 

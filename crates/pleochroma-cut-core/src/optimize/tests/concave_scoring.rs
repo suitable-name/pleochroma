@@ -5,10 +5,12 @@ use super::{
     super::{
         CANONICAL_LIGHTING_PRESET, ObjectiveFidelity, ObjectiveWeights, OptimizeConfig,
         OptimizeOptions, ScoringSetup, SearchHooks, apply_optimize_candidate, candidate,
-        evaluate_objective_under, objective, optimize_design_with, score_finished_design,
+        evaluate_objective, objective, optimize_design_with, score_finished_design,
     },
     anchored::anchored_options,
     fixtures::{rbc_445, yield_only_weights},
+    open_carve::open_carve_design,
+    stand_ins::{imported, on_each},
 };
 use crate::{
     design::Design,
@@ -30,13 +32,15 @@ fn without_tools(design: &Design) -> Design {
 
 #[test]
 fn a_flat_design_is_scored_on_exactly_its_planes() {
-    let Some(design) = rbc_445() else {
-        return;
-    };
+    on_each(imported(), rbc_445(), check_flat_planes);
+}
+
+fn check_flat_planes(design: &Design) {
+    assert!(design.concave_tiers.is_empty(), "the case is a flat design");
     let material = GemMaterial::diamond();
-    let solved = design.solve().expect("RBC-445 must solve");
+    let solved = design.solve().expect("the design must solve");
     let planes = design.planes_from_solved(&solved);
-    let stone = candidate::ScoredStone::of(&design, &solved, &planes);
+    let stone = candidate::ScoredStone::of(design, &solved, &planes);
     assert!(stone.geometry().is_convex(), "a flat design has no tools");
 
     let (via_stone, tone, _) = candidate::measure_with_tone(
@@ -46,11 +50,10 @@ fn a_flat_design_is_scored_on_exactly_its_planes() {
         ObjectiveFidelity::Fast,
         CANONICAL_LIGHTING_PRESET,
     );
-    let direct = evaluate_objective_under(
+    let direct = evaluate_objective(
         &objective::to_gpu_planes(&planes),
         &material,
         ObjectiveFidelity::Fast,
-        CANONICAL_LIGHTING_PRESET,
     )
     .expect("a stone has planes");
     assert_eq!(via_stone, direct);
@@ -79,11 +82,10 @@ fn a_concave_design_is_scored_on_the_stone_with_its_tools() {
         ObjectiveFidelity::Fast,
         CANONICAL_LIGHTING_PRESET,
     );
-    let shell = evaluate_objective_under(
+    let shell = evaluate_objective(
         &objective::to_gpu_planes(&planes),
         &material,
         ObjectiveFidelity::Fast,
-        CANONICAL_LIGHTING_PRESET,
     )
     .expect("a stone has planes");
     assert_ne!(
@@ -111,13 +113,15 @@ fn a_concave_design_is_scored_on_the_stone_with_its_tools() {
     ));
     let score_of = |candidate_design: &Design| match candidate::evaluate_candidate(
         candidate_design,
-        &material,
-        &weights,
-        &baseline,
-        CANONICAL_LIGHTING_PRESET,
-        None,
-        None,
-        candidate::preform_volume(candidate_design),
+        &candidate::Scoring::for_test(
+            &material,
+            &weights,
+            &baseline,
+            CANONICAL_LIGHTING_PRESET,
+            None,
+            None,
+            candidate::preform_volume(candidate_design),
+        ),
     ) {
         candidate::CandidateOutcome::Accepted { score, .. } => score,
         candidate::CandidateOutcome::Rejected => panic!("the fixture must be accepted"),
@@ -167,13 +171,15 @@ fn a_carve_that_closed_at_the_start_must_keep_closing() {
     let material = GemMaterial::diamond();
     let outcome = candidate::evaluate_candidate(
         &design,
-        &material,
-        &ObjectiveWeights::default(),
-        &counts,
-        CANONICAL_LIGHTING_PRESET,
-        None,
-        None,
-        candidate::preform_volume(&design),
+        &candidate::Scoring::for_test(
+            &material,
+            &ObjectiveWeights::default(),
+            &counts,
+            CANONICAL_LIGHTING_PRESET,
+            None,
+            None,
+            candidate::preform_volume(&design),
+        ),
     );
     assert!(matches!(
         outcome,
@@ -181,10 +187,61 @@ fn a_carve_that_closed_at_the_start_must_keep_closing() {
     ));
 }
 
+/// A candidate whose carve stops closing is refused by the candidate path when the start's
+/// carve closed, and accepted when none was recorded, so the refusal is the carve gate's alone
+/// (deleting the `carve_regressed` gate of `evaluate_candidate_controlled` fails the first
+/// assertion).
+#[test]
+fn a_candidate_whose_carve_stops_closing_is_refused_by_the_candidate_path() {
+    let start = Design::concave_fixture();
+    let start_solved = start.solve().expect("the fixture pins every mast");
+    let recorded = candidate::BaselineWarningCounts::count(&check_manufacturability(
+        &start,
+        &start_solved,
+        DEFAULT_MIN_FACET_AREA_FRACTION_OF_W2,
+    ));
+    let closed_at_start = recorded.with_carve_closed(true);
+    let open = open_carve_design();
+    let material = GemMaterial::diamond();
+    let weights = ObjectiveWeights::default();
+    let evaluate = |counts: &candidate::BaselineWarningCounts| {
+        candidate::evaluate_candidate(
+            &open,
+            &candidate::Scoring::for_test(
+                &material,
+                &weights,
+                counts,
+                CANONICAL_LIGHTING_PRESET,
+                None,
+                None,
+                candidate::preform_volume(&open),
+            ),
+        )
+    };
+    assert!(
+        matches!(
+            evaluate(&recorded),
+            candidate::CandidateOutcome::Accepted { .. }
+        ),
+        "with no carve recorded nothing else refuses the open-carve candidate"
+    );
+    assert!(
+        matches!(
+            evaluate(&closed_at_start),
+            candidate::CandidateOutcome::Rejected
+        ),
+        "a carve that closed at the start must keep closing"
+    );
+}
+
 /// A search on a concave design scores the carved stone, and everything it returns keeps the
 /// carve closed: the baseline records that the tools leave a closed stone, and every candidate,
-/// applied, still does. The run may find nothing to change; what it must do is finish with a
-/// stamped result that reads no worse than the start.
+/// applied, still does. The run must find at least one candidate, so the loop below
+/// bites (a run that returned nothing would pass it vacuously, and a search that could
+/// return an unclosed state would go unnoticed).
+///
+/// The search drifts the tier the groove sits on, which the final gate refuses
+/// whole; `search::result::revert` puts that tier back so the other moves are still offered.
 #[test]
 fn a_search_on_a_concave_design_returns_only_states_whose_carve_closes() {
     let design = Design::concave_fixture();
@@ -195,7 +252,7 @@ fn a_search_on_a_concave_design_returns_only_states_whose_carve_closes() {
     let config = OptimizeConfig {
         weights: yield_only_weights(),
         seed: 3,
-        max_evaluations: 6,
+        max_evaluations: 60,
         polish_start_step_deg: None,
         ..OptimizeConfig::default()
     };
@@ -207,8 +264,21 @@ fn a_search_on_a_concave_design_returns_only_states_whose_carve_closes() {
         &SearchHooks::default(),
     )
     .expect("the concave fixture solves");
+    assert!(result.outcome.evaluations > 0, "the run searched");
     assert!(result.outcome.after_score <= result.outcome.before_score);
     assert!(result.outcome.provenance.is_some(), "the result is stamped");
+    assert!(
+        !result.candidates.is_empty(),
+        "the search finds a state that beats the start, so the checks below are not vacuous"
+    );
+    // No returned state has more warnings of any variant, tool variants included, than
+    // the start.
+    let start_solved = design.solve().expect("the fixture pins every mast");
+    let start_counts = candidate::BaselineWarningCounts::count(&check_manufacturability(
+        &design,
+        &start_solved,
+        DEFAULT_MIN_FACET_AREA_FRACTION_OF_W2,
+    ));
     for kept in &result.candidates {
         let mut applied = design.clone();
         apply_optimize_candidate(&mut History::new(), &mut applied, kept)
@@ -221,25 +291,96 @@ fn a_search_on_a_concave_design_returns_only_states_whose_carve_closes() {
             stone.yield_metrics_checked(&planes, flat.as_ref()).1,
             "a candidate's carve closes, as the start's does"
         );
+        assert!(
+            !candidate::manufacturability_regressed(
+                &start_counts,
+                &check_manufacturability(&applied, &solved, DEFAULT_MIN_FACET_AREA_FRACTION_OF_W2),
+            ),
+            "a candidate has no more warnings of any variant than the start"
+        );
     }
+}
+
+/// Each of the seven concave tool warning variants is counted on its own, and a state
+/// with more of any one than the start is a manufacturability regression, while the start's
+/// own count and a variant the start has more of are not. Fails when a tool variant
+/// falls into an empty match arm, where no count can regress.
+#[test]
+fn a_state_with_more_tool_warnings_of_any_variant_than_the_start_is_refused() {
+    use crate::manufacturability::ManufacturabilityWarning as W;
+    let variants = [
+        W::ToolMissesStone {
+            tier: 0,
+            placement: 0,
+        },
+        W::ToolBreaksThrough {
+            tier: 0,
+            placement: 0,
+            facet: 0,
+        },
+        W::ToolRemovesMeet {
+            tier: 0,
+            placement: 0,
+            vertex: 0,
+        },
+        W::ToolsOverlap { a: 0, b: 1 },
+        W::ConcaveSliver { facet: 0 },
+        W::ToolRemovesHullVertex {
+            tier: 0,
+            placement: 0,
+        },
+        W::ToolEnclosed {
+            tier: 0,
+            placement: 0,
+        },
+    ];
+    let clean = candidate::BaselineWarningCounts::default();
+    for (index, variant) in variants.iter().enumerate() {
+        let one = std::slice::from_ref(variant);
+        assert!(
+            candidate::manufacturability_regressed(&clean, one),
+            "{variant:?} against a clean start"
+        );
+        let start = candidate::BaselineWarningCounts::count(one);
+        assert!(
+            !candidate::manufacturability_regressed(&start, one),
+            "the start's own count is not a regression"
+        );
+        assert!(
+            candidate::manufacturability_regressed(&start, &[variant.clone(), variant.clone()]),
+            "a second {variant:?}"
+        );
+        let other = &variants[(index + 1) % variants.len()];
+        assert!(
+            candidate::manufacturability_regressed(&start, std::slice::from_ref(other)),
+            "{other:?} is a different variant from {variant:?}: counts are per variant"
+        );
+    }
+    assert!(
+        !candidate::manufacturability_regressed(&clean, &[]),
+        "no warnings, no regression"
+    );
+}
+
+/// A flat design's metrics reach the yield term untouched.
+fn check_flat_metrics(flat_design: &Design) {
+    let flat_solved = flat_design.solve().expect("the design must solve");
+    let flat_planes = flat_design.planes_from_solved(&flat_solved);
+    let flat_metrics = measure_solid(&flat_planes);
+    assert!(flat_metrics.is_some(), "the flat stone measures");
+    let flat_stone = candidate::ScoredStone::of(flat_design, &flat_solved, &flat_planes);
+    assert_eq!(
+        flat_stone.yield_metrics(&flat_planes, flat_metrics.as_ref()),
+        flat_metrics,
+        "no tools: the very metrics the optimizer always read"
+    );
 }
 
 /// The yield term reads the carved volume (a groove costs material), and a flat design's
 /// metrics reach it untouched. The shape penalty reads no volume, so it has nothing to move.
 #[test]
 fn the_yield_term_reads_the_carved_volume_and_a_flat_design_is_untouched() {
-    let Some(flat_design) = rbc_445() else {
-        return;
-    };
-    let flat_solved = flat_design.solve().expect("RBC-445 must solve");
-    let flat_planes = flat_design.planes_from_solved(&flat_solved);
-    let flat_metrics = measure_solid(&flat_planes);
-    let flat_stone = candidate::ScoredStone::of(&flat_design, &flat_solved, &flat_planes);
-    assert_eq!(
-        flat_stone.yield_metrics(&flat_planes, flat_metrics.as_ref()),
-        flat_metrics,
-        "no tools: the very metrics the optimizer always read"
-    );
+    on_each(imported(), rbc_445(), check_flat_metrics);
 
     let design = Design::concave_fixture();
     let solved = design.solve().expect("the fixture pins every mast");
@@ -346,4 +487,47 @@ fn tiers_that_do_not_resolve_are_scored_as_the_flat_stone() {
     let planes = design.planes_from_solved(&solved);
     let stone = candidate::ScoredStone::of(&design, &solved, &planes);
     assert!(stone.geometry().is_convex());
+}
+
+/// A candidate of a concave design pays for the flat checks 1 to 5 only. The concave-tool
+/// check (check 6, many plane-arrangement meshes) is outside the optimizer's gate, and every
+/// candidate is a new stone that would never hit its cache. The probe counts the requests this
+/// thread made to check 6: the editor's full entry point makes one, the candidate path none.
+#[test]
+fn a_candidate_of_a_concave_design_never_asks_the_concave_tool_check() {
+    use crate::manufacturability::concave_check_requests;
+    let design = Design::concave_fixture();
+    let material = GemMaterial::diamond();
+    let solved = design.solve().expect("the fixture pins every mast");
+    let baseline = candidate::BaselineWarningCounts::count(&check_manufacturability(
+        &design,
+        &solved,
+        DEFAULT_MIN_FACET_AREA_FRACTION_OF_W2,
+    ));
+    let after_full = concave_check_requests();
+    assert!(
+        after_full >= 1,
+        "the probe sees the full entry point ask check 6"
+    );
+    let outcome = candidate::evaluate_candidate(
+        &design,
+        &candidate::Scoring::for_test(
+            &material,
+            &ObjectiveWeights::default(),
+            &baseline,
+            CANONICAL_LIGHTING_PRESET,
+            None,
+            None,
+            candidate::preform_volume(&design),
+        ),
+    );
+    assert!(matches!(
+        outcome,
+        candidate::CandidateOutcome::Accepted { .. }
+    ));
+    assert_eq!(
+        concave_check_requests(),
+        after_full,
+        "the candidate path must not run check 6"
+    );
 }

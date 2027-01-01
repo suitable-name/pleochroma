@@ -1,13 +1,10 @@
 //! Cheater offsets, notes, and the tier table's structural edits: duplicate, move, delete and
 //! multi-select.
 
-#![allow(
-    clippy::too_many_lines,
-    reason = "a tutorial is its step text; splitting it would only scatter the wording"
-)]
-
-use super::{FORM, FORM_ADVANCED, TABLE, check, position, tier_called};
-use crate::guide::{Goal, Guide, GuideCategory, GuideStep, StartingState, TIERS_MULTI_SELECTED};
+use super::{FORM, FORM_ADVANCED, TABLE, check, tier_called};
+use crate::guide::{
+    Goal, Guide, GuideCategory, GuideStep, StartingState, TIERS_MULTI_SELECTED, tier_position,
+};
 
 /// The lessons of this file, in browser order.
 pub fn guides() -> Vec<Guide> {
@@ -56,7 +53,7 @@ fn cheater_offset() -> Guide {
         .why("The field takes a sum too, for example 12+0.5.")
         .goal(
             check("Crown Main has a cheater offset", |ctx| {
-                position(ctx.design, "Crown Main")
+                tier_position(ctx.design, "Crown Main")
                     .and_then(|at| ctx.design.cheater_offset_deg(at))
                     .is_some()
             }),
@@ -70,12 +67,12 @@ fn cheater_offset() -> Guide {
             "Clear it",
             "An offset can be taken off again.",
         )
-        .actions(["Click Clear next to the field."])
+        .actions(["Click [[Clear]] next to the field."])
         .check("the field reads none.")
         .why("Ctrl+Z works too.")
         .goal(
             check("Crown Main has no cheater offset", |ctx| {
-                position(ctx.design, "Crown Main")
+                tier_position(ctx.design, "Crown Main")
                     .is_some_and(|at| ctx.design.cheater_offset_deg(at).is_none())
             }),
             "the cheater offset cleared",
@@ -107,7 +104,7 @@ fn tier_notes() -> Guide {
         .why("A note applies when you leave the field; there is no save step for it.")
         .goal(
             check("Pavilion Main has a note", |ctx| {
-                position(ctx.design, "Pavilion Main")
+                tier_position(ctx.design, "Pavilion Main")
                     .and_then(|at| ctx.design.tier_note(at))
                     .is_some_and(|note| !note.trim().is_empty())
             }),
@@ -121,11 +118,11 @@ fn tier_notes() -> Guide {
             "Clear the note",
             "A blank note means no note.",
         )
-        .actions(["Click Clear next to the field."])
-        .check("the field is empty.")
+        .actions(["Click [[Clear]] next to the field."])
+        .check("the field reads none.")
         .goal(
             check("Pavilion Main has no note", |ctx| {
-                position(ctx.design, "Pavilion Main")
+                tier_position(ctx.design, "Pavilion Main")
                     .is_some_and(|at| ctx.design.tier_note(at).is_none())
             }),
             "the note cleared",
@@ -159,7 +156,7 @@ fn duplicate_a_tier() -> Guide {
             "Duplicate copies a whole tier: its angle, indices and Meets.",
         )
         .actions([
-            "Open the \u{2026} menu (Actions for Tier N) at the end of the Crown Main row and click Duplicate, or pick the row and press Ctrl+D.",
+            "Open the [[Actions for Tier]] menu (the \u{2026} button) at the end of the Crown Main row and click [[Duplicate]], or pick the row and press Ctrl+D.",
         ])
         .check("a new row called Crown Main (2) right below Crown Main.")
         .why("The copy sits right after the original, since cutting order matters. Its name counts up, so it never clashes with another tier.")
@@ -173,7 +170,7 @@ fn duplicate_a_tier() -> Guide {
             "A copy is only useful once it differs from the original.",
         )
         .actions([
-            "Double-click the ANGLE cell of Crown Main (2).",
+            "Double-click the angle of Crown Main (2).",
             "Type 30 and press Enter.",
         ])
         .check("Crown Main (2) reads 30.00; Crown Main still reads 34.50.")
@@ -209,8 +206,8 @@ fn move_a_tier() -> Guide {
             "The order of the rows decides the order the facets are cut: the pavilion and girdle rows first, then the crown rows, and the table last.",
         )
         .actions([
-            "Open the \u{2026} menu (Actions for Tier N) at the end of the Girdle row; it holds Move Up and Move Down.",
-            "Click Move Up once, or pick the row and press Alt+Up.",
+            "Open the [[Actions for Tier]] menu (the \u{2026} button) at the end of the Girdle row; it holds [[Move Up]] and [[Move Down]].",
+            "Click [[Move Up]] once, or pick the row and press Alt+Up.",
         ])
         .check("Girdle now sits above Pavilion Main.")
         .why("A move is one Undo step. Names and Meets do not depend on position, so moving never breaks a link.")
@@ -218,8 +215,8 @@ fn move_a_tier() -> Guide {
             check("Girdle is above Pavilion Main", |ctx| {
                 matches!(
                     (
-                        position(ctx.design, "Girdle"),
-                        position(ctx.design, "Pavilion Main"),
+                        tier_position(ctx.design, "Girdle"),
+                        tier_position(ctx.design, "Pavilion Main"),
                     ),
                     (Some(girdle), Some(pavilion)) if girdle < pavilion
                 )
@@ -232,13 +229,13 @@ fn move_a_tier() -> Guide {
     .step(
         GuideStep::new(
             "Put the pavilion first",
-            "The worked example cuts the pavilion mains first: they set the depth of the stone, and the girdle follows.",
+            "Many cutters cut the pavilion mains first: they set the depth of the stone, and the girdle follows.",
         )
         .actions(["Move the Pavilion Main row up until it is the first row."])
         .check("Pavilion Main is the first row.")
         .goal(
             check("Pavilion Main is the first tier", |ctx| {
-                position(ctx.design, "Pavilion Main") == Some(0)
+                tier_position(ctx.design, "Pavilion Main") == Some(0)
             }),
             "Pavilion Main as the first row",
         )
@@ -272,9 +269,12 @@ fn delete_a_tier() -> Guide {
             "Remove takes one tier, with all its facets, out of the design.",
         )
         .actions([
-            "Open the \u{2026} menu (Actions for Tier N) at the end of the Table row and click Delete, or pick the row and press Delete.",
+            "Open the [[Actions for Tier]] menu (the \u{2026} button) at the end of the Table row and click [[Delete]], or pick the row and press [[Delete]].",
         ])
-        .check("the Table row is gone, and a note says Removed Table, Undo.")
+        .check(format!(
+            "the Table row is gone, and a note says {}.",
+            crate::session::removal_toast_text("Table", 1)
+        ))
         .why("Nothing else changes: the other tiers keep their angles and depths.")
         .goal(
             check("Table is gone", |ctx| tier_called(ctx.design, "Table").is_none()),
@@ -288,7 +288,7 @@ fn delete_a_tier() -> Guide {
             "Take it back",
             "Undo puts the tier back exactly as it was, in the same place.",
         )
-        .actions(["Press Ctrl+Z, or click Undo on the command bar."])
+        .actions(["Press Ctrl+Z, or click [[Undo]] on the command bar."])
         .check("the Table row is back.")
         .goal(
             Goal::TierExists("Table".to_owned()),
@@ -303,7 +303,7 @@ fn delete_a_tier() -> Guide {
             "Some tiers cannot simply disappear.",
         )
         .actions([
-            "If other tiers still meet the tier by name, the table asks Remove anyway? and lists them.",
+            "If other tiers still meet the tier by name, the table asks Remove Anyway? and lists them.",
             "Confirming clears those references, so those tiers meet whatever vertex the solver finds; it is one Undo step.",
             "Tiers that followed it by a relation keep their angle and stop following.",
         ])
@@ -325,14 +325,19 @@ fn multi_select() -> Guide {
             "A group of ticked tiers can be changed in one go.",
         )
         .actions([
-            "Open the Tier List Menu above the tier list and click Select to show tick boxes, then tick Crown Main and Pavilion Main.",
+            "Open the [[Tier Table Menu]] above the tier table and click [[Select]] to show tick boxes, then tick the Crown Main row and the Pavilion Main row.",
             "Or Ctrl+click rows one at a time, or Shift+click to pick a range.",
         ])
         .check("a bar above the table says 2 selected.")
         .why("The ticks change no design data. Space on a row ticks it from the keyboard.")
         .goal(
-            Goal::Event(TIERS_MULTI_SELECTED.to_owned()),
-            "two tiers ticked",
+            Goal::All(vec![
+                Goal::Event(TIERS_MULTI_SELECTED.to_owned()),
+                check("only Crown Main and Pavilion Main are ticked", |ctx| {
+                    ctx.selected_pair("Crown Main", "Pavilion Main")
+                }),
+            ]),
+            "only Crown Main and Pavilion Main ticked",
         )
         .highlight("tier_table")
         .allow(TABLE),
@@ -342,7 +347,7 @@ fn multi_select() -> Guide {
             "Offset them together",
             "Offset adds the same number of degrees to every ticked tier.",
         )
-        .actions(["In the bar above the table, type 1 in the deg box and click Offset."])
+        .actions(["In the bar above the table, type 1 in the deg box and click [[Offset]]."])
         .check("Crown Main reads 35.50 and Pavilion Main has moved by one degree as well.")
         .why("It is one Undo step. A tier stops at 0 rather than crossing to the other side.")
         .goal(
@@ -360,9 +365,9 @@ fn multi_select() -> Guide {
             "Delete them together",
             "Delete in the bar removes every ticked tier.",
         )
-        .actions(["Click Delete in the bar above the table."])
+        .actions(["Click [[Delete]] in the bar above the table."])
         .check("only Table and Girdle are left.")
-        .why("Each tier is its own Undo step, so Ctrl+Z brings them back one at a time.")
+        .why("Delete removes the group in one Undo step. Press Ctrl+Z to bring both tiers back together.")
         .goal(
             check("Crown Main and Pavilion Main are gone", |ctx| {
                 tier_called(ctx.design, "Crown Main").is_none()
@@ -379,7 +384,7 @@ fn multi_select() -> Guide {
             "A group stays until you clear it.",
         )
         .actions([
-            "Clear in the bar drops the group without touching a tier.",
+            "[[Clear]] in the bar drops the group without touching a tier.",
             "Adopt Sel. (Advanced) adopts the imported meets of the ticked tiers only.",
         ])
         .why("Every control is unlocked again."),

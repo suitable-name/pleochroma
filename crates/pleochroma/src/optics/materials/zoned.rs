@@ -28,7 +28,11 @@ impl GemMaterial {
     /// that ignores zones still shows the base zone (the adopt path relies on this). The tracer
     /// itself ignores `absorption` for a zoned material and uses the zones.
     #[must_use]
-    pub fn with_zoning(mut self, zoning: ZonedAbsorption) -> Self {
+    pub fn with_zoning(mut self, mut zoning: ZonedAbsorption) -> Self {
+        self.canonicalize_clear_beta(&mut zoning.base.tensor);
+        for zone in &mut zoning.zones {
+            self.canonicalize_clear_beta(&mut zone.absorption.tensor);
+        }
         self.absorption = zoning.base.tensor.clone();
         self.absorption_unit = AbsorptionUnit::PerMm;
         self.zoning = Some(zoning);
@@ -46,7 +50,7 @@ impl GemMaterial {
 /// `absorption_path_scale` is never read, so a stored scale (even exactly `1.0`) cannot change
 /// the result. A caller that holds a sized material uses [`zone_swatches_at_scale`].
 ///
-/// Callers: `gui/rough_colour/material_zones.rs` in the cut app.
+/// Callers: the rough color wizard of the cut app (its material zones step).
 #[must_use]
 pub fn zone_swatches(material: &GemMaterial, width_mm: f32) -> Vec<[f32; 3]> {
     zone_swatches_over_path(material, unsized_path_mm(width_mm))

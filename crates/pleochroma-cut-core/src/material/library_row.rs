@@ -1,7 +1,7 @@
 //! A custom material of the design library as plain values ([`LibraryMaterial`]), and the two
 //! things every front end does with it: build the [`GemMaterial`] it describes
 //! ([`LibraryMaterial::gem_material`]) and the [`CustomMaterialSnapshot`] a saved design file
-//! carries for it ([`LibraryMaterial::snapshot`]).
+//! carries for it ([`LibraryMaterial::try_snapshot`]).
 //!
 //! `pleochroma-vault`'s `CustomMaterialRow` holds the same data, but that crate must not depend
 //! on `pleochroma` and this crate must not depend on a database. So the caller copies the row's
@@ -10,153 +10,38 @@
 //!
 //! The crystal system and optical character are stored as the variant's `Debug` name (for
 //! example `"Trigonal"`); [`crystal_system_name`] and [`crystal_system_from_name`] (and the two
-//! for the optical character) are the one place that spelling is written down.
+//! for the optical character) are the one place that spelling is written down. They live in the
+//! child module `names` with the optic-sign rule [`biaxial_character_from_deltas`], and are
+//! re-exported here.
 
 use super::{
-    ColorMode, CustomBuild, CustomStructure, PER_MM_PATH_SCALE, PerAxisDispersion, Toughness,
-    custom_base, custom_structure_from_json, custom_structure_to_json,
-    inclusion_families_from_json, inclusion_families_to_json,
+    ColorMode, ColorModeError, CustomStructure, PER_MM_PATH_SCALE, PerAxisDispersion, Toughness,
+    custom_structure_from_json, custom_structure_to_json, inclusion_families_from_json,
+    inclusion_families_to_json,
     pattern::{bands_from_rows, rows_from_bands, usable_row},
-    per_axis_dispersion_from_json, structure_spec_from_json,
+    per_axis_curve_problem, per_axis_dispersion_from_json, structure_spec_from_json,
 };
 use crate::{
     crystal_axis::CrystalOrientation,
-    native::{
-        CustomMaterialSnapshot, RayBandsTable, dispersion_dto_from_json, dispersion_model_dto,
-        dispersion_model_from_json, try_color_recipe_dto,
-    },
+    native::{CustomMaterialSnapshot, RayBandsTable, dispersion_model_dto, try_color_recipe_dto},
 };
+#[cfg(test)]
+use pleochroma::optics::materials::CrystalSystem;
 use pleochroma::optics::{
     absorption::AbsorptionTensor,
     inclusions::{Family, bragg::StructureSpec},
-    materials::{AbsorptionUnit, CrystalSystem, GemMaterial, OpticalCharacter},
+    materials::{AbsorptionUnit, GemMaterial, OpticalCharacter},
 };
 use pleochroma_formats::native::CustomGemDataTable;
 
-/// Every crystal system, for reading a stored name back.
-const CRYSTAL_SYSTEMS: [CrystalSystem; 7] = [
-    CrystalSystem::Cubic,
-    CrystalSystem::Tetragonal,
-    CrystalSystem::Hexagonal,
-    CrystalSystem::Trigonal,
-    CrystalSystem::Orthorhombic,
-    CrystalSystem::Monoclinic,
-    CrystalSystem::Triclinic,
-];
-
-/// Every optical character, for reading a stored name back.
-const OPTICAL_CHARACTERS: [OpticalCharacter; 5] = [
-    OpticalCharacter::Isotropic,
-    OpticalCharacter::UniaxialPositive,
-    OpticalCharacter::UniaxialNegative,
-    OpticalCharacter::BiaxialPositive,
-    OpticalCharacter::BiaxialNegative,
-];
-
-/// A crystal system's `Debug` name, e.g. `"Trigonal"`: what a library row stores.
-#[must_use]
-pub const fn crystal_system_name(system: CrystalSystem) -> &'static str {
-    match system {
-        CrystalSystem::Cubic => "Cubic",
-        CrystalSystem::Tetragonal => "Tetragonal",
-        CrystalSystem::Hexagonal => "Hexagonal",
-        CrystalSystem::Trigonal => "Trigonal",
-        CrystalSystem::Orthorhombic => "Orthorhombic",
-        CrystalSystem::Monoclinic => "Monoclinic",
-        CrystalSystem::Triclinic => "Triclinic",
-    }
-}
-
-/// Inverse of [`crystal_system_name`]. `None` for anything unrecognized.
-///
-/// A hand-edited database, or a name from a newer build, gives such a name. The caller then
-/// treats it like an absent field and keeps what `GemMaterial::new_custom` infers.
-#[must_use]
-pub fn crystal_system_from_name(name: &str) -> Option<CrystalSystem> {
-    CRYSTAL_SYSTEMS
-        .iter()
-        .copied()
-        .find(|system| crystal_system_name(*system) == name)
-}
-
-/// An optical character's `Debug` name, e.g. `"UniaxialNegative"`: what a library row stores.
-#[must_use]
-pub const fn optical_character_name(character: OpticalCharacter) -> &'static str {
-    match character {
-        OpticalCharacter::Isotropic => "Isotropic",
-        OpticalCharacter::UniaxialPositive => "UniaxialPositive",
-        OpticalCharacter::UniaxialNegative => "UniaxialNegative",
-        OpticalCharacter::BiaxialPositive => "BiaxialPositive",
-        OpticalCharacter::BiaxialNegative => "BiaxialNegative",
-    }
-}
-
-/// Inverse of [`optical_character_name`], with the same "unrecognised is `None`" contract as
-/// [`crystal_system_from_name`].
-#[must_use]
-pub fn optical_character_from_name(name: &str) -> Option<OpticalCharacter> {
-    OPTICAL_CHARACTERS
-        .iter()
-        .copied()
-        .find(|character| optical_character_name(*character) == name)
-}
-
-/// Whether `character` is one of the two biaxial optical characters (the only ones a
-/// `biaxial_delta_beta_alpha` means anything for).
-#[must_use]
-pub const fn is_biaxial(character: OpticalCharacter) -> bool {
-    matches!(
-        character,
-        OpticalCharacter::BiaxialPositive | OpticalCharacter::BiaxialNegative
-    )
-}
-
-/// The biaxial optical character implied by a stored `n_beta - n_alpha`, by the optic-sign rule.
-///
-/// A biaxial crystal has three principal indices `alpha < beta < gamma`. It is optically
-/// POSITIVE when `beta` lies nearer `alpha` (`gamma` is then the acute bisectrix) and NEGATIVE
-/// when `beta` lies nearer `gamma`. With `delta_beta_alpha = beta - alpha` and
-/// `birefringence = gamma - alpha` (the full spread, as `GemMaterial::birefringence_delta`
-/// holds it for a biaxial material) that reads
-///
-/// ```text
-/// positive:  beta - alpha < gamma - beta   <=>   2 * delta_beta_alpha < birefringence
-/// negative:  otherwise
-/// ```
-///
-/// The boundary `2 * delta_beta_alpha == birefringence` (`beta` exactly halfway) is NEGATIVE:
-/// positive needs `beta` strictly nearer `alpha`. The sign of `birefringence` is ignored (the
-/// uniaxial inference of `GemMaterial::new_custom` reads it signed, a biaxial spread is a
-/// magnitude), so its absolute value stands for `gamma - alpha`.
-///
-/// `None` when the pair cannot describe a biaxial material: a delta that is not finite, zero or
-/// negative, a birefringence that is not finite, or a delta larger than the birefringence
-/// (`beta` would lie beyond `gamma`). A delta equal to the birefringence (`beta` on `gamma`) is
-/// still NEGATIVE, by the rule above. The caller then keeps the character it already has.
-///
-/// Callers use this when a stored delta comes with no readable optical-character name (older
-/// rows, hand-edited files, the web protocol's custom-material spec). The delta is only ever
-/// written for a biaxial material, so its presence is evidence of one. A name that parses
-/// always wins.
-#[must_use]
-pub const fn biaxial_character_from_deltas(
-    delta_beta_alpha: f64,
-    birefringence: f64,
-) -> Option<OpticalCharacter> {
-    let gamma_minus_alpha = birefringence.abs();
-    let usable = delta_beta_alpha.is_finite()
-        && gamma_minus_alpha.is_finite()
-        && delta_beta_alpha > 0.0
-        && delta_beta_alpha <= gamma_minus_alpha;
-    if !usable {
-        return None;
-    }
-    Some(if 2.0 * delta_beta_alpha < gamma_minus_alpha {
-        OpticalCharacter::BiaxialPositive
-    } else {
-        OpticalCharacter::BiaxialNegative
-    })
-}
+mod held;
+mod names;
+#[cfg(test)]
+use names::{CRYSTAL_SYSTEMS, OPTICAL_CHARACTERS};
+pub use names::{
+    biaxial_character_from_deltas, crystal_system_from_name, crystal_system_name, is_biaxial,
+    optical_character_from_name, optical_character_name,
+};
 
 /// One custom material of the design library, as plain values: the fields of
 /// `pleochroma_vault::model::material::CustomMaterialRow` that describe the material, copied
@@ -187,8 +72,8 @@ pub struct LibraryMaterial<'a> {
     /// The JSON of the dispersion model (`dispersion_model_to_json`), or `None` for the plain
     /// refractive-index-and-dispersion path.
     pub dispersion_model_json: Option<&'a str>,
-    /// The JSON of the seven-band body colour ([`absorption_bands_to_json`]), or `None` for "no
-    /// bands": the material is then coloured from [`Self::absorption_rgb`] alone.
+    /// The JSON of the seven-band body color ([`absorption_bands_to_json`]), or `None` for "no
+    /// bands": the material is then colored from [`Self::absorption_rgb`] alone.
     pub absorption_bands_json: Option<&'a str>,
     /// The default tilt of the material's crystal axis from the stone's vertical, in degrees
     /// (0 to 90), or `None`. Read with [`Self::c_axis_azimuth_deg`] by
@@ -259,7 +144,7 @@ pub fn with_default_orientation(
     material
 }
 
-/// The JSON text a library row stores for body-colour band rows
+/// The JSON text a library row stores for body-color band rows
 /// (`[centre_nm, width_nm, amplitude_per_mm]` each), or `None` for no rows.
 ///
 /// Callers pass rows produced by `pattern::rows_from_bands` or the seven-band solver, which keep
@@ -330,7 +215,7 @@ impl RayBandRows {
     /// written as a row without changing its shape (`rows_from_bands`).
     #[must_use]
     pub fn from_tensor(tensor: &AbsorptionTensor) -> Option<Self> {
-        if !tensor.is_pleochroic {
+        if !tensor.pleochroic() {
             return None;
         }
         let rows = |bands: &[pleochroma::optics::absorption::AbsorptionBand]| {
@@ -403,7 +288,9 @@ fn usable_rows(rows: &[[f32; 3]]) -> bool {
 /// The JSON text a library row stores for per-ray body-color rows, or `None` when a ray has no
 /// usable rows.
 ///
-/// A colorless ray next to a colored one carries a negligible stand-in band, so no ray is empty.
+/// A colorless ray next to a colored one carries the explicit clear ray row
+/// (`CLEAR_RAY_ROW`, zero absorption), so no ray is empty. Files of older versions that wrote a
+/// faint stand-in band instead read as the ordinary band they hold.
 #[must_use]
 pub fn absorption_ray_bands_to_json(rays: &RayBandRows) -> Option<String> {
     let beta_ok = rays.beta.as_deref().is_none_or(usable_rows);
@@ -446,20 +333,6 @@ pub fn with_library_ray_bands(material: GemMaterial, rays: &RayBandRows) -> GemM
     material
 }
 
-/// `value`, or zero when it is not finite or is negative.
-const fn non_negative_or_zero(value: f32) -> f32 {
-    if value.is_finite() && value > 0.0 {
-        value
-    } else {
-        0.0
-    }
-}
-
-/// `value`, or zero when it is not finite.
-const fn finite_or_zero(value: f32) -> f32 {
-    if value.is_finite() { value } else { 0.0 }
-}
-
 impl LibraryMaterial<'_> {
     /// The [`GemMaterial`] this row describes.
     ///
@@ -479,7 +352,11 @@ impl LibraryMaterial<'_> {
     /// The plain numbers are made safe for the tracer: a negative or missing dispersion, color
     /// component or birefringence reads as zero, and a refractive index and dispersion that
     /// `DispersionModel::validate` refuses give the curve of Diamond, as an unrecognized name
-    /// resolves to Diamond.
+    /// resolves to Diamond. The principal indices are then checked over the whole band, not only
+    /// at the D line (see `resolve`): a birefringence that puts an index below 1 anywhere
+    /// reads as zero, and a biaxial delta it cannot then hold is not installed. A third (beta)
+    /// band set without a biaxial host carrying its delta is dropped (`CustomBuild::build`).
+    /// The material this function returns always passes `GemMaterial::validate`.
     ///
     /// A row whose `dispersion_model_json` holds a usable Sellmeier or Cauchy model builds its
     /// curve with `GemMaterial::new_custom_with_dispersion`. A row without one (or with one that
@@ -491,80 +368,12 @@ impl LibraryMaterial<'_> {
     /// [`super::with_custom_physics`] (the same function a design file's snapshot uses).
     ///
     /// This function reads the row and makes its numbers safe; the build order itself (crystal
-    /// optics, delta, color, orientation, render physics) is [`CustomBuild::build`], which a
+    /// optics, delta, color, orientation, render physics) is `CustomBuild::build`, which a
     /// design file's snapshot calls too. Where the two sources differ they keep their own rule
     /// (see the comments in this function and in `gem_material_from_custom_snapshot`).
     #[must_use]
     pub fn gem_material(&self) -> GemMaterial {
-        let birefringence = finite_or_zero(self.birefringence);
-        let color = self.absorption_rgb.map(non_negative_or_zero);
-        let curve = self
-            .dispersion_model_json
-            .and_then(dispersion_model_from_json);
-        let plain_path = curve.is_none();
-        let mut base = custom_base(
-            self.name,
-            curve,
-            self.refractive_index,
-            non_negative_or_zero(self.dispersion),
-            birefringence,
-            color,
-        );
-        if plain_path {
-            self.keep_a_usable_curve(&mut base);
-        }
-        // A name that parses wins; without one, the stored delta is evidence of a biaxial
-        // material and the optic-sign rule picks which of the two. The rule reads the safe
-        // `f32` values, widened.
-        let delta_rule =
-            |delta: f32| biaxial_character_from_deltas(f64::from(delta), f64::from(birefringence));
-        let named = self.optical_character.and_then(optical_character_from_name);
-        let from_delta = || self.biaxial_delta_beta_alpha.and_then(delta_rule);
-        // The stored delta is passed on only when the optic-sign rule accepts it, as a design
-        // file's snapshot passes its own (`gem_material_from_custom_snapshot`). Where the two
-        // sources still differ, this adapter keeps the row's reading: an active physics recipe
-        // is the color mode's own test (the file's also knows an edited top-level color), and
-        // the bands are read by the all-rows-usable rule.
-        let physics = self
-            .color_recipe_json
-            .and_then(ColorMode::from_json)
-            .filter(ColorMode::is_physics);
-        CustomBuild {
-            base,
-            crystal_system: self.crystal_system.and_then(crystal_system_from_name),
-            optical_character: named.or_else(from_delta),
-            biaxial_delta: self
-                .biaxial_delta_beta_alpha
-                .filter(|&delta| delta_rule(delta).is_some()),
-            physics_tensor: physics.map(|mode| mode.resolve_tensor()),
-            ray_bands: self.absorption_ray_bands(),
-            bands: self.absorption_bands(),
-            orientation: self.default_orientation(),
-            per_axis: self.per_axis_dispersion(),
-            families: self.inclusion_families(),
-            structure: self.custom_structure(),
-        }
-        .build()
-    }
-
-    /// Gives `material`, built from the typed index and dispersion, the curve of Diamond when
-    /// they are not usable.
-    ///
-    /// `new_custom` floors the index at 1 and turns a missing one into 1, so the typed index is
-    /// checked itself as well as the curve. A row with a stored dispersion model skips this: the
-    /// model carries its own index and was validated when it was read.
-    fn keep_a_usable_curve(&self, material: &mut GemMaterial) {
-        let usable = self.refractive_index.is_finite()
-            && self.refractive_index > 1.0
-            && material.dispersion.validate().is_ok();
-        if !usable {
-            tracing::warn!(
-                name = self.name,
-                "a library row's refractive index and dispersion are not usable; \
-                 the curve of Diamond is used"
-            );
-            material.dispersion = GemMaterial::diamond().dispersion;
-        }
+        self.resolve().1
     }
 
     /// The usable per-axis dispersion curves, if the row stores any.
@@ -572,6 +381,19 @@ impl LibraryMaterial<'_> {
     pub fn per_axis_dispersion(&self) -> Option<PerAxisDispersion> {
         self.per_axis_dispersion_json
             .and_then(per_axis_dispersion_from_json)
+    }
+
+    /// The sentence saying that the row's per-axis curves are not used because their order is
+    /// broken ([`per_axis_curve_problem`]); `None` when the row stores none that the material
+    /// reads, or they are used.
+    #[must_use]
+    pub fn unused_curves_sentence(&self) -> Option<String> {
+        let curves = self.per_axis_dispersion()?;
+        let problem = per_axis_curve_problem(&self.gem_material(), &curves)?;
+        Some(format!(
+            "The per-axis curves of '{}' are not used. {problem}",
+            self.name
+        ))
     }
 
     /// The usable inclusion families in the crystal frame, if the row stores any.
@@ -667,9 +489,12 @@ impl LibraryMaterial<'_> {
     /// under a custom material then does not reload as Diamond on a machine without the row.
     ///
     /// The snapshot holds the numbers the cutter typed (refractive index, dispersion,
-    /// birefringence, specific gravity), not values re-derived from the resolved material, plus
-    /// the dispersion model when one is stored and valid. The crystal system and optical
-    /// character go in as text, and the biaxial delta as a number. The open path
+    /// birefringence, color, specific gravity) wherever they are sound, plus the dispersion
+    /// model when one is stored and valid. Where [`Self::gem_material`] replaced a number (a
+    /// curve, an unusable index, dispersion or color component, a birefringence it cannot hold)
+    /// the snapshot writes what the material holds, so the saved design opens to the same
+    /// stone. The crystal system and optical character go in as text, and the biaxial delta as
+    /// a number when the optic-sign rule accepts it. The open path
     /// (`gem_material_from_custom_snapshot`) restores all three, so a biaxial material keeps its
     /// crystal optics without the library row. An empty or unrecognized name leaves what the
     /// birefringence implies, unless a usable biaxial delta is stored with it.
@@ -679,31 +504,39 @@ impl LibraryMaterial<'_> {
     /// the [`ColorMode`] with its fallback color set to the top-level color. A later edit of
     /// only the top-level color makes the two differ, which the open path detects. Per-ray
     /// colors go in their own table, beside the seven-band form.
-    #[must_use]
-    pub fn snapshot(&self) -> CustomMaterialSnapshot {
-        let mut snapshot = CustomMaterialSnapshot::new(
-            f64::from(self.refractive_index),
-            f64::from(self.dispersion),
-            f64::from(self.birefringence),
-            // A specific gravity of zero or less (or not a number) is not a recorded one.
-            self.specific_gravity
-                .filter(|sg| sg.is_finite() && *sg > 0.0)
-                .map(f64::from),
-            self.crystal_system.unwrap_or_default(),
-            self.optical_character.unwrap_or_default(),
+    ///
+    /// # Errors
+    ///
+    /// The [`ColorModeError`] of the stored color recipe when it cannot be written as the
+    /// file's recipe DTO ([`try_color_recipe_dto`]): the color is not dropped silently, the
+    /// caller reports that the snapshot cannot be made.
+    pub fn try_snapshot(&self) -> Result<CustomMaterialSnapshot, ColorModeError> {
+        self.snapshot_of(
+            self.color_recipe_json
+                .and_then(ColorMode::from_json)
+                .filter(|mode| mode.last_recipe.is_some()),
         )
-        .with_biaxial_delta(self.biaxial_delta_beta_alpha.map(f64::from))
-        .with_body_color(Some(self.absorption_rgb))
-        .with_dispersion_model(
-            self.dispersion_model_json
-                .and_then(dispersion_dto_from_json),
-        );
-        if let Some(mut dto) = self
-            .color_recipe_json
-            .and_then(ColorMode::from_json)
-            .filter(|mode| mode.last_recipe.is_some())
-            .and_then(|mode| try_color_recipe_dto(&mode))
-        {
+    }
+
+    /// [`Self::try_snapshot`] for tests that read a snapshot of a row whose recipe is sound.
+    ///
+    /// # Panics
+    ///
+    /// When the row's stored recipe cannot be written as a DTO.
+    #[cfg(test)]
+    pub(crate) fn snapshot(&self) -> CustomMaterialSnapshot {
+        self.try_snapshot().expect("the row's recipe is storable")
+    }
+
+    /// The snapshot of this row with `mode` as the color mode it carries a recipe for.
+    fn snapshot_of(
+        &self,
+        mode: Option<ColorMode>,
+    ) -> Result<CustomMaterialSnapshot, ColorModeError> {
+        let held = self.resolve().0;
+        let mut snapshot = self.snapshot_numbers(&held);
+        if let Some(mode) = mode {
+            let mut dto = try_color_recipe_dto(&mode)?;
             if let Some(top_level) = snapshot.absorption_rgb {
                 dto.fallback_rgb = top_level;
             }
@@ -732,7 +565,7 @@ impl LibraryMaterial<'_> {
         }
         // The render-physics data travels as the canonical re-serialization of what parsed, so
         // unusable stored text is not carried into the file.
-        snapshot = match self.per_axis_dispersion() {
+        snapshot = match held.per_axis {
             Some(PerAxisDispersion::Uniaxial(e)) => {
                 snapshot.with_axis_dispersion(Some(dispersion_model_dto(&e)), None, None)
             }
@@ -743,14 +576,14 @@ impl LibraryMaterial<'_> {
             ),
             None => snapshot,
         };
-        snapshot
+        Ok(snapshot
             .with_inclusion_families(
                 self.inclusion_families()
                     .and_then(|families| inclusion_families_to_json(&families)),
                 self.custom_structure()
                     .and_then(|structure| custom_structure_to_json(&structure)),
             )
-            .with_gem_data(self.gem_data())
+            .with_gem_data(self.gem_data()))
     }
 }
 

@@ -7,6 +7,7 @@ use super::{
         search::sweep::seam,
     },
     fixtures::rbc_445,
+    stand_ins::{meet_derived, on_each},
 };
 use crate::design::Design;
 use pleochroma::optics::materials::GemMaterial;
@@ -51,16 +52,21 @@ fn counts(result: &OptimizeResult) -> Option<([u64; 7], u64, u64)> {
 
 #[test]
 fn decisions_made_ahead_change_neither_the_result_nor_the_counts() {
-    let Some(design) = rbc_445() else {
-        return;
-    };
-    let alone = run(&design, 1);
+    on_each(meet_derived(), rbc_445(), check_decisions_made_ahead);
+}
+
+fn check_decisions_made_ahead(design: &Design) {
+    let alone = run(design, 1);
     assert!(
         alone.outcome.evaluations > 0,
         "premise: the search evaluated candidates"
     );
+    assert!(
+        counts(&alone).is_some(),
+        "premise: the run counted its work"
+    );
     for most in [2, 5] {
-        let ahead = run(&design, most);
+        let ahead = run(design, most);
         assert_eq!(
             ahead.outcome.evaluations, alone.outcome.evaluations,
             "{most} at once: the evaluations are those of the decisions read"

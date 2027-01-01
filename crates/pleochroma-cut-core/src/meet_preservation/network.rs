@@ -1,14 +1,6 @@
-#![cfg_attr(
-    target_os = "android",
-    expect(
-        clippy::missing_const_for_thread_local,
-        reason = "clippy false alarm on Android: the thread-local initializer is const already; the desktop steps check this lint"
-    )
-)]
-
 use super::{
-    Plane, PreservationFacts, PreservationPolicy, PreservationViolation, provenance,
-    telemetry::PhaseSlot,
+    AffectedSurface, Plane, PreservationFacts, PreservationPolicy, PreservationViolation,
+    provenance, telemetry::PhaseSlot,
 };
 use crate::{design::Design, manufacturability::polygon_area};
 use glam::DVec3;
@@ -16,19 +8,16 @@ use pleochroma::geometry::{
     meet_solver::SolvedTier,
     stone_metrics::{SolidMesh, SolidMetrics, SolidStatus, build_solid_mesh_and_measure},
 };
+use pleochroma_formats::asc::AscSchedule;
 
-#[path = "network_topology.rs"]
 mod topology;
 use topology::Role;
 
-#[path = "census.rs"]
 mod census;
 pub use census::{BaselineStructure, GateCheck, GateObjection, MeetMisses, ShapeDeltas};
-#[path = "branch.rs"]
 mod branch;
 pub use branch::BranchDiagnosis;
 mod checks;
-#[path = "network_validate.rs"]
 mod solve_gate;
 
 /// One authoritative solve of a candidate: the geometry verdict and, when that verdict
@@ -37,7 +26,7 @@ mod solve_gate;
 pub struct Assessment {
     /// The geometry verdict: what [`MeetPreservationBaseline::validate_controlled`] would
     /// answer when no requested turn is given; with one, the turn allowance is the smaller
-    /// of the request's travel and the candidate's own ([`MeetPreservationBaseline::assess`]).
+    /// of the request's travel and the candidate's own ([`MeetPreservationBaseline::assess_authored`]).
     pub(crate) verdict: Result<PreservationFacts, PreservationViolation>,
     /// What [`MeetPreservationBaseline::residuals`] would answer; `None` for an accepted
     /// state (nothing to correct) or one whose residuals cannot be formed.
@@ -45,7 +34,7 @@ pub struct Assessment {
     /// The solve that certified an accepted state, so the caller does not solve the same
     /// design again: `Some` exactly when [`Self::verdict`] is `Ok`.
     ///
-    /// Valid only for the exact `candidate` passed to [`MeetPreservationBaseline::assess`]:
+    /// Valid only for the exact `candidate` passed to [`MeetPreservationBaseline::assess_authored`]:
     /// consume it immediately, never carry it across a mutation of that design.
     pub(crate) solved: Option<Vec<SolvedTier>>,
     /// The planes, closed mesh and metrics of that same solve, from the one arrangement walk
@@ -61,6 +50,10 @@ pub struct CertifiedGeometry {
     pub(crate) planes: Vec<Plane>,
     pub(crate) mesh: SolidMesh,
     pub(crate) metrics: SolidMetrics,
+    /// The geometry schedule the planes were built from
+    /// ([`Design::planes_and_schedule_from_solved`]), so the flat manufacturability checks
+    /// read the same one instead of building it again.
+    pub(crate) schedule: AscSchedule,
 }
 
 /// A certified candidate with everything the gate measured of it, so the caller neither
@@ -102,8 +95,8 @@ struct Junction {
 /// identifying at the reproduction bar split those meets or refused 54 of the first 100
 /// library designs.
 ///
-/// Measured on the first 200 library designs (Shift to five materials, 889 rows,
-/// 2026-11-26): 537 rows valid at `3e-4` against 477 at `5e-5`, the meet solver's incidence
+/// Measured on the first 200 library designs (Shift to five materials, 889 rows):
+/// 537 rows valid at `3e-4` against 477 at `5e-5`, the meet solver's incidence
 /// scale, with 3 rows lost; `1e-3` gained 9 rows more and lost 20, because it fuses junctions
 /// that a design keeps 300 to 1000 millionths apart.
 ///
@@ -239,6 +232,7 @@ impl Gauge {
 /// A solve failure of a *candidate* is not a failure to establish the original meets.
 fn blame_candidate(error: PreservationViolation) -> PreservationViolation {
     match error {
+        PreservationViolation::BaselineSolve(error) => PreservationViolation::CandidateSolve(error),
         PreservationViolation::InvalidBaseline(reason) => {
             PreservationViolation::CandidateTopology(reason)
         }
@@ -290,10 +284,16 @@ impl MeetPreservationBaseline {
         };
         let (planes, schedule) = design.planes_and_schedule_from_solved(&solved);
         let (status, metrics) = build_solid_mesh_and_measure(&planes);
-        let SolidStatus::Closed(mesh) = status else {
-            return Err(PreservationViolation::InvalidBaseline(
-                "the stone is not closed".into(),
-            ));
+        let mesh = match status {
+            SolidStatus::Closed(mesh) => mesh,
+            SolidStatus::Incomplete { reason } => {
+                return Err(PreservationViolation::GeometryIncomplete(reason));
+            }
+            SolidStatus::Unbounded { .. } | SolidStatus::Degenerate { .. } => {
+                return Err(PreservationViolation::InvalidBaseline(
+                    "the stone is not closed".into(),
+                ));
+            }
         };
         let ring_points = || mesh.rings.iter().flat_map(|(_, ring)| ring.iter().copied());
         let low = ring_points().fold(DVec3::splat(f64::INFINITY), DVec3::min);
@@ -384,6 +384,8 @@ impl MeetPreservationBaseline {
 
     /// Whether only the editable angle/pinned-depth parameters differ from the source.
     pub(crate) fn same_authoring(&self, candidate: &Design) -> bool {
+        #[cfg(test)]
+        self.telemetry.authoring_check();
         provenance::same_authoring(&self.original, candidate)
     }
 
@@ -444,6 +446,8 @@ impl MeetPreservationBaseline {
     /// request's travel and the candidate's own, so a repair can neither enlarge the
     /// allowance beyond the request nor keep one for a turn it undid. `None` reads the turn
     /// from `candidate` itself.
+    /// Tests only: production judges its proposal once and every later candidate through [`Self::assess_authored`].
+    #[cfg(test)]
     pub(crate) fn assess(
         &self,
         candidate: &Design,
@@ -451,17 +455,39 @@ impl MeetPreservationBaseline {
         control: &pleochroma::geometry::meet_solver::SolveControl<'_>,
         requested_turn: Option<&[f64]>,
     ) -> Assessment {
-        let refused = |error: PreservationViolation| Assessment {
+        if control.is_cancelled() {
+            return self.refusal(PreservationViolation::Cancelled);
+        }
+        if !self.same_authoring(candidate) {
+            return self.refusal(PreservationViolation::StaleCandidate);
+        }
+        self.assess_authored(candidate, policy, control, requested_turn)
+    }
+
+    /// An [`Assessment`] that refuses with `error` and carries no solve.
+    fn refusal(&self, error: PreservationViolation) -> Assessment {
+        Assessment {
             verdict: Err(self.annotate(error)),
             residuals: None,
             solved: None,
             geometry: None,
-        };
+        }
+    }
+
+    /// Like `assess` for a candidate the caller has already shown to be authored as the
+    /// source (`same_authoring`): a projection checks its proposal once and does not pay the
+    /// check again for the seed it derives from it, which only resets or moves the editable
+    /// angles and pinned depths.
+    pub(crate) fn assess_authored(
+        &self,
+        candidate: &Design,
+        policy: PreservationPolicy,
+        control: &pleochroma::geometry::meet_solver::SolveControl<'_>,
+        requested_turn: Option<&[f64]>,
+    ) -> Assessment {
+        let refused = |error: PreservationViolation| self.refusal(error);
         if control.is_cancelled() {
             return refused(PreservationViolation::Cancelled);
-        }
-        if !provenance::same_authoring(&self.original, candidate) {
-            return refused(PreservationViolation::StaleCandidate);
         }
         let _validation = self.telemetry.phase_slot(PhaseSlot::Validation);
         let solved = {
@@ -471,19 +497,34 @@ impl MeetPreservationBaseline {
                 Err(error) => return refused(blame_candidate(error)),
             }
         };
+        // One schedule gives the planes of this solve, the surfaces the gate reads and, on a
+        // refusal, the residual rows: neither is built a second time.
+        let (planes, schedule) = candidate.planes_and_schedule_from_solved(&solved);
         let verdict = self
-            .validate_solved(candidate, &solved, policy, control, requested_turn)
+            .validate_solved(
+                candidate,
+                &planes,
+                &schedule,
+                policy,
+                control,
+                requested_turn,
+            )
             .map_err(|error| self.annotate(error));
         match verdict {
-            Ok((facts, geometry)) => Assessment {
+            Ok((facts, mesh, metrics)) => Assessment {
                 verdict: Ok(facts),
                 residuals: None,
                 solved: Some(solved),
-                geometry: Some(geometry),
+                geometry: Some(CertifiedGeometry {
+                    planes,
+                    mesh,
+                    metrics,
+                    schedule,
+                }),
             },
             Err(error) => Assessment {
                 verdict: Err(error),
-                residuals: self.residuals_solved(candidate, &solved, control),
+                residuals: self.residuals_solved(candidate, &planes, &schedule, control),
                 solved: None,
                 geometry: None,
             },
@@ -527,16 +568,19 @@ impl MeetPreservationBaseline {
         travel
     }
 
-    /// The geometry gate proper, on an already solved candidate. `requested_turn` as in
-    /// [`Self::assess`].
+    /// The geometry gate proper, on an already solved candidate with its planes and the
+    /// geometry schedule they were built from. `requested_turn` as in [`Self::assess_authored`]. The
+    /// closed mesh and metrics of that arrangement walk are returned for the caller's
+    /// [`CertifiedGeometry`].
     fn validate_solved(
         &self,
         candidate: &Design,
-        solved: &[SolvedTier],
+        planes: &[Plane],
+        schedule: &AscSchedule,
         policy: PreservationPolicy,
         control: &pleochroma::geometry::meet_solver::SolveControl<'_>,
         requested_turn: Option<&[f64]>,
-    ) -> Result<(PreservationFacts, CertifiedGeometry), PreservationViolation> {
+    ) -> Result<(PreservationFacts, SolidMesh, SolidMetrics), PreservationViolation> {
         // A facet turned about the girdle outline carries the points it reaches with it; a
         // policy that follows the turn grants that travel on top of its constants
         // (`PreservationPolicy::for_turn`). The turn is the REQUEST's where the projection
@@ -551,12 +595,17 @@ impl MeetPreservationBaseline {
             0.0
         };
         let policy = policy.for_turn(travel / self.width, travel / self.scale);
-        let (planes, schedule) = candidate.planes_and_schedule_from_solved(solved);
-        let (status, metrics) = build_solid_mesh_and_measure(&planes);
-        let SolidStatus::Closed(mesh) = status else {
-            return Err(PreservationViolation::Unrepresentable);
+        let (status, metrics) = build_solid_mesh_and_measure(planes);
+        let mesh = match status {
+            SolidStatus::Closed(mesh) => mesh,
+            SolidStatus::Incomplete { reason } => {
+                return Err(PreservationViolation::GeometryIncomplete(reason));
+            }
+            SolidStatus::Unbounded { .. } | SolidStatus::Degenerate { .. } => {
+                return Err(PreservationViolation::Unrepresentable);
+            }
         };
-        let surfaces = provenance::surfaces_of_schedule(candidate, &schedule, &planes)?;
+        let surfaces = provenance::surfaces_of_schedule(candidate, schedule, planes)?;
         if surfaces.iter().map(|(k, _)| k).ne(self.keys.iter()) {
             return Err(PreservationViolation::StaleCandidate);
         }
@@ -566,9 +615,9 @@ impl MeetPreservationBaseline {
             mapped,
             max_residual,
             distance,
-        } = self.correspond(&all, &planes, control)?;
+        } = self.correspond(&all, planes, control)?;
         let metrics = metrics.ok_or(PreservationViolation::Unrepresentable)?;
-        let shape = super::ShapeMeasures::measure_with_metrics(&planes, &mesh, &metrics)?;
+        let shape = super::ShapeMeasures::measure_with_metrics(planes, &mesh, &metrics)?;
         self.shape.validate(shape, policy)?;
         if policy.fixed_outline
             && self.junctions.iter().enumerate().any(|(j, original)| {
@@ -599,17 +648,10 @@ impl MeetPreservationBaseline {
                 .map(|mm| max_residual * self.scale * mm / self.width),
             shape,
         };
-        Ok((
-            facts,
-            CertifiedGeometry {
-                planes,
-                mesh,
-                metrics,
-            },
-        ))
+        Ok((facts, mesh, metrics))
     }
 
-    /// `error` with the names of the original surfaces it concerns, when it concerns any.
+    /// `error` with the original surfaces it concerns, when it concerns any.
     pub(super) fn annotate(&self, error: PreservationViolation) -> PreservationViolation {
         let indices = match &error {
             PreservationViolation::DetachedJunction(j) => {
@@ -632,7 +674,7 @@ impl MeetPreservationBaseline {
             .iter()
             .filter_map(|&i| self.keys.get(i))
             .map(|key| match key {
-                provenance::SurfaceKey::Preform(i) => format!("rough face {}", i + 1),
+                provenance::SurfaceKey::Preform(i) => AffectedSurface::Preform(*i),
                 provenance::SurfaceKey::Facet(id, instance) => {
                     let name = self
                         .original
@@ -641,7 +683,11 @@ impl MeetPreservationBaseline {
                         .enumerate()
                         .find(|(i, _)| self.original.tier_id_at_or_synthetic(*i) == *id)
                         .map_or("unknown tier", |(_, t)| t.name.as_str());
-                    format!("{name} / facet {}", instance + 1)
+                    AffectedSurface::Facet {
+                        tier: *id,
+                        instance: *instance,
+                        name: name.to_owned(),
+                    }
                 }
             })
             .collect();
@@ -668,18 +714,20 @@ impl MeetPreservationBaseline {
             let _solve = self.telemetry.phase_slot(PhaseSlot::Solve);
             super::solve_checked_controlled(candidate, control).ok()?
         };
-        self.residuals_solved(candidate, &solved, control)
+        let (planes, schedule) = candidate.planes_and_schedule_from_solved(&solved);
+        self.residuals_solved(candidate, &planes, &schedule, control)
     }
 
-    /// [`Self::residuals`] for an already solved candidate.
+    /// [`Self::residuals`] for an already solved candidate, with its planes and the geometry
+    /// schedule they were built from.
     fn residuals_solved(
         &self,
         candidate: &Design,
-        solved: &[SolvedTier],
+        planes: &[Plane],
+        schedule: &AscSchedule,
         control: &pleochroma::geometry::meet_solver::SolveControl<'_>,
     ) -> Option<Vec<f64>> {
-        let (planes, schedule) = candidate.planes_and_schedule_from_solved(solved);
-        let surfaces = provenance::surfaces_of_schedule(candidate, &schedule, &planes).ok()?;
+        let surfaces = provenance::surfaces_of_schedule(candidate, schedule, planes).ok()?;
         if surfaces.iter().map(|(key, _)| key).ne(self.keys.iter()) {
             return None;
         }
@@ -739,5 +787,4 @@ impl MeetPreservationBaseline {
 }
 
 #[cfg(test)]
-#[path = "network_tests.rs"]
 mod tests;

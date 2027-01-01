@@ -10,7 +10,7 @@ use pleochroma::{
     optics::{
         birefringence::{AbsorptionTensor3, alpha_axis_from_turn},
         materials::GemMaterial,
-        raytracer::{LightingPreset, Ray, hash_u32, trace_spectral_ray},
+        raytracer::{LightingPreset, Ray, TraceRay, hash_u32, trace_spectral_ray},
     },
 };
 
@@ -30,13 +30,15 @@ fn trace_bits(material: &GemMaterial) -> Vec<[u32; 3]> {
         .iter()
         .map(|&seed| {
             let xyz = trace_spectral_ray(
-                oblique_ray(),
+                TraceRay {
+                    initial_ray: oblique_ray(),
+                    max_bounces: 12,
+                    environment: LightingPreset::RingLights.studio(1.0, 0.85, 0.95),
+                    rng_seed: seed,
+                    hero_rand: pleochroma::optics::raytracer::unit_from_u32(hash_u32(seed)),
+                },
                 &planes,
                 material,
-                12,
-                LightingPreset::RingLights.studio(1.0, 0.85, 0.95),
-                seed,
-                (hash_u32(seed) as f32) / 4_294_967_295.0,
                 None,
             );
             [xyz.x.to_bits(), xyz.y.to_bits(), xyz.z.to_bits()]

@@ -43,6 +43,71 @@ pub fn free_local_name(file_name: &str, taken: impl Fn(&str) -> bool) -> Option<
         .find(|candidate| !taken(candidate))
 }
 
+/// Where a stored name stands in the name family of a file. Orders as the family is searched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct FamilyPlace {
+    /// The two names have different design extensions (`round.psdd` and `round.asc`).
+    pub other_kind: bool,
+    /// 1 for the plain name, n for `<stem> (n)`.
+    pub number: u32,
+}
+
+/// The place of `candidate` in the name family of `file_name`, or `None` when it is not in it.
+///
+/// Both names are split at their last dot (a name without a dot is all stem). The extensions are
+/// either equal, or both names are design files (`.psdd`, `.asc`, `.gem`, `.gcs`). The number is
+/// 1 for equal stems and n when the candidate's stem is `<stem> (n)` with n from 2 to 999 and no
+/// leading zero; stems are compared by [`file_name_key`]. The names [`numbered_name`] makes are
+/// exactly the ones that count.
+#[must_use]
+pub fn family_place(file_name: &str, candidate: &str) -> Option<FamilyPlace> {
+    let other_kind = other_extension(file_name, candidate);
+    if other_kind
+        && !(super::reimport::is_design_file_name(file_name)
+            && super::reimport::is_design_file_name(candidate))
+    {
+        return None;
+    }
+    let stem = file_name_key(split_extension(file_name).0);
+    let candidate_stem = file_name_key(split_extension(candidate).0);
+    let number = if candidate_stem == stem {
+        1
+    } else {
+        sibling_number(&stem, &candidate_stem)?
+    };
+    Some(FamilyPlace { other_kind, number })
+}
+
+/// The n of `candidate_stem` when it is `<stem> (n)` with n from 2 to 999 and no leading zero.
+fn sibling_number(stem: &str, candidate_stem: &str) -> Option<u32> {
+    let digits = candidate_stem
+        .strip_prefix(stem)?
+        .strip_prefix(" (")?
+        .strip_suffix(')')?;
+    if digits.starts_with('0') || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let number: u32 = digits.parse().ok()?;
+    (2..=MAX_NUMBERED_NAMES).contains(&number).then_some(number)
+}
+
+/// `file_name` cut at its last dot: the stem, and the extension with its dot (empty without one).
+fn split_extension(file_name: &str) -> (&str, &str) {
+    file_name
+        .rfind('.')
+        .map_or((file_name, ""), |dot| file_name.split_at(dot))
+}
+
+/// Whether two file names end in different extensions, compared by [`file_name_key`]; a name
+/// without a dot has the empty one.
+pub(super) fn other_extension(a: &str, b: &str) -> bool {
+    file_name_key(split_extension(a).1) != file_name_key(split_extension(b).1)
+}
+
+/// The edition of [`file_name_key`]'s rule. Raise it with every change of the result: libraries
+/// hold an index of these keys.
+pub const NAME_KEY_VERSION: u32 = 1;
+
 /// The key `text` (a local file name or a `local://` url) is compared by.
 ///
 /// The key is `text` [`fold`]ed, with a
@@ -160,5 +225,46 @@ mod tests {
         // Different letters stay different.
         assert_ne!(file_name_key("cafe.asc"), file_name_key("caf\u{e9}.asc"));
         assert_ne!(file_name_key("a.asc"), file_name_key("a (2).asc"));
+    }
+
+    /// The numbered names of one stem in the four design kinds are one family; the own kind
+    /// comes first.
+    #[test]
+    fn the_four_design_kinds_of_one_stem_are_one_family_and_the_own_kind_comes_first() {
+        let place = |other_kind, number| Some(FamilyPlace { other_kind, number });
+        let own = |number| place(false, number);
+        let other = |number| place(true, number);
+
+        assert!(!other_extension("a.asc", "b.ASC"));
+        assert!(other_extension("a.asc", "a.psdd"));
+        assert!(!other_extension("noext", "noext (3)"));
+        assert!(other_extension("a", "a.asc"));
+
+        let rows = [
+            ("round.asc", "round.asc", own(1)),
+            ("round.asc", "ROUND.asc", own(1)),
+            ("round.asc", "round (2).asc", own(2)),
+            ("round.asc", "Round (999).ASC", own(999)),
+            ("round.asc", "round (1000).asc", None),
+            ("round.asc", "round (02).asc", None),
+            ("round.asc", "round (1).asc", None),
+            ("round.asc", "round (x).asc", None),
+            ("round.asc", "round () .asc", None),
+            ("round.asc", "rounder (2).asc", None),
+            ("ring.psdd", "ring.asc", other(1)),
+            ("ring.psdd", "Ring (3).GEM", other(3)),
+            ("ring.gcs", "ring.gem", other(1)),
+            ("round.asc", "round (2).psdd", other(2)),
+            ("ring.pdf", "ring.asc", None),
+            ("ring.asc", "ring.pdf", None),
+            ("ring.asc", "ring", None),
+            ("noext", "noext (3)", own(3)),
+            ("Caf\u{e9}.asc", "Cafe\u{301}.psdd", other(1)),
+        ];
+        for (file, candidate, expected) in rows {
+            assert_eq!(family_place(file, candidate), expected, "{file} / {candidate}");
+        }
+        assert!(own(3) < other(1));
+        assert!(own(1) < own(2));
     }
 }

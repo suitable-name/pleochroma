@@ -16,12 +16,10 @@ const DG: usize = GLOBAL_DIM;
 /// Objective weight fractions written into the synthetic global tokens.
 const FRACTIONS: [f32; N_COMPONENTS] = [0.4, 0.25, 0.15, 0.1, 0.05, 0.025, 0.025];
 
-#[allow(
-    clippy::suboptimal_flops,
-    reason = "fixed test-input generator; fusing would change the inputs the tests were tuned on"
-)]
 fn val(i: usize) -> f32 {
-    ((i as f32) * 0.37 + 0.11).sin() * 0.8
+    // Preserve the deterministic fixture's separately rounded phase.
+    let phase = (i as f32) * 0.37;
+    (phase + 0.11).sin() * 0.8
 }
 
 type Inputs = (Tensor<3>, Tensor<2>, Tensor<2>, Vec<Vec<f32>>, Vec<f32>);
@@ -260,7 +258,8 @@ fn the_composed_mean_uses_the_shared_slope_floor_and_excludes_immobile_tiers() {
     let tiers = Tensor::<2>::from_data(TensorData::new(vec![1.0, 1.0], [1, 2]), &device);
     let mobile = Tensor::<2>::from_data(TensorData::new(vec![1.0, 0.0], [1, 2]), &device);
     let mean = host_vec(composed_mean(sensitivities, fractions, tiers, mobile)).unwrap();
-    assert!((mean[0] + MEAN_BOUND * 0.25).abs() < 1e-6, "{}", mean[0]);
+    let offset = MEAN_BOUND * 0.25;
+    assert!((mean[0] + offset).abs() < 1e-6, "{}", mean[0]);
     assert_eq!(mean[1], 0.0);
 }
 
@@ -416,21 +415,21 @@ fn heads_of_the_wrong_shape_are_refused_on_import() {
     net.sens_head = Linear::init_xavier(16, N_COMPONENTS - 1, 1);
     assert!(matches!(
         BurnSetAttention::from_set_attention(&net, &device),
-        Err(TrainError::ShapeMismatch(m)) if m.contains("sens head")
+        Err(TrainError::ShapeMismatch(m)) if m.contains("sens_head")
     ));
 
     let mut net = good.clone();
     net.gain_head = Linear::init_xavier(16, 2, 1);
     assert!(matches!(
         BurnSetAttention::from_set_attention(&net, &device),
-        Err(TrainError::ShapeMismatch(m)) if m.contains("gain head")
+        Err(TrainError::ShapeMismatch(m)) if m.contains("gain_head")
     ));
 
     let mut net = good.clone();
     net.action_head = Linear::init_xavier(16, 2, 1);
     assert!(matches!(
         BurnSetAttention::from_set_attention(&net, &device),
-        Err(TrainError::ShapeMismatch(m)) if m.contains("action head")
+        Err(TrainError::ShapeMismatch(m)) if m.contains("action_head")
     ));
 
     let mut net = good;

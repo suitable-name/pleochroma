@@ -5,21 +5,16 @@
 //! not come) and hands the result to the UI thread through the window's event loop, unless the
 //! window is gone by then.
 
-use super::super::mesh_task::guarded;
-use slint::{ComponentHandle, Weak};
+use crate::gui::background::{run_in_background, settled};
+use slint::ComponentHandle;
 
-/// Runs `work` on a thread of its own and `deliver` with its result on the UI thread. An error
-/// means the thread could not be started (and `work` and `deliver` were dropped).
+/// Runs the work off the window thread and delivers its result or the reason it was lost.
 pub(super) fn spawn<W: ComponentHandle + 'static, T: Send + 'static>(
-    weak: Weak<W>,
+    window: &W,
     work: impl FnOnce() -> Result<T, String> + Send + 'static,
-    deliver: impl FnOnce(Result<T, String>) + Send + 'static,
-) -> std::io::Result<()> {
-    std::thread::Builder::new()
-        .name("locate-job".to_string())
-        .spawn(move || {
-            let value = guarded(work);
-            let _ = weak.upgrade_in_event_loop(move |_window| deliver(value));
-        })
-        .map(|_| ())
+    deliver: impl FnOnce(Result<T, String>) + 'static,
+) {
+    run_in_background("locate-job", window, work, move |_window, answer| {
+        deliver(settled(answer, "The step could not be finished"));
+    });
 }

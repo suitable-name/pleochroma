@@ -1,0 +1,410 @@
+// The optical-figures strip under the images of the browser's compare dialog; the
+// desktop's twin is `apps/pleochroma-cut/ui/components/compare_metrics_strip.slint`.
+//
+// Left: a small table with the table-up figures (and Contrast) of the "before" and the "after"
+// stone, the change between them and a word for it (better / worse / same), colored
+// with the theme's success and danger tokens. Right: a few plain sentences about what
+// changed. The tilt average (three rows with the means over four axes, tilted up to the
+// scored range each way, ±90° by default, under the caption "Tilt average to ±90°") and the
+// pattern rating (three rows and the pair of maps) start by themselves as soon as the strip is
+// shown, on the figures Worker. The tilt run has a Cancel while it runs; the
+// "Tilt Average" and "Rate the Pattern" buttons start a run again after a Cancel or a failure.
+//
+// Everything comes from the `CompareModel` global of the window it is placed in; Rust
+// fills it (`src/editor/compare`). The strip sizes itself from its rows, and
+// is hung in `CompareView`'s x/y-positioned layout, so nothing in here reaches the
+// window's size limits.
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { CompareModel } from "../models/compare_model.slint";
+import { TiltWindows } from "../editor/sweep_dialog/sweep_style.slint";
+import { ActionButton } from "../editor/paths_controls.slint";
+import { PatternMapPair } from "pattern_map_pair.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
+
+// A column heading of the figures table, with its plain-language tooltip.
+component StripHeading inherits Rectangle {
+    in property <string> text;
+    in property <string> hint;
+
+    height: strip_heading.preferred-height;
+    Tooltip { TooltipText { text: @markdown("\{root.hint}"); } }
+    strip_heading := Text {
+        text: root.text;
+        font-size: 10px;
+        font-weight: 700;
+        color: Theme.text-muted;
+        width: 100%;
+        horizontal-alignment: right;
+        vertical-alignment: center;
+    }
+}
+
+// A stacked bar of the four zone shares (Red, Green, Blue, Dark; percent) in the zone colors.
+// An empty or short list draws an empty track.
+component ZoneBar inherits Rectangle {
+    in property <[float]> shares: [];
+    in property <string> side: "";
+    property <float> total: max(1.0, root.shares[0] + root.shares[1] + root.shares[2] + root.shares[3]);
+    // The percentages on hover and for a screen reader.
+    pure function describe() -> string {
+        return root.shares.length >= 4 ? root.side + ": Red " + Math.round(root.shares[0]) + " %, Green " + Math.round(root.shares[1]) + " %, Blue " + Math.round(root.shares[2]) + " %, Dark " + Math.round(root.shares[3]) + " %" : "";
+    }
+    accessible-role: AccessibleRole.text;
+    accessible-label: root.describe();
+
+    height: 6px;
+    border-radius: 2px;
+    background: Theme.border-subtle;
+    clip: true;
+
+    if root.shares.length >= 4: HorizontalLayout {
+        spacing: 0px;
+        Rectangle { width: root.width * (root.shares[0] / root.total); background: Theme.aset-red; }
+        Rectangle { width: root.width * (root.shares[1] / root.total); background: Theme.aset-green; }
+        Rectangle { width: root.width * (root.shares[2] / root.total); background: Theme.aset-blue; }
+        Rectangle { width: root.width * (root.shares[3] / root.total); background: Theme.aset-dark; }
+    }
+    // Keeps the pointer from the row, whose own tooltip would open over the bar's.
+    TouchArea { enabled: root.shares.length >= 4; }
+    if root.shares.length >= 4: Tooltip { TooltipText { text: @markdown("\{root.describe()}"); } }
+}
+
+// The pinned column header (it never scrolls away).
+component MetricHeader inherits HorizontalLayout {
+    height: 18px;
+    spacing: 6px;
+    Rectangle { horizontal-stretch: 1; }
+    StripHeading { width: 58px; text: "Before"; hint: "The figure for the labeled left reference."; }
+    StripHeading { width: 58px; text: "After"; hint: "The figure for the labeled right candidate."; }
+    StripHeading { width: 62px; text: "Change"; hint: "How far the figure moved, and whether that is better or worse for the stone. Less windowing and more brilliance are better. See the glossary."; }
+    Rectangle { width: 44px; }
+}
+
+// One swatch and its zone name, for the zones legend.
+component ZoneKey inherits HorizontalLayout {
+    in property <string> label;
+    in property <brush> swatch;
+    spacing: 4px;
+    VerticalLayout {
+        alignment: center;
+        Rectangle { width: 8px; height: 8px; border-radius: 2px; background: root.swatch; border-width: 1px; border-color: Theme.border-medium; }
+    }
+    Text { text: root.label; font-size: 10px; color: Theme.text-muted; vertical-alignment: center; }
+}
+
+// The "Rate the Pattern" row: stands in place of the three pattern rows while a side has no pattern
+// figures. The rating (about 66 units) starts by itself with the comparison, and while it runs the
+// button is disabled and reads "Rating..."; after a failure the button starts it again.
+component RateRow inherits Rectangle {
+    height: 26px;
+    background: Theme.accent-cyan.with-alpha(0.14);
+
+    HorizontalLayout {
+        spacing: 6px;
+        Rectangle {
+            horizontal-stretch: 1;
+            min-width: 0px;
+            Text {
+                width: 100%;
+                height: 100%;
+                text: CompareModel.pattern-missing;
+                font-size: 11px;
+                color: Theme.text-primary;
+                vertical-alignment: center;
+                overflow: elide;
+                accessible-role: AccessibleRole.text;
+                accessible-label: CompareModel.pattern-missing + ". " + CompareModel.pattern-missing-hint;
+            }
+            Tooltip { TooltipText { text: @markdown("\{CompareModel.pattern-missing-hint}"); } }
+        }
+        VerticalLayout {
+            alignment: center;
+            ActionButton {
+                width: 108px;
+                height: 22px;
+                text: CompareModel.pattern-state == 2 ? "Rating..." : "Rate the Pattern";
+                hint: "Measure the viewer's reflection, the static area and the light mix of both stones, rocked up to 6° under the grading tray. It starts by itself with every comparison and takes a few seconds on a background thread; press it to try again after a failure.";
+                fill: Theme.surface-control;
+                hover_fill: Theme.surface-control-hover;
+                enabled: CompareModel.pattern-state == 1;
+                clicked => { CompareModel.pattern-requested(); }
+            }
+        }
+    }
+}
+
+component MetricTable inherits VerticalLayout {
+    alignment: start;
+    in property <bool> with_header: true;
+
+    if root.with_header: MetricHeader { }
+
+    for row[i] in CompareModel.metric-rows: VerticalLayout {
+        spacing: 0px;
+
+        // Before the pattern rows are rated, one row with the button stands where they will be.
+        if (CompareModel.pattern-state == 1 || CompareModel.pattern-state == 2) && i == CompareModel.pattern-first-row: RateRow { }
+
+        // The caption of the three tilt rows, which are always the last three once they are in.
+        if CompareModel.tilt-done && i == CompareModel.metric-rows.length - 3: Text {
+            height: 18px;
+            text: "Tilt average " + TiltWindows.displayed;
+            font-size: 10px;
+            font-weight: 700;
+            color: Theme.text-muted;
+            vertical-alignment: center;
+            accessible-role: AccessibleRole.text;
+        }
+
+        row_rect := Rectangle {
+            height: 18px;
+            // The three tilt rows are the last three once they are in.
+            property <bool> is_tilt: CompareModel.tilt-done && i >= CompareModel.metric-rows.length - 3;
+            // The three pattern rows stand after Contrast, before the tilt rows.
+            property <bool> is_pattern: CompareModel.pattern-row-count > 0 && i >= CompareModel.pattern-first-row && i < CompareModel.pattern-first-row + CompareModel.pattern-row-count;
+            property <string> note: self.is_tilt
+                ? "The mean over four tilt axes, tilted up " + TiltWindows.displayed_plain + " each way. See the glossary."
+                : (self.is_pattern
+                    ? "Rated table up and rocked by up to 6° under the grading tray. Not the viewport's light."
+                    : "The figures are a table-up estimate. See the glossary.");
+            background: self.is_pattern ? Theme.accent-cyan.with-alpha(0.14) : transparent;
+
+            accessible-role: AccessibleRole.list-item;
+            accessible-label: row.label + ": " + row.before + " before, " + row.after + " after, change " + row.change + ", " + row.verdict;
+
+            Tooltip { TooltipText { text: @markdown("\{row.label}: \{row.before} before, \{row.after} after. \{row.verdict}. \{row_rect.note}"); } }
+
+            HorizontalLayout {
+                spacing: 6px;
+                Text { horizontal-stretch: 1; text: row.label; font-size: 11px; color: Theme.text-primary; vertical-alignment: center; overflow: elide; }
+                Text { width: 58px; text: row.before; font-size: 11px; color: Theme.text-secondary; horizontal-alignment: right; vertical-alignment: center; }
+                Text { width: 58px; text: row.after; font-size: 11px; font-weight: 700; color: Theme.accent-cyan; horizontal-alignment: right; vertical-alignment: center; }
+                Text {
+                    width: 62px;
+                    text: row.change;
+                    font-size: 11px;
+                    font-weight: 700;
+                    color: row.tone == 1 ? Theme.success : (row.tone == 2 ? Theme.danger : Theme.text-secondary);
+                    horizontal-alignment: right;
+                    vertical-alignment: center;
+                }
+                Text {
+                    width: 44px;
+                    text: row.verdict;
+                    font-size: 10px;
+                    color: row.tone == 1 ? Theme.success : (row.tone == 2 ? Theme.danger : Theme.text-muted);
+                    horizontal-alignment: left;
+                    vertical-alignment: center;
+                }
+            }
+        }
+    }
+
+    // No tilt rows after the pattern rows: the "Rate the Pattern" row closes the table.
+    if (CompareModel.pattern-state == 1 || CompareModel.pattern-state == 2) && CompareModel.pattern-first-row >= CompareModel.metric-rows.length: RateRow { }
+
+    // Zones (ASET-style): neutral, so no tone, only the two bars and what moved.
+    if CompareModel.has-aset: Rectangle {
+        height: 18px;
+
+        accessible-role: AccessibleRole.list-item;
+        accessible-label: "Zones (ASET-style): " + (CompareModel.aset-change == "about the same" ? CompareModel.aset-change : CompareModel.aset-change + " points");
+
+        Tooltip { TooltipText { text: @markdown("Zones (ASET-style): the share of the stone's face that shows each zone of the Contrast view, Red 45-75° above the plane across your line of sight, Green 0-45°, Blue 75-90° (where your head is), Dark through the pavilion, from below that plane, or not followed to an exit. Left bar before, right bar after. Zones have no better or worse. See the glossary."); } }
+
+        HorizontalLayout {
+            spacing: 6px;
+            Text { horizontal-stretch: 1; text: "Zones (ASET-style)"; font-size: 11px; color: Theme.text-primary; vertical-alignment: center; overflow: elide; }
+            Rectangle { width: 58px; ZoneBar { width: 100%; y: (parent.height - self.height) / 2; shares: CompareModel.aset-before; side: "Before"; } }
+            Rectangle { width: 58px; ZoneBar { width: 100%; y: (parent.height - self.height) / 2; shares: CompareModel.aset-after; side: "After"; } }
+            // Spans the Change and verdict columns, right-aligned and bold like every other row; no verdict word, the zones are neither better nor worse.
+            Text { width: 112px; text: CompareModel.aset-change; font-size: 11px; font-weight: 700; color: Theme.text-secondary; horizontal-alignment: right; vertical-alignment: center; overflow: elide; }
+        }
+    }
+
+    // A one-line legend for the zone colors.
+    if CompareModel.has-aset: HorizontalLayout {
+        height: 20px;
+        spacing: 12px;
+        alignment: start;
+        ZoneKey { label: "Red"; swatch: Theme.aset-red; }
+        ZoneKey { label: "Green"; swatch: Theme.aset-green; }
+        ZoneKey { label: "Blue"; swatch: Theme.aset-blue; }
+        ZoneKey { label: "Dark"; swatch: Theme.aset-dark; }
+    }
+}
+
+component MetricSummary inherits VerticalLayout {
+    horizontal-stretch: 1;
+    alignment: start;
+    spacing: 6px;
+    // The pair draws 192 px maps where its room is narrower than 560 px; the strip works the room
+    // out from its own width, so the pair's size never feeds back into it.
+    in property <bool> pair_narrow: false;
+    // The width the right column has: the pair of maps and the "not rated" frame fit into it.
+    in property <length> room: 100000px;
+
+    if CompareModel.metric-summary != "": Text {
+        text: CompareModel.metric-summary;
+        font-size: 13px;
+        color: Theme.text-primary;
+        wrap: word-wrap;
+    }
+
+    // Rated: the sentence built from the pattern figures, then the pair of maps.
+    if CompareModel.pattern-state == 3 && CompareModel.pattern-sentence != "": Text {
+        text: CompareModel.pattern-sentence;
+        font-size: 13px;
+        color: Theme.text-primary;
+        wrap: word-wrap;
+    }
+
+    if CompareModel.pattern-state == 3: PatternMapPair {
+        left_static: CompareModel.pattern-before-static;
+        right_static: CompareModel.pattern-after-static;
+        left_reflection: CompareModel.pattern-before-reflection;
+        right_reflection: CompareModel.pattern-after-reflection;
+        left_label: "Before";
+        right_label: "After";
+        narrow: root.pair_narrow;
+        room: root.room;
+        layer <=> CompareModel.pattern-layer;
+    }
+
+    // Not rated: no pair, no segment and no single map, one frame as wide as the pair and no sentence.
+    if CompareModel.pattern-state == 1 || CompareModel.pattern-state == 2: HorizontalLayout {
+        alignment: start;
+        Rectangle {
+            width: min(root.pair_narrow ? 392px : 520px, root.room);
+            height: 120px;
+            background: Theme.bg-input;
+            border-radius: Theme.radius-sm;
+            border-width: 1px;
+            border-color: Theme.border-subtle;
+            Text {
+                x: 12px;
+                width: parent.width - 24px;
+                height: parent.height;
+                text: "The maps show when both sides are rated.";
+                font-size: 11px;
+                color: Theme.text-muted;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                wrap: word-wrap;
+            }
+        }
+    }
+
+    if CompareModel.metric-note != "": Text {
+        text: CompareModel.metric-note;
+        font-size: 11px;
+        color: Theme.text-secondary;
+        wrap: word-wrap;
+    }
+
+    if CompareModel.metric-rows.length > 0 && !CompareModel.tilt-done: HorizontalLayout {
+        alignment: start;
+
+        if CompareModel.tilt-running: action-button-tilt-progress := ActionButton {
+            width: 220px;
+            height: 24px;
+            text: "Cancel Tilt Average · " + Math.round(CompareModel.tilt-progress * 100) + " %";
+            hint: "Stop measuring the tilt average. The table-up figures stay.";
+            fill: Theme.surface-control;
+            hover_fill: Theme.surface-control-hover;
+            clicked => { CompareModel.tilt-cancelled(); }
+        }
+
+        if !CompareModel.tilt-running: ActionButton {
+            width: 120px;
+            height: 24px;
+            text: "Tilt Average";
+            hint: "Measure both stones over four tilt axes, tilted up " + TiltWindows.displayed_plain + " each way, and add three rows to the table. It starts by itself with every comparison; press it to measure again after a Cancel or a failure.";
+            fill: Theme.surface-control;
+            hover_fill: Theme.surface-control-hover;
+            enabled: CompareModel.tilt-available;
+            clicked => { CompareModel.tilt-requested(); }
+        }
+    }
+
+    if CompareModel.metric-rows.length > 0: Text {
+        // Every row is rated under the grading tray; the zones are under no lighting.
+        text: "Table up under the grading tray, head shadow 16°, each side in its own material."
+            + (CompareModel.tilt-done ? " Tilt rows are means over four axes, tilted up " + TiltWindows.displayed_plain + " each way." : "")
+            + " The pattern rows and maps are rated table up and rocked by up to 6° under the grading tray."
+            + (CompareModel.has-aset ? " The zones do not depend on the lighting." : "");
+        font-size: 11px;
+        color: Theme.text-muted;
+        wrap: word-wrap;
+    }
+}
+
+export component CompareMetricsStrip inherits Rectangle {
+    in property <length> height_budget: 1000px;
+    property <bool> has_rows: CompareModel.metric-rows.length > 0;
+    property <bool> narrow: root.width < 650px;
+    // The room the right column has: the whole strip when it is narrow, else what the table leaves.
+    property <length> summary_room: root.narrow ? root.width - 40px : root.width - 48px - (root.width >= 900px ? 460px : 340px);
+    // Rows, the zones row and its legend.
+    property <bool> rate_row: CompareModel.pattern-state == 1 || CompareModel.pattern-state == 2;
+    property <length> table_height: (CompareModel.metric-rows.length + 1 + (CompareModel.has-aset ? 2 : 0) + (CompareModel.tilt-done ? 1 : 0)) * 18px + (CompareModel.has-aset ? 2px : 0px) + (root.rate_row ? 26px : 0px);
+    // The right column: the sentences and notes, and the pair (a segment, two maps, their captions) or the frame.
+    property <length> pair_height: CompareModel.pattern-state == 3 ? (root.narrow ? 300px : 380px) : (root.rate_row ? 132px : 0px);
+    property <length> content_height: root.has_rows ? (root.narrow ? root.table_height + 228px + root.pair_height : max(root.table_height + 16px, 150px + root.pair_height)) : 80px;
+    height: min(root.content_height, root.height_budget);
+    border-radius: Theme.radius-sm;
+    background: Theme.bg-card;
+    border-width: 1px;
+    border-color: Theme.border-subtle;
+    clip: true;
+
+    // Narrow: ONE scroll area under a pinned column header. It starts at the top (the header and
+    // the first row are what you see first), and nothing is nested.
+    if root.narrow: VerticalLayout {
+        padding: 8px;
+        spacing: 4px;
+        // The header keeps the scroll area's 12 px bar gutter on its right, so its columns sit over the values.
+        // The header is pinned vertically and follows the table's sideways scroll (`content-x`).
+        if root.has_rows: Rectangle {
+            height: 18px;
+            clip: true;
+            MetricHeader {
+                x: narrow_scroll.content-x;
+                y: 0px;
+                width: max(300px, root.width - 16px - 12px);
+            }
+        }
+        narrow_scroll := ScrollView {
+            vertical-stretch: 1;
+            VerticalLayout {
+                // The table's four fixed columns need 246 px beside a readable label: a pane
+                // narrower than 300 px scrolls sideways instead of overrunning (the header is pinned,
+                // so it keeps the same floor and follows `content-x`). At the left edge, under the
+                // header: a scroll area centers a child narrower than itself.
+                x: 0px;
+                width: max(300px, root.width - 16px - 12px);
+                spacing: 8px;
+                if root.has_rows: MetricTable { with_header: false; }
+                MetricSummary { pair_narrow: root.summary_room < 560px; room: root.summary_room; }
+            }
+        }
+    }
+
+    // Wide: the table and the summary side by side; a scroll area only when the budget is short.
+    if !root.narrow: ScrollView {
+        width: root.width;
+        height: root.height;
+        // A layout, not a Rectangle of fixed height: a scroll area centers a child that is taller
+        // than itself, and the strip's content grows with the pair of maps.
+        HorizontalLayout {
+            width: max(1px, root.width - 16px);
+            padding: 8px;
+            spacing: 16px;
+            alignment: start;
+            // A wide window gives the table room to breathe instead of leaving the strip's right half empty.
+            if root.has_rows: MetricTable { width: root.width >= 900px ? 460px : 340px; }
+            MetricSummary { horizontal-stretch: 1; pair_narrow: root.summary_room < 560px; room: root.summary_room; }
+        }
+    }
+}

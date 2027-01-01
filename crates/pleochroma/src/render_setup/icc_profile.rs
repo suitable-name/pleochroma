@@ -58,7 +58,7 @@ pub fn build(color_space: ColorSpace) -> Vec<u8> {
     let tf = color_space.transfer_function();
 
     let mut builder = ProfileBuilder::new();
-    let desc = builder.add_block(text_description_tag(space_description(color_space)));
+    let desc = builder.add_block(text_description_tag(color_space.label()));
     let cprt = builder.add_block(text_tag(
         "No copyright. Profile generated at export time from pleochroma::color::space's own matrices.",
     ));
@@ -127,44 +127,55 @@ const fn column(m: [[f32; 3]; 3], col: usize) -> [f32; 3] {
 /// a singular `m` -- the well-conditioned color matrices this module works with
 /// always have a non-zero determinant; a singular input would indicate a broken
 /// `ColorSpace::xyz_to_rgb_matrix`, which the cross-check tests below would catch.
-#[expect(
-    clippy::suboptimal_flops,
-    reason = "this is the textbook 2x2-cofactor cross-product expansion of a 3x3 \
-              adjugate, called a handful of times per export (never per-pixel) -- \
-              rewriting every term into nested mul_add chains would trade a formula \
-              anyone can check against a linear-algebra reference for an unrecognizable \
-              one, for a speedup that doesn't matter here"
-)]
-#[expect(
-    clippy::many_single_char_names,
-    reason = "a,b,c / d,e,f / g,h,i (row-major m[0]/m[1]/m[2]) are the standard names \
-              for a 3x3 matrix's entries in the adjugate-inverse formula this \
-              implements -- renaming them would make the formula harder, not easier, \
-              to check against a linear-algebra reference"
-)]
+///
+/// Entries are named `mRC` (row, column) and every product of the 2x2 cofactors is a named
+/// intermediate `pRCrc` (`m[R][C] * m[r][c]`), so the textbook formula stays checkable and
+/// each operation keeps its order.
 fn invert3(m: [[f32; 3]; 3]) -> [[f32; 3]; 3] {
-    let [a, b, c] = m[0];
-    let [d, e, f] = m[1];
-    let [g, h, i] = m[2];
+    let [m00, m01, m02] = m[0];
+    let [m10, m11, m12] = m[1];
+    let [m20, m21, m22] = m[2];
 
-    let det = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g);
+    let p1122 = m11 * m22;
+    let p1221 = m12 * m21;
+    let p1022 = m10 * m22;
+    let p1220 = m12 * m20;
+    let p1021 = m10 * m21;
+    let p1120 = m11 * m20;
+    let det_first = m00 * (p1122 - p1221);
+    let det_second = m01 * (p1022 - p1220);
+    let det_third = m02 * (p1021 - p1120);
+    let det = det_first - det_second + det_third;
     let inv_det = 1.0 / det;
+
+    let p0221 = m02 * m21;
+    let p0122 = m01 * m22;
+    let p0112 = m01 * m12;
+    let p0211 = m02 * m11;
+    let p0022 = m00 * m22;
+    let p0220 = m02 * m20;
+    let p0210 = m02 * m10;
+    let p0012 = m00 * m12;
+    let p0120 = m01 * m20;
+    let p0021 = m00 * m21;
+    let p0011 = m00 * m11;
+    let p0110 = m01 * m10;
 
     [
         [
-            (e * i - f * h) * inv_det,
-            (c * h - b * i) * inv_det,
-            (b * f - c * e) * inv_det,
+            (p1122 - p1221) * inv_det,
+            (p0221 - p0122) * inv_det,
+            (p0112 - p0211) * inv_det,
         ],
         [
-            (f * g - d * i) * inv_det,
-            (a * i - c * g) * inv_det,
-            (c * d - a * f) * inv_det,
+            (p1220 - p1022) * inv_det,
+            (p0022 - p0220) * inv_det,
+            (p0210 - p0012) * inv_det,
         ],
         [
-            (d * h - e * g) * inv_det,
-            (b * g - a * h) * inv_det,
-            (a * e - b * d) * inv_det,
+            (p1021 - p1120) * inv_det,
+            (p0120 - p0021) * inv_det,
+            (p0011 - p0110) * inv_det,
         ],
     ]
 }
@@ -187,25 +198,10 @@ fn matvec3(a: [[f32; 3]; 3], v: [f32; 3]) -> [f32; 3] {
     ]
 }
 
-/// The `desc` tag's human-readable name for `color_space`. Purely descriptive; `Srgb` never
-/// reaches `build` through `encode_png_with_icc`, which writes untagged sRGB.
-const fn space_description(color_space: ColorSpace) -> &'static str {
-    match color_space {
-        ColorSpace::Srgb => "sRGB",
-        ColorSpace::DisplayP3 => "Display P3",
-        ColorSpace::Rec2020 => "Rec. 2020",
-        ColorSpace::AcesCg => "ACEScg",
-    }
-}
-
 /// Encodes `v` as an ICC `s15Fixed16Number`: a signed 16.16 fixed-point value,
 /// big-endian.
 fn encode_s15_fixed16(v: f32) -> [u8; 4] {
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "the saturating float-to-int cast is the intent; ICC XYZ values are far inside the s15Fixed16 range"
-    )]
-    let fixed = (v * 65536.0).round() as i32;
+    let fixed = crate::cast::f32_to_i32((v * 65536.0).round());
     fixed.to_be_bytes()
 }
 
@@ -278,12 +274,7 @@ fn curve_tag(tf: TransferFunction) -> Vec<u8> {
     for i in 0..CURVE_SAMPLES {
         let x = i as f32 / (CURVE_SAMPLES - 1) as f32;
         let y = tf.decode(x).clamp(0.0, 1.0);
-        #[expect(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "y is clamped to 0..=1 above, so the rounded value is 0..=65535"
-        )]
-        let code = (y * 65535.0).round() as u16;
+        let code = crate::cast::f32_to_u16((y * 65535.0).round());
         out.extend_from_slice(&code.to_be_bytes());
     }
     out
@@ -587,13 +578,175 @@ mod tests {
         }
     }
 
+    /// The data block of tag `sig` in a built profile.
+    fn tag_data(bytes: &[u8], sig: [u8; 4]) -> &[u8] {
+        let count = u32::from_be_bytes(bytes[128..132].try_into().unwrap()) as usize;
+        for i in 0..count {
+            let start = 132 + i * 12;
+            if bytes[start..start + 4] == sig {
+                let offset =
+                    u32::from_be_bytes(bytes[start + 4..start + 8].try_into().unwrap()) as usize;
+                let size =
+                    u32::from_be_bytes(bytes[start + 8..start + 12].try_into().unwrap()) as usize;
+                return &bytes[offset..offset + size];
+            }
+        }
+        panic!("the profile has no {sig:?} tag");
+    }
+
+    /// The three `s15Fixed16Number`s of an `XYZ ` tag, as `f64`.
+    fn decode_xyz(data: &[u8]) -> [f64; 3] {
+        assert_eq!(&data[0..4], b"XYZ ");
+        std::array::from_fn(|i| {
+            let at = 8 + 4 * i;
+            f64::from(i32::from_be_bytes(data[at..at + 4].try_into().unwrap())) / 65536.0
+        })
+    }
+
+    type Mat = [[f64; 3]; 3];
+
+    fn mul(a: Mat, b: Mat) -> Mat {
+        std::array::from_fn(|r| std::array::from_fn(|c| (0..3).map(|k| a[r][k] * b[k][c]).sum()))
+    }
+
+    fn mul_vec(a: Mat, v: [f64; 3]) -> [f64; 3] {
+        std::array::from_fn(|r| (0..3).map(|k| a[r][k] * v[k]).sum())
+    }
+
+    fn inverse(m: Mat) -> Mat {
+        let cof = |r: usize, c: usize| {
+            let (r1, r2) = ((r + 1) % 3, (r + 2) % 3);
+            let (c1, c2) = ((c + 1) % 3, (c + 2) % 3);
+            m[r1][c1].mul_add(m[r2][c2], -(m[r1][c2] * m[r2][c1]))
+        };
+        let det: f64 = (0..3).map(|c| m[0][c] * cof(0, c)).sum();
+        std::array::from_fn(|r| std::array::from_fn(|c| cof(c, r) / det))
+    }
+
+    /// The `XYZ` of a chromaticity with `Y = 1`.
+    fn xyz_of((x, y): (f64, f64)) -> [f64; 3] {
+        [x / y, 1.0, (1.0 - x - y) / y]
+    }
+
+    /// The Bradford-adapted (D65 to D50) colorant columns `[r, g, b]` of a space with the given
+    /// published primaries, derived here in `f64` and independently of the module's own matrices.
+    fn reference_colorants(primaries: [(f64, f64); 3]) -> [[f64; 3]; 3] {
+        let cols = primaries.map(xyz_of);
+        let p: Mat = std::array::from_fn(|r| std::array::from_fn(|c| cols[c][r]));
+        let white = xyz_of((0.3127, 0.3290));
+        let s = mul_vec(inverse(p), white);
+        let rgb_to_xyz: Mat = std::array::from_fn(|r| std::array::from_fn(|c| p[r][c] * s[c]));
+        let bradford: Mat = [
+            [0.895_1, 0.266_4, -0.161_4],
+            [-0.750_2, 1.713_5, 0.036_7],
+            [0.038_9, -0.068_5, 1.029_6],
+        ];
+        let d50 = D50_WHITE.map(f64::from);
+        let (src, dst) = (mul_vec(bradford, white), mul_vec(bradford, d50));
+        let scale: Mat = std::array::from_fn(|r| {
+            std::array::from_fn(|c| if r == c { dst[r] / src[r] } else { 0.0 })
+        });
+        let adapt = mul(inverse(bradford), mul(scale, bradford));
+        let m = mul(adapt, rgb_to_xyz);
+        std::array::from_fn(|c| std::array::from_fn(|r| m[r][c]))
+    }
+
+    const P3_PRIMARIES: [(f64, f64); 3] = [(0.680, 0.320), (0.265, 0.690), (0.150, 0.060)];
+    const REC2020_PRIMARIES: [(f64, f64); 3] = [(0.708, 0.292), (0.170, 0.797), (0.131, 0.046)];
+    /// One step of an `s15Fixed16Number`.
+    const FIXED_STEP: f64 = 1.0 / 65536.0;
+
+    fn colorants(bytes: &[u8]) -> [[f64; 3]; 3] {
+        [b"rXYZ", b"gXYZ", b"bXYZ"].map(|sig| decode_xyz(tag_data(bytes, *sig)))
+    }
+
+    /// The `rXYZ`/`gXYZ`/`bXYZ` colorants and the `wtpt` of the Display P3 and Rec.2020
+    /// profiles decode to the independently derived Bradford-adapted primaries within one
+    /// `s15Fixed16` step. Comparing whole blobs would not do, since profiles with the same
+    /// primaries still differ by the `desc` tag; a profile that copied the other space's primaries under its own description fails
+    /// the cross check at the end.
     #[test]
-    fn display_p3_and_rec2020_profiles_have_different_colorant_matrices() {
+    fn the_wide_gamut_profiles_carry_the_bradford_adapted_published_primaries() {
         let p3 = build(ColorSpace::DisplayP3);
         let rec2020 = build(ColorSpace::Rec2020);
-        assert_ne!(
-            p3, rec2020,
-            "the two wide-gamut spaces must not embed identical bytes"
+        let cases = [
+            (&p3, P3_PRIMARIES, "Display P3"),
+            (&rec2020, REC2020_PRIMARIES, "Rec.2020"),
+        ];
+        for (bytes, primaries, name) in cases {
+            let expected = reference_colorants(primaries);
+            let got = colorants(bytes);
+            for (axis, (g, e)) in got.iter().zip(&expected).enumerate() {
+                for (k, (have, want)) in g.iter().zip(e).enumerate() {
+                    assert!(
+                        (have - want).abs() <= FIXED_STEP,
+                        "{name}: colorant {axis} component {k}: {have} against {want}"
+                    );
+                }
+            }
+            let white = decode_xyz(tag_data(bytes, *b"wtpt"));
+            for (w, d) in white.iter().zip(D50_WHITE) {
+                assert!(
+                    (w - f64::from(d)).abs() <= FIXED_STEP,
+                    "{name}: wtpt {white:?}"
+                );
+            }
+        }
+        // Mutant check: a profile with the other space's primaries is far from its own reference.
+        let p3_got = colorants(&p3);
+        let rec_reference = reference_colorants(REC2020_PRIMARIES);
+        let distance: f64 = p3_got
+            .iter()
+            .zip(&rec_reference)
+            .flat_map(|(g, e)| g.iter().zip(e).map(|(a, b)| (a - b).abs()))
+            .sum();
+        assert!(
+            distance > 0.05,
+            "the P3 colorants are the Rec.2020 ones ({distance})"
         );
+    }
+
+    /// The shared `curv` table of each profile follows the space's transfer function,
+    /// derived here from the published formulas (sRGB for Display P3, BT.2020 for Rec.2020).
+    #[test]
+    fn the_wide_gamut_profiles_carry_their_transfer_curves() {
+        let srgb = |x: f64| {
+            if x <= 0.040_45 {
+                x / 12.92
+            } else {
+                ((x + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        let bt2020 = |x: f64| {
+            const ALPHA: f64 = 1.099_296_826_809_44;
+            const BETA: f64 = 0.018_053_968_510_807;
+            if x < 4.5 * BETA {
+                x / 4.5
+            } else {
+                ((x + ALPHA - 1.0) / ALPHA).powf(1.0 / 0.45)
+            }
+        };
+        let cases: [(ColorSpace, &dyn Fn(f64) -> f64); 2] = [
+            (ColorSpace::DisplayP3, &srgb),
+            (ColorSpace::Rec2020, &bt2020),
+        ];
+        for (space, curve) in cases {
+            let bytes = build(space);
+            for tag in [b"rTRC", b"gTRC", b"bTRC"] {
+                let data = tag_data(&bytes, *tag);
+                assert_eq!(&data[0..4], b"curv");
+                let count = u32::from_be_bytes(data[8..12].try_into().unwrap()) as usize;
+                assert_eq!(count, 1024);
+                for i in (0..count).step_by(31).chain([count - 1]) {
+                    let code = u16::from_be_bytes(data[12 + 2 * i..14 + 2 * i].try_into().unwrap());
+                    let x = i as f64 / (count - 1) as f64;
+                    let expected = curve(x);
+                    assert!(
+                        (f64::from(code) / 65535.0 - expected).abs() <= 3e-5,
+                        "{space:?} sample {i}: {code} against {expected}"
+                    );
+                }
+            }
+        }
     }
 }

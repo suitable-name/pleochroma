@@ -2,11 +2,14 @@
 //! reaches (`coverage` gate: elements).
 //!
 //! Proves: in each state of `overlay_states.rs` (and in the Help, Compare, Rough Planner, Locate,
-//! Rig and Rough Colour windows) every enabled button, tab, check box and combo box inside the
-//! overlay is pressed once by the smoke engine, and every text field, slider and spin box is
-//! touched (a field is set to the value it holds, a slider is stepped up and back, which fires
-//! the real change callbacks). None of it may panic, open an unexpected file dialog or raise an
-//! error toast. `coverage_export_menu` presses the File menu's four export items with a queued
+//! Rig and Rough Color windows) every enabled button, tab and check box inside the overlay is
+//! pressed once by the smoke engine, and every text field, slider, number box and combo box is
+//! touched: a field is set to the value it holds, a slider is stepped up and back, a combo box to
+//! its next entry and back, which fires the real change callbacks. Opening a state and touching
+//! its fields may not panic, open a file dialog or show a warning or error; a state lists the
+//! messages it shows on purpose (`State.expects`). A press may not panic or show an error other
+//! than those. A press that opens a file dialog is
+//! cancelled and noted. `coverage_export_menu` presses the File menu's four export items with a queued
 //! picker answer and looks for the file each one writes; `coverage_export_toolbar_menu` presses the
 //! rows of the picture toolbar's Export menu and checks the window, panel or file each one
 //! reaches.
@@ -16,32 +19,38 @@
 //! overlay, so a press that closes it costs one relaunch.
 
 use super::{
-    super::{Piece, dialogs, existing_install, first_run},
+    super::{
+        Piece, dialogs,
+        editor::{Card, template_design, try_template},
+        existing_install, first_run,
+    },
     overlay_states::{
-        Base, OVERLAY_DENY, State, design_dialog_states, design_panel_states, edit_tab,
-        library_states, press, startup_states, welcome_states,
+        Base, Scope, State, design_dialog_states, design_panel_states, edit_tab,
+        library_states, open_with, startup_states, welcome_states,
     },
     state_pieces,
 };
 use crate::support::{
-    Control, Ctx, ElementHandle, HarnessApp, Profile, ProfileExt, SecondaryWindow, SettingsSeed,
+    Control, Ctx, HarnessApp, Leftovers, Profile, SecondaryWindow, SettingsSeed,
     SweepOptions, WindowView,
     app::{pump, wait_until},
-    coverage, sample_designs, seed_library,
-    smoke::{self, SmokeHost, pleochroma_smoke},
+    driving, library_designs, reach, relaunch_on_designs,
+    smoke::{self, DenyField, DenyMatch, DenyRule, SmokeHost, pleochroma_smoke},
     sweep_options,
+    waits::WORKER,
 };
 use pleochroma_cut::{
-    BodyColorEditorModel, CompareModel, ExportModel, HelpModel, LibraryModel, RenderJobsModel,
-    RetargetModel, RoughPlanModel, TiltModel, ViewportModel, harness_support,
+    BodyColorEditorModel, ExportModel, LibraryModel, RenderJobsModel, RetargetModel,
+    RoughPlanModel, TiltModel, ViewportModel, harness_routes::control, harness_support,
 };
 use slint::{ComponentHandle, Model};
 use std::{
     collections::{HashMap, HashSet},
-    ops::ControlFlow,
     time::Duration,
 };
-use uiprobe::{AccessibleRole, backend::wait_until_labeled, report::Report, timing};
+use uiprobe::{AccessibleRole, report::Report};
+
+pub(super) mod passes;
 
 /// Logical size of the main window during the overlay passes. Slint's `is_visible` is clip-aware:
 /// a control scrolled out of a `ScrollView` (an inspector tab, a dialog) is not enumerated, so
@@ -80,12 +89,12 @@ pub fn pieces() -> Vec<Piece> {
     ));
     // One piece per secondary-window pass.
     let passes: [super::Pass; 6] = [
-        ("help", help_pass),
-        ("help-after-back", help_back_pass),
-        ("compare", compare_pass),
-        ("planner", planner_pass),
-        ("locate", locate_pass),
-        ("rig", rig_pass),
+        ("help", passes::help_pass),
+        ("help-after-back", passes::help_back_pass),
+        ("compare", passes::compare_pass),
+        ("planner", passes::planner_pass),
+        ("locate", passes::locate_pass),
+        ("rig", passes::rig_pass),
     ];
     for (name, pass) in passes {
         all.push(Piece::new(format!("window:{name}"), existing_install, pass));
@@ -93,7 +102,7 @@ pub fn pieces() -> Vec<Piece> {
     all.push(Piece::new(
         "coverage_rough_colour_window",
         existing_install,
-        rough_colour_window,
+        passes::rough_colour_window,
     ));
     all
 }
@@ -102,90 +111,53 @@ pub fn pieces() -> Vec<Piece> {
 // Fields
 // ---------------------------------------------------------------------------------------------
 
-/// Touches every enabled text field, slider and spin box in `view` and records it. A text field is
-/// set to the value it already holds; a slider or spin box is stepped up and back down. These
-/// roles are not "clickable", so the smoke engine never reaches them. Returns how many were
-/// touched.
-pub(super) fn touch_fields(view: &WindowView, admit: &dyn Fn(&Control) -> bool) -> usize {
-    let mut touched = 0;
-    for control in view.controls() {
-        if !control.enabled || control.width <= 0.0 || control.height <= 0.0 || !admit(&control) {
-            continue;
-        }
-        let handle = &control.handle;
-        match control.role {
-            AccessibleRole::TextInput => {
-                let current = handle.accessible_value().unwrap_or_default();
-                handle.set_accessible_value(current);
-            }
-            AccessibleRole::Slider | AccessibleRole::Spinbox => {
-                handle.invoke_accessible_increment_action();
-                handle.invoke_accessible_decrement_action();
-            }
-            _ => continue,
-        }
-        coverage::record_touch(handle);
-        coverage::record_wrappers(&view.root, handle, true);
-        record_enclosing_sites(&view.root, handle);
-        touched += 1;
-    }
-    pump(150);
-    touched
+/// Touches enabled fields in the current overlay or secondary window.
+pub(super) fn touch_fields(
+    scope: &dyn Fn() -> Option<WindowView>,
+    whole: &WindowView,
+    window: &slint::Window,
+    deny: &[DenyRule],
+    admit: &dyn Fn(&Control) -> bool,
+) -> (usize, Vec<String>) {
+    touch_fields_with_deferred(scope, whole, window, deny, admit, None)
 }
 
-/// Records the ids of the enclosing elements of `field` that have an id and no interactive role.
-/// These are the sites of field wrappers whose root is larger than the field (a caption or a
-/// label beside it, as in `RoughField` or `SavedPlanCard`), which `coverage::record_wrappers`
-/// misses because it only looks inside the field's own rectangle. A wrapper holds one interactive
-/// element, so containing the field marks it as used. Plain containers on the way are recorded
-/// too; they match no inventory entry.
-pub(super) fn record_enclosing_sites(root: &ElementHandle, field: &ElementHandle) {
-    let at = field.absolute_position();
-    let size = field.size();
-    if size.width <= 0.0 || size.height <= 0.0 || !root.is_valid() {
-        return;
-    }
-    let role = field.accessible_role();
-    let is_field = |element: &ElementHandle| {
-        let p = element.absolute_position();
-        let s = element.size();
-        element.accessible_role() == role
-            && (p.x - at.x).abs() < 0.6
-            && (p.y - at.y).abs() < 0.6
-            && (s.width - size.width).abs() < 0.6
-            && (s.height - size.height).abs() < 0.6
-    };
-    let mut ids: Vec<String> = Vec::new();
-    let _: Option<()> = root.visit_descendants(|element| {
-        let p = element.absolute_position();
-        let s = element.size();
-        let encloses = p.x <= at.x + 0.6
-            && p.y <= at.y + 0.6
-            && p.x + s.width + 0.6 >= at.x + size.width
-            && p.y + s.height + 0.6 >= at.y + size.height;
-        let plain = element
-            .accessible_role()
-            .is_none_or(|r| r == AccessibleRole::None);
-        if encloses
-            && plain
-            && let Some(id) = element.id().filter(|id| !id.is_empty())
-            && element
-                .visit_descendants(|inner| {
-                    if is_field(&inner) {
-                        ControlFlow::Break(())
-                    } else {
-                        ControlFlow::Continue(())
-                    }
-                })
-                .is_some()
-        {
-            ids.push(id.to_string());
+fn touch_fields_with_deferred(
+    scope: &dyn Fn() -> Option<WindowView>,
+    whole: &WindowView,
+    window: &slint::Window,
+    deny: &[DenyRule],
+    admit: &dyn Fn(&Control) -> bool,
+    deferred_key: Option<&str>,
+) -> (usize, Vec<String>) {
+    let outcome = driving::touch_scoped_fields(
+        whole,
+        window,
+        scope,
+        &|control| {
+            admit(control) && (control.role != AccessibleRole::Combobox || !left_alone(deny, control))
+        },
+        deferred_key,
+    );
+    pump(150);
+    outcome
+}
+
+/// Whether a rule names `control`, compared as the smoke engine compares.
+pub(super) fn left_alone(rules: &[DenyRule], control: &Control) -> bool {
+    rules.iter().any(|rule| {
+        let text = match rule.field {
+            DenyField::Label => &control.label,
+            DenyField::Id => &control.id,
         }
-        ControlFlow::Continue(())
-    });
-    for id in ids {
-        coverage::record_site_id(&id);
-    }
+        .to_lowercase();
+        let pattern = rule.pattern.to_lowercase();
+        match rule.mode {
+            DenyMatch::Exact => text == pattern,
+            DenyMatch::StartsWith => text.starts_with(&pattern),
+            DenyMatch::Contains => text.contains(&pattern),
+        }
+    })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -204,11 +176,9 @@ pub(super) fn launch_base(
     }
     app.relaunch(profile, seed)?;
     if matches!(base, Base::Design | Base::Edited) {
-        let ui = app.ui().clone_strong();
-        if !dialogs::make_template_design(&ui) {
-            return Err("no template design could be created".to_owned());
-        }
-        if base == Base::Edited && !dialogs::nudge_first_tier(&ui) {
+        try_template(app, Card::First)
+            .map_err(|why| format!("no template design could be created: {why}"))?;
+        if base == Base::Edited && !dialogs::nudge_first_tier(app.ui()) {
             return Err("tier 0 could not be edited".to_owned());
         }
         // A design that lands in the editor shows the Design place on its Tiers tab (one
@@ -221,73 +191,42 @@ pub(super) fn launch_base(
     Ok(())
 }
 
-/// The fixture library with the first row selected.
+/// Waits for real catalogue measurements with room for every filter's keyboard step.
+pub(super) fn live_filter_ranges(app: &HarnessApp) -> Result<(), String> {
+    let model = app.ui().global::<LibraryModel>();
+    reach("the library publishes nondegenerate filter ranges", WORKER, || {
+        model.get_diagram_list().row_count() >= 2
+            && !model.get_searching()
+            && model.get_ri_bounds_max() - model.get_ri_bounds_min() > 0.01
+            && model.get_lw_bounds_max() - model.get_lw_bounds_min() > 0.01
+            && model.get_volume_bounds_max() - model.get_volume_bounds_min() > 0.001
+            && model.get_facets_bounds_max() - model.get_facets_bounds_min() > 1.0
+    })
+}
+
+/// The library with the fixture designs, the first one selected and open.
+///
+/// What the shutdown before it found wrong is reported by the next health check.
 pub(super) fn launch_library(
     app: &mut HarnessApp,
     profile: &Profile,
     seed: &SettingsSeed,
 ) -> Result<(), String> {
-    timing::time("relaunch", || launch_library_inner(app, profile, seed))
-}
-
-fn launch_library_inner(
-    app: &mut HarnessApp,
-    profile: &Profile,
-    seed: &SettingsSeed,
-) -> Result<(), String> {
-    app.shutdown();
-    profile.wipe_app_data();
-    profile.seed_settings(seed);
-    harness_support::clear_picker_answers();
-    let designs = sample_designs();
-    seed_library(profile, &designs)?;
-    *app = HarnessApp::launch()?;
+    relaunch_on_designs(app, profile, seed, &library_designs())?;
     let ui = app.ui().clone_strong();
-    let wanted = designs.len();
-    let library = || ui.global::<LibraryModel>();
-    let list = || library().get_diagram_list();
-    // The start-up load takes two worker hops: the status turns to "Database loaded: N ..." and
-    // then the rows follow after a 120 ms (mock time) debounce, which `wait_until` pumps.
-    let loaded = |rows: usize| {
-        library()
-            .get_status_message()
-            .to_string()
-            .starts_with("Database loaded:")
-            && rows >= wanted
-    };
-    let mut ok = wait_until_labeled("library-load", Duration::from_secs(3), || {
-        loaded(list().row_count())
-    });
-    if !ok && list().row_count() == 0 {
-        // Ask for the list the way a filter change does, then keep waiting.
-        library().invoke_filters_changed();
-        ok = wait_until_labeled("library-load", Duration::from_secs(10), || {
-            loaded(list().row_count())
-        });
-    } else if !ok {
-        ok = wait_until_labeled("library-load", Duration::from_secs(10), || {
-            loaded(list().row_count())
-        });
-    }
-    if !ok {
-        let message = format!(
-            "LibraryModel.diagram_list held {} of {wanted} seeded rows, status {:?}",
-            list().row_count(),
-            library().get_status_message().to_string()
-        );
-        if list().row_count() == 0 {
-            return Err(message);
-        }
-        // Partial list: report the state and press what is there.
-        println!("ui-harness:   {message}");
-    }
-    if let Some(row) = list().row_data(0) {
-        ui.global::<LibraryModel>().invoke_select_diagram(row.id);
-        pump(300);
-        // A selection that rests opens its design for editing: the state settles after it landed.
-        super::setups::wait_click_open(&ui);
-    }
-    Ok(())
+    let library = ui.global::<LibraryModel>();
+    let first = library
+        .get_diagram_list()
+        .row_data(0)
+        .ok_or("the library lists no design")?
+        .id;
+    library.invoke_select_diagram(first);
+    reach("the first design is selected", WORKER, || {
+        library.get_selected_entry_id() == first
+    })?;
+    // A selection that rests opens its design for editing: the state settles after it landed.
+    super::setups::wait_click_open(&ui)?;
+    dialogs::close_preview_offer(app)
 }
 
 /// The subtree view of the component `name` (the element that IS it or INHERITS it: an inlined
@@ -315,16 +254,42 @@ fn key_counts(view: &WindowView) -> HashMap<String, usize> {
     counts
 }
 
+/// Waits until the background work that touching a field starts has ended: the engine reads the
+/// controls' enabled state right after it.
+fn field_work_ended(app: &HarnessApp) -> Result<(), String> {
+    // A touched color slider starts a background match; "Apply Color" is disabled while it runs.
+    let colour = app.ui().global::<BodyColorEditorModel>();
+    reach(
+        "the color match after the field visit has ended",
+        Duration::from_secs(30),
+        || !colour.get_busy(),
+    )?;
+    // Likewise a touched Retarget field restarts the change's check (validity 1 while it runs,
+    // plus a 120 ms debounce before it starts), and Apply is dimmed until it ends.
+    let retarget = app.ui().global::<RetargetModel>();
+    if retarget.get_is_open() {
+        pump(250);
+        reach(
+            "the Retarget check after the field visit has ended",
+            Duration::from_secs(20),
+            || retarget.get_validity_state() != 1 && !retarget.get_is_busy(),
+        )?;
+    }
+    pump(100);
+    Ok(())
+}
+
 /// [`SmokeHost`] for one overlay state: restore = relaunch, base, open route, fields (once).
 ///
-/// A scope that is a popup is found by difference: the keys of the controls the popup added to
-/// the main window (`admitted`) are the only ones the engine enumerates, over the whole window.
+/// The difference-based overlay scopes restrict the main window by the controls
+/// the opener added. An explicit menu uses only the top native popup's subtree.
 struct OverlayHost<'a> {
     app: &'a mut HarnessApp,
     profile: &'a Profile,
     seed: &'a SettingsSeed,
     state: &'a State,
     report: &'a mut Report,
+    leftovers: Leftovers,
     fields_done: bool,
     admitted: Option<HashSet<String>>,
 }
@@ -335,91 +300,148 @@ impl OverlayHost<'_> {
             .as_ref()
             .is_none_or(|keys| keys.contains(&control.key()))
     }
+
+    fn open_state(&mut self) -> Result<(), String> {
+        self.leftovers.begin();
+        let launched = launch_base(self.app, self.profile, self.seed, self.state.base);
+        self.leftovers
+            .report(self.app, self.report, "before the state was opened");
+        launched?;
+        self.app.set_size(TALL.0, TALL.1);
+        let before = key_counts(&self.app.main_view());
+        let opened = (self.state.open)(self.app)
+            .map_err(|why| format!("the state {:?} was not reached: {why}", self.state.name));
+        pump(300);
+        self.leftovers.report(self.app, self.report, "opening");
+        opened?;
+        self.admitted = None;
+        if let Scope::Menu(title) = self.state.scope {
+            self.menu_view(title)?;
+            return Ok(());
+        }
+        let shown = matches!(
+            self.state.scope,
+            Scope::Component(name) if find_scope(self.app, name).is_some()
+        );
+        let added: HashSet<String> = key_counts(&self.app.main_view())
+            .into_iter()
+            .filter(|(key, count)| *count > before.get(key).copied().unwrap_or(0))
+            .map(|(key, _)| key)
+            .collect();
+        if let Some(why) = self
+            .state
+            .scope
+            .problem(self.state.name, shown, added.len())
+        {
+            return Err(why);
+        }
+        if matches!(self.state.scope, Scope::Popup(_)) {
+            self.admitted = Some(added);
+        }
+        Ok(())
+    }
+
+    fn menu_view(&self, title: &str) -> Result<WindowView, String> {
+        driving::top_menu_scope(&self.app.main_view(), self.app.ui().window(), title)
+            .map_err(|why| format!("the state {:?}: {why}", self.state.name))
+    }
+
+    fn touch_overlay_fields(&mut self, deferred_key: Option<&str>) -> Result<(), String> {
+        let whole = self.app.main_view();
+        let (touched, problems) = touch_fields_with_deferred(
+            &|| self.views().into_iter().next(),
+            &whole,
+            self.app.ui().window(),
+            self.state.deny,
+            &|c| self.admits_control(c),
+            deferred_key,
+        );
+        println!(
+            "ui-harness:   overlay {}: {touched} field(s) touched",
+            self.state.name
+        );
+        let label = self.state.name;
+        crate::support::effects::report_field_problems(self.report, label, problems);
+        let settled = field_work_ended(self.app);
+        // Read after the waits, so what the background work of a touched field says counts.
+        self.leftovers
+            .report(self.app, self.report, "touching the fields");
+        settled
+    }
+
+    fn material_template_key(&self) -> Result<Option<String>, String> {
+        if !matches!(self.state.scope, Scope::Component("MaterialEditorDialog")) {
+            return Ok(None);
+        }
+        let view = self.views().into_iter().next().ok_or("the material editor scope is absent")?;
+        let selector = control::Control::named("Preset Template")
+            .role(AccessibleRole::Combobox)
+            .inside_component("MaterialTemplateSelector");
+        let matches = selector.find_all(&view);
+        let controls = view.controls();
+        match matches.as_slice() {
+            [] if controls.iter().any(|control| {
+                control.enabled && control.role == AccessibleRole::Combobox
+                    && control.label == selector.label()
+            }) => Err("the enabled material template field has no identifiable selector scope".to_owned()),
+            [] => Ok(None),
+            [handle] => {
+                let key = Control::from_handle(handle.clone())
+                    .ok_or("the material template does not expose a field")?.key();
+                if controls.iter().filter(|control| control.key() == key).count() != 1 {
+                    return Err("the material template field key is ambiguous in its editor".to_owned());
+                }
+                Ok(Some(key))
+            }
+            _ => Err("more than one material template selector is mounted".to_owned()),
+        }
+    }
 }
 
 impl SmokeHost for OverlayHost<'_> {
     fn restore(&mut self) -> Result<Vec<WindowView>, String> {
-        launch_base(self.app, self.profile, self.seed, self.state.base)?;
-        self.app.set_size(TALL.0, TALL.1);
-        let before = key_counts(&self.app.main_view());
-        (self.state.open)(self.app);
-        pump(300);
-        self.app.ui().set_toast_visible(false);
-        self.admitted = None;
-        if let Some(name) = self.state.scope
-            && find_scope(self.app, name).is_none()
-        {
-            let after = key_counts(&self.app.main_view());
-            let added: HashSet<String> = after
-                .into_iter()
-                .filter(|(key, count)| *count > before.get(key).copied().unwrap_or(0))
-                .map(|(key, _)| key)
-                .collect();
-            // Once per pass, not once per restore (a pass restores dozens of times).
-            if !self.fields_done {
-                println!(
-                    "ui-harness:   overlay {}: scope {name} is a popup or not open; {} new control key(s) taken by difference",
-                    self.state.name,
-                    added.len()
-                );
-            }
-            self.admitted = Some(added);
-        }
+        self.open_state()?;
         if !self.fields_done {
             self.fields_done = true;
-            let views = self.views();
-            let touched: usize = views
-                .iter()
-                .map(|view| touch_fields(view, &|c| self.admits_control(c)))
-                .sum();
-            println!(
-                "ui-harness:   overlay {}: {touched} field(s) touched",
-                self.state.name
-            );
-            self.app.ui().set_toast_visible(false);
-            // A touched color slider starts a background match; "Apply Color" is disabled while
-            // it runs, and the engine reads the controls' enabled state right after this.
-            let colour = self.app.ui().global::<BodyColorEditorModel>();
-            let _ = wait_until(Duration::from_secs(30), || !colour.get_busy());
-            // Likewise a touched Retarget field restarts the change's check (validity 1 while it
-            // runs, plus a 120 ms debounce before it starts), and Apply is dimmed until it ends.
-            let retarget = self.app.ui().global::<RetargetModel>();
-            if retarget.get_is_open() {
-                pump(250);
-                let _ = wait_until(Duration::from_secs(20), || {
-                    retarget.get_validity_state() != 1 && !retarget.get_is_busy()
-                });
+            let deferred_key = self.material_template_key()?;
+            self.touch_overlay_fields(deferred_key.as_deref())?;
+            if deferred_key.is_some() {
+                // Template picks overwrite the draft. Returning the selector to Custom keeps
+                // those optics, so rebuild the prescribed state before pressing its buttons.
+                self.open_state()?;
             }
-            pump(100);
+        }
+        if let Scope::Menu(title) = self.state.scope {
+            return self.menu_view(title).map(|view| vec![view]);
         }
         Ok(self.views())
     }
 
     fn views(&self) -> Vec<WindowView> {
-        let full = || self.app.main_view();
-        let view = match (self.state.scope, &self.admitted) {
-            (Some(name), None) => find_scope(self.app, name).unwrap_or_else(full),
-            _ => full(),
-        };
-        vec![view]
+        match self.state.scope {
+            // A component that a press closed has no view: the engine restores.
+            Scope::Component(name) => find_scope(self.app, name).into_iter().collect(),
+            Scope::Window | Scope::Popup(_) => vec![self.app.main_view()],
+            Scope::Menu(title) => self.menu_view(title).into_iter().collect(),
+        }
     }
 
     fn admits(&self, control: &Control) -> bool {
-        self.admits_control(control)
+        smoke::engine_presses(control) && self.admits_control(control)
     }
 
     fn notice(&mut self) -> Option<(String, String)> {
-        let ui = self.app.ui();
-        ui.get_toast_visible().then(|| {
-            (
-                ui.get_toast_type().to_string(),
-                ui.get_toast_message().to_string(),
-            )
-        })
+        let told = self.app.error_notice(&[])?;
+        // What the state shows on purpose also answers a press made in it.
+        if self.state.expects.iter().any(|start| told.1.starts_with(start)) {
+            self.app.clear_notice();
+            return None;
+        }
+        Some(told)
     }
 
     fn clear_notice(&mut self) {
-        self.app.ui().set_toast_visible(false);
+        self.app.clear_notice();
     }
 
     fn main_alive(&self) -> bool {
@@ -436,12 +458,17 @@ impl SmokeHost for OverlayHost<'_> {
 }
 
 /// One pass per state.
-pub(super) fn run_states(ctx: &mut Ctx<'_>, states: &[State]) {
+pub(in crate::scenarios) fn run_states(ctx: &mut Ctx<'_>, states: &[State]) -> usize {
+    let mut activated = 0;
     for state in states {
         let mut config = pleochroma_smoke(format!("overlay: {}", state.name));
-        config.deny = OVERLAY_DENY.to_vec();
+        config.deny = smoke::deny_rules(smoke::COMMON_DENY);
         config.extra_deny = state.deny.to_vec();
+        // A pass over one component presses what its scope or its popup holds; the popup's own
+        // surface must not hide it.
+        config.skip_blocked = matches!(state.scope, Scope::Window);
         config.scope_may_close = true;
+        let before = ctx.report.len();
         let outcome = {
             let mut host = OverlayHost {
                 app: &mut *ctx.app,
@@ -449,53 +476,71 @@ pub(super) fn run_states(ctx: &mut Ctx<'_>, states: &[State]) {
                 seed: &ctx.seed,
                 state,
                 report: &mut *ctx.report,
+                leftovers: Leftovers::new(state.name, state.expects, &ctx.private_words),
                 fields_done: false,
                 admitted: None,
             };
             smoke::run(&mut host, &config)
         };
-        println!(
-            "ui-harness:   smoke {}: {} control(s), {} activated, {} denied, {} gone, {} closed the overlay, {} restore(s)",
-            config.state,
-            outcome.enumerated,
-            outcome.activated,
-            outcome.denied,
-            outcome.gone,
-            outcome.closed,
-            outcome.restores
-        );
-        ctx.check_health(&config.state);
+        smoke::finish_pass(ctx, &config.state, &outcome, before);
+        activated += outcome.activated;
+        if ctx.app.is_open() {
+            ctx.check_health(&config.state);
+        } else {
+            ctx.check_process(&config.state);
+        }
     }
+    activated
 }
 
 // ---------------------------------------------------------------------------------------------
 // The Export split button
 // ---------------------------------------------------------------------------------------------
 
-/// Presses the first clickable element labelled `label` of element type `kind`.
-fn press_typed(app: &HarnessApp, label: &str, kind: &str) -> bool {
-    let target = app.main_view().by_label(label).into_iter().find(|e| {
-        e.accessible_role()
-            .is_some_and(crate::support::query::is_clickable_role)
-            && e.type_name().is_some_and(|t| t.as_str() == kind)
+/// Exports run a save-time solve, the HTML sheet's four 1600 x 1257 renderings and the
+/// catalogue measurement; under coverage instrumentation that can exceed ten seconds.
+const EXPORT_WRITE_WAIT: Duration = Duration::from_secs(60);
+
+/// Waits for the export at `path` and reads it back as a file of its kind. A missing, empty or
+/// malformed output is a finding, not a note. An export is published in one step, so a file that
+/// can be seen is complete. `false` with the finding.
+fn export_written(
+    ctx: &mut Ctx<'_>,
+    scenario: &str,
+    label: &str,
+    extension: &str,
+    path: &std::path::Path,
+) -> bool {
+    let written = wait_until(EXPORT_WRITE_WAIT, || {
+        std::fs::metadata(path).is_ok_and(|meta| meta.len() > 0)
     });
-    let Some(element) = target else {
-        return false;
+    let problem = if written {
+        std::fs::read(path).map_or_else(
+            |e| Some(format!("the file cannot be read: {e}")),
+            |bytes| crate::support::effects::export_problem(extension, &bytes),
+        )
+    } else {
+        Some(format!("no non-empty file at {}", path.display()))
     };
-    coverage::record_activation(&element);
-    element.invoke_accessible_default_action();
-    pump(300);
-    true
+    if let Some(problem) = &problem {
+        crate::support::effects::failure(&format!("{scenario}: {label} export"));
+        ctx.report.add_simple(
+            "MainWindow",
+            "export-output",
+            format!("{scenario}: {label}: {problem}"),
+        );
+    }
+    problem.is_none()
 }
 
 /// Opens the File menu of the editor's command bar and presses its four export items, each with a
 /// queued answer for the file dialog (a path in the profile's scratch folder). Proves the menu
-/// opens and each item reaches its writer; a missing file is a note (the item may write beside
-/// the chosen name).
+/// opens and each item reaches its writer, and that the chosen file holds a parsable export (a
+/// missing or malformed file is an `export-output` finding).
 ///
 /// The picture toolbar's Export menu is `coverage_export_toolbar_menu`, below.
 fn export_menu(ctx: &mut Ctx<'_>) {
-    if !dialogs::create_template_design(ctx) {
+    if !template_design(ctx, Card::First) {
         return;
     }
     edit_tab(ctx.app);
@@ -509,37 +554,34 @@ fn export_menu(ctx: &mut Ctx<'_>) {
         let path = ctx.scratch_file(&format!("harness_export.{extension}"));
         let _ = std::fs::remove_file(&path);
         harness_support::queue_picker_path(path.clone());
-        let opened = press_typed(ctx.app, "File", "Rectangle");
-        ctx.expect(
-            opened,
-            "export-menu-opens",
-            "the File menu button was not found on the Tiers tab",
-        );
-        if !opened {
-            break;
-        }
-        // A menu row is a `FileMenuItem` (a `Rectangle` component), the button a plain Rectangle.
-        let pressed = press_typed(ctx.app, label, "FileMenuItem");
-        ctx.expect(
-            pressed,
-            "export-menu-item",
-            format!("the Export menu shows no item {label:?}"),
-        );
-        if pressed && !wait_until(Duration::from_secs(10), || path.exists()) {
-            ctx.report.note(format!(
-                "coverage_export_menu: {label} wrote no file at {} (it may name its own file beside it)",
-                path.display()
-            ));
+        // A menu row is a `KitMenuItem`, the button a `BarButton`.
+        let pressed = open_with(ctx.app, control::Control::named("File").kind("BarButton"), label)
+            .and_then(|()| driving::press(ctx.app, control::Control::named(label).kind("KitMenuItem")));
+        match pressed {
+            Ok(credit) => {
+                let written =
+                    export_written(ctx, "coverage_export_menu", label, extension, &path);
+                credit.judge(written);
+            }
+            Err(why) => {
+                ctx.expect(false, "export-menu-item", format!("{label:?}: {why}"));
+            }
         }
         harness_support::clear_picker_answers();
         ctx.check_health(label);
     }
 }
 
-/// Opens the picture toolbar's Export menu with the Export button; `true` once the menu shows.
-fn open_toolbar_export_menu(app: &HarnessApp) -> bool {
-    let _ = press(app, "Export", Some("ExportButton")) || press(app, "Export", None);
-    app.main_view().has("Export Menu")
+/// Opens the picture toolbar's Export menu with the Export button and waits until it shows.
+fn open_toolbar_export_menu(app: &HarnessApp) -> Result<(), String> {
+    let button = control::Control::named("Export");
+    let credit = driving::press(app, button.kind("ExportButton"))
+        .or_else(|_| driving::press(app, button))?;
+    let shown = reach("the Export menu is open", WORKER, || {
+        app.main_view().has("Export Menu")
+    });
+    credit.judge(shown.is_ok());
+    shown
 }
 
 /// The picture toolbar's Export menu: the Export button opens it, and each of its four rows
@@ -548,7 +590,7 @@ fn open_toolbar_export_menu(app: &HarnessApp) -> bool {
 /// for the file dialog like the File menu's items in [`export_menu`]; the others open a window or
 /// a panel, which the piece closes again.
 fn export_toolbar_menu(ctx: &mut Ctx<'_>) {
-    if !dialogs::create_template_design(ctx) {
+    if !template_design(ctx, Card::First) {
         return;
     }
     edit_tab(ctx.app);
@@ -566,19 +608,14 @@ fn export_toolbar_menu(ctx: &mut Ctx<'_>) {
     let tilt = ui.global::<TiltModel>();
     let jobs = ui.global::<RenderJobsModel>();
     let rows = [
-        "Picture\u{2026}",
-        "Tilt Video\u{2026}",
-        "Cutting Sheet (PDF)\u{2026}",
-        "Render Jobs\u{2026}",
+        "Picture...",
+        "Tilt Video...",
+        "Cutting Sheet (PDF)...",
+        "Render Jobs...",
     ];
     for label in rows {
-        let shown = open_toolbar_export_menu(ctx.app);
-        ctx.expect(
-            shown,
-            "export-toolbar-menu-opens",
-            "the Export button opened no Export Menu on the Design place",
-        );
-        if !shown {
+        if let Err(why) = open_toolbar_export_menu(ctx.app) {
+            ctx.expect(false, "export-toolbar-menu-opens", why);
             break;
         }
         let path = ctx.scratch_file("harness_toolbar_cutting_sheet.pdf");
@@ -586,44 +623,37 @@ fn export_toolbar_menu(ctx: &mut Ctx<'_>) {
             let _ = std::fs::remove_file(&path);
             harness_support::queue_picker_path(path.clone());
         }
-        let pressed = press(ctx.app, label, None);
-        ctx.expect(
-            pressed,
-            "export-toolbar-menu-row",
-            format!("the Export Menu shows no row {label:?}"),
-        );
-        if !pressed {
-            continue;
-        }
+        let credit = match driving::press(ctx.app, control::Control::named(label)) {
+            Ok(credit) => credit,
+            Err(why) => {
+                ctx.expect(false, "export-toolbar-menu-row", why);
+                continue;
+            }
+        };
         let reached = match label {
-            "Picture\u{2026}" => {
+            "Picture..." => {
                 let on = wait_until(Duration::from_secs(5), || export.get_is_open());
                 export.set_is_open(false);
                 on
             }
-            "Tilt Video\u{2026}" => {
+            "Tilt Video..." => {
                 let on = wait_until(Duration::from_secs(5), || tilt.get_dialog_open());
                 if tilt.get_dialog_open() {
                     tilt.invoke_toggle_dialog();
                 }
                 on
             }
-            "Render Jobs\u{2026}" => {
+            "Render Jobs..." => {
                 let on = wait_until(Duration::from_secs(5), || jobs.get_panel_open());
                 jobs.set_panel_open(false);
                 on
             }
             _ => {
                 // The sheet is written beside the chosen name when the item names its own file.
-                if !wait_until(Duration::from_secs(10), || path.exists()) {
-                    ctx.report.note(format!(
-                        "coverage_export_toolbar_menu: {label} wrote no file at {} (it may name its own file beside it)",
-                        path.display()
-                    ));
-                }
-                true
+                export_written(ctx, "coverage_export_toolbar_menu", label, "pdf", &path)
             }
         };
+        credit.judge(reached);
         ctx.expect(
             reached,
             "export-toolbar-menu-effect",
@@ -641,27 +671,7 @@ fn export_toolbar_menu(ctx: &mut Ctx<'_>) {
 
 /// The view of `which` when it is open.
 pub(super) fn secondary_view(which: SecondaryWindow) -> Option<WindowView> {
-    match which {
-        SecondaryWindow::Compare => {
-            harness_support::compare_window().map(|w| WindowView::of("CompareWindow", &w))
-        }
-        SecondaryWindow::RoughPlanner => harness_support::rough_planner_window()
-            .map(|w| WindowView::of("RoughPlannerWindow", &w)),
-        SecondaryWindow::Locate => {
-            harness_support::locate_window().map(|w| WindowView::of("LocateWindow", &w))
-        }
-        SecondaryWindow::Rig => {
-            harness_support::rig_window().map(|w| WindowView::of("RigWindow", &w))
-        }
-        SecondaryWindow::RoughColor => {
-            harness_support::rough_color_window().map(|w| WindowView::of("RoughColourWindow", &w))
-        }
-        SecondaryWindow::Help => {
-            harness_support::help_window().map(|w| WindowView::of("HelpWindow", &w))
-        }
-        SecondaryWindow::ColorPattern => harness_support::color_pattern_window()
-            .map(|w| WindowView::of("ColorPatternWindow", &w)),
-    }
+    which.shown_window().map(|shown| shown.view)
 }
 
 /// Waits (real time, 10 s) until `which` is open.
@@ -673,268 +683,23 @@ pub(super) fn wait_open(which: SecondaryWindow) -> bool {
 
 /// Makes `which` tall (default width kept) so its scroll areas show all their content, then lets
 /// the layout settle. Does nothing when the window is not open.
-pub(super) fn grow(which: SecondaryWindow) {
-    macro_rules! tall {
-        ($window:expr) => {
-            if let Some(w) = $window {
-                let width = w.window().size().width as f32 / w.window().scale_factor().max(1.0);
-                w.window()
-                    .set_size(slint::LogicalSize::new(width, TALL_HEIGHT));
-            }
-        };
-    }
-    match which {
-        SecondaryWindow::Compare => tall!(harness_support::compare_window()),
-        SecondaryWindow::RoughPlanner => tall!(harness_support::rough_planner_window()),
-        SecondaryWindow::Locate => tall!(harness_support::locate_window()),
-        SecondaryWindow::Rig => tall!(harness_support::rig_window()),
-        SecondaryWindow::RoughColor => tall!(harness_support::rough_color_window()),
-        SecondaryWindow::Help => tall!(harness_support::help_window()),
-        SecondaryWindow::ColorPattern => tall!(harness_support::color_pattern_window()),
+pub(in crate::scenarios) fn grow(which: SecondaryWindow) {
+    if let Some(shown) = which.shown_window() {
+        let window = shown.window();
+        let width = window.size().width as f32 / window.scale_factor().max(1.0);
+        window.set_size(slint::LogicalSize::new(width, TALL_HEIGHT));
     }
     pump(100);
 }
 
-/// Grows `which` and touches its fields once (`done` remembers it across the engine's restores).
-pub(super) fn touch_secondary(which: SecondaryWindow, done: &mut bool) {
-    grow(which);
-    if *done {
-        return;
-    }
-    if let Some(view) = secondary_view(which) {
-        *done = true;
-        let touched = touch_fields(&view, &|_| true);
-        println!("ui-harness:   {}: {touched} field(s) touched", view.name);
-    }
-}
-
-/// Opens the Rough Planner from the main window; `true` once it is showing.
-pub(super) fn open_planner(app: &HarnessApp) -> bool {
+/// Opens the Rough Planner from the main window and waits until it shows.
+pub(in crate::scenarios) fn open_planner(app: &HarnessApp) -> Result<(), String> {
     app.ui().global::<RoughPlanModel>().invoke_open();
-    wait_open(SecondaryWindow::RoughPlanner)
-}
-
-// The Help window with a search done and a second topic opened (Back and Forward have somewhere
-// to go), the Rough Planner with a block rough, a cut and an inclusion, the Locate window and
-// the Rig window: a smoke pass and a field pass in each, one piece per pass (see `pieces`).
-
-fn help_pass(ctx: &mut Ctx<'_>) {
-    let mut done = false;
-    let mut prepare = |app: &mut HarnessApp| {
-        let ui = app.ui().clone_strong();
-        ui.global::<HelpModel>().invoke_open_context_help();
-        if !wait_open(SecondaryWindow::Help) {
-            return;
-        }
-        ui.global::<HelpModel>()
-            .invoke_open_topic("05-solving#what-solve-does".into());
-        pump(300);
-        if let Some(window) = harness_support::help_window() {
-            let model = window.global::<HelpModel>();
-            model.set_search_text("facet".into());
-            model.invoke_search("facet".into());
-            let _ = wait_until(Duration::from_secs(10), || model.get_hits().row_count() > 0);
-        }
-        touch_secondary(SecondaryWindow::Help, &mut done);
-    };
-    let _stats = ctx.smoke_secondary(SecondaryWindow::Help, "searched, topic open", &mut prepare);
-    ctx.check_health("Help window pass");
-}
-
-/// The Help window after Back: the history has a page to go forward to, so Forward is enabled
-/// (`HelpModel.can_forward`) and the engine can press it.
-fn help_back_pass(ctx: &mut Ctx<'_>) {
-    let mut done = false;
-    let mut prepare = |app: &mut HarnessApp| {
-        let ui = app.ui().clone_strong();
-        ui.global::<HelpModel>().invoke_open_context_help();
-        if !wait_open(SecondaryWindow::Help) {
-            return;
-        }
-        let model = ui.global::<HelpModel>();
-        model.invoke_open_topic("05-solving#what-solve-does".into());
-        pump(200);
-        model.invoke_open_topic("04-editing-tiers#the-tier-form".into());
-        pump(200);
-        if let Some(window) = harness_support::help_window() {
-            window.global::<HelpModel>().invoke_back();
-            pump(200);
-        }
-        touch_secondary(SecondaryWindow::Help, &mut done);
-    };
-    let _stats = ctx.smoke_secondary(SecondaryWindow::Help, "after Back", &mut prepare);
-    ctx.check_health("Help window after Back pass");
-}
-
-/// The visual-compare window on a snapshot of the first library design compared with itself.
-fn compare_pass(ctx: &mut Ctx<'_>) {
-    let profile: &Profile = ctx.profile;
-    let mut done = false;
-    let mut prepare = |app: &mut HarnessApp| {
-        let seed = SettingsSeed::ExistingInstall;
-        if let Err(message) = launch_library(app, profile, &seed) {
-            println!("ui-harness:   compare pass: {message}");
-            return;
-        }
-        let ui = app.ui().clone_strong();
-        // The base's click opened the selected design for editing; Load Selected stands in when
-        // the click held back.
-        if !ui.global::<pleochroma_cut::EditorModel>().get_has_design() {
-            ui.global::<pleochroma_cut::EditorModel>()
-                .invoke_load_selected();
-        }
-        if !wait_until(Duration::from_secs(10), || {
-            ui.global::<pleochroma_cut::EditorModel>().get_has_design()
-        }) {
-            return;
-        }
-        match super::setups::snapshot_and_open_compare(&ui) {
-            Ok(()) => {
-                cancel_started_tilt();
-                touch_secondary(SecondaryWindow::Compare, &mut done);
-            }
-            Err(message) => println!("ui-harness:   compare pass: {message}"),
-        }
-    };
-    let _stats = ctx.smoke_secondary(
-        SecondaryWindow::Compare,
-        "snapshot against itself, tilt average cancelled",
-        &mut prepare,
-    );
-    ctx.check_health("Compare window pass");
-}
-
-/// Compare starts its tilt average by itself, and "Tilt Average" shows only after a Cancel or a
-/// failure. Cancels the run through the window's own callback once the strip shows it going, so
-/// the pass finds the button where a user does; says so when the run had already finished.
-fn cancel_started_tilt() {
-    let Some(window) = harness_support::compare_window() else {
-        return;
-    };
-    let compare = window.global::<CompareModel>();
-    let going = wait_until_labeled("compare-tilt-started", Duration::from_secs(20), || {
-        compare.get_tilt_running() || compare.get_tilt_done()
-    });
-    if going && compare.get_tilt_running() {
-        compare.invoke_tilt_cancelled();
-        pump(200);
-    }
-    if compare.get_tilt_running() || compare.get_tilt_done() || !compare.get_tilt_available() {
-        println!(
-            "ui-harness:   compare pass: no tilt average to cancel (running {}, done {}); \
-             \"Tilt Average\" stays hidden",
-            compare.get_tilt_running(),
-            compare.get_tilt_done()
-        );
+    if wait_open(SecondaryWindow::RoughPlanner) {
+        Ok(())
+    } else {
+        Err("the Rough Planner did not open".to_owned())
     }
 }
 
-fn planner_pass(ctx: &mut Ctx<'_>) {
-    let profile: &Profile = ctx.profile;
-    let mut done = false;
-    let mut prepare = |app: &mut HarnessApp| {
-        let seed = SettingsSeed::ExistingInstall;
-        // The planner works without a library; a library that did not load is reported and the
-        // window is opened over whatever app is running (launch_library leaves none when the
-        // launch itself failed, then the app is relaunched empty).
-        if let Err(message) = launch_library(app, profile, &seed) {
-            println!("ui-harness:   planner pass: {message}");
-            if !app.is_open() && app.relaunch(profile, &seed).is_err() {
-                return;
-            }
-        }
-        if !open_planner(app) {
-            return;
-        }
-        if let Some(window) = harness_support::rough_planner_window() {
-            let model = window.global::<RoughPlanModel>();
-            model.invoke_set_base(0);
-            model.set_rough_x("40".into());
-            model.set_rough_y("30".into());
-            model.set_rough_z("25".into());
-            model.invoke_base_field_committed();
-            pump(250);
-            model.invoke_add_cut(0);
-            harness_support::queue_picker_cancel();
-            model.invoke_add_inclusion();
-            pump(300);
-        }
-        touch_secondary(SecondaryWindow::RoughPlanner, &mut done);
-    };
-    let _stats = ctx.smoke_secondary(
-        SecondaryWindow::RoughPlanner,
-        "block, cut and inclusion",
-        &mut prepare,
-    );
-    ctx.check_health("Rough Planner pass");
-}
-
-fn locate_pass(ctx: &mut Ctx<'_>) {
-    let mut done = false;
-    let mut prepare = |app: &mut HarnessApp| {
-        if !open_planner(app) {
-            return;
-        }
-        pump(300);
-        if let Some(window) = harness_support::rough_planner_window() {
-            window.global::<RoughPlanModel>().invoke_locate_inclusion();
-        }
-        if wait_open(SecondaryWindow::Locate) {
-            touch_secondary(SecondaryWindow::Locate, &mut done);
-        }
-    };
-    let _stats = ctx.smoke_secondary(
-        SecondaryWindow::Locate,
-        "opened from the planner",
-        &mut prepare,
-    );
-    ctx.check_health("Locate window pass");
-}
-
-fn rig_pass(ctx: &mut Ctx<'_>) {
-    let mut done = false;
-    let mut prepare = |app: &mut HarnessApp| {
-        if !open_planner(app) {
-            return;
-        }
-        pump(300);
-        if let Some(window) = harness_support::rough_planner_window() {
-            window.global::<RoughPlanModel>().invoke_locate_inclusion();
-        }
-        if !wait_open(SecondaryWindow::Locate) {
-            return;
-        }
-        if let Some(window) = harness_support::locate_window() {
-            window.invoke_edit_rigs();
-        }
-        if wait_open(SecondaryWindow::Rig) {
-            touch_secondary(SecondaryWindow::Rig, &mut done);
-        }
-    };
-    let _stats = ctx.smoke_secondary(SecondaryWindow::Rig, "opened from Locate", &mut prepare);
-    ctx.check_health("Rig window pass");
-}
-
-/// The Rough colour wizard, opened from the planner.
-fn rough_colour_window(ctx: &mut Ctx<'_>) {
-    use pleochroma_cut::Zoning;
-    let mut done = false;
-    let mut prepare = |app: &mut HarnessApp| {
-        if !open_planner(app) {
-            return;
-        }
-        pump(300);
-        if let Some(window) = harness_support::rough_planner_window() {
-            window.global::<Zoning>().invoke_open_rough_colour();
-        }
-        if wait_open(SecondaryWindow::RoughColor) {
-            touch_secondary(SecondaryWindow::RoughColor, &mut done);
-        }
-    };
-    let _stats = ctx.smoke_secondary(
-        SecondaryWindow::RoughColor,
-        "opened from the planner",
-        &mut prepare,
-    );
-    ctx.check_health("Rough colour wizard pass");
-}
+// The secondary-window passes (Help, Compare, Rough Planner, Locate, Rig, Rough Color wizard) are in `passes`.

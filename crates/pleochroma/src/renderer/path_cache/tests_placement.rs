@@ -16,6 +16,7 @@ fn budget(vram_free: Option<u64>, vram_reserved: u64, ram_available: Option<u64>
         vram_free,
         vram_reserved,
         ram_available,
+        shared_memory: false,
     }
 }
 
@@ -65,7 +66,7 @@ fn the_margin_and_the_headroom_decide_at_the_boundary() {
     let usable = 12 * GIB;
     let exact = usable / 6 * 5;
     assert!(with_margin(exact) <= usable);
-    let fits = budget(Some(usable), 0, None);
+    let fits = budget(Some(usable), 0, Some(RAM_HEADROOM_BYTES + usable));
     assert_eq!(choose_placement(exact, &fits), Placement::Vram);
     // One byte more needs more than the usable bytes.
     let too_big = exact + 8;
@@ -105,6 +106,8 @@ fn reserved_video_memory_is_not_available_to_the_cache() {
     assert_eq!(over.vram_usable(), Some(0));
 }
 
+/// Phase A builds every tile in system RAM, so the video-memory tier needs the host copy to
+/// fit the usable RAM too.
 #[test]
 fn video_memory_needs_the_host_copy_to_fit_system_ram_too() {
     // 10 GiB cache (12 GiB with the margin) on a 24 GiB card, 8 GiB of RAM free: 4 GiB headroom
@@ -117,12 +120,82 @@ fn video_memory_needs_the_host_copy_to_fit_system_ram_too() {
             best_available_bytes: 4 * GIB,
         })
     );
-    // With enough RAM for the host copy it is placed in video memory; with unknown RAM it is
-    // judged by video memory alone.
+    // With enough RAM for the host copy it is placed in video memory.
     let roomy = budget(Some(24 * GIB), 0, Some(32 * GIB));
     assert_eq!(choose_placement(10 * GIB, &roomy), Placement::Vram);
-    let unknown_ram = budget(Some(24 * GIB), 0, None);
-    assert_eq!(choose_placement(10 * GIB, &unknown_ram), Placement::Vram);
+}
+
+const MEMORY_UNKNOWN: Placement = Placement::Off(OffReason::MemoryUnknown);
+
+/// A video-memory cache has a host copy; unknown RAM or one shared pool must leave room
+/// for it.
+#[test]
+fn unknown_ram_does_not_place_in_video_memory() {
+    let required = with_margin(GIB);
+    let unknown = budget(Some(16 * GIB), 0, None);
+    assert_eq!(choose_placement(GIB, &unknown), MEMORY_UNKNOWN);
+    let shared_unknown = MemoryBudget {
+        shared_memory: true,
+        ..unknown
+    };
+    assert_eq!(choose_placement(GIB, &shared_unknown), MEMORY_UNKNOWN);
+    // The premise: the same cache with a known RAM figure that holds the host copy is placed in
+    // video memory.
+    let known = budget(Some(16 * GIB), 0, Some(RAM_HEADROOM_BYTES + required));
+    assert_eq!(choose_placement(GIB, &known), Placement::Vram);
+}
+
+/// A video-memory cache has a host copy; unknown RAM or one shared pool must leave room
+/// for it.
+#[test]
+fn a_shared_memory_gpu_needs_room_for_both_copies() {
+    let required = with_margin(GIB);
+    let shared = |usable_ram: u64| MemoryBudget {
+        vram_free: Some(16 * GIB),
+        vram_reserved: 0,
+        ram_available: Some(RAM_HEADROOM_BYTES + usable_ram),
+        shared_memory: true,
+    };
+    assert_eq!(
+        choose_placement(GIB, &shared(2 * required)),
+        Placement::Vram,
+        "exactly twice fits"
+    );
+    assert_eq!(
+        choose_placement(GIB, &shared(2 * required - 1)),
+        Placement::SystemRam,
+        "one copy fits, two do not"
+    );
+    assert_eq!(
+        choose_placement(GIB, &shared(required - 1)),
+        Placement::Off(OffReason::TooLarge {
+            required_bytes: required,
+            best_available_bytes: required - 1,
+        })
+    );
+    // A separate pool needs one host copy only: the flag is what changes the answer.
+    let separate = budget(Some(16 * GIB), 0, Some(RAM_HEADROOM_BYTES + required));
+    assert_eq!(choose_placement(GIB, &separate), Placement::Vram);
+}
+
+/// The export's path cache is limited to the usable bytes of its tier; pixels of tiles past
+/// the limit are traced.
+#[test]
+fn the_limit_of_a_placement_is_the_usable_bytes_of_its_tier() {
+    let memory = budget(Some(8 * GIB), GIB, Some(RAM_HEADROOM_BYTES + 8 * GIB));
+    assert_eq!(memory.usable_for(&Placement::Vram), Some(7 * GIB));
+    assert_eq!(memory.usable_for(&Placement::SystemRam), Some(8 * GIB));
+    assert_eq!(memory.usable_for(&MEMORY_UNKNOWN), None);
+    // Both copies come out of the RAM on shared memory: each gets half.
+    let shared = MemoryBudget {
+        shared_memory: true,
+        ..memory
+    };
+    assert_eq!(shared.usable_for(&Placement::Vram), Some(4 * GIB));
+    assert_eq!(shared.usable_for(&Placement::SystemRam), Some(8 * GIB));
+    // Video memory without a RAM figure has no limit to give.
+    let unknown_ram = budget(Some(8 * GIB), 0, None);
+    assert_eq!(unknown_ram.usable_for(&Placement::Vram), None);
 }
 
 #[test]
@@ -294,12 +367,14 @@ fn a_cache_that_fires_often_stays_on_and_says_how_often() {
     assert!(!text.contains("traced again"), "{text}");
 }
 
-/// The note of a render that does not keep its cache says what to do instead.
+/// The note of a render that does not keep its cache fits every program that shows it.
 #[test]
-fn the_one_shot_note_names_the_box_and_the_flag() {
+fn the_one_shot_note_names_no_control() {
     assert!(ONE_SHOT_NOTE.starts_with("Path cache: not used, "));
-    assert!(ONE_SHOT_NOTE.contains("keep box under Path Cache"));
-    assert!(ONE_SHOT_NOTE.contains("--persist-cache"));
+    for control in ["--", "box", "tick"] {
+        assert!(!ONE_SHOT_NOTE.contains(control), "{control}");
+    }
+    assert!(!ONE_SHOT_NOTE.ends_with('.'));
     // The benchmark reads these words as "the cache was used".
     assert!(!ONE_SHOT_NOTE.contains("in video memory") && !ONE_SHOT_NOTE.contains("in system RAM"));
 }

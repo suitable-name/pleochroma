@@ -1,10 +1,25 @@
 use super::*;
-use crate::geometry::cuts::StandardGemCuts;
+use crate::{
+    geometry::{cuts::StandardGemCuts, tool::ToolPrimitive},
+    optics::raytracer::Ray,
+};
+
+/// The prepass spawns no thread below the minimum pixel count per thread, never more
+/// threads than rows or than requested, and one per minimum-size block above it.
+#[test]
+fn the_prepass_spawns_no_thread_for_a_small_image() {
+    assert_eq!(scoped_thread_count(32, 64, 64 * 64 - 1), 1);
+    assert_eq!(scoped_thread_count(32, 64, MIN_PIXELS_PER_THREAD), 1);
+    assert_eq!(scoped_thread_count(32, 64, 2 * MIN_PIXELS_PER_THREAD), 2);
+    assert_eq!(scoped_thread_count(0, 64, 100 * MIN_PIXELS_PER_THREAD), 1);
+    assert_eq!(scoped_thread_count(32, 3, 100 * MIN_PIXELS_PER_THREAD), 3);
+    assert_eq!(scoped_thread_count(4, 64, 100 * MIN_PIXELS_PER_THREAD), 4);
+}
 
 #[test]
 fn generate_guide_buffers_is_correctly_sized_and_facet_bounded() {
     let planes = StandardGemCuts::standard_round_brilliant();
-    let camera = Camera::new(0.60, 0.45, 2.4, 42.0);
+    let camera = Camera::new(0.60, 0.45, 2.4, 42.0).expect("a fixed pose is a valid camera");
     let guides = generate_guide_buffers(16, 12, &camera, &planes);
 
     assert_eq!(guides.depth.len(), 16 * 12);
@@ -31,7 +46,7 @@ fn generate_guide_buffers_is_correctly_sized_and_facet_bounded() {
 #[test]
 fn generate_guide_buffers_handles_zero_area_without_panicking() {
     let planes = StandardGemCuts::standard_round_brilliant();
-    let camera = Camera::new(0.0, 0.0, 2.4, 42.0);
+    let camera = Camera::new(0.0, 0.0, 2.4, 42.0).expect("a fixed pose is a valid camera");
     let guides = generate_guide_buffers(0, 0, &camera, &planes);
     assert_eq!(guides.depth.len(), 0);
     assert_eq!(guides.normal.len(), 0);
@@ -44,7 +59,7 @@ fn a_miss_pixel_gets_the_sentinel_depth_and_facet_id() {
     let planes = StandardGemCuts::standard_round_brilliant();
     // Pull the camera far back and look at a corner of a tiny image so at least
     // the corner pixels miss.
-    let camera = Camera::new(0.0, 1.5, 50.0, 5.0);
+    let camera = Camera::new(0.0, 1.5, 50.0, 5.0).expect("a fixed pose is a valid camera");
     let guides = generate_guide_buffers(4, 4, &camera, &planes);
     assert!(
         guides.facet_id.contains(&-1),
@@ -61,7 +76,7 @@ fn a_miss_pixel_gets_the_sentinel_depth_and_facet_id() {
 #[test]
 fn generate_guide_buffers_cancellable_matches_the_non_cancellable_version_when_never_cancelled() {
     let planes = StandardGemCuts::standard_round_brilliant();
-    let camera = Camera::new(0.60, 0.45, 2.4, 42.0);
+    let camera = Camera::new(0.60, 0.45, 2.4, 42.0).expect("a fixed pose is a valid camera");
     let cancel = AtomicBool::new(false);
 
     let expected = generate_guide_buffers(16, 12, &camera, &planes);
@@ -77,7 +92,7 @@ fn generate_guide_buffers_cancellable_matches_the_non_cancellable_version_when_n
 #[test]
 fn cancellable_matches_the_plain_pass_in_every_buffer() {
     let planes = StandardGemCuts::standard_round_brilliant();
-    let camera = Camera::new(0.60, 0.45, 2.4, 42.0);
+    let camera = Camera::new(0.60, 0.45, 2.4, 42.0).expect("a fixed pose is a valid camera");
     let cancel = AtomicBool::new(false);
 
     let expected = generate_guide_buffers_with_index(16, 12, &camera, &planes, 2.42);
@@ -92,10 +107,11 @@ fn cancellable_matches_the_plain_pass_in_every_buffer() {
     assert!(actual.path_sig.iter().any(|&sig| sig != 0));
 }
 
-/// With no planes there is no stone: every pixel carries the miss values.
+/// With no planes there is no stone: every pixel carries the miss values, not the
+/// intersection routine's sentinel hit (depth 1e30, facet 0).
 #[test]
 fn an_empty_plane_list_is_all_miss() {
-    let camera = Camera::new(0.60, 0.45, 2.4, 42.0);
+    let camera = Camera::new(0.60, 0.45, 2.4, 42.0).expect("a fixed pose is a valid camera");
     let guides = generate_guide_buffers_with_index(8, 6, &camera, &[], 2.42);
     let expected = GuideBuffers::miss(8, 6);
     assert_eq!(guides.depth, expected.depth);
@@ -110,14 +126,14 @@ fn an_empty_plane_list_is_all_miss() {
 #[test]
 fn single_thread_and_multi_thread_paths_produce_identical_guides() {
     let planes = StandardGemCuts::standard_round_brilliant();
-    let camera = Camera::new(0.60, 0.45, 2.4, 42.0);
+    let camera = Camera::new(0.60, 0.45, 2.4, 42.0).expect("a fixed pose is a valid camera");
     let cancel = AtomicBool::new(false);
     let job = GuideJob {
         width: 21,
         height: 13,
         camera: &camera,
         planes: &planes,
-        tools: &[],
+        tools: PreparedTools::none(),
         n_d: 0.0,
         cancel: &cancel,
     };
@@ -147,8 +163,8 @@ fn single_thread_and_multi_thread_paths_produce_identical_guides() {
 fn generating_into_a_reused_buffer_matches_a_fresh_allocation() {
     let planes = StandardGemCuts::standard_round_brilliant();
     let cancel = AtomicBool::new(false);
-    let old_camera = Camera::new(1.10, 0.20, 2.4, 42.0);
-    let camera = Camera::new(0.60, 0.45, 2.4, 42.0);
+    let old_camera = Camera::new(1.10, 0.20, 2.4, 42.0).expect("a fixed pose is a valid camera");
+    let camera = Camera::new(0.60, 0.45, 2.4, 42.0).expect("a fixed pose is a valid camera");
 
     let mut reused = generate_guide_buffers(24, 16, &old_camera, &planes);
     assert!(generate_guide_buffers_into(
@@ -172,7 +188,7 @@ fn generating_into_a_reused_buffer_matches_a_fresh_allocation() {
 #[test]
 fn generate_guide_buffers_cancellable_returns_none_when_pre_cancelled() {
     let planes = StandardGemCuts::standard_round_brilliant();
-    let camera = Camera::new(0.60, 0.45, 2.4, 42.0);
+    let camera = Camera::new(0.60, 0.45, 2.4, 42.0).expect("a fixed pose is a valid camera");
     let cancel = AtomicBool::new(true);
 
     let result = generate_guide_buffers_cancellable(64, 64, &camera, &planes, &cancel);
@@ -182,10 +198,61 @@ fn generate_guide_buffers_cancellable_returns_none_when_pre_cancelled() {
     );
 }
 
+/// A flag raised between two rows stops the row worker at the next row boundary. The row
+/// traced before keeps its exact values (every buffer, normal and path signature included); the
+/// rows after it stay as they were, because no pixel of them is written.
+#[test]
+fn a_flag_raised_mid_run_leaves_the_later_rows_untouched() {
+    let planes = StandardGemCuts::standard_round_brilliant();
+    let camera = Camera::new(0.60, 0.45, 2.4, 42.0).expect("a fixed pose is a valid camera");
+    let (width, height) = (16_u32, 12_u32);
+    let reference = generate_guide_buffers_with_index(width, height, &camera, &planes, 2.42);
+    let untouched = GuideBuffers::miss(width, height);
+    let row = width as usize;
+    assert!(
+        reference.depth[row..] != untouched.depth[row..]
+            && reference.normal[row..] != untouched.normal[row..]
+            && reference.facet_id[row..] != untouched.facet_id[row..]
+            && reference.path_sig[row..] != untouched.path_sig[row..],
+        "fixture: the rows after the first must hold hits in every buffer"
+    );
+
+    let soa = build_plane_soa(&planes);
+    let cancel = AtomicBool::new(false);
+    let job = GuideJob {
+        width,
+        height,
+        camera: &camera,
+        planes: &planes,
+        tools: PreparedTools::none(),
+        n_d: 2.42,
+        cancel: &cancel,
+    };
+    let mut out = untouched.clone();
+    let (depth, depth_rest) = out.depth.split_at_mut(row);
+    let (normal, normal_rest) = out.normal.split_at_mut(row);
+    let (facet, facet_rest) = out.facet_id.split_at_mut(row);
+    let (sig, sig_rest) = out.path_sig.split_at_mut(row);
+    // The first row runs with the flag down, ...
+    fill_rows(job, &soa, 0, depth, normal, facet, sig);
+    // ... the flag goes up, and the worker is handed all the other rows.
+    cancel.store(true, Ordering::Relaxed);
+    fill_rows(job, &soa, 1, depth_rest, normal_rest, facet_rest, sig_rest);
+
+    assert_eq!(out.depth[..row], reference.depth[..row]);
+    assert_eq!(out.normal[..row], reference.normal[..row]);
+    assert_eq!(out.facet_id[..row], reference.facet_id[..row]);
+    assert_eq!(out.path_sig[..row], reference.path_sig[..row]);
+    assert_eq!(out.depth[row..], untouched.depth[row..]);
+    assert_eq!(out.normal[row..], untouched.normal[row..]);
+    assert_eq!(out.facet_id[row..], untouched.facet_id[row..]);
+    assert_eq!(out.path_sig[row..], untouched.path_sig[row..]);
+}
+
 #[test]
 fn guide_buffers_with_no_tools_match_the_plane_only_entry_point_bit_for_bit() {
     let planes = StandardGemCuts::standard_round_brilliant();
-    let camera = Camera::new(0.60, 0.45, 2.4, 42.0);
+    let camera = Camera::new(0.60, 0.45, 2.4, 42.0).expect("a fixed pose is a valid camera");
     let old = generate_guide_buffers(16, 12, &camera, &planes);
     let new = generate_guide_buffers_geom(16, 12, &camera, StoneGeometry::planes_only(&planes));
     assert_eq!(old.facet_id, new.facet_id);
@@ -198,7 +265,7 @@ fn guide_buffers_with_no_tools_match_the_plane_only_entry_point_bit_for_bit() {
 #[test]
 fn without_an_index_the_signature_is_all_zeros_and_other_buffers_are_unchanged() {
     let planes = StandardGemCuts::standard_round_brilliant();
-    let camera = Camera::new(0.60, 0.45, 2.4, 42.0);
+    let camera = Camera::new(0.60, 0.45, 2.4, 42.0).expect("a fixed pose is a valid camera");
     let plain = generate_guide_buffers(24, 16, &camera, &planes);
     assert_eq!(plain.path_sig, vec![0; 24 * 16]);
     let zero = generate_guide_buffers_with_index(24, 16, &camera, &planes, 0.0);
@@ -215,7 +282,7 @@ fn without_an_index_the_signature_is_all_zeros_and_other_buffers_are_unchanged()
 #[test]
 fn signature_is_zero_exactly_on_misses() {
     let planes = StandardGemCuts::standard_round_brilliant();
-    let camera = Camera::new(0.60, 0.45, 2.4, 42.0);
+    let camera = Camera::new(0.60, 0.45, 2.4, 42.0).expect("a fixed pose is a valid camera");
     let guides = generate_guide_buffers_with_index(48, 32, &camera, &planes, 2.417);
     assert!(guides.facet_id.contains(&-1), "fixture needs a miss pixel");
     assert!(
@@ -231,14 +298,14 @@ fn signature_is_zero_exactly_on_misses() {
 #[test]
 fn signature_is_identical_for_one_two_and_eight_threads() {
     let planes = StandardGemCuts::standard_round_brilliant();
-    let camera = Camera::new(0.60, 0.45, 2.4, 42.0);
+    let camera = Camera::new(0.60, 0.45, 2.4, 42.0).expect("a fixed pose is a valid camera");
     let cancel = AtomicBool::new(false);
     let job = GuideJob {
         width: 61,
         height: 37,
         camera: &camera,
         planes: &planes,
-        tools: &[],
+        tools: PreparedTools::none(),
         n_d: 2.417,
         cancel: &cancel,
     };
@@ -254,11 +321,65 @@ fn signature_is_identical_for_one_two_and_eight_threads() {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn guide_rows_are_written_once_by_real_workers_across_the_split() {
+    use crate::renderer::thread_audit::{Stage, WorkAudit};
+    use std::sync::Arc;
+
+    let planes = StandardGemCuts::standard_round_brilliant();
+    let camera = Camera::new(0.60, 0.45, 2.4, 42.0).unwrap();
+    let geometry = StoneGeometry::planes_only(&planes);
+    for (width, height, max_workers) in [(63, 129, 1), (64, 128, 2), (65, 127, 2), (129, 129, 4)] {
+        let run = |threads, cancel: &AtomicBool| {
+            let mut out = GuideBuffers::miss(width, height);
+            let complete = generate_guide_buffers_into_geom_threads(
+                width,
+                height,
+                &camera,
+                geometry,
+                GuideRun {
+                    n_d: 2.417,
+                    threads,
+                    cancel,
+                },
+                &mut out,
+            );
+            (complete, out)
+        };
+        let never = AtomicBool::new(false);
+        let (complete, expected) = run(1, &never);
+        assert!(complete);
+        assert!(expected.path_sig.iter().any(|&signature| signature != 0));
+        for threads in [1, 2, 4] {
+            let workers = threads.min(max_workers);
+            let (outcome, audit) =
+                WorkAudit::capture(Stage::Guide, workers, None, || run(threads, &never));
+            assert!(outcome.0);
+            audit.assert_exact_partitions(height as usize, 1);
+            let actual = outcome.1;
+            assert_eq!(actual.depth, expected.depth);
+            assert_eq!(actual.normal, expected.normal);
+            assert_eq!(actual.facet_id, expected.facet_id);
+            assert_eq!(actual.path_sig, expected.path_sig);
+            if max_workers == 4 {
+                let cancel = Arc::new(AtomicBool::new(false));
+                let ((complete, _), audit) =
+                    WorkAudit::capture(Stage::Guide, workers, Some(Arc::clone(&cancel)), || {
+                        run(threads, &cancel)
+                    });
+                assert!(!complete);
+                audit.assert_stopped_in_first_phase(height as usize);
+            }
+        }
+    }
+}
+
 /// The refraction depends on the index, so the regions move when it does.
 #[test]
 fn signature_regions_change_with_the_index() {
     let planes = StandardGemCuts::standard_round_brilliant();
-    let camera = Camera::new(0.60, 0.45, 2.4, 42.0);
+    let camera = Camera::new(0.60, 0.45, 2.4, 42.0).expect("a fixed pose is a valid camera");
     let diamond = generate_guide_buffers_with_index(64, 48, &camera, &planes, 2.417);
     let glass = generate_guide_buffers_with_index(64, 48, &camera, &planes, 1.52);
     assert_ne!(diamond.path_sig, glass.path_sig);
@@ -270,8 +391,8 @@ fn signature_regions_change_with_the_index() {
 fn signature_survives_buffer_reuse() {
     let planes = StandardGemCuts::standard_round_brilliant();
     let cancel = AtomicBool::new(false);
-    let old_camera = Camera::new(1.10, 0.20, 2.4, 42.0);
-    let camera = Camera::new(0.60, 0.45, 2.4, 42.0);
+    let old_camera = Camera::new(1.10, 0.20, 2.4, 42.0).expect("a fixed pose is a valid camera");
+    let camera = Camera::new(0.60, 0.45, 2.4, 42.0).expect("a fixed pose is a valid camera");
     let mut reused = generate_guide_buffers_with_index(24, 16, &old_camera, &planes, 2.417);
     assert!(generate_guide_buffers_into_with_index(
         16,
@@ -296,7 +417,7 @@ fn guide_buffers_encode_tool_facet_ids_above_the_plane_count() {
         0.3,
         2.0,
     )];
-    let camera = Camera::new(0.0, 1.5, 4.0, 20.0);
+    let camera = Camera::new(0.0, 1.5, 4.0, 20.0).expect("a fixed pose is a valid camera");
     let guides = generate_guide_buffers_geom(
         24,
         24,
@@ -337,14 +458,24 @@ fn a_normal_incidence_ray_signs_its_entry_and_exit_facets() {
         origin: Vec3::new(0.1, 5.0, 0.2),
         dir: Vec3::NEG_Y,
     };
-    let first = intersect_stone_soa(ray, &soa, soa.len(), &[]).expect("the ray meets +Y");
+    let first =
+        intersect_stone_soa(ray, &soa, soa.len(), PreparedTools::none()).expect("the ray meets +Y");
     assert_eq!(first.facet_idx, 2);
     // Straight down: the ray enters +Y (2) and leaves through -Y (3) without a reflection.
     let expected = fnv_mix(fnv_mix(0x811c_9dc5, 2), 3 | SIG_EXIT_BIT).max(1);
-    assert_eq!(path_signature(ray, &first, &soa, &[], 1.76), expected);
+    assert_eq!(
+        path_signature(ray, &first, &soa, PreparedTools::none(), 1.76),
+        expected
+    );
     // No refraction without an index above 1: no signature.
-    assert_eq!(path_signature(ray, &first, &soa, &[], 1.0), 0);
-    assert_eq!(path_signature(ray, &first, &soa, &[], f32::NAN), 0);
+    assert_eq!(
+        path_signature(ray, &first, &soa, PreparedTools::none(), 1.0),
+        0
+    );
+    assert_eq!(
+        path_signature(ray, &first, &soa, PreparedTools::none(), f32::NAN),
+        0
+    );
 }
 
 #[test]
@@ -356,10 +487,11 @@ fn a_slanted_ray_with_a_total_reflection_signs_a_longer_chain() {
         origin: Vec3::new(-2.1, 4.0, 0.2),
         dir: Vec3::new(1.0, -1.0, 0.0).normalize(),
     };
-    let first = intersect_stone_soa(ray, &soa, soa.len(), &[]).expect("the ray meets +Y");
+    let first =
+        intersect_stone_soa(ray, &soa, soa.len(), PreparedTools::none()).expect("the ray meets +Y");
     assert_eq!(first.facet_idx, 2);
     let exit_only = fnv_mix(fnv_mix(0x811c_9dc5, 2), 3 | SIG_EXIT_BIT).max(1);
-    let signature = path_signature(ray, &first, &soa, &[], 1.76);
+    let signature = path_signature(ray, &first, &soa, PreparedTools::none(), 1.76);
     assert_ne!(signature, 0);
     assert_ne!(
         signature, exit_only,

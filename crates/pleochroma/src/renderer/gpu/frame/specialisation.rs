@@ -121,7 +121,7 @@ pub mod material_class {
     /// [`pipeline_constants`] plus `GATED_LOOP = true`: the megakernel's heavy-arm gated loop.
     ///
     /// Only the plain production megakernel and the live (adaptive) megakernel can take this, and
-    /// only when [`gated_loop_enabled`] is on. The beam reference pipelines, the path cache's
+    /// only when [`gated_loop_enabled`] is on. The path cache's
     /// phase B and completion pipelines, the event wavefront and the estimator check always keep
     /// the ungated loop (the override's default), because their per-arm hooks live in it.
     #[must_use]
@@ -205,9 +205,9 @@ pub mod material_class {
 /// Mirrors the `is_anisotropic` and `has_biaxial_delta` derivation of
 /// `renderer::buffers::GpuGemMaterial::encode`; the two must change together. A drift would
 /// make [`GpuFrameRenderer::accumulate`] pick a pipeline that forces off state the material's
-/// encoded flags need: a silently wrong image, not a crash. Biaxial takes priority
-/// (`biaxial_delta_beta_alpha.is_some()`), then uniaxial (`crystal_system != Cubic` and
-/// `|birefringence_delta| > 1e-4`, as the kernel's `is_anisotropic`), else isotropic.
+/// encoded flags need. The shared anisotropy predicate selects the crystal class when
+/// a noncubic material has nonzero index offsets or independent dispersion curves.
+/// An enabled biaxial indicatrix selects the biaxial class within those crystal materials.
 /// `estimator_check::run_specialisation_image_comparison` catches a drift of the kind and
 /// `run_specialisation_feature_image_comparison` a drift of a feature bit; both are
 /// statistical, not bit-exact.
@@ -232,14 +232,18 @@ pub fn classify_material_with_tables(material: &GemMaterial, tables: OpticsTable
     } else {
         0
     };
-    let kind = if material.biaxial_delta_beta_alpha.is_some() {
-        material_class::BIAXIAL
-    } else if crate::renderer::buffers::is_anisotropic(material) {
-        material_class::UNIAXIAL
-    } else {
+    let kind = if !crate::renderer::buffers::is_anisotropic(material) {
         material_class::ISOTROPIC
+    } else if material.biaxial_delta_beta_alpha.is_some() {
+        material_class::BIAXIAL
+    } else {
+        material_class::UNIAXIAL
     };
-    kind | material_class::feature_bits(&GpuGemMaterial::encode(material)) | tables_bit
+    // A material the GPU declines (`GpuGemMaterial::try_encode` refuses it) is never rendered
+    // by the GPU, so no feature bit applies: the class is the kind alone, never a panic.
+    let feature_bits = GpuGemMaterial::try_encode(material)
+        .map_or(0, |encoded| material_class::feature_bits(&encoded));
+    kind | feature_bits | tables_bit
 }
 
 impl GpuFrameRenderer {
@@ -247,6 +251,10 @@ impl GpuFrameRenderer {
     /// see the parent module's doc comment's "Material-class kernel specialisation"
     /// section for why this is lazy. A no-op for [`material_class::GENERIC`], which
     /// [`Self::pipeline_for_class`] compiles on its first request instead.
+    ///
+    /// A preparation the device declines leaves no pipeline in any cache
+    /// ([`Self::forget_pipelines_after_decline`]): the next request compiles again, from the
+    /// persisted cache where the device keeps one.
     pub(super) fn ensure_specialized_pipeline(&mut self, class: u32) {
         // Catches a bogus class here, since the constants below would mask its extra bits.
         debug_assert!(
@@ -264,7 +272,46 @@ impl GpuFrameRenderer {
             let pipeline =
                 self.build_specialised_pipeline(class, material_class::gated_loop_enabled());
             self.pipelines_specialised.insert(class, pipeline);
+            #[cfg(test)]
+            if self.test_invalid_call_in_preparation.take().is_some() {
+                self.raise_test_validation_error();
+            }
         }
+    }
+
+    /// Test seam: one deliberately invalid device call, which raises a validation error the way
+    /// a driver's rejection of the pipeline just built would (a buffer cannot be mapped for
+    /// reading and writing at once).
+    #[cfg(test)]
+    fn raise_test_validation_error(&self) {
+        let _ = self.ctx.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("test validation error"),
+            size: 4,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::MAP_WRITE,
+            mapped_at_creation: false,
+        });
+    }
+
+    /// Drops every pipeline a preparation or a turn can have cached, after the device declined
+    /// the work.
+    ///
+    /// An error scope reports one error for the whole preparation, so a pipeline that failed
+    /// validation cannot be told from the valid ones built beside it: all of them go, and the
+    /// next request builds again (from the persisted cache where the device keeps one). Dropped
+    /// are the generic and the specialised megakernel pipelines, the legacy wavefront's, the
+    /// staged engine's, the sorted engine's, the live megakernel's and reduce pipeline, and the
+    /// resident run's reduce and tile-error pipelines, and the cached pass's phase B, completion
+    /// and reduce pipelines. The reduce pipeline of the renderer is built with it and stays.
+    pub(super) fn forget_pipelines_after_decline(&mut self) {
+        drop(self.pipeline_generic.take());
+        self.pipelines_specialised.clear();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.wavefront_pipelines.clear();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.staged.forget_pipelines();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.sorted.forget_pipelines();
+        self.live.forget_pipelines();
     }
 
     /// Compiles the plain production megakernel pipeline of `class`, gated loop on or off.
@@ -290,7 +337,10 @@ impl GpuFrameRenderer {
             &self.ctx.device,
             &self.ctx.adapter.get_info(),
             &label,
-            &megakernel_source_for(class).expect("tray variant checked before pipeline creation"),
+            &self.kernel_patch.apply(
+                &megakernel_source_for(class)
+                    .expect("tray variant checked before pipeline creation"),
+            ),
             "transport_main",
             &constants,
         )
@@ -305,7 +355,7 @@ impl GpuFrameRenderer {
                 &self.ctx.device,
                 &self.ctx.adapter.get_info(),
                 "transport_main",
-                super::SHADER_SRC,
+                &self.kernel_patch.apply(super::SHADER_SRC),
                 "transport_main",
                 &[],
             )

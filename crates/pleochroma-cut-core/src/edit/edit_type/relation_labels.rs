@@ -2,7 +2,7 @@
 //!
 //! They cover a single [`super::Edit::SetTierRelation`], and the batches an editor session
 //! builds around one (a tier form save that also sets the relation, an edit plus the angle
-//! updates that follow it). Split from `edit_type` to keep that file readable.
+//! updates that follow it). Kept beside `edit_type` to keep that file readable.
 
 use super::{Design, Edit, TierRelation, raw_tier_name_at, tier_display_name, tier_label_at};
 

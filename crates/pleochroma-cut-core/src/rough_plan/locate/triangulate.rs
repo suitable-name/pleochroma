@@ -16,7 +16,7 @@ use glam::{DMat3, DVec2, DVec3};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    rig::{Projection, RigError},
+    rig::Projection,
     trace::{Leg, Scene, TraceError, trace_pixel},
 };
 
@@ -192,8 +192,6 @@ pub enum LocateError {
     },
     /// The rays are all parallel (or nearly): the point is undetermined.
     Degenerate,
-    /// The rig cannot be used (see [`RigProfile::validate`](super::rig::RigProfile::validate)).
-    Rig(RigError),
     /// The views of a polyline do not all have the same number of vertices.
     MismatchedVertexCount,
     /// A vertex of a polyline could not be located.
@@ -213,7 +211,6 @@ impl fmt::Display for LocateError {
                 "only {usable} of the marks reach the stone's interior; at least 2 are needed"
             ),
             Self::Degenerate => write!(f, "the rays are parallel, so the position is undetermined"),
-            Self::Rig(error) => write!(f, "{error}"),
             Self::MismatchedVertexCount => {
                 write!(f, "the views do not have the same number of vertices")
             }
@@ -280,10 +277,6 @@ pub(super) fn closest_point_to_lines(lines: &[Line]) -> Option<DVec3> {
 }
 
 /// The smallest eigenvalue of `sum (I - d d^T)` over the lines.
-#[expect(
-    clippy::many_single_char_names,
-    reason = "a to f are the six entries of the symmetric 3x3 matrix in the closed-form eigenvalue formula"
-)]
 fn smallest_normal_eigenvalue(lines: impl Iterator<Item = Line>) -> f64 {
     let mut normal = DMat3::ZERO;
     for line in lines {
@@ -294,15 +287,16 @@ fn smallest_normal_eigenvalue(lines: impl Iterator<Item = Line>) -> f64 {
             DVec3::Z - dir * dir.z,
         );
     }
-    let (a, b, c) = (normal.x_axis.x, normal.y_axis.y, normal.z_axis.z);
-    let (d, e, f) = (normal.y_axis.x, normal.z_axis.x, normal.z_axis.y);
-    let off_diagonal = f64::mul_add(f, f, e.mul_add(e, d * d));
-    let mean = (a + b + c) / 3.0;
+    // The six entries of the symmetric 3x3 matrix: the diagonal and the lower triangle.
+    let (xx, yy, zz) = (normal.x_axis.x, normal.y_axis.y, normal.z_axis.z);
+    let (yx, zx, zy) = (normal.y_axis.x, normal.z_axis.x, normal.z_axis.y);
+    let off_diagonal = f64::mul_add(zy, zy, zx.mul_add(zx, yx * yx));
+    let mean = (xx + yy + zz) / 3.0;
     if off_diagonal <= 1e-30 * mean * mean {
-        return a.min(b).min(c);
+        return xx.min(yy).min(zz);
     }
-    let squares = (a - mean).mul_add(a - mean, (b - mean).powi(2));
-    let spread = 2.0_f64.mul_add(off_diagonal, (c - mean).mul_add(c - mean, squares));
+    let squares = (xx - mean).mul_add(xx - mean, (yy - mean).powi(2));
+    let spread = 2.0_f64.mul_add(off_diagonal, (zz - mean).mul_add(zz - mean, squares));
     let scale = (spread / 6.0).sqrt();
     let shifted = (normal - DMat3::from_diagonal(DVec3::splat(mean))) * (1.0 / scale);
     let cosine = (shifted.determinant() / 2.0).clamp(-1.0, 1.0);
@@ -322,11 +316,11 @@ fn position_uncertainty_mm(
     point: DVec3,
     sigma_mm: f64,
 ) -> f64 {
-    let point_in_rig = scene.alignment.to_rig(point);
+    let point_in_rig = scene.alignment().to_rig(point);
     let pixel_sizes: Vec<f64> = usable
         .iter()
         .filter_map(|item| {
-            let pose = scene.rig.views.get(marks[item.report].view)?;
+            let pose = scene.rig().views.get(marks[item.report].view)?;
             Some(match pose.projection {
                 Projection::Pinhole { focal_px } => {
                     (point_in_rig - pose.position_vec()).length() / focal_px
@@ -414,20 +408,23 @@ fn rms_of(values: &[f64]) -> f64 {
 /// Keeps `point` inside the mesh: when it is outside, moves it toward the middle of the first
 /// usable stretch whose midpoint is inside, to the last point of that line that is.
 fn keep_inside(scene: &Scene<'_>, point: DVec3, usable: &[Usable]) -> (DVec3, InsideState) {
-    if scene.mesh.contains_point(point) {
+    if scene.mesh().contains_point(point) {
         return (point, InsideState::Inside);
     }
     let pivot = usable
         .iter()
         .map(|item| item.leg.from.midpoint(item.leg.to))
-        .find(|&middle| scene.mesh.contains_point(middle));
+        .find(|&middle| scene.mesh().contains_point(middle));
     let Some(pivot) = pivot else {
         return (point, InsideState::Outside);
     };
     let (mut inside_end, mut outside_end) = (0.0, 1.0);
     for _ in 0..48 {
         let middle = f64::midpoint(inside_end, outside_end);
-        if scene.mesh.contains_point(pivot + (point - pivot) * middle) {
+        if scene
+            .mesh()
+            .contains_point(pivot + (point - pivot) * middle)
+        {
             inside_end = middle;
         } else {
             outside_end = middle;
@@ -467,7 +464,7 @@ fn leave_one_out(usable: &[Usable], options: &LocateOptions, reports: &mut [View
 ///
 /// # Errors
 ///
-/// [`LocateError::Rig`] when the rig cannot be used, [`LocateError::TooFewViews`] when marks of
+/// [`LocateError::TooFewViews`] when marks of
 /// fewer than two views could be traced, and [`LocateError::Degenerate`] when their rays are all
 /// parallel.
 pub fn locate_point(
@@ -475,7 +472,6 @@ pub fn locate_point(
     marks: &[Mark],
     options: &LocateOptions,
 ) -> Result<Located, LocateError> {
-    scene.rig.validate().map_err(LocateError::Rig)?;
     let (mut reports, usable) = trace_marks(scene, marks);
     let mut used: Vec<usize> = usable.iter().map(|item| marks[item.report].view).collect();
     used.sort_unstable();

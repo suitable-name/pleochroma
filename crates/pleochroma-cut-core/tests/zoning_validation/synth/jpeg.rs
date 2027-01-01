@@ -4,7 +4,7 @@
 use image::{ExtendedColorType, codecs::jpeg::JpegEncoder};
 use pleochroma_cut_core::rough_plan::{
     colour_fit::{
-        forward::{ForwardRecords, evaluate},
+        forward::{ForwardRecords, ViewPrediction, evaluate},
         solve::ObservedView,
     },
     photometry::{
@@ -14,7 +14,12 @@ use pleochroma_cut_core::rough_plan::{
     },
 };
 
-use super::{GAINS, NoiseSpec, SplitMix, Truth, WHITE_LEVEL, byte_of, f32_of, u32_of};
+use super::{GAINS, NoiseSpec, SplitMix, Truth, WHITE_LEVEL, f32_of, u32_of};
+
+/// A rounded, in-range channel value as a byte.
+fn byte_of(v: f32) -> u8 {
+    pleochroma::cast::f32_to_u8(v)
+}
 
 /// An 8-bit sRGB JPEG of linear pixels.
 #[cfg(feature = "photo-decode")]
@@ -129,10 +134,6 @@ fn extend_into_invalid(width: usize, height: usize, values: &mut [[f64; 3]], val
 /// When the codec fails, the decoded frames differ in size, or the calibration is refused.
 #[cfg(feature = "photo-decode")]
 #[must_use]
-#[expect(
-    clippy::too_many_lines,
-    reason = "one pipeline (prediction, JPEG frames, calibration, working grid) read top to bottom"
-)]
 pub fn photos_jpeg(
     records: &ForwardRecords,
     truth: &Truth,
@@ -141,158 +142,207 @@ pub fn photos_jpeg(
     quality: u8,
 ) -> Vec<ObservedView> {
     let alpha = |zone: usize, lambda: f64| truth.alpha(zone, lambda);
-    evaluate(records, &alpha)
+    photos_jpeg_of(&evaluate(records, &alpha), noise, seed, quality)
+}
+
+/// The JPEG photos of given predictions: [`photos_jpeg`] after the forward evaluation. A test
+/// states a prediction of its own (a saturated block, say) and gets the pipeline's photo of it.
+///
+/// # Panics
+///
+/// When the codec fails, the decoded frames differ in size, or the calibration is refused.
+#[cfg(feature = "photo-decode")]
+#[must_use]
+pub fn photos_jpeg_of(
+    predictions: &[ViewPrediction],
+    noise: &NoiseSpec,
+    seed: u64,
+    quality: u8,
+) -> Vec<ObservedView> {
+    predictions
         .iter()
         .enumerate()
-        .map(|(slot, prediction)| {
-            let (width, height) = (prediction.grid.width, prediction.grid.height);
-            let gain = GAINS[slot % GAINS.len()];
-            let mut rng =
-                SplitMix::new(seed.wrapping_mul(0x1000_0001).wrapping_add(slot as u64 + 1));
-            let n = prediction.rgb.len();
-            let mut transmittance: Vec<[f64; 3]> = (0..n)
-                .map(|p| {
-                    let r = prediction.rgb[p];
-                    [
-                        gain * f64::from(r[0]),
-                        gain * f64::from(r[1]),
-                        gain * f64::from(r[2]),
-                    ]
-                })
-                .collect();
-            extend_into_invalid(width, height, &mut transmittance, &prediction.valid);
-            // The photo at JPEG_BLOCK times the working resolution. A photo pixel's cell-mean
-            // signal is reconstructed piecewise linearly from the central slope of the working
-            // pixels around it (zero slope at the edge of the grid): the offsets inside a cell
-            // are symmetric, so the cell mean stays the working pixel's value.
-            let block = JPEG_BLOCK;
-            let (photo_w, photo_h) = (width * block, height * block);
-            let photo_signal = |x: usize, y: usize, c: usize| -> f64 {
-                let (px, py) = (x / block, y / block);
-                let at = |qx: usize, qy: usize| transmittance[qy * width + qx][c];
-                let slope_x = if px == 0 || px + 1 == width {
-                    0.0
-                } else {
-                    0.5 * (at(px + 1, py) - at(px - 1, py))
-                };
-                let slope_y = if py == 0 || py + 1 == height {
-                    0.0
-                } else {
-                    0.5 * (at(px, py + 1) - at(px, py - 1))
-                };
-                let offset = |i: usize| ((i % block) as f64 + 0.5) / block as f64 - 0.5;
-                WHITE_LEVEL * slope_y.mul_add(offset(y), slope_x.mul_add(offset(x), at(px, py)))
-            };
-            // The sensor noise of the working pixel spreads over the block: per photo pixel the
-            // variance is JPEG_BLOCK^2 times the stated one.
-            let photo_gain = (block * block) as f64;
-            let mut stone = vec![[0.0_f32; 3]; photo_w * photo_h];
-            for y in 0..photo_h {
-                for x in 0..photo_w {
-                    #[expect(
-                        clippy::needless_range_loop,
-                        reason = "the channel index addresses the pixel's rgb triple and is also an argument of photo_signal"
-                    )]
-                    for c in 0..3 {
-                        let signal = photo_signal(x, y, c);
-                        let sampled = (photo_gain * noise.signal_variance(signal))
-                            .sqrt()
-                            .mul_add(rng.gauss(), signal);
-                        stone[y * photo_w + x][c] = f32_of(sampled.clamp(0.0, 1.0));
-                    }
-                }
+        .map(|(slot, prediction)| jpeg_view(slot, prediction, noise, seed, quality))
+        .collect()
+}
+
+/// The photo of one prediction (see [`photos_jpeg`]).
+#[cfg(feature = "photo-decode")]
+fn jpeg_view(
+    slot: usize,
+    prediction: &ViewPrediction,
+    noise: &NoiseSpec,
+    seed: u64,
+    quality: u8,
+) -> ObservedView {
+    let (width, height) = (prediction.grid.width, prediction.grid.height);
+    let gain = GAINS[slot % GAINS.len()];
+    let mut rng = SplitMix::new(seed.wrapping_mul(0x1000_0001).wrapping_add(slot as u64 + 1));
+    let n = prediction.rgb.len();
+    let mut transmittance: Vec<[f64; 3]> = prediction
+        .rgb
+        .iter()
+        .map(|r| {
+            [
+                gain * f64::from(r[0]),
+                gain * f64::from(r[1]),
+                gain * f64::from(r[2]),
+            ]
+        })
+        .collect();
+    extend_into_invalid(width, height, &mut transmittance, &prediction.valid);
+    let block = JPEG_BLOCK;
+    let (photo_w, photo_h) = (width * block, height * block);
+    // The sensor noise of the working pixel spreads over the block: per photo pixel the
+    // variance is JPEG_BLOCK^2 times the stated one.
+    let photo_gain = (block * block) as f64;
+    let stone = stone_frame(&transmittance, (width, height), photo_gain, noise, &mut rng);
+    let white = white_frame(photo_w * photo_h, photo_gain, noise, seed, slot);
+    let stone_back = jpeg_round_trip(photo_w, photo_h, &stone, quality);
+    let white_back = jpeg_round_trip(photo_w, photo_h, &white, quality);
+    assert_eq!(
+        (stone_back.width, stone_back.height, white_back.width),
+        (photo_w, photo_h, photo_w),
+        "the round trip keeps the size"
+    );
+    // The photometry module's pipeline: the sensor noise per photo pixel is JPEG_BLOCK^2
+    // times the stated one, the pixels outside the stone are masked for the compression
+    // estimate, and the transmittance is area-averaged onto the working grid with the
+    // per-pixel variance averaged as independent and the block-DC variance as correlated
+    // within a block.
+    let sensor = NoiseModel {
+        a: [f32_of(photo_gain * noise.a); 3],
+        b: [f32_of(photo_gain * noise.b); 3],
+    };
+    let mut outside = PixelMask::new(photo_w, photo_h).expect("a small mask");
+    for y in 0..photo_h {
+        for x in 0..photo_w {
+            if !prediction.valid[(y / block) * width + x / block] {
+                outside.set(x, y, flag::OUTSIDE_OUTLINE);
             }
-            // The white frame carries the sensor noise of `noise` as well: a diffuser frame
-            // is nowhere noise-free (shot noise of a 0.7 full-scale frame), and its own
-            // stream keeps the stone frame's noise unchanged.
-            let mut white_rng = SplitMix::new(
-                seed.wrapping_mul(0x2000_0001)
-                    .wrapping_add(0x5A17_E000 + slot as u64),
-            );
-            let white_sigma = (photo_gain * noise.signal_variance(WHITE_LEVEL)).sqrt();
-            let white: Vec<[f32; 3]> = (0..photo_w * photo_h)
-                .map(|_| {
-                    [0; 3].map(|_| {
-                        f32_of(
-                            white_sigma
-                                .mul_add(white_rng.gauss(), WHITE_LEVEL)
-                                .clamp(0.0, 1.0),
-                        )
-                    })
-                })
-                .collect();
-            let stone_back = jpeg_round_trip(photo_w, photo_h, &stone, quality);
-            let white_back = jpeg_round_trip(photo_w, photo_h, &white, quality);
-            assert_eq!(
-                (stone_back.width, stone_back.height, white_back.width),
-                (photo_w, photo_h, photo_w),
-                "the round trip keeps the size"
-            );
-            // The photometry module's pipeline: the sensor noise per photo pixel is JPEG_BLOCK^2
-            // times the stated one, the pixels outside the stone are masked for the compression
-            // estimate, and the transmittance is area-averaged onto the working grid with the
-            // per-pixel variance averaged as independent and the block-DC variance as correlated
-            // within a block.
-            let sensor = NoiseModel {
-                a: [f32_of(photo_gain * noise.a); 3],
-                b: [f32_of(photo_gain * noise.b); 3],
-            };
-            let mut outside = PixelMask::new(photo_w, photo_h);
-            for y in 0..photo_h {
-                for x in 0..photo_w {
-                    if !prediction.valid[(y / block) * width + x / block] {
-                        outside.set(x, y, flag::OUTSIDE_OUTLINE);
-                    }
-                }
+        }
+    }
+    let calibration = ViewCalibration::from_parts(
+        CalibrationFrames {
+            white: vec![white_back],
+            dark: Vec::new(),
+        },
+        sensor,
+    )
+    .expect("one white frame");
+    let photo = calibration
+        .transmittance_masked(
+            &stone_back,
+            &TransmittanceOptions::default(),
+            Some(&outside),
+        )
+        .expect("the stone and white frames agree in size");
+    let grid = WorkingGrid {
+        width,
+        height,
+        origin: [0.0, 0.0],
+        scale: block as f64,
+    };
+    let working = photo
+        .to_working(&grid, &ResampleOptions::default())
+        .expect("the photo covers the working grid");
+    let mut values = vec![[0.0_f32; 3]; n];
+    let mut variance = vec![[1e-6_f32; 3]; n];
+    for p in 0..n {
+        for c in 0..3 {
+            if working.variance[p][c].is_finite() {
+                values[p][c] = working.values[p][c];
+                variance[p][c] = working.variance[p][c].max(1e-9);
+            } else {
+                // Nothing usable under the footprint (a saturated or noise-floor block):
+                // the pipeline rejected the pixel, so the photo marks it unused with an
+                // infinite variance, as the application's photo does, and does not
+                // feed the truth in its place.
+                values[p][c] = 0.0;
+                variance[p][c] = f32::INFINITY;
             }
-            let calibration = ViewCalibration::from_parts(
-                CalibrationFrames {
-                    white: vec![white_back],
-                    dark: Vec::new(),
-                },
-                sensor,
-            )
-            .expect("one white frame");
-            let photo = calibration
-                .transmittance_masked(
-                    &stone_back,
-                    &TransmittanceOptions::default(),
-                    Some(&outside),
+        }
+    }
+    ObservedView {
+        view: prediction.view,
+        width,
+        height,
+        values,
+        variance,
+    }
+}
+
+/// The stone frame at `JPEG_BLOCK` times the working resolution, with sensor noise. A photo
+/// pixel's cell-mean signal is reconstructed piecewise linearly from the central slope of the
+/// working pixels around it (zero slope at the edge of the grid): the offsets inside a cell are
+/// symmetric, so the cell mean stays the working pixel's value.
+#[cfg(feature = "photo-decode")]
+fn stone_frame(
+    transmittance: &[[f64; 3]],
+    (width, height): (usize, usize),
+    photo_gain: f64,
+    noise: &NoiseSpec,
+    rng: &mut SplitMix,
+) -> Vec<[f32; 3]> {
+    let block = JPEG_BLOCK;
+    let (photo_w, photo_h) = (width * block, height * block);
+    let photo_signal = |x: usize, y: usize, c: usize| -> f64 {
+        let (px, py) = (x / block, y / block);
+        let at = |qx: usize, qy: usize| transmittance[qy * width + qx][c];
+        let slope_x = if px == 0 || px + 1 == width {
+            0.0
+        } else {
+            0.5 * (at(px + 1, py) - at(px - 1, py))
+        };
+        let slope_y = if py == 0 || py + 1 == height {
+            0.0
+        } else {
+            0.5 * (at(px, py + 1) - at(px, py - 1))
+        };
+        let offset = |i: usize| ((i % block) as f64 + 0.5) / block as f64 - 0.5;
+        WHITE_LEVEL * slope_y.mul_add(offset(y), slope_x.mul_add(offset(x), at(px, py)))
+    };
+    let mut stone = vec![[0.0_f32; 3]; photo_w * photo_h];
+    for y in 0..photo_h {
+        for x in 0..photo_w {
+            let pixel = &mut stone[y * photo_w + x];
+            for (c, slot) in pixel.iter_mut().enumerate() {
+                let signal = photo_signal(x, y, c);
+                let sampled = (photo_gain * noise.signal_variance(signal))
+                    .sqrt()
+                    .mul_add(rng.gauss(), signal);
+                *slot = f32_of(sampled.clamp(0.0, 1.0));
+            }
+        }
+    }
+    stone
+}
+
+/// The white frame: it carries the sensor noise of `noise` as well (a diffuser frame is nowhere
+/// noise-free: shot noise of a 0.7 full-scale frame), and its own stream keeps the stone frame's
+/// noise unchanged.
+#[cfg(feature = "photo-decode")]
+fn white_frame(
+    pixels: usize,
+    photo_gain: f64,
+    noise: &NoiseSpec,
+    seed: u64,
+    slot: usize,
+) -> Vec<[f32; 3]> {
+    let mut white_rng = SplitMix::new(
+        seed.wrapping_mul(0x2000_0001)
+            .wrapping_add(0x5A17_E000 + slot as u64),
+    );
+    let white_sigma = (photo_gain * noise.signal_variance(WHITE_LEVEL)).sqrt();
+    (0..pixels)
+        .map(|_| {
+            [0; 3].map(|_| {
+                f32_of(
+                    white_sigma
+                        .mul_add(white_rng.gauss(), WHITE_LEVEL)
+                        .clamp(0.0, 1.0),
                 )
-                .expect("the stone and white frames agree in size");
-            let grid = WorkingGrid {
-                width,
-                height,
-                origin: [0.0, 0.0],
-                scale: block as f64,
-            };
-            let working = photo
-                .to_working(&grid, &ResampleOptions::default())
-                .expect("the photo covers the working grid");
-            let mut values = vec![[0.0_f32; 3]; n];
-            let mut variance = vec![[1e-6_f32; 3]; n];
-            for p in 0..n {
-                for c in 0..3 {
-                    if working.variance[p][c].is_finite() {
-                        values[p][c] = working.values[p][c];
-                        variance[p][c] = working.variance[p][c].max(1e-9);
-                    } else {
-                        // Nothing usable under the footprint (a saturated or noise-floor block):
-                        // the pipeline rejected the pixel, so the photo marks it unused with an
-                        // infinite variance, as the application's photo does, and does not
-                        // feed the truth in its place.
-                        values[p][c] = 0.0;
-                        variance[p][c] = f32::INFINITY;
-                    }
-                }
-            }
-            ObservedView {
-                view: prediction.view,
-                width,
-                height,
-                values,
-                variance,
-            }
+            })
         })
         .collect()
 }

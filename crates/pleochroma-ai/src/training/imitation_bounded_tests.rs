@@ -104,17 +104,16 @@ fn zero_updates_per_round_is_the_old_epoch_loop() {
         by_hand.shuffle.shuffle(&mut order);
         for chunk in order.chunks(4) {
             let prepared = by_hand.pack_imitation(&batch, chunk);
-            let local_rows: Vec<usize> = (0..chunk.len()).collect();
             let stats = by_hand
-                .imitation_update(&prepared, &local_rows, &config)
+                .reference_update(prepared, &config)
                 .unwrap()
                 .stepped()
                 .unwrap();
-            add_stats(&mut sum, &stats);
+            sum.add(stats);
             updates += 1;
         }
     }
     assert_eq!(metrics.updates, updates);
-    assert_eq!(metrics.loss, sum.loss / updates as f32);
+    assert_eq!(metrics.loss, (sum.loss / updates as f64) as f32);
     assert_eq!(export(&via_call), export(&by_hand));
 }

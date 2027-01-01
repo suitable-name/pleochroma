@@ -1,16 +1,15 @@
-import { EditorModel } from "editor.slint";
+import { TypedDrafts } from "typed_drafts.slint";
 
 // The Design place's one side panel: four tabs -- Tiers, Stone, Lighting & Environment and
 // Render & Output -- beside the picture.
 //
-// This global holds only the panel's own state. What the tabs edit lives in the models it
-// always did (`SettingsModel`, `ViewportModel`, `DesignLightingModel`, ...); the tabs bind to
+// This global holds only the panel's own state. What the tabs edit lives in other models
+// (`SettingsModel`, `ViewportModel`, `DesignLightingModel`, ...); the tabs bind to
 // those properties and callbacks directly.
 //
 // `open`, `active_tab` and `tiers_shown` persist: Rust (`gui::parameters_dock`) pushes the saved
-// values at start-up and writes them back through `layout_changed`, the same shape as
-// `EditorModel.layout_changed`. No code writes the three directly except `show_panel`, `collapse`,
-// the panel's fold button and that start-up push.
+// values at start-up and writes them back through `layout_changed`. No code writes the three
+// directly except `show_panel`, `collapse`, the panel's fold button and that start-up push.
 export global ParametersModel {
     // Whether the panel is expanded; false folds it to its rail.
     in-out property <bool> open: true;
@@ -23,24 +22,18 @@ export global ParametersModel {
     // 3 Render.
     out property <int> panel_tab: tiers_shown ? 0 : active_tab + 1;
 
-    // --- R2S ---
-    // Which folding cards of the Stone tab are open, one bit each: 1 Crystal Axis, 2 Girdle &
-    // Edges, 4 Clarity, 8 Structure, 16 Gem Data. Persisted (`gui::parameters_dock`); not part of a tab reset.
-    in-out property <int> stone_folds: 0;
+    // Which folding cards of the Stone tab are open, one bit each: 1 Crystal Axis, 2 Girdle & Edges,
+    // 4 Clarity, 8 Structure. Persisted (`gui::parameters_dock`); not part of a tab reset.
+    in property <int> stone_folds: 0;
     // The Stone tab asks for one card to open or fold: its bit, then the new state.
     callback stone_fold_set(int, bool);
-    // --- end R2S ---
 
     // Fired after `open`, `active_tab` or `tiers_shown` changed, so a listener always reads the
     // new values.
     callback layout_changed();
-    // Folding unmounts the panel's fields, and a destroyed field never runs its `changed
-    // has-focus`, so a focused one would leave `EditorModel.text_focus` stuck on `true` (and the
-    // undo / help / settings shortcuts dead). Clear it here.
+    // Folding unmounts the panel's fields: what was typed in them is settled.
     changed open => {
-        if (!open) {
-            EditorModel.text_focus = false;
-        }
+        TypedDrafts.settle_removed();
         layout_changed();
     }
     changed active_tab => { layout_changed(); }

@@ -24,8 +24,12 @@ fn same_line(a: Option<[f32; 3]>, b: Option<[f32; 3]>) -> bool {
 }
 
 fn design_with(effects: StoneRenderEffects) -> Design {
+    design_of("Tanzanite", effects)
+}
+
+fn design_of(name: &str, effects: StoneRenderEffects) -> Design {
     let mut design = pleochroma_editor::EditorSession::fresh().design;
-    design.material.name = Some("Tanzanite".to_string());
+    design.material.name = Some(name.to_string());
     design.render_effects = effects;
     design
 }
@@ -43,10 +47,13 @@ fn axis_effects(tilt: f64, azimuth: f64, second: Option<f64>) -> StoneRenderEffe
 /// A per-user axis that no design below shares, so a mix-up shows.
 fn user_axis() -> RenderSettings {
     RenderSettings {
-        c_axis_override: true,
+        axis: AxisSwitches {
+            c_axis_override: true,
+            c_axis_second_on: true,
+            show_crystal_axis: false,
+        },
         c_axis_tilt_deg: 10.0,
         c_axis_azimuth_deg: 20.0,
-        c_axis_second_on: true,
         c_axis_second_deg: 99.0,
         ..RenderSettings::default()
     }
@@ -117,16 +124,12 @@ fn an_unlinked_render_uses_the_per_user_axis_and_second_axis() {
 #[test]
 fn the_per_user_second_axis_needs_its_switch_and_an_axis() {
     // Switch off: no Second Axis.
-    let off = RenderSettings {
-        c_axis_second_on: false,
-        ..user_axis()
-    };
+    let mut off = user_axis();
+    off.axis.c_axis_second_on = false;
     assert_eq!(off.material_overrides(0.0).c_axis_second, None);
     // No Crystal Axis: no Second Axis either.
-    let no_axis = RenderSettings {
-        c_axis_override: false,
-        ..user_axis()
-    };
+    let mut no_axis = user_axis();
+    no_axis.axis.c_axis_override = false;
     let none = no_axis.material_overrides(0.0);
     assert_eq!((none.c_axis_override, none.c_axis_second), (None, None));
 }
@@ -185,6 +188,204 @@ fn an_older_payload_without_the_second_axis_loads_with_it_off() {
     let payload =
         SessionPayload::from_json(r#"{"render":{"c_axis_override":true,"c_axis_tilt_deg":30.0}}"#)
             .expect("parses");
-    assert!(!payload.render.c_axis_second_on);
+    assert!(!payload.render.axis.c_axis_second_on);
     assert_eq!(payload.render.c_axis_second_deg, 0.0);
+}
+
+/// The switches grouped in `AxisSwitches` and
+/// `LightSwitches` keep their own keys beside the other settings, so a stored payload reads
+/// back. Fails when a group is written as a nested object or its keys are not read.
+#[test]
+fn the_grouped_switches_keep_their_flat_keys_in_the_payload() {
+    let stored = concat!(
+        r#"{"render":{"c_axis_override":true,"c_axis_second_on":true,"#,
+        r#""show_crystal_axis":true,"ray_fire":false,"use_hdr":false,"#,
+        r#""hdr_follows_camera":true}}"#
+    );
+    let payload = SessionPayload::from_json(stored).expect("parses");
+    assert_eq!(
+        payload.render.axis,
+        AxisSwitches {
+            c_axis_override: true,
+            c_axis_second_on: true,
+            show_crystal_axis: true,
+        }
+    );
+    assert_eq!(
+        payload.render.light,
+        LightSwitches {
+            ray_fire: false,
+            use_hdr: false,
+            hdr_follows_camera: true,
+        }
+    );
+    let written: serde_json::Value =
+        serde_json::from_str(&payload.to_json().expect("writes")).expect("is JSON");
+    let render = &written["render"];
+    for (key, value) in [
+        ("c_axis_override", true),
+        ("c_axis_second_on", true),
+        ("show_crystal_axis", true),
+        ("ray_fire", false),
+        ("use_hdr", false),
+        ("hdr_follows_camera", true),
+    ] {
+        assert_eq!(render[key], serde_json::Value::Bool(value), "{key}");
+    }
+    assert!(render.get("axis").is_none() && render.get("light").is_none());
+}
+
+#[test]
+fn the_shown_axes_follow_the_link() {
+    // Linked: the design's own axis. Tilt 90 at azimuth 0 is the X line, 90 degrees from the
+    // table normal.
+    let sapphire = design_of("Sapphire", axis_effects(90.0, 0.0, None));
+    let linked = RenderSettings {
+        link_material: true,
+        material: "Diamond".to_string(),
+        ..RenderSettings::default()
+    };
+    let axes = axis::shown_axes(&linked, &sapphire, &[]).expect("a sapphire has an axis");
+    assert!(
+        axes.gamma.dot(Vec3::X).abs() > 1.0 - 1e-6,
+        "{:?}",
+        axes.gamma
+    );
+    assert_eq!(axis::axis_angle_text(Some(&axes)), "90°");
+
+    // Unlinked: the Render Settings' material with the user's override at tilt 0 (the table
+    // normal), not the design's axis.
+    let unlinked = RenderSettings {
+        link_material: false,
+        material: "Sapphire".to_string(),
+        axis: AxisSwitches {
+            c_axis_override: true,
+            ..AxisSwitches::default()
+        },
+        c_axis_tilt_deg: 0.0,
+        c_axis_azimuth_deg: 0.0,
+        ..RenderSettings::default()
+    };
+    let axes = axis::shown_axes(&unlinked, &sapphire, &[]).expect("a sapphire has an axis");
+    assert_eq!(axis::axis_angle_text(Some(&axes)), "0°");
+
+    // Sapphire at tilt 0 doubles: the material is anisotropic, even though the two images
+    // nearly coincide looking down the axis. A linked Sapphire design does too.
+    assert!(axis::doubling_shown(&unlinked, Some(&sapphire), &[]));
+    let flat = design_of("Sapphire", axis_effects(0.0, 0.0, None));
+    assert!(axis::doubling_shown(&linked, Some(&flat), &[]));
+    let axes = axis::shown_axes(&linked, &flat, &[]).expect("a sapphire has an axis");
+    assert_eq!(axis::axis_angle_text(Some(&axes)), "0°");
+
+    // Diamond is isotropic: no axes, no Axis text and no Doubling figure.
+    let diamond = design_of("Diamond", StoneRenderEffects::default());
+    assert!(axis::shown_axes(&linked, &diamond, &[]).is_none());
+    assert!(!axis::doubling_shown(&linked, Some(&diamond), &[]));
+    // Unlinked, the Render Settings' material decides: an unlinked Diamond picture shows no
+    // axis and no Doubling even over a Sapphire design.
+    let diamond_settings = RenderSettings {
+        material: "Diamond".to_string(),
+        ..unlinked
+    };
+    assert!(axis::shown_axes(&diamond_settings, &sapphire, &[]).is_none());
+    assert!(!axis::doubling_shown(
+        &diamond_settings,
+        Some(&sapphire),
+        &[]
+    ));
+    assert_eq!(axis::axis_angle_text(None), "");
+}
+
+/// The Solid and Diagram views own the design's axis, whatever the
+/// unlinked render traces. Fails when the design views read the Render Settings' material.
+#[test]
+fn the_design_views_keep_the_designs_axis_under_an_unlinked_render() {
+    let sapphire = design_of("Sapphire", axis_effects(90.0, 0.0, None));
+    let diamond = design_of("Diamond", StoneRenderEffects::default());
+    let unlinked = |material: &str| RenderSettings {
+        link_material: false,
+        material: material.to_string(),
+        ..RenderSettings::default()
+    };
+    let owned = axis::AxisOwner::Design
+        .axes(&unlinked("Diamond"), &sapphire, &[])
+        .expect("the sapphire design has an axis");
+    assert!(
+        owned.gamma.dot(Vec3::X).abs() > 1.0 - 1e-6,
+        "{:?}",
+        owned.gamma
+    );
+    assert!(
+        axis::AxisOwner::Picture
+            .axes(&unlinked("Diamond"), &sapphire, &[])
+            .is_none()
+    );
+    // The other way round: no handle on an isotropic design, however the picture is traced.
+    assert!(
+        axis::AxisOwner::Design
+            .axes(&unlinked("Sapphire"), &diamond, &[])
+            .is_none()
+    );
+    assert!(
+        axis::AxisOwner::Picture
+            .axes(&unlinked("Sapphire"), &diamond, &[])
+            .is_some()
+    );
+}
+
+#[test]
+fn the_traced_material_and_effects_follow_the_link() {
+    let sapphire = design_of("Sapphire", axis_effects(40.0, 100.0, Some(37.0)));
+    let linked = RenderSettings {
+        link_material: true,
+        material: "Diamond".to_string(),
+        axis: AxisSwitches {
+            c_axis_override: true,
+            ..AxisSwitches::default()
+        },
+        c_axis_tilt_deg: 10.0,
+        ..RenderSettings::default()
+    };
+    // Linked: the design's material and its own effects.
+    assert_eq!(
+        axis::shown_material(&linked, Some(&sapphire), &[]).map(|gem| gem.name),
+        Some("Sapphire".to_string())
+    );
+    let traced = axis::traced_effects(&linked, &sapphire);
+    assert_eq!(
+        (traced.c_axis_tilt_deg, traced.c_axis_azimuth_deg),
+        (40.0, 100.0)
+    );
+    assert_eq!(traced.c_axis_second_azimuth_deg, Some(37.0));
+
+    // Unlinked: the Render Settings' material, and the design's effects with the Render
+    // Settings' axis, as `material_overrides_for` builds the render's overrides.
+    let unlinked = RenderSettings {
+        link_material: false,
+        material: "Topaz".to_string(),
+        axis: AxisSwitches {
+            c_axis_override: true,
+            c_axis_second_on: true,
+            show_crystal_axis: false,
+        },
+        c_axis_tilt_deg: 10.0,
+        c_axis_azimuth_deg: 20.0,
+        c_axis_second_deg: 99.0,
+        ..RenderSettings::default()
+    };
+    assert_eq!(
+        axis::shown_material(&unlinked, Some(&sapphire), &[]).map(|gem| gem.name),
+        Some("Topaz".to_string())
+    );
+    let traced = axis::traced_effects(&unlinked, &sapphire);
+    assert!(traced.c_axis_override_enabled);
+    assert_eq!(
+        (traced.c_axis_tilt_deg, traced.c_axis_azimuth_deg),
+        (10.0, 20.0)
+    );
+    assert_eq!(traced.c_axis_second_azimuth_deg, Some(99.0));
+    assert_eq!(
+        traced.inclusion_sigma_s,
+        sapphire.render_effects.inclusion_sigma_s
+    );
 }

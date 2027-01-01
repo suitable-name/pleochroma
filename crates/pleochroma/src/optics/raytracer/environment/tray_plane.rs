@@ -45,21 +45,21 @@ pub(super) fn solid_vertices(geom: StoneGeometry<'_>) -> Option<Vec<Vec3>> {
 }
 
 /// Conservative bounds of the solid and the tray plane derived from them.
-#[cfg_attr(
-    not(feature = "stone-shadow"),
-    expect(
-        dead_code,
-        reason = "without the shadow precompute only `plane_y` is read; the bounds are the shadow map's"
-    )
-)]
+///
+/// Without the shadow precompute only `plane_y` is read, so the bounds are the shadow map's and
+/// exist with the `stone-shadow` feature only.
 pub(super) struct SolidFrame {
     /// Centre of the vertices' bounding box (the emission sphere's centre).
+    #[cfg(feature = "stone-shadow")]
     pub(super) sphere_center: Vec3,
     /// Largest distance from `sphere_center` to a vertex.
+    #[cfg(feature = "stone-shadow")]
     pub(super) sphere_radius: f32,
     /// Horizontal (x, z) centre of the bounding box.
+    #[cfg(feature = "stone-shadow")]
     pub(super) center: [f32; 2],
     /// Largest horizontal distance from `center` to a vertex.
+    #[cfg(feature = "stone-shadow")]
     pub(super) radius_xz: f32,
     /// Height of the tray plane: the lowest vertex lowered by `1e-5` of `sphere_radius`.
     pub(super) plane_y: f32,
@@ -95,9 +95,13 @@ pub(super) fn solid_frame(vertices: &[Vec3]) -> Option<SolidFrame> {
         return None;
     }
     Some(SolidFrame {
+        #[cfg(feature = "stone-shadow")]
         sphere_center,
+        #[cfg(feature = "stone-shadow")]
         sphere_radius,
+        #[cfg(feature = "stone-shadow")]
         center,
+        #[cfg(feature = "stone-shadow")]
         radius_xz,
         plane_y: sphere_radius.mul_add(-1e-5, lo.y),
     })

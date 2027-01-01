@@ -8,15 +8,22 @@ use crate::{
     geometry::cuts::StandardGemCuts,
     optics::{
         materials::GemMaterial,
-        raytracer::{Ray, hash_u32, trace_spectral_ray},
-        studio_rig::StudioRig,
+        raytracer::{
+            DEFAULT_HEAD_SHADOW_DEG, Ray, StudioLights, TraceRay, hash_u32, trace_spectral_ray,
+        },
     },
 };
 use glam::Vec3;
 
+/// The lights of the pose `(0.84, 1.2)` that the lookups of these tests share, with the default
+/// head-shadow size of `LightingPreset::studio`.
+fn pose_lights() -> StudioLights {
+    StudioLights::new(0.84, 1.2, DEFAULT_HEAD_SHADOW_DEG)
+}
+
 #[test]
 fn without_a_map_the_lookup_is_unchanged() {
-    let rig = StudioRig::new(0.84, 1.2);
+    let rig = pose_lights();
     let lambdas = [391.0, 477.0, 535.0, 701.0];
     for preset in LightingPreset::ALL {
         let env = preset.studio(1.2, 0.84, 1.2).with_backdrop(0.7);
@@ -55,10 +62,16 @@ fn hashed_unit(seed: u32) -> f32 {
 /// A tray landing evaluates the direction once and finishes each channel with its own tray:
 /// every element equals the single-wavelength path with that channel's tray, bit for bit, for
 /// every lighting model. The single-wavelength path runs through the same split of the lighting,
-/// so this checks the helper against that path; the pins and the tray tests hold the split.
+/// so this checks the helper against that path; `the_tray_is_seen_by_every_bounce` (`tests_tray.rs`)
+/// and `default_head_shadow_is_bit_identical_to_the_unparameterised_call` (tests.rs) hold that
+/// path for every lighting model.
+///
+/// The Planckian `exp` and `powi` of the spectral power compiled in two inlined copies make
+/// the landing differ from the per-channel path by 1 ulp for the light tent, so both paths
+/// read `LightingPreset::spectral_power`, one compiled copy.
 #[test]
 fn the_tray_landing_matches_the_per_channel_path() {
-    let rig = StudioRig::new(0.84, 1.2);
+    let rig = pose_lights();
     let observer = Vec3::new(0.3, 0.8, 0.5).normalize();
     let lambdas: [f32; 8] = std::array::from_fn(|k| 380.0 + 400.0 * k as f32 / 7.0);
     for (p, preset) in (0u32..).zip(LightingPreset::ALL) {
@@ -84,9 +97,17 @@ fn the_tray_landing_matches_the_per_channel_path() {
                 tray_seed += 1;
                 tray
             });
-            let got = super::rig::sample_studio_environment_channels_with_trays(
-                dir, &lambdas, preset, exposure, &rig, observer, shadow, &trays,
-            );
+            let probe = super::rig::StudioProbe {
+                dir,
+                lighting_preset: preset,
+                exposure,
+                rig: rig.rig(),
+                observer,
+                shadow,
+                sky_axis: Vec3::Y,
+            };
+            let got =
+                super::rig::sample_studio_environment_channels_with_trays(&probe, &lambdas, &trays);
             for k in 0..8 {
                 let want = sample_environment_channel(
                     env.with_backdrop(trays[k]),
@@ -128,7 +149,7 @@ pub(super) fn assert_same_as_reference(
     dir: Vec3,
     origin: Vec3,
 ) {
-    let rig = StudioRig::new(0.84, 1.2);
+    let rig = pose_lights();
     let lambdas = [391.0, 477.0, 535.0, 701.0];
     let packet = sample_environment_channels_at(env, origin, dir, &lambdas, Some(&rig), Vec3::Y);
     let old = sample_environment_channels(reference, dir, &lambdas, Some(&rig), Vec3::Y);
@@ -220,9 +241,9 @@ fn gradient_map() -> TrayShadowMap {
 #[test]
 fn the_lookup_reads_the_texel_under_the_ray_origin() {
     let map = gradient_map();
-    let rig = StudioRig::new(0.84, 1.2);
+    let rig = pose_lights();
     let lambdas = [391.0, 477.0, 535.0, 701.0];
-    let base = LightingPreset::IsoHemisphere
+    let base = LightingPreset::LightTent
         .studio(1.0, 0.84, 1.2)
         .with_backdrop(0.7);
     let env = base.with_tray_shadow(Some(&map));
@@ -257,7 +278,7 @@ fn the_lookup_reads_the_texel_under_the_ray_origin() {
 #[test]
 fn far_from_the_stone_the_backdrop_is_unchanged() {
     let map = dark_map();
-    let env = LightingPreset::IsoHemisphere
+    let env = LightingPreset::LightTent
         .studio(1.0, 0.84, 1.2)
         .with_backdrop(0.9);
     let planes = StandardGemCuts::emerald_cut();
@@ -266,7 +287,20 @@ fn far_from_the_stone_the_backdrop_is_unchanged() {
         origin: Vec3::new(5.0, 2.5, 0.0),
         dir: -Vec3::Y,
     };
-    let trace = |light| trace_spectral_ray(ray, &planes, &material, 32, light, 7, 0.25, None);
+    let trace = |light| {
+        trace_spectral_ray(
+            TraceRay {
+                initial_ray: ray,
+                max_bounces: 32,
+                environment: light,
+                rng_seed: 7,
+                hero_rand: 0.25,
+            },
+            &planes,
+            &material,
+            None,
+        )
+    };
     assert_eq!(
         trace(env).to_array().map(f32::to_bits),
         trace(env.with_tray_shadow(Some(&map)))
@@ -280,7 +314,7 @@ fn a_shadowed_window_is_darker() {
     let planes = StandardGemCuts::emerald_cut();
     let material = GemMaterial::diamond();
     let map = dark_map();
-    let env = LightingPreset::IsoHemisphere
+    let env = LightingPreset::LightTent
         .studio(1.0, 0.84, 1.2)
         .with_backdrop(0.9);
     let shadowed = env.with_tray_shadow(Some(&map));
@@ -293,7 +327,19 @@ fn a_shadowed_window_is_darker() {
             dir: Vec3::new(0.05, -1.0, 0.03).normalize(),
         };
         let trace = |light| {
-            trace_spectral_ray(ray, &planes, &material, 32, light, hash_u32(i), 0.5, None).y
+            trace_spectral_ray(
+                TraceRay {
+                    initial_ray: ray,
+                    max_bounces: 32,
+                    environment: light,
+                    rng_seed: hash_u32(i),
+                    hero_rand: 0.5,
+                },
+                &planes,
+                &material,
+                None,
+            )
+            .y
         };
         let lit = trace(env);
         if lit > 0.0 && trace(shadowed) < 0.95 * lit {

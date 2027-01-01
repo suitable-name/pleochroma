@@ -7,19 +7,32 @@ fn bounce_extend(
     seed0: u32,
     observer: vec3<f32>,
 ) -> u32 {
-    let phase_pdf_this_check = (*s).pending_light_mis;
+    normalise_path_densities();
+    // The packed carry is negative for a scatter transmission chain and positive for
+    // a ground sample. At an escape the two use the same positive-density calculation.
+    let phase_pdf_this_check = abs((*s).pending_light_mis);
     let phase_dir_this_check = (*s).pending_light_mis_dir;
-    (*h).phase_pdf_this_check = phase_pdf_this_check;
+    (*h).phase_pdf_this_check = (*s).pending_light_mis;
     (*h).phase_dir_this_check = phase_dir_this_check;
     (*s).pending_light_mis = 0.0;
 
+    // Edge rounding only: a ray that a bent normal sent through its facet meets it again.
+    (*s).origin = restart_before_crossed_facet((*s).origin, (*s).dir, (*s).inside_gem, material.edge_rounding_radius);
     var hit = intersect_ray((*s).origin, (*s).dir);
     // A ray inside a stone without tools that the intersection loses (its exit facet lies within
     // the restart offset) leaves through the nearest facet it faces, as `run_bounce` does.
-    if (!hit.hit && (*s).inside_gem && params.num_tools == 0u) {
-        hit = interior_exit_hit((*s).origin, (*s).dir);
+    if (!hit.hit && (*s).inside_gem) {
+        if (params.num_tools == 0u) {
+            hit = interior_exit_hit((*s).origin, (*s).dir);
+        } else {
+            // A stone with tools resolves the exit from its own boundaries; a ray that is not in
+            // the material (a stale flag) is outside and takes the environment lookup.
+            hit = interior_exit_hit_tools((*s).origin, (*s).dir);
+            if (!hit.hit) {
+                (*s).inside_gem = false;
+            }
+        }
     }
-    (*h).hit = hit;
     // Concave stones only (`side` is `HIT_SIDE_NONE` for planar stones, which skip this).
     // The ray is in the material exactly when the hit is an exit. The arms' toggle can
     // disagree when the `1e-4` restart steps over a second surface within `1e-4` of the one
@@ -28,8 +41,14 @@ fn bounce_extend(
     // Matches `run_bounce`'s `self.inside_gem = !entering`. It runs before the scatter and
     // surface phases read `inside_gem`; `ew_extend` stores the flag with the ray.
     if (hit.hit && hit.side != HIT_SIDE_NONE) {
+        if ((*s).inside_gem && hit.side == HIT_SIDE_EXIT && (*s).have_prev_plane_normal) {
+            // The geometric restart does not remove material from the free flight.
+            (*s).origin -= RAY_EPS * (*s).dir;
+            hit.t += RAY_EPS;
+        }
         (*s).inside_gem = hit.side == HIT_SIDE_EXIT;
     }
+    (*h).hit = hit;
     if (!hit.hit) {
         // A ray still inside the stone that finds no exit facet has no environment direction:
         // the path ends with no radiance and no escape (`handle_miss`).
@@ -44,12 +63,18 @@ fn bounce_extend(
             let light_pdf = nee_light_pdf(phase_dir_this_check, rc.studio_key_dir);
             mis_weight = balance_heuristic(phase_pdf_this_check, light_pdf);
         }
+        // The light technique's weight applies to the light-sampled radiance of the escape
+        // direction only (the sun disc's share, or the whole HDR lookup).
+        mis_weight = nee_effective_light_mis(mis_weight, (*s).dir, rc.studio_key_dir, observer);
+        // The escape direction is the same for every channel: its geometry is built once, each
+        // channel adds its own wavelength.
+        sample_environment_geometry((*s).dir, rc.studio_key_dir, rc.studio_fill_dir, rc.studio_sin_lp, observer);
         for (var k: u32 = 0u; k < NUM_CHANNELS; k = k + 1u) {
-            let env = sample_environment_with_rig((*s).dir, (*s).lambdas[k], rc.studio_key_dir, rc.studio_fill_dir, rc.studio_sin_lp, observer);
-            // `max((*stokes)[k].x, 0.0)` clamps `I` to >= 0 before the environment
+            let env = sample_environment_radiance(RAY_LAMBDAS[k]);
+            // `max(RAY_STOKES[k].x, 0.0)` clamps `I` to >= 0 before the environment
             // lookup, matching `accumulate_miss_radiance`'s `StokesVector::intensity`
             // on the CPU side -- negative `I` is unphysical on either side.
-            (*s).radiance[k] = fma(max((*s).stokes[k].x, 0.0) * mis_weight, env, (*s).radiance[k]);
+            RAY_RADIANCE[k] = fma(max(RAY_STOKES[k].x, 0.0) * mis_weight, env, RAY_RADIANCE[k]);
         }
         // Only this site sets it. Staged exit splits commit only when the hero path reaches
         // this lookup.
@@ -123,73 +148,56 @@ fn bounce_scatter_applies(s: ptr<function, BounceRay>) -> bool {
     return (*s).inside_gem && material_scatters();
 }
 
-// The assigned eigenmode's absorption coefficient of channel `k` at wave normal `k_hat`, for
-// an anisotropic material (`rc.is_anisotropic`). `bounce_scatter_alphas` evaluates it at the
-// ray's own direction for the segment it travels; `nee_contribution_hg_scatter` evaluates it
-// at the SHADOW direction, which is what a phase-sampled continuation in that direction
-// pays (`optics::raytracer::scattering::hg_nee::ShadowAlphas::AssignedMode`).
-fn scatter_alpha_anisotropic(rc: RayConstants, k: u32, k_hat: vec3<f32>, is_extraordinary: bool) -> f32 {
-    // A biaxial stone takes the biaxial mode field whatever its absorption: without a beta band
-    // set `alpha_beta_hoisted` holds the ordinary coefficient (`transport_hoist_ray_constants`),
-    // which is the two-coefficient tensor.
-    if (rc.is_biaxial) {
-        return assigned_mode_alpha_biaxial(
-            rc.alpha_o_hoisted[k], rc.alpha_beta_hoisted[k], rc.alpha_e_hoisted[k],
-            rc.n_alpha_hero, rc.n_beta_hero, rc.n_gamma_hero, rc.biax_ax0, rc.biax_ax1, rc.biax_ax2,
-            rc.c_axis, k_hat, is_extraordinary,
-        );
+// Evaluate homogeneous absorption on the given segment wave normal and mode. Never share
+// these values with the shadow segment, whose direction can differ from the traced segment.
+fn segment_alpha_values(k_hat: vec3<f32>, is_extraordinary: bool, rc: RayConstants) -> mat2x4<f32> {
+    let frame = absorption_frame(rc, k_hat, is_extraordinary);
+    absorption_prepare_indices(frame, rc);
+    var values = mat2x4<f32>();
+    for (var remaining = (1u << NUM_CHANNELS) - 1u; remaining != 0u;) {
+        let group = absorption_next_group(frame, rc.c_axis, remaining);
+        remaining &= ~group.channels;
+        for (var channels = group.channels; channels != 0u; channels &= channels - 1u) {
+            let k = firstTrailingBit(channels);
+            values[k >> 2u][k & 3u] = absorption_group_alpha(frame, group, rc.c_axis, base_absorption_coefficients(k));
+        }
     }
-    return assigned_mode_alpha_uniaxial(
-        rc.alpha_o_hoisted[k], rc.alpha_e_hoisted[k], rc.c_axis, k_hat, is_extraordinary,
-        rc.n_o_hero_seed, rc.n_e_hero_seed,
-    );
+    return values;
 }
 
-// The per-channel absorption alphas for this ray's current direction and mode.
-fn bounce_scatter_alphas(
-    s: ptr<function, BounceRay>,
-    rc: RayConstants,
-    alphas: ptr<function, array<f32, 8>>,
-) {
-    for (var k: u32 = 0u; k < NUM_CHANNELS; k = k + 1u) {
-        (*alphas)[k] = 0.0;
-    }
-    if (rc.is_anisotropic) {
-        for (var k: u32 = 0u; k < NUM_CHANNELS; k = k + 1u) {
-            (*alphas)[k] = scatter_alpha_anisotropic(rc, k, (*s).k, (*s).is_extraordinary);
-        }
-    } else {
-        let eigen_a = ordinary_eigen_polarization((*s).k, rc.c_axis);
-        let eigen_b = extraordinary_eigen_polarization((*s).k, rc.c_axis);
-        for (var k: u32 = 0u; k < NUM_CHANNELS; k = k + 1u) {
-            (*alphas)[k] = isotropic_channel_alpha(
-                rc.alpha_o_hoisted[k], rc.alpha_e_hoisted[k], rc.c_axis, eigen_a, eigen_b,
-            );
-        }
+// The one writer of SEG_ALPHAS resets all eight slots, including inactive channels.
+fn segment_alphas(k_hat: vec3<f32>, is_extraordinary: bool, rc: RayConstants) {
+    let values = segment_alpha_values(k_hat, is_extraordinary, rc);
+    for (var k = 0u; k < 8u; k++) {
+        SEG_ALPHAS[k] = values[k >> 2u][k & 3u];
     }
 }
 
-// Beer-Lambert survival and the scatter decision. Updates stokes and path_pdf; leaves origin,
-// dir and k untouched (the commit piece moves them).
+// Zoned oriented flight already fills its own base and shaped absorption coefficients.
+fn prepare_scatter_alphas(s: ptr<function, BounceRay>, rc: RayConstants) {
+    if (!(material_oriented_active() && zoned_oriented_stone())) {
+        segment_alphas((*s).k, (*s).is_extraordinary, rc);
+    }
+}
+
+// Beer-Lambert survival and the scatter decision. Updates `RAY_STOKES` and `RAY_PATH_PDF`; leaves origin,
+// dir and k untouched (the commit piece moves them). Reads `SEG_ALPHAS`.
 fn bounce_scatter_sample(
     s: ptr<function, BounceRay>,
     h: ptr<function, BounceHit>,
     rc: RayConstants,
+    m: OrientedMedium,
     bounce: u32,
     seed0: u32,
-    alphas: array<f32, 8>,
 ) -> BounceScatterEvent {
     if (material_oriented_active()) {
-        return bounce_scatter_sample_oriented(s, h, rc, bounce, seed0, alphas);
+        return bounce_scatter_sample_oriented(s, h, rc, m, bounce, seed0);
     }
-    var local_stokes = (*s).stokes;
-    var local_path_pdf = (*s).path_pdf;
+    // The shared physics callee updates `RAY_STOKES` and `RAY_PATH_PDF` in place.
     let sc = maybe_scatter_or_extinguish(
-        alphas, material.scattering_sigma_s, material.scattering_g, (*s).dir, (*h).hit.t,
-        material.absorption_path_scale, seed0, bounce, &local_stokes, &local_path_pdf,
+        material.scattering_sigma_s, material.scattering_g, (*s).dir, (*h).hit.t,
+        material.absorption_path_scale, seed0, bounce,
     );
-    (*s).stokes = local_stokes;
-    (*s).path_pdf = local_path_pdf;
     return BounceScatterEvent(sc.scattered, (*s).origin + sc.t_free * (*s).dir, sc.new_dir, 0u);
 }
 
@@ -208,11 +216,9 @@ struct BraggTrackResult {
 fn bragg_track(
     s: ptr<function, BounceRay>,
     h: ptr<function, BounceHit>,
+    m: OrientedMedium,
     bounce: u32,
     seed0: u32,
-    alphas: array<f32, 8>,
-    stokes: ptr<function, array<vec4<f32>, 8>>,
-    path_pdf: ptr<function, array<f32, 8>>,
 ) -> BraggTrackResult {
     // The structure rows of the inclusion block; the seed travels in `header.z`.
     let st = bragg_structure(
@@ -224,189 +230,265 @@ fn bragg_track(
         material.inclusions.lattice[2],
     );
     let r = maybe_scatter_oriented_bragg(
-        oriented_medium(), st, (*s).lambdas, alphas, (*s).origin, (*s).dir, (*h).hit.t,
-        seed0, bounce, stokes, path_pdf,
+        m, st, (*s).origin, (*s).dir, (*h).hit.t,
+        seed0, bounce,
     );
     return BraggTrackResult(1u, r.scattered, r.t_free, r.new_dir, r.bragg);
 }
 
-// The zoned host's per-zone, per-channel absorption coefficients of this segment, slot
-// `zone * 8 + channel` (zone 0 is the base zone; zones past `zone_count` are zero):
-// `ZonedCache::zone_alphas`, with the same per-zone evaluation `zoned_interior_absorption` uses.
-fn zoned_scatter_zone_alphas(
-    s: ptr<function, BounceRay>,
-    rc: RayConstants,
-    za: ptr<function, array<f32, 40>>,
-) {
-    for (var i: u32 = 0u; i < 40u; i = i + 1u) {
-        (*za)[i] = 0.0;
-    }
-    let k_hat = (*s).k;
-    var eigen_a = vec3<f32>(0.0, 0.0, 0.0);
-    var eigen_b = vec3<f32>(0.0, 0.0, 0.0);
-    if (!rc.is_anisotropic) {
-        eigen_a = ordinary_eigen_polarization(k_hat, rc.c_axis);
-        eigen_b = extraordinary_eigen_polarization(k_hat, rc.c_axis);
+// Slots of `ZONE_SCATTER_ALPHA`: `ZONE_SLOTS` zones (base zone + shaped zones) x 8 channels.
+const ZONE_SCATTER_SLOTS: u32 = ZONE_SLOTS * 8u;
+
+// The segment's per-zone, per-channel absorption coefficients, slot `zone * 8 + channel` (zone 0
+// is the base zone). Private table written at run-time indices: `zoned_scatter_zone_alphas` is
+// the one writer and resets it before the first read; nothing passes it to a function.
+var<private> ZONE_SCATTER_ALPHA: array<f32, ZONE_SCATTER_SLOTS> = array<f32, ZONE_SCATTER_SLOTS>();
+
+// The zoned scatter's scratch tables, all private and read where they are written; nothing passes
+// them to a function.
+// Scattering coefficients per absorption-length unit, slot = channel. `zoned_scatter_sigma_s` is
+// the sole writer and resets all eight slots.
+var<private> ZONE_SCATTER_SIGMA_S: array<f32, 8> = array<f32, 8>();
+// The whole segment, the free-flight event and a possible Bragg reflection.
+const ZONE_DEPTH_ROW_FULL: u32 = 0u;
+const ZONE_DEPTH_ROW_FREE: u32 = 1u;
+const ZONE_DEPTH_ROW_REFLECT: u32 = 2u;
+var<private> ZONE_SCATTER_DEPTH: array<f32, 24> = array<f32, 24>();
+var<private> ZONE_SCATTER_SIGMA_T_LOCAL: array<f32, 8> = array<f32, 8>();
+
+
+// The scattering coefficients of the segment's direction per absorption-length unit, like the
+// zone alphas, into `ZONE_SCATTER_SIGMA_S`.
+fn zoned_scatter_sigma_s(s: ptr<function, BounceRay>, m: OrientedMedium) {
+    for (var k: u32 = 0u; k < 8u; k = k + 1u) {
+        ZONE_SCATTER_SIGMA_S[k] = 0.0;
     }
     for (var k: u32 = 0u; k < NUM_CHANNELS; k = k + 1u) {
-        (*za)[k] = zone_channel_alpha(
-            rc.alpha_o_hoisted[k], rc.alpha_e_hoisted[k], rc.alpha_beta_hoisted[k],
-            rc.is_anisotropic, rc.is_biaxial, rc.c_axis, k_hat, (*s).is_extraordinary,
-            rc.n_alpha_hero, rc.n_beta_hero, rc.n_gamma_hero, rc.biax_ax0, rc.biax_ax1, rc.biax_ax2,
-            rc.n_o_hero_seed, rc.n_e_hero_seed, eigen_a, eigen_b,
-        );
+        ZONE_SCATTER_SIGMA_S[k] = ori_sigma_s(m, (*s).dir, RAY_LAMBDAS[k]) / m.path_scale;
+    }
+}
+
+// The zoned host's per-zone, per-channel absorption coefficients of this segment, slot
+// zone * 8 + channel. The free-flight profile integrates these coefficients along the segment.
+fn zoned_scatter_zone_alphas(s: ptr<function, BounceRay>, rc: RayConstants) {
+    for (var i: u32 = 0u; i < ZONE_SCATTER_SLOTS; i = i + 1u) {
+        ZONE_SCATTER_ALPHA[i] = 0.0;
     }
     let count = min(material.zones.header.zone_count, ZONE_MAX);
-    for (var zi: u32 = 0u; zi < count; zi = zi + 1u) {
-        let has_beta = rc.is_biaxial && material.zones.absorption[zi].has_beta_ray != 0u;
-        for (var k: u32 = 0u; k < NUM_CHANNELS; k = k + 1u) {
-            let lambda = (*s).lambdas[k];
-            let a_o = spectral_absorption(
-                material.zones.absorption[zi].o_ray_bands,
-                material.zones.absorption[zi].o_ray_band_count,
-                lambda,
-            );
-            let a_e = spectral_absorption(
-                material.zones.absorption[zi].e_ray_bands,
-                material.zones.absorption[zi].e_ray_band_count,
-                lambda,
-            );
-            var a_beta: f32 = a_o;
-            if (has_beta) {
-                a_beta = spectral_absorption(
-                    material.zones.absorption[zi].beta_ray_bands,
-                    material.zones.absorption[zi].beta_ray_band_count,
-                    lambda,
-                );
+    let frame = absorption_frame(rc, (*s).k, (*s).is_extraordinary);
+    absorption_prepare_indices(frame, rc);
+    for (var remaining = (1u << NUM_CHANNELS) - 1u; remaining != 0u;) {
+        let group = absorption_next_group(frame, rc.c_axis, remaining);
+        remaining &= ~group.channels;
+        for (var channels = group.channels; channels != 0u; channels &= channels - 1u) {
+            let k = firstTrailingBit(channels);
+            ZONE_SCATTER_ALPHA[k] = absorption_group_alpha(frame, group, rc.c_axis, base_absorption_coefficients(k));
+            for (var zi = 0u; zi < count; zi++) {
+                let has_beta = frame.biaxial && material.zones.absorption[zi].has_beta_ray != 0u;
+                let coefficients = zone_band_sums(zi, has_beta, RAY_LAMBDAS[k]);
+                ZONE_SCATTER_ALPHA[(zi + 1u) * 8u + k] = absorption_group_alpha(frame, group, rc.c_axis, coefficients);
             }
-            (*za)[(zi + 1u) * 8u + k] = zone_channel_alpha(
-                a_o, a_e, a_beta,
-                rc.is_anisotropic, rc.is_biaxial, rc.c_axis, k_hat, (*s).is_extraordinary,
-                rc.n_alpha_hero, rc.n_beta_hero, rc.n_gamma_hero, rc.biax_ax0, rc.biax_ax1, rc.biax_ax2,
-                rc.n_o_hero_seed, rc.n_e_hero_seed, eigen_a, eigen_b,
-            );
         }
     }
 }
 
-// `ZonedCache::lengths_mm`: the per-zone path length in mm of the part of the segment
-// `origin + dir * t` between `t0` and `t1` (model units).
-fn zoned_scatter_lengths(
-    origin: vec3<f32>,
-    dir: vec3<f32>,
-    t0: f32,
-    t1: f32,
-    path_scale: f32,
-    lens: ptr<function, array<f32, 5>>,
-) {
-    for (var i: u32 = 0u; i < 5u; i = i + 1u) {
-        (*lens)[i] = 0.0;
+struct ZoneFlightMass {
+    base: f32,
+    shapes: vec4<f32>,
+}
+
+struct ZoneFlightProfile {
+    p0: vec3<f32>,
+    dv: vec3<f32>,
+    count: u32,
+    cuts: u32,
+    length_mm: f32,
+    inv_width: f32,
+}
+
+var<private> ZONE_FLIGHT_PREFIX: array<ZoneFlightMass, ZONE_BP_CAP> = array<ZoneFlightMass, ZONE_BP_CAP>();
+var<private> ZONE_FLIGHT_PENDING: array<vec3<f32>, 21> = array<vec3<f32>, 21>();
+
+fn zoned_mass_add(x: ZoneFlightMass, y: ZoneFlightMass) -> ZoneFlightMass {
+    return ZoneFlightMass(x.base + y.base, x.shapes + y.shapes);
+}
+
+fn zoned_point_weights(p: ZoneFlightProfile, t: f32) -> ZoneFlightMass {
+    var w = ZoneFlightMass(1.0, vec4<f32>(0.0));
+    for (var j: u32 = p.count; j > 0u; j = j - 1u) {
+        let i = j - 1u;
+        let depth = zone_depth(material.zones.shapes[i], i, p.p0, p.dv, t);
+        let s = zone_smoothstep_weight(depth, p.inv_width);
+        w.shapes[i] = w.base * s;
+        w.base = w.base * (1.0 - s);
     }
-    let scaled = (t1 - t0) * path_scale;
-    if (!(scaled > 0.0)) {
-        return;
+    return w;
+}
+
+fn zoned_simpson(p: ZoneFlightProfile, a: f32, b: f32) -> ZoneFlightMass {
+    let l = zoned_point_weights(p, a);
+    let r = zoned_point_weights(p, b);
+    let m = zoned_point_weights(p, a + 0.5 * (b - a));
+    let h = (b - a) / 6.0;
+    return ZoneFlightMass(h * (l.base + 4.0 * m.base + r.base),
+        h * (l.shapes + 4.0 * m.shapes + r.shapes));
+}
+
+fn zoned_sharp_mass(width: f32, owner: u32) -> ZoneFlightMass {
+    var mass = ZoneFlightMass(0.0, vec4<f32>(0.0));
+    if (owner == 0u) {
+        mass.base = width;
+    } else {
+        mass.shapes[owner - 1u] = width;
     }
-    let seg_a = (origin + dir * t0) * path_scale;
-    let seg_b = (origin + dir * t1) * path_scale;
-    let raw = zone_lengths(seg_a, seg_b);
-    let total = raw[0] + raw[1] + raw[2] + raw[3] + raw[4];
-    if (!(total > 0.0)) {
-        (*lens)[0] = scaled;
-        return;
+    return mass;
+}
+
+fn zoned_panel_mass(p: ZoneFlightProfile, a: f32, b: f32, owner: u32) -> ZoneFlightMass {
+    var total = ZoneFlightMass(0.0, vec4<f32>(0.0));
+    if (b <= a) {
+        return total;
     }
-    for (var i: u32 = 0u; i < 5u; i = i + 1u) {
-        if (raw[i] >= total) {
-            (*lens)[i] = scaled;
+    if (p.inv_width == 0.0) {
+        return zoned_sharp_mass(b - a, owner);
+    }
+    // Depth-first subdivision: one pending right sibling per level. Monitor
+    // both the base and shaped mass errors. At the maximum subdivision depth
+    // a remaining interval is at most 2^-20 of the parent panel.
+    var size = 1u;
+    ZONE_FLIGHT_PENDING[0] = vec3<f32>(a, b, 0.0);
+    loop {
+        if (size == 0u) {
+            break;
+        }
+        size = size - 1u;
+        let pair = ZONE_FLIGHT_PENDING[size];
+        let mid = pair.x + 0.5 * (pair.y - pair.x);
+        let full = zoned_simpson(p, pair.x, pair.y);
+        let fine = zoned_mass_add(zoned_simpson(p, pair.x, mid), zoned_simpson(p, mid, pair.y));
+        let absolute = 2e-10 * (pair.y - pair.x);
+        let base_ok = abs(full.base - fine.base) <= 2e-6 * fine.base + absolute;
+        let shapes_ok = all(abs(full.shapes - fine.shapes) <= 2e-6 * fine.shapes + vec4<f32>(absolute));
+        if (pair.z >= 20.0 || mid <= pair.x || mid >= pair.y || (base_ok && shapes_ok)) {
+            total = zoned_mass_add(total, fine);
         } else {
-            (*lens)[i] = scaled * (raw[i] / total);
+            ZONE_FLIGHT_PENDING[size] = vec3<f32>(mid, pair.y, pair.z + 1.0);
+            ZONE_FLIGHT_PENDING[size + 1u] = vec3<f32>(pair.x, mid, pair.z + 1.0);
+            size = size + 2u;
         }
     }
+    return total;
 }
 
-// `optical_depths_spectral`: sum over the zones of (alpha_z[k] + sigma_s[k]) * len_z.
-fn zoned_scatter_depths(
-    lens: ptr<function, array<f32, 5>>,
-    za: ptr<function, array<f32, 40>>,
-    sigma_s: ptr<function, array<f32, 8>>,
-    depth: ptr<function, array<f32, 8>>,
-) {
-    for (var k: u32 = 0u; k < NUM_CHANNELS; k = k + 1u) {
-        (*depth)[k] = 0.0;
+fn zoned_panel_owner(p: ZoneFlightProfile, lo: f32, hi: f32) -> u32 {
+    if (p.inv_width == 0.0) {
+        return zone_sharp_owner(p.count, lo, hi);
     }
-    for (var z: u32 = 0u; z < 5u; z = z + 1u) {
-        let len_z = (*lens)[z];
-        for (var k: u32 = 0u; k < NUM_CHANNELS; k = k + 1u) {
-            (*depth)[k] = fma((*za)[z * 8u + k] + (*sigma_s)[k], len_z, (*depth)[k]);
+    return 0u;
+}
+
+fn zoned_scatter_profile(origin: vec3<f32>, dir: vec3<f32>, hit_t: f32, path_scale: f32) -> ZoneFlightProfile {
+    let mm = hit_t * path_scale;
+    let a = zone_to_local(origin * path_scale);
+    let b = zone_to_local(origin * path_scale + dir * mm);
+    var p = ZoneFlightProfile(a, b - a, min(material.zones.header.zone_count, ZONE_MAX), 0u, mm, 0.0);
+    if (material.zones.header.softness > 0.0) {
+        p.inv_width = 1.0 / clamp(material.zones.header.softness, ZONE_MIN_SOFTNESS, ZONE_MAX_SOFTNESS);
+        p.cuts = zone_prepare_soft(p.p0, p.dv, p.count);
+    } else {
+        p.cuts = zone_prepare_sharp(p.p0, p.dv, p.count);
+    }
+    ZONE_FLIGHT_PREFIX[0] = ZoneFlightMass(0.0, vec4<f32>(0.0));
+    for (var i = 1u; i < p.cuts; i = i + 1u) {
+        let lo = ZONE_BP[i - 1u];
+        let hi = ZONE_BP[i];
+        let mass = zoned_panel_mass(p, lo, hi, zoned_panel_owner(p, lo, hi));
+        ZONE_FLIGHT_PREFIX[i] = zoned_mass_add(ZONE_FLIGHT_PREFIX[i - 1u], mass);
+    }
+    return p;
+}
+
+fn zoned_weighted_rate(mass: ZoneFlightMass, k: u32) -> f32 {
+    var total = mass.base * (ZONE_SCATTER_ALPHA[k] + ZONE_SCATTER_SIGMA_S[k]);
+    for (var j = 1u; j < ZONE_SLOTS; j = j + 1u) {
+        total = fma(mass.shapes[j - 1u], ZONE_SCATTER_ALPHA[j * 8u + k] + ZONE_SCATTER_SIGMA_S[k], total);
+    }
+    return total;
+}
+
+fn zoned_scatter_depths(mass: ZoneFlightMass, length_mm: f32, depth_row: u32) {
+    for (var k = 0u; k < NUM_CHANNELS; k = k + 1u) {
+        ZONE_SCATTER_DEPTH[depth_row * 8u + k] = zoned_weighted_rate(mass, k) * length_mm;
+    }
+}
+
+fn zoned_scatter_depth_to(p: ZoneFlightProfile, fraction: f32, row: u32) {
+    for (var i = 1u; i < p.cuts; i = i + 1u) {
+        let hi = ZONE_BP[i];
+        if (fraction < hi) {
+            let lo = ZONE_BP[i - 1u];
+            let mass = zoned_panel_mass(p, lo, fraction, zoned_panel_owner(p, lo, hi));
+            zoned_scatter_depths(zoned_mass_add(ZONE_FLIGHT_PREFIX[i - 1u], mass), p.length_mm, row);
+            return;
         }
     }
+    zoned_scatter_depths(ZONE_FLIGHT_PREFIX[p.cuts - 1u], p.length_mm, row);
 }
 
-// The optical depth of the first `t` model units of the segment, per channel.
-fn zoned_scatter_depth_to(
-    origin: vec3<f32>,
-    dir: vec3<f32>,
-    t: f32,
-    path_scale: f32,
-    za: ptr<function, array<f32, 40>>,
-    sigma_s: ptr<function, array<f32, 8>>,
-    depth: ptr<function, array<f32, 8>>,
-) {
-    var lens: array<f32, 5> = array<f32, 5>();
-    zoned_scatter_lengths(origin, dir, 0.0, t, path_scale, &lens);
-    zoned_scatter_depths(&lens, za, sigma_s, depth);
-}
-
-// Channel 0 of `zoned_scatter_depth_to`, with the same operations in the same order. The
-// bisection reads only the hero, and the other channels would add register pressure.
-fn zoned_scatter_hero_depth_to(
-    origin: vec3<f32>,
-    dir: vec3<f32>,
-    t: f32,
-    path_scale: f32,
-    hero_coeff: array<f32, 5>,
-) -> f32 {
-    var lens: array<f32, 5> = array<f32, 5>();
-    zoned_scatter_lengths(origin, dir, 0.0, t, path_scale, &lens);
-    var depth: f32 = 0.0;
-    for (var z: u32 = 0u; z < 5u; z = z + 1u) {
-        depth = fma(hero_coeff[z], lens[z], depth);
-    }
-    return depth;
-}
-
-// oriented_zoned::zoned_hero_free_flight: the hero's free flight through the zoned segment by a
-// 48-step bisection of its piecewise-linear optical depth, `t_free` in model units, or `hit_t`
-// when `depth_target` is not inside the segment's total hero depth `depth_full_hero` (the hero
-// survives). Shared by `bounce_scatter_sample_zoned` and `bounce_scatter_sample_zoned_bragg`.
-fn zoned_hero_free_flight(
-    origin: vec3<f32>,
-    dir: vec3<f32>,
-    hit_t: f32,
-    path_scale: f32,
-    za: ptr<function, array<f32, 40>>,
-    sigma_s: ptr<function, array<f32, 8>>,
-    depth_target: f32,
-    depth_full_hero: f32,
-) -> f32 {
-    if (depth_target < depth_full_hero) {
-        var hero_coeff: array<f32, 5> = array<f32, 5>();
-        for (var z: u32 = 0u; z < 5u; z = z + 1u) {
-            hero_coeff[z] = (*za)[z * 8u] + (*sigma_s)[0];
+fn zoned_soft_inverse(p: ZoneFlightProfile, a: f32, b: f32, remaining: f32) -> f32 {
+    var lo = a;
+    var hi = b;
+    for (var it = 0u; it < 32u; it = it + 1u) {
+        let mid = lo + 0.5 * (hi - lo);
+        if (mid <= lo || mid >= hi) {
+            break;
         }
-        var lo: f32 = 0.0;
-        var hi: f32 = hit_t;
-        for (var it: u32 = 0u; it < 48u; it = it + 1u) {
-            let mid = 0.5 * (lo + hi);
-            if (zoned_scatter_hero_depth_to(origin, dir, mid, path_scale, hero_coeff) < depth_target) {
-                lo = mid;
-            } else {
-                hi = mid;
+        let mass = zoned_panel_mass(p, a, mid, 0u);
+        if (zoned_weighted_rate(mass, 0u) * p.length_mm <= remaining) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo + 0.5 * (hi - lo);
+}
+
+// Right-hand ownership skips zero-depth plateaus. The resolved panel supplies
+// the local derivative even when the model-space hit rounds onto its endpoint.
+fn zoned_hero_free_flight(p: ZoneFlightProfile, hit_t: f32, target_depth: f32) -> f32 {
+    for (var i = 1u; i < p.cuts; i = i + 1u) {
+        let depth = zoned_weighted_rate(ZONE_FLIGHT_PREFIX[i], 0u) * p.length_mm;
+        if (target_depth >= depth) {
+            continue;
+        }
+        let prefix = ZONE_FLIGHT_PREFIX[i - 1u];
+        let remaining = max(target_depth - zoned_weighted_rate(prefix, 0u) * p.length_mm, 0.0);
+        let lo = ZONE_BP[i - 1u];
+        let hi = ZONE_BP[i];
+        let owner = zoned_panel_owner(p, lo, hi);
+        var t = lo;
+        var partial = ZoneFlightMass(0.0, vec4<f32>(0.0));
+        if (p.inv_width > 0.0) {
+            t = zoned_soft_inverse(p, lo, hi, remaining);
+            partial = zoned_panel_mass(p, lo, t, owner);
+            let weights = zoned_point_weights(p, t);
+            for (var k = 0u; k < NUM_CHANNELS; k = k + 1u) {
+                ZONE_SCATTER_SIGMA_T_LOCAL[k] = zoned_weighted_rate(weights, k);
             }
-            if (hi - lo <= 1.1920929e-7 * hi) {
-                break;
+        } else {
+            let slope = (ZONE_SCATTER_ALPHA[owner * 8u] + ZONE_SCATTER_SIGMA_S[0]) * p.length_mm;
+            let offset = clamp(remaining / slope, 0.0, hi - lo);
+            partial = zoned_sharp_mass(offset, owner);
+            t = lo + offset;
+            for (var k = 0u; k < NUM_CHANNELS; k = k + 1u) {
+                ZONE_SCATTER_SIGMA_T_LOCAL[k] = ZONE_SCATTER_ALPHA[owner * 8u + k] + ZONE_SCATTER_SIGMA_S[k];
             }
         }
-        return 0.5 * (lo + hi);
+        for (var k = 0u; k < NUM_CHANNELS; k = k + 1u) {
+            let prior = zoned_weighted_rate(prefix, k) * p.length_mm;
+            ZONE_SCATTER_DEPTH[ZONE_DEPTH_ROW_FREE * 8u + k] = fma(zoned_weighted_rate(partial, k), p.length_mm, prior);
+        }
+        return clamp(t, lo, hi) * hit_t;
     }
     return hit_t;
 }
@@ -414,7 +496,7 @@ fn zoned_hero_free_flight(
 // oriented_zoned::maybe_scatter_oriented_zoned: the oriented estimator for a zoned host. The
 // hero's piecewise-linear optical depth is inverted by a 48-step bisection; the decisions,
 // weights and result are those of `maybe_scatter_oriented` (the phase ratio is applied by the
-// commit piece). `lam` are the ray's wavelengths, channel 0 the hero.
+// commit piece). `RAY_LAMBDAS` holds the ray's wavelengths, channel 0 the hero.
 fn bounce_scatter_sample_zoned(
     s: ptr<function, BounceRay>,
     h: ptr<function, BounceHit>,
@@ -422,114 +504,69 @@ fn bounce_scatter_sample_zoned(
     m: OrientedMedium,
     bounce: u32,
     seed0: u32,
-    stokes: ptr<function, array<vec4<f32>, 8>>,
-    path_pdf: ptr<function, array<f32, 8>>,
 ) -> OrientedScatterResult {
     let origin = (*s).origin;
     let dir = (*s).dir;
     let hit_t = (*h).hit.t;
     let path_scale = m.path_scale;
-    // Per absorption-length unit, like the zone alphas.
-    var sigma_s: array<f32, 8> = array<f32, 8>();
-    for (var k: u32 = 0u; k < NUM_CHANNELS; k = k + 1u) {
-        sigma_s[k] = ori_sigma_s(m, dir, (*s).lambdas[k]) / path_scale;
-    }
-    var za: array<f32, 40> = array<f32, 40>();
-    zoned_scatter_zone_alphas(s, rc, &za);
+    zoned_scatter_sigma_s(s, m);
+    zoned_scatter_zone_alphas(s, rc);
 
     let dist_rand = ori_stream_draw(seed0, bounce, DISTANCE_SAMPLE_STREAM);
-    let one_minus_u = max(1.0 - dist_rand, 1e-7);
-    let depth_target = -(log(one_minus_u));
+    let depth_target = -log(1.0 - dist_rand);
 
-    var depth_full: array<f32, 8> = array<f32, 8>();
-    zoned_scatter_depth_to(origin, dir, hit_t, path_scale, &za, &sigma_s, &depth_full);
-    // The bisection runs only when the hero's flight ends inside the segment.
-    var t_hero: f32 = hit_t;
-    if (depth_target < depth_full[0]) {
-        t_hero = zoned_hero_free_flight(
-            origin, dir, hit_t, path_scale, &za, &sigma_s, depth_target, depth_full[0],
-        );
-    }
-    return bounce_scatter_sample_zoned_from(
-        s, h, m, bounce, seed0, stokes, path_pdf, &za, &sigma_s, &depth_full, depth_target,
-        one_minus_u, t_hero,
-    );
+    let profile = zoned_scatter_profile(origin, dir, hit_t, path_scale);
+    zoned_scatter_depths(ZONE_FLIGHT_PREFIX[profile.cuts - 1u], profile.length_mm, ZONE_DEPTH_ROW_FULL);
+    let t_hero = zoned_hero_free_flight(profile, hit_t, depth_target);
+    return bounce_scatter_sample_zoned_from(s, m, bounce, seed0, depth_target, t_hero);
 }
 
-// The part of `bounce_scatter_sample_zoned` after the segment's zone alphas `za`, absorption-unit
-// scattering coefficients `sigma_s`, full optical depth `depth_full`, depth target and the hero's
-// free flight `t_hero` (`hit_t` when the hero survives) are known. `bounce_scatter_sample_zoned_bragg`
-// has them from its own tracking bound and passes them on.
+// The part of `bounce_scatter_sample_zoned` after these are known: the segment's zone alphas
+// (`ZONE_SCATTER_ALPHA`), the absorption-unit scattering coefficients (`ZONE_SCATTER_SIGMA_S`),
+// the full optical depth (row `ZONE_DEPTH_ROW_FULL`), the depth target and the hero's free flight
+// `t_hero` (`hit_t` when the hero survives). `bounce_scatter_sample_zoned_bragg` has them from
+// its own tracking bound and passes them on. Updates `RAY_STOKES` and `RAY_PATH_PDF` in place.
 fn bounce_scatter_sample_zoned_from(
     s: ptr<function, BounceRay>,
-    h: ptr<function, BounceHit>,
     m: OrientedMedium,
     bounce: u32,
     seed0: u32,
-    stokes: ptr<function, array<vec4<f32>, 8>>,
-    path_pdf: ptr<function, array<f32, 8>>,
-    za: ptr<function, array<f32, 40>>,
-    sigma_s: ptr<function, array<f32, 8>>,
-    depth_full: ptr<function, array<f32, 8>>,
     depth_target: f32,
-    one_minus_u: f32,
     t_hero: f32,
 ) -> OrientedScatterResult {
-    let origin = (*s).origin;
     let dir = (*s).dir;
-    let hit_t = (*h).hit.t;
-    let path_scale = m.path_scale;
     var result = OrientedScatterResult(0u, 0.0, vec3<f32>(0.0, 0.0, 0.0));
 
-    if (depth_target < (*depth_full)[0]) {
-        // The hero's flight, inverted from its piecewise-linear optical depth.
+    if (depth_target < ZONE_SCATTER_DEPTH[ZONE_DEPTH_ROW_FULL * 8u]) {
         let t_free = t_hero;
-
-        // `local_extinction_spectral`: the extinction at the event point, averaged over a short
-        // window about it.
-        let delta = max(1e-4 * hit_t, 1e-7);
-        let t_a = max(t_free - delta, 0.0);
-        let t_b = min(t_free + delta, hit_t);
-        var lens_ab: array<f32, 5> = array<f32, 5>();
-        zoned_scatter_lengths(origin, dir, t_a, t_b, path_scale, &lens_ab);
-        let lens_total = lens_ab[0] + lens_ab[1] + lens_ab[2] + lens_ab[3] + lens_ab[4];
-        var depth_ab: array<f32, 8> = array<f32, 8>();
-        zoned_scatter_depths(&lens_ab, za, sigma_s, &depth_ab);
-        var sigma_t_local: array<f32, 8> = array<f32, 8>();
+        let hero_rate = ZONE_SCATTER_SIGMA_T_LOCAL[0];
+        let hero_depth = ZONE_SCATTER_DEPTH[ZONE_DEPTH_ROW_FREE * 8u];
         for (var k: u32 = 0u; k < NUM_CHANNELS; k = k + 1u) {
-            if (lens_total > 0.0) {
-                sigma_t_local[k] = depth_ab[k] / lens_total;
-            } else {
-                sigma_t_local[k] = (*za)[k] + (*sigma_s)[k];
+            let tr_k = exp_poly(-ZONE_SCATTER_DEPTH[ZONE_DEPTH_ROW_FREE * 8u + k]);
+            let sigma = ZONE_SCATTER_SIGMA_S[k];
+            var weight = 0.0;
+            if (sigma > 0.0 && hero_rate > 0.0) {
+                let depth = ZONE_SCATTER_DEPTH[ZONE_DEPTH_ROW_FREE * 8u + k];
+                weight = exp(log(sigma) - log(hero_rate) + hero_depth - depth);
             }
-        }
-
-        let pdf_hero = max(sigma_t_local[0] * one_minus_u, 1e-12);
-        var depth_free: array<f32, 8> = array<f32, 8>();
-        zoned_scatter_depth_to(origin, dir, t_free, path_scale, za, sigma_s, &depth_free);
-        for (var k: u32 = 0u; k < NUM_CHANNELS; k = k + 1u) {
-            let tr_k = exp_poly(-depth_free[k]);
-            let weight = tr_k * (*sigma_s)[k] / pdf_hero;
-            let intensity = max((*stokes)[k].x, 0.0) * weight;
-            (*stokes)[k] = vec4<f32>(intensity, 0.0, 0.0, 0.0);
-            (*path_pdf)[k] = (*path_pdf)[k] * (sigma_t_local[k] * tr_k);
+            let intensity = max(RAY_STOKES[k].x, 0.0) * weight;
+            RAY_STOKES[k] = vec4<f32>(intensity, 0.0, 0.0, 0.0);
+            RAY_PATH_PDF[k] = RAY_PATH_PDF[k] * (ZONE_SCATTER_SIGMA_T_LOCAL[k] * tr_k);
         }
         let u_c = ori_stream_draw(seed0, bounce, ORIENTED_COMPONENT_STREAM);
         let u1 = ori_stream_draw(seed0, bounce, PHASE_DIR_U_STREAM);
         let u2 = ori_stream_draw(seed0, bounce, PHASE_DIR_V_STREAM);
         result.scattered = 1u;
         result.t_free = t_free;
-        result.new_dir = ori_sample_direction(m, dir, (*s).lambdas[0], u_c, u1, u2);
+        result.new_dir = ori_sample_direction(m, dir, RAY_LAMBDAS[0], u_c, u1, u2);
         return result;
     }
 
-    var survive: array<f32, 8> = array<f32, 8>();
+    let hero_depth = ZONE_SCATTER_DEPTH[ZONE_DEPTH_ROW_FULL * 8u];
     for (var k: u32 = 0u; k < NUM_CHANNELS; k = k + 1u) {
-        survive[k] = exp_poly(-(*depth_full)[k]);
-    }
-    for (var k: u32 = 0u; k < NUM_CHANNELS; k = k + 1u) {
-        (*stokes)[k] = (*stokes)[k] * (survive[k] / max(survive[0], 1e-30));
-        (*path_pdf)[k] = (*path_pdf)[k] * survive[k];
+        let depth = ZONE_SCATTER_DEPTH[ZONE_DEPTH_ROW_FULL * 8u + k];
+        RAY_STOKES[k] = RAY_STOKES[k] * exp(hero_depth - depth);
+        RAY_PATH_PDF[k] = RAY_PATH_PDF[k] * exp(-depth);
     }
     return result;
 }
@@ -549,8 +586,6 @@ fn bounce_scatter_sample_zoned_bragg(
     m: OrientedMedium,
     bounce: u32,
     seed0: u32,
-    stokes: ptr<function, array<vec4<f32>, 8>>,
-    path_pdf: ptr<function, array<f32, 8>>,
 ) -> BraggTrackResult {
     let origin = (*s).origin;
     let dir = (*s).dir;
@@ -564,45 +599,38 @@ fn bounce_scatter_sample_zoned_bragg(
         material.inclusions.lattice[0], material.inclusions.lattice[1],
         material.inclusions.lattice[2],
     );
-    // Per absorption-length unit, like the zone alphas.
-    var sigma_s: array<f32, 8> = array<f32, 8>();
-    for (var k: u32 = 0u; k < NUM_CHANNELS; k = k + 1u) {
-        sigma_s[k] = ori_sigma_s(m, dir, (*s).lambdas[k]) / path_scale;
-    }
-    var za: array<f32, 40> = array<f32, 40>();
-    zoned_scatter_zone_alphas(s, rc, &za);
+    zoned_scatter_sigma_s(s, m);
+    zoned_scatter_zone_alphas(s, rc);
 
     let dist_rand = ori_stream_draw(seed0, bounce, DISTANCE_SAMPLE_STREAM);
-    let one_minus_u = max(1.0 - dist_rand, 1e-7);
-    let depth_target = -(log(one_minus_u));
+    let depth_target = -log(1.0 - dist_rand);
 
-    var depth_full: array<f32, 8> = array<f32, 8>();
-    zoned_scatter_depth_to(origin, dir, hit_t, path_scale, &za, &sigma_s, &depth_full);
-    // The bisection runs only when the hero's flight ends inside the segment.
-    var t_h: f32 = hit_t;
-    if (depth_target < depth_full[0]) {
-        t_h = zoned_hero_free_flight(
-            origin, dir, hit_t, path_scale, &za, &sigma_s, depth_target, depth_full[0],
-        );
-    }
+    let profile = zoned_scatter_profile(origin, dir, hit_t, path_scale);
+    zoned_scatter_depths(ZONE_FLIGHT_PREFIX[profile.cuts - 1u], profile.length_mm, ZONE_DEPTH_ROW_FULL);
+    let t_h = zoned_hero_free_flight(profile, hit_t, depth_target);
 
-    let lam = (*s).lambdas;
-    let lam_lo = vec4<f32>(lam[0], lam[1], lam[2], lam[3]);
-    let lam_hi = vec4<f32>(lam[4], lam[5], lam[6], lam[7]);
+    let lam_lo = vec4<f32>(RAY_LAMBDAS[0], RAY_LAMBDAS[1], RAY_LAMBDAS[2], RAY_LAMBDAS[3]);
+    let lam_hi = vec4<f32>(RAY_LAMBDAS[4], RAY_LAMBDAS[5], RAY_LAMBDAS[6], RAY_LAMBDAS[7]);
     let tr = bragg_track_hero(st, origin, dir, min(t_h, hit_t), lam_lo, lam_hi, seed0, bounce);
 
     if (tr.reflect != 0u) {
         // The zoned medium's survival to the reflection, relative to the hero's, times the
         // tracking weight.
-        var depth: array<f32, 8> = array<f32, 8>();
-        zoned_scatter_depth_to(origin, dir, tr.t_model, path_scale, &za, &sigma_s, &depth);
-        let depth_lo = vec4<f32>(depth[0], depth[1], depth[2], depth[3]);
-        let depth_hi = vec4<f32>(depth[4], depth[5], depth[6], depth[7]);
+        zoned_scatter_depth_to(profile, clamp(tr.t_model / hit_t, 0.0, 1.0), ZONE_DEPTH_ROW_REFLECT);
+        let rb = ZONE_DEPTH_ROW_REFLECT * 8u;
+        let depth_lo = vec4<f32>(
+            ZONE_SCATTER_DEPTH[rb], ZONE_SCATTER_DEPTH[rb + 1u],
+            ZONE_SCATTER_DEPTH[rb + 2u], ZONE_SCATTER_DEPTH[rb + 3u],
+        );
+        let depth_hi = vec4<f32>(
+            ZONE_SCATTER_DEPTH[rb + 4u], ZONE_SCATTER_DEPTH[rb + 5u],
+            ZONE_SCATTER_DEPTH[rb + 6u], ZONE_SCATTER_DEPTH[rb + 7u],
+        );
         let tw = bragg_reflect_weights4(depth_lo, depth_hi, tr);
         for (var k: u32 = 0u; k < NUM_CHANNELS; k = k + 1u) {
             let w = bragg_channel_weight(tw, k);
-            (*stokes)[k] = vec4<f32>(max((*stokes)[k].x, 0.0) * w, 0.0, 0.0, 0.0);
-            (*path_pdf)[k] = (*path_pdf)[k] * w;
+            RAY_STOKES[k] = vec4<f32>(max(RAY_STOKES[k].x, 0.0) * w, 0.0, 0.0, 0.0);
+            RAY_PATH_PDF[k] = RAY_PATH_PDF[k] * w;
         }
         let new_dir = bragg_reflect_dir(dir, tr.normal, st.mosaic, seed0, bounce);
         return BraggTrackResult(1u, 1u, tr.t_model, new_dir, 1u);
@@ -610,14 +638,11 @@ fn bounce_scatter_sample_zoned_bragg(
 
     // Nothing found: the zoned event decides, from the alphas, depths and free flight computed
     // above, and the null-collision weights multiply the result.
-    let sc = bounce_scatter_sample_zoned_from(
-        s, h, m, bounce, seed0, stokes, path_pdf, &za, &sigma_s, &depth_full, depth_target,
-        one_minus_u, t_h,
-    );
+    let sc = bounce_scatter_sample_zoned_from(s, m, bounce, seed0, depth_target, t_h);
     for (var k: u32 = 0u; k < NUM_CHANNELS; k = k + 1u) {
         let w = bragg_channel_weight(tr, k);
-        (*stokes)[k] = (*stokes)[k] * w;
-        (*path_pdf)[k] = (*path_pdf)[k] * w;
+        RAY_STOKES[k] = RAY_STOKES[k] * w;
+        RAY_PATH_PDF[k] = RAY_PATH_PDF[k] * w;
     }
     return BraggTrackResult(1u, sc.scattered, sc.t_free, sc.new_dir, 0u);
 }
@@ -640,14 +665,10 @@ fn bounce_scatter_sample_oriented(
     s: ptr<function, BounceRay>,
     h: ptr<function, BounceHit>,
     rc: RayConstants,
+    m: OrientedMedium,
     bounce: u32,
     seed0: u32,
-    alphas: array<f32, 8>,
 ) -> BounceScatterEvent {
-    let m = oriented_medium();
-    let lam = (*s).lambdas;
-    var local_stokes = (*s).stokes;
-    var local_path_pdf = (*s).path_pdf;
     var sc = OrientedScatterResult(0u, 0.0, vec3<f32>(0.0, 0.0, 0.0));
     var bragg: u32 = 0u;
     // `ZONED_ORIENTED` is false only in a pipeline built for an unzoned stone, where the zone
@@ -656,16 +677,16 @@ fn bounce_scatter_sample_oriented(
         // A zoned stone with a domain structure (opal, labradorite) reflects on top of its zones.
         let zoned_structure = material.inclusions.header.y != 0u;
         if (zoned_structure) {
-            let bt = bounce_scatter_sample_zoned_bragg(s, h, rc, m, bounce, seed0, &local_stokes, &local_path_pdf);
+            let bt = bounce_scatter_sample_zoned_bragg(s, h, rc, m, bounce, seed0);
             sc = OrientedScatterResult(bt.scattered, bt.t_free, bt.new_dir);
             bragg = bt.bragg;
         } else {
-            sc = bounce_scatter_sample_zoned(s, h, rc, m, bounce, seed0, &local_stokes, &local_path_pdf);
+            sc = bounce_scatter_sample_zoned(s, h, rc, m, bounce, seed0);
         }
     } else {
         var handled = false;
         if (material.inclusions.header.y != 0u) {
-            let bt = bragg_track(s, h, bounce, seed0, alphas, &local_stokes, &local_path_pdf);
+            let bt = bragg_track(s, h, m, bounce, seed0);
             if (bt.handled != 0u) {
                 sc = OrientedScatterResult(bt.scattered, bt.t_free, bt.new_dir);
                 bragg = bt.bragg;
@@ -673,140 +694,67 @@ fn bounce_scatter_sample_oriented(
             }
         }
         if (!handled) {
-            sc = maybe_scatter_oriented(
-                m, lam, alphas, (*s).dir, (*h).hit.t, seed0, bounce, &local_stokes, &local_path_pdf,
-            );
+            sc = maybe_scatter_oriented(m, (*s).dir, (*h).hit.t, seed0, bounce);
         }
     }
-    (*s).stokes = local_stokes;
-    (*s).path_pdf = local_path_pdf;
     return BounceScatterEvent(sc.scattered, (*s).origin + sc.t_free * (*s).dir, sc.new_dir, bragg);
 }
 
 // The oriented mixture's phases at the sampled direction of the scatter event
 // `bounce_scatter_nee` just handled: the per-channel values, the hero's, and whether they are
-// current. `bounce_scatter_commit` reads and clears them.
-var<private> scatter_phases: array<f32, 8> = array<f32, 8>();
+// current. `bounce_scatter_commit` reads and clears them. The per-channel values are the
+// slots of `ORI_PHASE`, which `scatter_phases_evaluate` fills right before the flag is set.
 var<private> scatter_phases_hero: f32 = 0.0;
 var<private> scatter_phases_valid: bool = false;
 
+// OrientedMedium::channel_phases into `ORI_PHASE` at the sampled direction, returning the
+// hero's (channel 0).
+fn scatter_phases_evaluate(
+    m: OrientedMedium,
+    w_i: vec3<f32>,
+    w_o: vec3<f32>,
+) -> f32 {
+    return ori_channel_phases(m, w_i, w_o);
+}
+
 // Henyey-Greenstein NEE at the scatter point and the MIS carry for the phase-sampled
-// continuation. HDR environments only. Runs BEFORE the commit, on the pre-roulette stokes.
-// `alphas` are this segment's own (evaluated at `(*s).k`, the direction the ray ARRIVED
+// continuation. HDR environments only. Runs BEFORE the commit, on the pre-roulette `RAY_STOKES`.
+// `SEG_ALPHAS` are this segment's own (evaluated at `(*s).k`, the direction the ray ARRIVED
 // along); the shadow ray uses them as they are only for an isotropic material, and
 // re-evaluates an anisotropic material's at its own direction (see
 // `nee_contribution_hg_scatter`).
 fn bounce_scatter_nee(
     s: ptr<function, BounceRay>,
     rc: RayConstants,
+    m: OrientedMedium,
     bounce: u32,
     seed0: u32,
     ev: BounceScatterEvent,
-    alphas: array<f32, 8>,
 ) {
     let old_dir = (*s).dir;
-    let hg_lambdas = (*s).lambdas;
-    let hg_stokes = (*s).stokes;
-    let hg_path_pdf = (*s).path_pdf;
-    let hg_compat = (*s).compat;
-    let nee_deposit = nee_contribution_hg_scatter(
-        hg_lambdas, rc.n_o_hero_seed, ev.scatter_point, old_dir,
-        material.scattering_g, seed0, bounce, hg_stokes, hg_path_pdf, hg_compat,
-        alphas, rc, (*s).is_extraordinary,
-    );
-    (*s).nee_xyz = (*s).nee_xyz + nee_deposit;
+    let budget = params.max_bounces - min(params.max_bounces, bounce + 2u);
+    var scalar_shadow = !rc.is_anisotropic;
+    if (scalar_shadow && budget > 0u) {
+        (*s).nee_xyz += nee_contribution_hg_scatter(
+            rc.n_o_hero_seed, ev.scatter_point, old_dir,
+            material.scattering_g, seed0, bounce,
+            rc, (*s).is_extraordinary, m, budget, true,
+        );
+        scalar_shadow = hg_shadow_spectrum(ev.scatter_point, ev.new_dir, rc.n_o_hero_seed, budget, true);
+    }
     var mis_phase = henyey_greenstein_phase(dot(ev.new_dir, old_dir), material.scattering_g);
     if (material_oriented_active()) {
         // The density the oriented estimator draws this direction with: the hero's mixture phase.
-        // The commit takes the per-channel phases from here (`scatter_phases`) in place of
+        // The commit takes the per-channel phases from here (`ORI_PHASE`) in place of
         // evaluating the same mixture again.
-        var phase_per_channel: array<f32, 8> = array<f32, 8>();
-        mis_phase = ori_channel_phases(oriented_medium(), hg_lambdas, old_dir, ev.new_dir, &phase_per_channel);
-        scatter_phases = phase_per_channel;
+        mis_phase = scatter_phases_evaluate(m, old_dir, ev.new_dir);
         scatter_phases_hero = mis_phase;
         scatter_phases_valid = true;
     }
-    // The competing technique still exists when this particular light sample was rejected.
-    // Keep its MIS carry even when the returned direct contribution is zero.
-    (*s).pending_light_mis = mis_phase;
-    (*s).pending_light_mis_dir = ev.new_dir;
-}
-
-// Moves the ray to the scatter point along the sampled direction, then Russian roulette.
-fn bounce_scatter_commit(
-    s: ptr<function, BounceRay>,
-    bounce: u32,
-    seed0: u32,
-    ev: BounceScatterEvent,
-) -> u32 {
-    if (material_oriented_active() && ev.bragg == 0u) {
-        // (A Bragg reflection's ratio is one: `OrientedScatter::phase_ratio` of the CPU.)
-        // Each channel takes the ratio of its own mixture phase to the hero's at the sampled
-        // direction. It is applied after the scattering-point NEE, which used the weight without
-        // it. `(*s).dir` is still the arrival direction. The NEE piece left the phases of this very
-        // event in `scatter_phases` when it ran; without it they are evaluated here.
-        var phase_per_channel: array<f32, 8> = array<f32, 8>();
-        var hero_phase: f32 = scatter_phases_hero;
-        if (scatter_phases_valid) {
-            phase_per_channel = scatter_phases;
-        } else {
-            hero_phase = ori_channel_phases(oriented_medium(), (*s).lambdas, (*s).dir, ev.new_dir, &phase_per_channel);
-        }
-        scatter_phases_valid = false;
-        for (var k: u32 = 0u; k < NUM_CHANNELS; k = k + 1u) {
-            var ratio: f32 = 1.0;
-            if (hero_phase > 1e-12) {
-                ratio = phase_per_channel[k] / hero_phase;
-            }
-            (*s).stokes[k] = (*s).stokes[k] * ratio;
-        }
+    // The phase direction needs its own support test independently of the direct draw.
+    if (scalar_shadow && budget > 0u && mis_phase > 0.0) {
+        (*s).pending_light_mis = -mis_phase;
+        (*s).pending_light_mis_dir = ev.new_dir;
     }
-    (*s).origin = ev.scatter_point;
-    (*s).dir = ev.new_dir;
-    (*s).k = ev.new_dir;
-    (*s).have_prev_plane_normal = false;
-
-    if (bounce > 4u) {
-        var max_intensity: f32 = 0.0;
-        for (var k: u32 = 0u; k < NUM_CHANNELS; k = k + 1u) {
-            max_intensity = max(max_intensity, max((*s).stokes[k].x, 0.0));
-        }
-        let q = clamp(max_intensity, RR_FLOOR, 1.0);
-        let rr_rand = f32(discrete_draw(seed0, bounce, RUSSIAN_ROULETTE_STREAM)) / 4294967295.0;
-        if (rr_rand > q) {
-            return PHASE_TERMINATE;
-        }
-        for (var k: u32 = 0u; k < NUM_CHANNELS; k = k + 1u) {
-            (*s).stokes[k] = (*s).stokes[k] * (1.0 / q);
-            (*s).split_radiance[k] = (*s).split_radiance[k] / q;
-        }
-    }
-    return PHASE_END_STEP;
-}
-
-// Scatter phase: interior scatter (HG NEE + RR).
-fn bounce_scatter(
-    s: ptr<function, BounceRay>,
-    h: ptr<function, BounceHit>,
-    rc: RayConstants,
-    bounce: u32,
-    seed0: u32,
-    observer: vec3<f32>,
-) -> u32 {
-    if (bounce_scatter_applies(s)) {
-        var alphas: array<f32, 8> = array<f32, 8>();
-        bounce_scatter_alphas(s, rc, &alphas);
-        let ev = bounce_scatter_sample(s, h, rc, bounce, seed0, alphas);
-        if (ev.scattered != 0u) {
-            // A stone whose inclusion set has a domain structure (opal, labradorite) takes no
-            // scattering-point NEE at any scatter and leaves no MIS carry; a Bragg reflection is
-            // one of its events. `ew_scatter_nee_allowed` decides the same.
-            if (SCATTER_NEE && params.env_mode == 2u && scatter_nee_structure_free()) {
-                bounce_scatter_nee(s, rc, bounce, seed0, ev, alphas);
-            }
-            return bounce_scatter_commit(s, bounce, seed0, ev);
-        }
-    }
-    return PHASE_NEXT;
 }
 

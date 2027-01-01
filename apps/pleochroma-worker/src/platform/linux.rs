@@ -2,16 +2,18 @@
 //!
 //! The workspace has no D-Bus crate, so the logind inhibitor is taken the way `systemd-inhibit`
 //! takes it: a child process holding a `sleep` lock (`org.freedesktop.login1.Manager.Inhibit`,
-//! mode "block"). The child runs a short shell loop that ends when this process is gone
-//! (`kill -0 <pid>`) or when `systemd-inhibit` is, so a crash of the worker cannot leave the
-//! lock behind for more than five seconds. Without `systemd-inhibit` or logind,
-//! [`KeepAwake::acquire`] returns `None`. The firewall state is read from `ufw` or `firewalld`
-//! where present, otherwise unknown. There is no network profile on Linux: that answer is
-//! always unknown.
+//! mode "block"), started through `setsid` so it has no terminal (see `spawn_detached`). The
+//! child runs a short shell loop that ends when this process is gone (`kill -0 <pid>`) or when
+//! `systemd-inhibit` is, so a crash of the worker cannot leave the lock behind for more than
+//! five seconds. Without `setsid`, `systemd-inhibit` or logind, [`KeepAwake::acquire`] returns
+//! `None`. The firewall state is read from `ufw` or `firewalld` where present, otherwise
+//! unknown. There is no network profile on Linux: that answer is always unknown.
 
-use super::common::{
-    COMMAND_TIMEOUT, ChildGuard, FirewallState, NetworkProfile, parse_firewalld, parse_ufw_status,
-    run_bounded, spawn_resident,
+use super::{
+    common::{
+        COMMAND_TIMEOUT, ChildGuard, FirewallState, NetworkProfile, run_bounded, spawn_resident,
+    },
+    firewall_text::{parse_firewalld, parse_ufw_status},
 };
 
 /// Keeps the system from sleeping while it is held (the screen may still turn off). Dropping it
@@ -23,12 +25,12 @@ pub struct KeepAwake {
 
 impl KeepAwake {
     /// Takes a logind `sleep` inhibitor with the reason shown by `systemd-inhibit --list`.
-    /// `None` when `systemd-inhibit` is missing or logind refuses.
+    /// `None` when `setsid` or `systemd-inhibit` is missing or logind refuses.
     #[must_use]
     pub fn acquire(reason: &str) -> Option<Self> {
         let why = format!("--why={reason}");
         let pid = std::process::id().to_string();
-        spawn_resident(
+        spawn_detached(
             "systemd-inhibit",
             &[
                 "--what=sleep",
@@ -46,6 +48,22 @@ impl KeepAwake {
         )
         .map(|child| Self { _child: child })
     }
+}
+
+/// Starts a resident helper through `setsid`: in a session of its own, without this process's
+/// terminal. `None` as for `spawn_resident`.
+///
+/// `systemd-inhibit` starts polkit's text agent (`pkttyagent`) on the terminal it can reach,
+/// even with its input on `/dev/null`. In a background job that agent stops the job's whole
+/// process group (`SIGTTOU`/`SIGTTIN`), this program included. Without a terminal, nothing the
+/// helper does can stop this process or prompt the user, and logind refuses what would need a
+/// password. The child is never a process group leader, so `setsid` does not fork: the guard
+/// holds the helper itself.
+fn spawn_detached(program: &str, args: &[&str]) -> Option<ChildGuard> {
+    let command: Vec<&str> = std::iter::once(program)
+        .chain(args.iter().copied())
+        .collect();
+    spawn_resident("setsid", &command)
 }
 
 /// `ufw` (needs root to list its rules, so usually unknown for a normal user), then `firewalld`
@@ -88,6 +106,29 @@ mod tests {
         // `None` is fine on a machine without logind; it must not panic either way.
         let held = KeepAwake::acquire("test");
         drop(held);
+    }
+
+    /// The `state ppid pgrp session tty_nr` fields of a `/proc/<pid>/stat` text (they follow the
+    /// command name, which may contain spaces).
+    fn stat_fields(stat: &str) -> Vec<&str> {
+        stat.rsplit_once(") ").map_or_else(Vec::new, |(_, rest)| {
+            rest.split_whitespace().take(5).collect()
+        })
+    }
+
+    #[test]
+    fn a_detached_helper_leads_its_own_session_without_a_terminal() {
+        let guard = spawn_detached("sleep", &["30"]).expect("setsid starts sleep");
+        let pid = guard.0.id().to_string();
+        let helper =
+            std::fs::read_to_string(format!("/proc/{pid}/stat")).expect("the helper's stat");
+        let own = std::fs::read_to_string("/proc/self/stat").expect("this process's stat");
+        let (helper, own) = (stat_fields(&helper), stat_fields(&own));
+        // `setsid` did not fork: the guard's process leads the new session, which is not ours.
+        assert_eq!(helper[3], pid);
+        assert_ne!(helper[3], own[3]);
+        // No controlling terminal, so the helper can never stop this process through one.
+        assert_eq!(helper[4], "0");
     }
 
     #[test]

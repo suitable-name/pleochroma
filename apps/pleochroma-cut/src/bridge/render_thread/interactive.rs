@@ -3,28 +3,32 @@
 use super::gpu_backend::FrameOutputs;
 use crate::bridge::sample_cursor::LiveEpoch;
 use glam::Vec3;
+use pleochroma_dispatch::SampleRange;
 use std::time::Duration;
 
 /// Return an unfinished local claim to its shared epoch, including early exits.
 pub(super) struct PassClaim<'a> {
     epoch: Option<&'a LiveEpoch>,
-    start: u32,
-    count: u32,
+    range: SampleRange,
     committed: bool,
 }
 
 impl<'a> PassClaim<'a> {
-    pub(super) const fn new(epoch: Option<&'a LiveEpoch>, start: u32, count: u32) -> Self {
+    pub(super) const fn new(epoch: Option<&'a LiveEpoch>, range: SampleRange) -> Self {
         Self {
             epoch,
-            start,
-            count,
+            range,
             committed: false,
         }
     }
 
     pub(super) const fn commit(&mut self) {
         self.committed = true;
+    }
+
+    /// The claimed range.
+    pub(super) const fn range(&self) -> SampleRange {
+        self.range
     }
 }
 
@@ -33,7 +37,7 @@ impl Drop for PassClaim<'_> {
         if !self.committed
             && let Some(epoch) = self.epoch
         {
-            epoch.return_to_local(self.start, self.count);
+            epoch.return_to_local(self.range);
         }
     }
 }
@@ -48,12 +52,36 @@ pub(super) struct PassBudget {
     depth: Vec<f32>,
     normal: Vec<Vec3>,
     facet: Vec<i32>,
+    /// Whether the caller's guide buffers (depth, normal, facet id) already hold this view's
+    /// guides. The guides depend on the geometry and camera only, so within one accumulation
+    /// epoch the first committed pass writes them and later passes leave them alone.
+    guides_in_place: bool,
+    /// How many times the guides were copied into the caller's buffers.
+    #[cfg(test)]
+    guide_copies: u32,
 }
 
 impl PassBudget {
     pub(super) const fn reset(&mut self) {
         self.seconds_per_sample = None;
         self.previous_samples = 1;
+        // A new epoch: the caller's guide buffers belong to the old view.
+        self.guides_in_place = false;
+    }
+
+    /// Whether the caller's guide buffers already hold this epoch's guides, for a pass over
+    /// `pixels` pixels. The engine then skips its guide work (`GuideDemand::guides_valid`).
+    pub(super) const fn guides_valid(&self, pixels: usize) -> bool {
+        self.guides_in_place
+            && self.depth.len() == pixels
+            && self.normal.len() == pixels
+            && self.facet.len() == pixels
+    }
+
+    /// How many guide copies the committed passes made (for tests of the transfer rule).
+    #[cfg(test)]
+    pub(super) const fn guide_copies(&self) -> u32 {
+        self.guide_copies
     }
 
     pub(super) fn samples(&mut self, moving: bool, reset: bool, remaining: u32) -> u32 {
@@ -96,12 +124,36 @@ impl PassBudget {
         elapsed: Duration,
     ) {
         assert_eq!(outputs.accum.len(), self.radiance.len());
+        assert_eq!(
+            outputs.depth.len(),
+            self.depth.len(),
+            "the guide buffers have the size of the pass"
+        );
+        assert_eq!(
+            outputs.normal.len(),
+            self.normal.len(),
+            "the guide buffers have the size of the pass"
+        );
+        assert_eq!(
+            outputs.facet_id.len(),
+            self.facet.len(),
+            "the guide buffers have the size of the pass"
+        );
         for (total, contribution) in outputs.accum.iter_mut().zip(&self.radiance) {
             *total += *contribution;
         }
-        outputs.depth.copy_from_slice(&self.depth);
-        outputs.normal.copy_from_slice(&self.normal);
-        outputs.facet_id.copy_from_slice(&self.facet);
+        // A pass of the same view finds the same first hits: only the first pass of an
+        // epoch transfers the guides.
+        if !self.guides_in_place {
+            outputs.depth.copy_from_slice(&self.depth);
+            outputs.normal.copy_from_slice(&self.normal);
+            outputs.facet_id.copy_from_slice(&self.facet);
+            self.guides_in_place = true;
+            #[cfg(test)]
+            {
+                self.guide_copies += 1;
+            }
+        }
         let seconds = elapsed.as_secs_f64() / f64::from(samples.max(1));
         self.seconds_per_sample = Some(self.seconds_per_sample.map_or(seconds, |previous| {
             // React immediately to a slowdown; smooth improvements to avoid bursts.
@@ -149,6 +201,75 @@ mod tests {
         assert_eq!(budget.samples(false, false, 1024), 1);
     }
 
+    /// The guides are transferred by the first pass of an epoch
+    /// only; a reset (new geometry or camera) transfers them again.
+    #[test]
+    fn guides_are_copied_once_per_epoch_and_again_after_a_reset() {
+        let mut budget = PassBudget::default();
+        let mut accum = [Vec3::ZERO];
+        let (mut depth, mut normal, mut facet) = ([1.0_f32], [Vec3::ZERO], [-1_i32]);
+        let mut pass = |budget: &mut PassBudget, hit: f32| {
+            let scratch = budget.begin(1);
+            scratch.depth[0] = hit;
+            budget.commit(
+                &mut FrameOutputs {
+                    accum: &mut accum,
+                    depth: &mut depth,
+                    normal: &mut normal,
+                    facet_id: &mut facet,
+                },
+                1,
+                Duration::from_millis(1),
+            );
+        };
+        pass(&mut budget, 2.0);
+        pass(&mut budget, 2.0);
+        pass(&mut budget, 2.0);
+        assert_eq!(budget.guide_copies(), 1);
+        budget.reset();
+        pass(&mut budget, 5.0);
+        assert_eq!(budget.guide_copies(), 2);
+        assert!(
+            (depth[0] - 5.0).abs() < f32::EPSILON,
+            "the new view's guide landed"
+        );
+    }
+
+    /// Commits one radiance value with `lengths` values in the depth, normal and facet id
+    /// buffers into a budget of one pixel.
+    fn commit_with_lengths([depths, normals, facets]: [usize; 3]) {
+        let mut budget = PassBudget::default();
+        budget.begin(1);
+        budget.commit(
+            &mut FrameOutputs {
+                accum: &mut [Vec3::ZERO],
+                depth: &mut vec![0.0; depths],
+                normal: &mut vec![Vec3::ZERO; normals],
+                facet_id: &mut vec![-1; facets],
+            },
+            1,
+            Duration::from_millis(1),
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "the guide buffers have the size of the pass")]
+    fn buffers_of_another_size_are_refused_by_the_commit_depth() {
+        commit_with_lengths([2, 1, 1]);
+    }
+
+    #[test]
+    #[should_panic(expected = "the guide buffers have the size of the pass")]
+    fn buffers_of_another_size_are_refused_by_the_commit_normal() {
+        commit_with_lengths([1, 2, 1]);
+    }
+
+    #[test]
+    #[should_panic(expected = "the guide buffers have the size of the pass")]
+    fn buffers_of_another_size_are_refused_by_the_commit_facet() {
+        commit_with_lengths([1, 1, 2]);
+    }
+
     #[test]
     fn slow_pass_reduces_the_next_batch() {
         let mut budget = PassBudget::default();
@@ -170,13 +291,13 @@ mod tests {
     #[test]
     fn cancelled_local_work_returns_its_sample_range_to_the_shared_epoch() {
         let epoch = LiveEpoch::new(1, 1, 8);
-        let (start, count) = epoch.claim_local(3).unwrap();
-        drop(PassClaim::new(Some(&epoch), start, count));
-        assert_eq!(epoch.claim_local(3), Some((start, count)));
-        let (next, count) = epoch.claim_local(3).unwrap();
-        let mut completed = PassClaim::new(Some(&epoch), next, count);
+        let range = epoch.claim_local(3).unwrap();
+        drop(PassClaim::new(Some(&epoch), range));
+        assert_eq!(epoch.claim_local(3), Some(range));
+        let next = epoch.claim_local(3).unwrap();
+        let mut completed = PassClaim::new(Some(&epoch), next);
         completed.commit();
         drop(completed);
-        assert_eq!(epoch.claim_local(8), Some((6, 2)));
+        assert_eq!(epoch.claim_local(8), SampleRange::new(6, 2));
     }
 }

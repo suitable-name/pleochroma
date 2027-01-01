@@ -1,201 +1,247 @@
-//! Showing a list of layouts: the previews, tilt curves and extents are loaded and every
-//! row is formatted on a worker thread; the UI thread only wraps the finished strings in
-//! Slint values, stores the state and tells the view.
+//! Showing a list of layouts: the previews, tilt curves and extents are loaded once per list
+//! and the rows that changed are formatted on a worker thread; the UI thread only wraps the
+//! finished strings in Slint values, stores the state and tells the view.
 //!
-//! Fresh plans and loaded plans both come through [`show_layouts`], so their rows look
-//! alike.
+//! Fresh plans, loaded plans and refreshes all format through [`render_result`] and land in
+//! `push`, so their rows look alike.
 
+mod design_data;
+mod window_rows;
+
+pub(super) use self::design_data::ListData;
+use self::window_rows::{refresh_rows, to_slint_results};
 use super::{
-    Host, on_host, panic_message,
-    stages::join_or_resume,
-    start::restore_previous,
-    state::{ResultsSource, ShownLayouts},
+    Host, RunEnd,
+    shown::{RowsBasis, ShownPlan},
+    state::{Asked, ListKind, PoseSnapshot, ResultsSource, RunState, Screen, ShownLayouts},
 };
 use crate::{
-    RoughMetric, RoughPlanModel, RoughPlanResult, RoughPlanStoneGroup,
+    RoughPlanModel, RoughPlanResult,
     gui::{
-        batch::batch_queue::local_lane_count,
+        background::{panic_text, run_in_background, settled},
         rough_plan::{
             axis,
             exclusions::sync_row_flags,
-            format::{
-                DesignData, ResultRow, RowContext, badge_of, effective_id, relative_yields,
-                result_row, to_i32,
-            },
-            metrics::{ModelGeometry, decode_preview_pixels, palette_swatch},
+            format::{ResultRow, RowContext, relative_yields, result_row, to_i32},
+            host::on_owner,
+            metrics::ModelGeometry,
+            saved::open::{OpenInstall, show_loaded_banner},
+            session::Session,
             view,
         },
     },
 };
+use crate::plan_limit::MAX_LIMIT_SECS;
 use pleochroma_cut_core::rough_plan::RoughLayout;
+use pleochroma_editor::rough_planner::inputs::more_time;
 use pleochroma_vault::db::sqlite::Database;
-use slint::{ComponentHandle, Image, ModelRc, Rgba8Pixel, SharedPixelBuffer, VecModel};
+use slint::ComponentHandle;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     panic::{AssertUnwindSafe, catch_unwind},
     rc::Rc,
-    sync::{Mutex, PoisonError},
+    sync::{Arc, Mutex},
 };
 use tracing::warn;
 
-/// The decoded library previews by entry id.
-type Previews = BTreeMap<i64, SharedPixelBuffer<Rgba8Pixel>>;
-
-/// What runs on the UI thread once the rows are pushed (the run's tidying up).
-pub(in crate::gui::rough_plan) type AfterShown = fn(&Rc<Host>);
-
-/// The formatted rows and the previews they use: plain data that can cross threads.
-struct Rendered {
-    rows: Vec<ResultRow>,
-    previews: Previews,
+/// The formatted rows and the data they were made from: plain data that can cross threads.
+pub(super) struct Rendered {
+    pub(super) rows: Vec<ResultRow>,
+    data: Arc<ListData>,
 }
 
 /// Shows `state` as the window's result list.
 ///
 /// Loads what the rows need off the UI thread, formats them, then (back on the UI thread)
-/// pushes `results`, `summary`, `keep_count` and `selected_result`, stores the state,
-/// calls [`view::results_changed`] and runs `after`, if any. A later call supersedes an
-/// earlier one that has not finished; `after` still runs for the superseded one.
-pub(in crate::gui::rough_plan) fn show_layouts(
-    host: &Rc<Host>,
-    state: ShownLayouts,
-    after: Option<AfterShown>,
-) {
+/// stores the state and pushes it: a new list with its facts and selection, a refresh as rows
+/// only. A later call supersedes an earlier one that has not finished. A refused thread and a
+/// render that panics end in `push` too, which leaves the screen as it is and says why.
+pub(in crate::gui::rough_plan) fn show_layouts(host: &Rc<Host>, state: ShownLayouts) {
     let generation = {
         let mut session = host.session.borrow_mut();
-        session.run.generation += 1;
-        session.run.generation
+        let generation = begin_rows(&mut session);
+        match &state.kind {
+            ListKind::Opened(open) => session.run.note_asked(Asked::Opening { seq: open.seq }),
+            ListKind::Refreshed => {
+                session
+                    .run
+                    .note_asked(Asked::Refresh(state.plan.basis.clone()));
+            }
+            ListKind::Planned => {}
+        }
+        generation
     };
-    let (db, weak) = (host.db.clone(), host.window.as_weak());
-    let spawned = std::thread::Builder::new()
-        .name("rough-plan-rows".to_string())
-        .spawn(move || {
-            let rendered = catch_unwind(AssertUnwindSafe(|| render(&db, &state)))
-                .map_err(|_| "Could not format the results.".to_string());
-            let _ = weak.upgrade_in_event_loop(move |_ui| {
-                on_host(|host| push(host, state, rendered, generation, after));
+    #[cfg(feature = "ui-harness")]
+    crate::harness_support::PLANNER_ROWS.opened(generation);
+    let ShownLayouts {
+        plan,
+        poses,
+        rows_were,
+        kind,
+    } = state;
+    let (plan, db, owner) = (Arc::new(plan), Arc::clone(&host.db), host.owner.clone());
+    let for_work = Arc::clone(&plan);
+    run_in_background(
+        "rough-plan-rows",
+        &host.window,
+        move || render_result(&db, &for_work, poses.as_ref(), rows_were.as_ref()),
+        move |_window, answer| {
+            let rendered = settled(answer, "The layouts could not be shown");
+            on_owner(&owner, |host| {
+                let state = ShownLayouts {
+                    plan: Arc::unwrap_or_clone(plan),
+                    poses: None,
+                    rows_were: None,
+                    kind,
+                };
+                land_rows(host, state, rendered, generation);
             });
+        },
+    );
+}
+
+/// A new render means other layouts or other poses: an orientation job for the old ones may not
+/// store any more. Returns the generation of the new request.
+fn begin_rows(session: &mut Session) -> u64 {
+    session.view.pose_jobs.cancel();
+    begin_request(&mut session.run)
+}
+
+/// The landing of a render on the UI thread, through the harness gate in a harness build.
+fn land_rows(
+    host: &Rc<Host>,
+    state: ShownLayouts,
+    rendered: Result<Rendered, String>,
+    generation: u64,
+) {
+    #[cfg(feature = "ui-harness")]
+    if let Some(main) = host.main.upgrade() {
+        let host = Rc::clone(host);
+        crate::harness_support::PLANNER_ROWS.deliver(generation, &main, move |_main| {
+            let newest = host.session.borrow().run.generation == generation;
+            push(&host, state, rendered, generation);
+            newest
         });
-    if let Err(e) = spawned {
-        warn!("Rough planner: could not start the result thread: {e}");
-        host.window
-            .global::<RoughPlanModel>()
-            .set_error_text("Could not show the results.".into());
-        if let Some(after) = after {
-            after(host);
-        }
+        return;
     }
+    push(host, state, rendered, generation);
 }
 
-/// The entry ids whose previews, curves and extents the rows need.
-fn used_ids(state: &ShownLayouts) -> BTreeSet<i64> {
-    state
-        .layouts
-        .iter()
-        .flat_map(|layout| layout.stones.iter())
-        .map(|stone| effective_id(&state.statuses, stone.entry_id))
-        .collect()
+/// Shows the plan of the run that just ended and says how the run ended by it: only layouts
+/// that are on screen finish a run. Nothing else can ask for rows while a run holds the list
+/// aside, so rows that were formatted are always the newest and are published.
+pub(super) fn show_run(
+    host: &Rc<Host>,
+    plan: ShownPlan,
+    rendered: Result<Rendered, String>,
+) -> RunEnd {
+    let generation = host.session.borrow().run.generation;
+    let error = rendered.as_ref().err().cloned();
+    let state = ShownLayouts {
+        plan,
+        poses: None,
+        rows_were: None,
+        kind: ListKind::Planned,
+    };
+    push(host, state, rendered, generation);
+    error.map_or(RunEnd::Finished, RunEnd::Failed)
 }
 
-/// Decodes the front preview PNGs on up to [`local_lane_count`] scoped threads. A preview
-/// that does not decode is left out.
-fn decode_fronts(fronts: &[(i64, Vec<u8>)]) -> Previews {
-    let lanes = local_lane_count().min(fronts.len()).max(1);
-    let chunk = fronts.len().div_ceil(lanes).max(1);
-    std::thread::scope(|scope| {
-        let mut handles = Vec::new();
-        for part in fronts.chunks(chunk) {
-            handles.push(scope.spawn(move || {
-                part.iter()
-                    .filter_map(|(id, bytes)| {
-                        decode_preview_pixels(bytes).map(|pixels| (*id, pixels))
-                    })
-                    .collect::<Vec<_>>()
-            }));
-        }
-        handles.into_iter().flat_map(join_or_resume).collect()
-    })
+/// Starts a results request: moves the run's generation on and returns the new generation, so
+/// every render still in flight is superseded.
+const fn begin_request(run: &mut RunState) -> u64 {
+    run.generation += 1;
+    run.generation
 }
 
-/// Loads the extents, tilt curves, preview materials and decoded front previews of `ids`.
-/// The database lock is held per design and only for the reads (the front image alone,
-/// not the top one); the previews are decoded after the last read, on several threads.
-fn load_design_data(db: &Mutex<Database>, ids: &BTreeSet<i64>) -> (DesignData, Previews) {
-    let list: Vec<i64> = ids.iter().copied().collect();
-    let mut data = DesignData::default();
-    let extents = db
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .solid_extents_for(&list);
-    match extents {
-        Ok(rows) => {
-            data.extents = rows
-                .into_iter()
-                .filter_map(|(id, row)| row.extents.map(|extents| (id, extents)))
-                .collect();
-        }
-        Err(e) => warn!("Rough planner: could not read the design extents: {e}"),
-    }
+/// Formats the rows of `plan` on a worker thread; a panic is reported as an error message
+/// so the UI thread still hears that the render ended. `rows_were` is what `plan.rows` were
+/// worked out with: only the layouts that differ from it are formatted again; `None` formats
+/// every row.
+pub(super) fn render_result(
+    db: &Mutex<Database>,
+    plan: &ShownPlan,
+    poses: Option<&PoseSnapshot>,
+    rows_were: Option<&RowsBasis>,
+) -> Result<Rendered, String> {
+    caught_render(|| render(db, plan, poses, rows_were))
+}
 
-    let mut fronts = Vec::new();
-    for &id in ids {
-        let guard = db.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Ok(Some(material)) = guard.get_preview_material(id) {
-            data.materials.insert(id, material);
-        }
-        if let Ok(Some(front)) = guard.get_front_preview(id) {
-            fronts.push((id, front));
-        }
-        if let Ok(Some(curves)) = guard.get_tilt_curves(id) {
-            data.curves.insert(id, curves);
-        }
-    }
-    (data, decode_fronts(&fronts))
+/// Runs the formatting work `work`; a panic in it becomes the render's error message.
+fn caught_render(work: impl FnOnce() -> Rendered) -> Result<Rendered, String> {
+    catch_unwind(AssertUnwindSafe(work)).map_err(|_| "Could not format the layouts.".to_string())
 }
 
 /// The rough's bounding box for the saw work: the measured solid's, else the base's.
-fn rough_extents(state: &ShownLayouts, geometry: Option<&ModelGeometry>) -> Option<[f64; 3]> {
+fn rough_extents(plan: &ShownPlan, geometry: Option<&ModelGeometry>) -> Option<[f64; 3]> {
     geometry.map(|g| g.extents_mm).or_else(|| {
-        state
-            .plan_model
+        plan.plan_model
             .as_ref()
             .map(|model| model.base.bounding_box_extents())
     })
 }
 
-/// Loads the data of `state`'s designs and formats one row per layout.
-fn render(db: &Mutex<Database>, state: &ShownLayouts) -> Rendered {
-    let (designs, previews) = load_design_data(db, &used_ids(state));
-    let geometry = state.plan_model.as_ref().and_then(ModelGeometry::of);
-    let settings = state.plan_settings.unwrap_or_default();
-    let ctx = RowContext {
-        titles: &state.titles,
-        statuses: &state.statuses,
-        shapes: &state.shapes,
-        settings: &settings,
-        weighed_ct: state.weighed_ct,
-        model: geometry.as_ref(),
-        rough_extents: rough_extents(state, geometry.as_ref()),
-        designs: &designs,
-    };
-    let rows = state
-        .layouts
+/// One row per layout: `format` makes the rows of `changed`, the others are taken from `kept`.
+/// A layout is formatted when `changed` is `None`, holds its index, or `kept` has no row for it.
+fn rows_for(
+    layouts: &[RoughLayout],
+    kept: &[ResultRow],
+    changed: Option<&BTreeSet<usize>>,
+    mut format: impl FnMut(usize, &RoughLayout) -> ResultRow,
+) -> Vec<ResultRow> {
+    layouts
         .iter()
         .enumerate()
-        .map(|(index, layout)| {
-            catch_unwind(AssertUnwindSafe(|| result_row(index + 1, layout, &ctx))).unwrap_or_else(
-                |payload| {
-                    warn!(
-                        "Rough planner: could not format result {}: {}",
-                        index + 1,
-                        panic_message(&*payload)
-                    );
-                    fallback_row(index + 1, layout)
-                },
-            )
+        .map(|(index, layout)| match (changed, kept.get(index)) {
+            (Some(changed), Some(row)) if !changed.contains(&index) => row.clone(),
+            _ => format(index, layout),
         })
-        .collect();
-    Rendered { rows, previews }
+        .collect()
+}
+
+/// Formats the rows of `plan` from its data, which is loaded when the list has none yet.
+fn render(
+    db: &Mutex<Database>,
+    plan: &ShownPlan,
+    poses: Option<&PoseSnapshot>,
+    rows_were: Option<&RowsBasis>,
+) -> Rendered {
+    let data = plan
+        .data
+        .as_ref()
+        .map_or_else(|| Arc::new(ListData::load(db, plan)), Arc::clone);
+    let geometry = data.geometry.as_ref();
+    let settings = plan.plan_settings.unwrap_or_default();
+    let ctx = RowContext {
+        titles: &plan.titles,
+        statuses: &plan.statuses,
+        shapes: &plan.shapes,
+        settings: &settings,
+        weighed_ct: plan.weighed_ct,
+        model: geometry,
+        rough_extents: rough_extents(plan, geometry),
+        designs: &data.designs,
+    };
+    // The figures of a row (the orientation line) are those of the stones in the pose they
+    // are cut in, the layout the view draws and the editor opens.
+    let effective: Vec<RoughLayout> = poses.map_or_else(
+        || plan.layouts.clone(),
+        |poses| poses.effective(&plan.layouts),
+    );
+    let changed = rows_were.map(|were| were.changed_layouts(&plan.basis));
+    let rows = rows_for(&effective, &plan.rows, changed.as_ref(), |index, layout| {
+        catch_unwind(AssertUnwindSafe(|| result_row(index + 1, layout, &ctx))).unwrap_or_else(
+            |payload| {
+                warn!(
+                    "Rough planner: could not format result {}: {}",
+                    index + 1,
+                    panic_text(&*payload)
+                );
+                fallback_row(index + 1, layout)
+            },
+        )
+    });
+    Rendered { rows, data }
 }
 
 /// The row of a layout whose formatting failed: its headline figures and a note in place of
@@ -213,77 +259,17 @@ fn fallback_row(rank: usize, layout: &RoughLayout) -> ResultRow {
     }
 }
 
-/// The summary line when nothing supplied one (a loaded plan).
-fn default_summary(source: &ResultsSource, count: usize) -> String {
-    let plural = if count == 1 { "" } else { "s" };
-    match source {
-        ResultsSource::Planned => format!("{count} layout{plural}"),
-        ResultsSource::Loaded { .. } => format!("{count} saved layout{plural}"),
-    }
-}
-
-/// The Slint result rows. The keep ticks and the Exclude flags start clear (the flags are
-/// set once the rows are shown); the thumbnails are the view's. `yields` is each row's yield
-/// bar as a share of the heaviest layout (see [`relative_yields`]), row for row.
-fn to_slint_results(
-    rows: Vec<ResultRow>,
-    labels: &[String],
-    yields: &[f32],
-    previews: &Previews,
-) -> ModelRc<RoughPlanResult> {
-    let results: Vec<RoughPlanResult> = rows
-        .into_iter()
-        .enumerate()
-        .map(|(index, row)| {
-            let groups: Vec<RoughPlanStoneGroup> = row
-                .groups
-                .into_iter()
-                .map(|group| {
-                    let pixels = previews.get(&i64::from(group.entry_id));
-                    let metrics: Vec<RoughMetric> = group
-                        .metrics
-                        .into_iter()
-                        .map(|(label, value)| RoughMetric {
-                            label: label.into(),
-                            value: value.into(),
-                        })
-                        .collect();
-                    RoughPlanStoneGroup {
-                        entry_id: group.entry_id,
-                        name: group.name.into(),
-                        short_name: group.short_name.into(),
-                        count: group.count,
-                        detail: group.detail.into(),
-                        swatch: palette_swatch(group.swatch_index),
-                        thumbnail: pixels.map_or_else(Image::default, |p| {
-                            crate::bridge::pixel_buffer::rgba_image(p.clone())
-                        }),
-                        has_thumbnail: pixels.is_some(),
-                        metrics: ModelRc::new(VecModel::from(metrics)),
-                        status: group.status.into(),
-                        status_level: group.status_level,
-                        linkable: group.linkable,
-                        excluded: false,
-                    }
-                })
-                .collect();
-            RoughPlanResult {
-                rank: row.rank,
-                total_ct: row.total_ct.into(),
-                yield_pct: row.yield_pct.into(),
-                stone_count: row.stone_count,
-                groups: ModelRc::new(VecModel::from(groups)),
-                cut_plan: row.cut_plan.into(),
-                yield_weight_text: row.yield_weight_text.into(),
-                saw_text: row.saw_text.into(),
-                badge: badge_of(labels.get(index).map_or("", String::as_str)).into(),
-                label: labels.get(index).cloned().unwrap_or_default().into(),
-                yield_fraction: yields.get(index).copied().unwrap_or_default(),
-                ..Default::default()
-            }
-        })
-        .collect();
-    ModelRc::new(VecModel::from(results))
+/// The window rows of `rendered` for the list in `session`, with its labels, yield bars and
+/// stars.
+fn slint_rows(session: &Session, rendered: Rendered) -> Vec<RoughPlanResult> {
+    let shown = &session.run.shown;
+    to_slint_results(
+        rendered.rows,
+        &shown.labels,
+        &relative_yields(&shown.layouts),
+        &rendered.data.previews,
+        &session.run.keep,
+    )
 }
 
 /// What a finished render does on the UI thread.
@@ -309,174 +295,282 @@ const fn push_action(session_generation: u64, generation: u64, rendered_ok: bool
     }
 }
 
-/// The UI-thread half of [`show_layouts`]. A push that a newer one superseded shows
-/// nothing (the newer rows win), but still runs `after`, so a finished run never stays
-/// "running".
+/// What a render that failed does to the rows on screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FailStep {
+    /// The rows on screen stay: a refresh or an opening plan replaced nothing yet, so the
+    /// prior result set is the only usable one.
+    Keep,
+    /// A run that could not show its results gives the old ones back, or leaves an empty list
+    /// when none was set aside.
+    RestoreOrClear,
+}
+
+/// What a failed render of a list of `kind` does to the shown rows: only a list that was just
+/// planned replaces what is on screen.
+const fn fail_step(kind: &ListKind) -> FailStep {
+    if matches!(kind, ListKind::Planned) {
+        FailStep::RestoreOrClear
+    } else {
+        FailStep::Keep
+    }
+}
+
+/// What a finished render does to the shown results state.
+enum Pushed {
+    /// The rows are the newest and are stored: the window shows them. For an opened plan it
+    /// carries the installation, whose window half is still to run.
+    Publish(Option<Box<OpenInstall>>),
+    /// The newest request failed; the rows and keep ticks on screen stay.
+    Keep,
+    /// The newest request failed; the results a run set aside come back to the window.
+    Restore(Screen),
+    /// The newest request failed with nothing set aside; the list was cleared.
+    Clear,
+    /// A newer request took over: nothing was changed.
+    Superseded,
+}
+
+/// Applies a finished render of `state` that ended as `action` to `session`.
+///
+/// `rendered` is the formatting result `action` was decided from. Only the newest request
+/// changes the shown results: a superseded render leaves `session` as it is, a failed refresh
+/// or opening keeps the rows and keep ticks on screen, and a published render replaces them.
+fn apply_push_outcome(
+    session: &mut Session,
+    state: ShownLayouts,
+    action: PushAction,
+    rendered: &Result<Rendered, String>,
+) -> Pushed {
+    // The newest request has ended, with rows or with an error.
+    if action != PushAction::Superseded {
+        session.run.answered();
+    }
+    match action {
+        PushAction::Superseded => Pushed::Superseded,
+        PushAction::Fail => match fail_step(&state.kind) {
+            FailStep::Keep => Pushed::Keep,
+            FailStep::RestoreOrClear => {
+                if let Some(screen) = session.run.restore_replaced() {
+                    Pushed::Restore(screen)
+                } else {
+                    session.run.clear();
+                    Pushed::Clear
+                }
+            }
+        },
+        PushAction::Publish => {
+            let mut state = state;
+            if let Ok(rendered) = rendered {
+                state.plan.rows = Arc::new(rendered.rows.clone());
+                // A refresh had the data from the list on screen.
+                if !matches!(state.kind, ListKind::Refreshed) {
+                    state.plan.data = Some(Arc::clone(&rendered.data));
+                }
+            }
+            Pushed::Publish(install_list(session, state))
+        }
+    }
+}
+
+/// Installs a list that won its render: for an opened plan first its rough and rules.
+/// Answers the installation, whose window half is still to run.
+pub(in crate::gui::rough_plan) fn install_list(
+    session: &mut Session,
+    shown: ShownLayouts,
+) -> Option<Box<OpenInstall>> {
+    match shown.kind {
+        ListKind::Refreshed => {
+            store_refresh(session, shown.plan);
+            None
+        }
+        ListKind::Planned => {
+            store_new_list(session, shown.plan);
+            None
+        }
+        ListKind::Opened(install) => {
+            // The rough and the rules first: `after_history` may count them as an edit of
+            // the old list, and `store_new_list` then starts the new list as saved.
+            install.install(session);
+            store_new_list(session, shown.plan);
+            Some(install)
+        }
+    }
+}
+
+/// Makes `plan` the list on screen, with no star. A new list ends the results a run set aside and
+/// any question about them.
+pub(in crate::gui::rough_plan) fn store_new_list(session: &mut Session, plan: ShownPlan) {
+    let (fresh, count) = (plan.source == ResultsSource::Planned, plan.layouts.len());
+    session.axis.reset_edit();
+    let reasons = if fresh {
+        if session.saved.forget_source() {
+            session
+                .history
+                .adopt_local_design_rules(&plan.plan_overrides);
+        }
+        std::mem::take(&mut session.kept_reasons)
+    } else {
+        Vec::new()
+    };
+    session
+        .history
+        .reset_for_shown(fresh, &plan.layouts, &reasons);
+    session.retire_open();
+    session.run.publish_revision(!fresh, count);
+    session.run.replaced = None;
+    session.run.pending = None;
+    session.run.keep = vec![false; count];
+    session.run.shown = plan;
+}
+
+/// The rows of the list on screen were formatted again: what they were worked out with, and the
+/// texts. The layouts are the history's (`Session::after_history`), the data is the list's.
+fn store_refresh(session: &mut Session, plan: ShownPlan) {
+    let shown = &mut session.run.shown;
+    shown.basis = plan.basis;
+    shown.rows = plan.rows;
+}
+
+/// The one end of a render on the UI thread: rows, a refused thread and a panic alike. A push
+/// that a newer one superseded shows nothing (the newer rows win).
 fn push(
     host: &Rc<Host>,
     state: ShownLayouts,
     rendered: Result<Rendered, String>,
     generation: u64,
-    after: Option<AfterShown>,
 ) {
-    let current = host.session.borrow().run.generation;
-    match (push_action(current, generation, rendered.is_ok()), rendered) {
-        (PushAction::Publish, Ok(rendered)) => publish(host, state, rendered),
-        (PushAction::Fail, Err(message)) => {
-            // A run that could not show its results gives the old ones back; anything
-            // else (a saved plan being opened) leaves an empty list.
-            if !restore_previous(host) {
-                host.session.borrow_mut().run.clear();
-                let model = host.window.global::<RoughPlanModel>();
-                model.set_results(ModelRc::new(VecModel::<RoughPlanResult>::default()));
-                model.set_keep_count(0);
-                model.set_results_unsaved(false);
-                model.set_stopped_at_limit(false);
-                view::results_changed(host);
-            }
-            host.window
-                .global::<RoughPlanModel>()
-                .set_error_text(message.into());
+    let action = {
+        let session = host.session.borrow();
+        if matches!(&state.kind, ListKind::Opened(open) if open.seq != session.saved.open_seq) {
+            return;
         }
-        _ => {}
-    }
-    if let Some(after) = after {
-        after(host);
+        push_action(session.run.generation, generation, rendered.is_ok())
+    };
+    let opening = matches!(state.kind, ListKind::Opened(_));
+    let refreshed = matches!(state.kind, ListKind::Refreshed);
+    let outcome = apply_push_outcome(&mut host.session.borrow_mut(), state, action, &rendered);
+    let error = rendered.as_ref().err().cloned();
+    match outcome {
+        Pushed::Publish(install) => {
+            if let Ok(rendered) = rendered {
+                if refreshed {
+                    publish_refresh(host, rendered);
+                } else {
+                    publish(host, rendered);
+                }
+            }
+            // The rough, the rules and the rows of an opened plan changed together in the
+            // session; the window follows.
+            if let Some(install) = install {
+                install.show(host);
+                show_loaded_banner(host);
+            }
+        }
+        Pushed::Keep => {
+            set_render_error(host, error);
+            // A refresh that waited for the opening starts now. A failed refresh does not
+            // ask again by itself: a fault that stays would then ask without end.
+            if opening {
+                axis::sync(host);
+            }
+        }
+        Pushed::Restore(screen) => {
+            show_again(host, screen);
+            set_render_error(host, error);
+        }
+        Pushed::Clear => {
+            host.result_rows.set_vec(Vec::new());
+            push_list_facts(host);
+            view::results_changed(host, -1);
+            set_render_error(host, error);
+        }
+        Pushed::Superseded => {}
     }
 }
 
-/// Pushes the rows and stores the state they show.
-fn publish(host: &Rc<Host>, state: ShownLayouts, rendered: Rendered) {
-    let model = host.window.global::<RoughPlanModel>();
-    let count = state.layouts.len();
-    let summary = {
-        let mut session = host.session.borrow_mut();
-        session
-            .run
-            .summary
-            .take()
-            .unwrap_or_else(|| default_summary(&state.source, count))
-    };
-    let cut_plans: Vec<String> = rendered
-        .rows
-        .iter()
-        .map(|row| row.cut_plan.clone())
-        .collect();
-    model.set_results(to_slint_results(
-        rendered.rows,
-        &state.labels,
-        &relative_yields(&state.layouts),
-        &rendered.previews,
-    ));
-    // Only a plan the scan time limit stopped offers Plan Again with More Time, never a saved
-    // plan that was opened. The same layouts shown again after an edit of one stay as they were.
-    let stopped = std::mem::take(&mut host.session.borrow_mut().run.stopped_pending);
-    if !state.refreshed {
-        model.set_stopped_at_limit(stopped && state.source == ResultsSource::Planned);
+/// Shows the error message of a failed render, if it failed.
+fn set_render_error(host: &Rc<Host>, error: Option<String>) {
+    if let Some(message) = error {
+        host.window
+            .global::<RoughPlanModel>()
+            .set_error_text(message.into());
     }
+}
+
+/// Writes what the window says about the list as a whole, from the state that describes it.
+pub(super) fn push_list_facts(host: &Host) {
+    let (skipped, kept, unsaved, summary, stopped_at) = {
+        let run = &host.session.borrow().run;
+        (
+            run.shown.skipped,
+            run.kept(),
+            run.results_unsaved,
+            run.shown.summary.clone(),
+            run.shown.stopped_at_limit,
+        )
+    };
+    let model = host.window.global::<RoughPlanModel>();
+    model.set_skipped_count(to_i32(skipped));
+    model.set_keep_count(to_i32(kept));
+    model.set_results_unsaved(unsaved);
+    model.set_summary(summary.into());
+    model.set_stopped_at_limit(stopped_at.is_some());
+    let more = stopped_at.and_then(|secs| more_time(secs, MAX_LIMIT_SECS));
+    model.set_more_time_secs(more.map_or(0, |secs| i32::try_from(secs).unwrap_or(i32::MAX)));
+}
+
+/// Shows a list again that a run had set aside; its state is the session's already.
+pub(super) fn show_again(host: &Rc<Host>, screen: Screen) {
+    let group = screen.selected_group;
+    screen.show(host);
+    let banner = host.session.borrow().run.banner();
+    host.window
+        .global::<RoughPlanModel>()
+        .set_loaded_banner(banner.into());
+    push_list_facts(host);
+    view::results_changed(host, group);
+}
+
+/// Pushes a new list, as [`store_new_list`] stored it, and tells the view.
+fn publish(host: &Rc<Host>, rendered: Rendered) {
+    let model = host.window.global::<RoughPlanModel>();
+    let (count, rows) = {
+        let session = host.session.borrow();
+        (
+            session.run.shown.layouts.len(),
+            slint_rows(&session, rendered),
+        )
+    };
+    host.result_rows.set_vec(rows);
+    let source = host.session.borrow().run.shown.source.clone();
     // Fresh and loaded plans alike show the designs that are excluded from the planner now.
     sync_row_flags(host);
     model.set_selected_result(if count == 0 { -1 } else { 0 });
     model.set_selected_group(-1);
     model.set_expanded_index(-1);
-    model.set_summary(summary.into());
-    model.set_keep_count(0);
-    model.set_thumbnails_pending(count > 0);
-    if state.source == ResultsSource::Planned {
+    push_list_facts(host);
+    if source == ResultsSource::Planned {
         model.set_loaded_banner("".into());
     }
-    // A fresh plan is unsaved until a save covers it; a saved plan shown again is saved.
-    let unsaved = (state.source == ResultsSource::Planned || state.refreshed) && count > 0;
-    model.set_results_unsaved(unsaved);
     model.set_confirm_replace_open(false);
-    {
-        let mut guard = host.session.borrow_mut();
-        let session = &mut *guard;
-        session.axis.cut_plans = cut_plans;
-        if !state.refreshed {
-            // New results: the layouts as planned, no layout changed by hand, and the choices for
-            // the stones are those of a fresh plan (only the locked stones it carries). A saved
-            // plan brings its own choices.
-            session.axis.base.clone_from(&state.layouts);
-            session.axis.shown_edits.clear();
-            session.axis.reset_edit();
-            if state.source == ResultsSource::Planned {
-                let reasons = std::mem::take(&mut session.kept_reasons);
-                session.reset_stone_choices(&axis::layouts::locks_of(&state.layouts, &reasons));
-            }
-        }
-        let run = &mut session.run;
-        run.results_unsaved = unsaved;
-        // A new result list drops the results a run set aside and any question about them.
-        run.replaced = None;
-        run.pending = None;
-        run.layouts = state.layouts;
-        run.plan_model = state.plan_model;
-        run.plan_settings = state.plan_settings;
-        run.material_name = state.material_name;
-        run.weighed_ct = state.weighed_ct;
-        run.candidate_source = state.candidate_source;
-        run.titles = state.titles;
-        run.statuses = state.statuses;
-        run.shapes = state.shapes;
-        run.plan_overrides = state.plan_overrides;
-        run.labels = state.labels;
-        run.keep = vec![false; count];
-        run.source = state.source;
-    }
-    view::results_changed(host);
+    view::results_changed(host, -1);
+}
+
+/// Writes the rows of the list on screen, formatted again, and draws its picture again. The
+/// list is the same: its facts, selection and the replace question stay.
+fn publish_refresh(host: &Rc<Host>, rendered: Rendered) {
+    let rows = slint_rows(&host.session.borrow(), rendered);
+    refresh_rows(&host.result_rows, rows);
+    sync_row_flags(host);
+    view::redraw_results(host);
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use pleochroma_cut_core::rough_plan::{CutOrder, CutPlan};
-
-    #[test]
-    fn only_the_newest_request_shows_anything() {
-        // The session is at generation 7 when the render of request `generation` ends.
-        assert_eq!(push_action(7, 7, true), PushAction::Publish);
-        assert_eq!(push_action(7, 7, false), PushAction::Fail);
-        // A later request (another plan or a saved plan opened) bumped the generation,
-        // so neither the rows nor the error of the older one is shown.
-        assert_eq!(push_action(8, 7, true), PushAction::Superseded);
-        assert_eq!(push_action(8, 7, false), PushAction::Superseded);
-        assert_eq!(push_action(0, 1, true), PushAction::Superseded);
-    }
-
-    #[test]
-    fn a_row_that_cannot_be_formatted_keeps_its_headline_figures_and_its_number() {
-        // 1.234 ct reads "1.23 ct" at two decimals; a yield of 0.4567 reads "45.7 %".
-        let layout = RoughLayout {
-            cut_order: CutOrder::Xyz,
-            stones: Vec::new(),
-            cut_plan: CutPlan { slabs: Vec::new() },
-            total_carat: 1.234,
-            total_volume_mm3: 10.0,
-            yield_fraction: 0.4567,
-            exact_fit: false,
-        };
-        let row = fallback_row(3, &layout);
-        assert_eq!(row.rank, 3);
-        assert_eq!(row.total_ct, "1.23 ct");
-        assert_eq!(row.yield_pct, "45.7 %");
-        assert_eq!(row.stone_count, 0);
-        assert!(
-            row.groups.is_empty(),
-            "a row that cannot be formatted has no groups"
-        );
-        assert_eq!(row.cut_plan, "This layout could not be formatted.");
-    }
-
-    #[test]
-    fn the_default_summary_names_the_source() {
-        assert_eq!(default_summary(&ResultsSource::Planned, 1), "1 layout");
-        let loaded = ResultsSource::Loaded {
-            plan_id: 1,
-            name: "Aqua".to_string(),
-            created_at: 0,
-        };
-        assert_eq!(default_summary(&loaded, 4), "4 saved layouts");
-        assert_eq!(default_summary(&loaded, 1), "1 saved layout");
-    }
-}
+mod tests;
+#[cfg(test)]
+mod tests_open;
+#[cfg(test)]
+mod tests_refresh;
+#[cfg(test)]
+mod tests_turn;

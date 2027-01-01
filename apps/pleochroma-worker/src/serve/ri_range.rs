@@ -3,16 +3,16 @@
 //! The wire types are documented in `pleochroma_net::messages::ri_range`. [`handle_ri_range_request`]
 //! runs `pleochroma_editor::ri_range::compute`, the function the desktop batch runs locally, so a
 //! range is the same wherever it is traced. It is called from `super::connection`'s request loop
-//! beside `handle_tilt_curves_request`, whose shape it follows: one request, one reply, run inline
-//! on the connection thread, no pipelining.
+//! beside `handle_tilt_curves_request`, whose shape it follows: one request, one reply, no
+//! pipelining. The scaffolding all three analysis requests share (the scoped thread, the permits,
+//! the `CANCEL` poll, the replies) is `super::analysis`.
 //!
 //! # Cancellation
 //!
-//! The trace is about 350 pose evaluations, so unlike the tilt sweep's four checkpoints it checks a
-//! cancel flag before every pose. It runs on a scoped thread while the connection thread polls the
-//! socket for a `CANCEL` of this `request_id` ([`poll_for_cancel`], every
-//! [`CANCEL_POLL_INTERVAL`]) and raises the flag; the answer is then
-//! [`RiRangeResponse::Cancelled`]. A peer that hangs up raises it too and gets no reply.
+//! The trace is about 350 pose evaluations, so it checks a cancel flag before every pose. It runs
+//! on a scoped thread while the connection thread polls the socket for a `CANCEL` of this
+//! `request_id` and raises the flag; the answer is then [`RiRangeResponse::Cancelled`]. A peer
+//! that hangs up raises it too and gets no reply.
 //!
 //! # Thresholds
 //!
@@ -32,38 +32,41 @@
 //! The trace is a CPU-only analytic metric with no GPU kernel, so (like the tilt handler) the
 //! handler takes no `ComputeMode`.
 
-use super::{CancelPoll, poll_for_cancel};
-use crate::{render_core, stream_emit::TimeoutRead, validate};
+use super::{
+    ConnectionTimeouts,
+    analysis::{self, Replies},
+    library::LibraryHandle,
+};
+use crate::{
+    blocks::clock::{Clock, SystemClock},
+    render_core,
+    stream_emit::{TimeoutRead, TimeoutWrite},
+    validate,
+};
 use pleochroma::{color::metrics::FinishedStone, geometry::StoneGeometry};
 use pleochroma_editor::ri_range::{THRESHOLD_VERSION, compute};
 use pleochroma_net::messages::{
-    ErrorMsg, NetError, RiRangeRequest, RiRangeResponse, RiRangeResult, error_codes,
+    NetError, RiRangeRequest, RiRangeResponse, RiRangeResult, error_codes,
 };
 use std::{
     io::{Read, Write},
-    sync::atomic::{AtomicBool, Ordering},
-    thread,
-    time::Duration,
+    sync::atomic::AtomicBool,
 };
 
-/// How often the connection thread looks for a `CANCEL` while the trace runs.
-const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(25);
-
-/// The CPU thread permits a trace holds: the pose sweep it runs spreads over up to this many
-/// threads (the machine's parallelism, at most 16; `pleochroma`'s `pose_batch`).
+/// The CPU thread permits a trace asks for: the pose sweep it runs spreads over up to this many
+/// threads (`pleochroma`'s `pose_batch` caps its fan-out at 16). The pool grants no more than it
+/// has.
 const TRACE_THREADS: usize = 16;
 
-/// Why the connection thread stopped waiting for the trace.
-enum Wait {
-    /// The trace ended by itself.
-    Finished,
-    /// A `CANCEL` for this request arrived.
-    Cancelled,
-    /// The peer hung up.
-    Closed,
-    /// The socket failed.
-    Failed(NetError),
-}
+/// The reply family of an `RI_RANGE` request.
+const REPLIES: Replies<RiRangeResponse, RiRangeResult> = Replies {
+    what: "RI range computation",
+    cancelled: |request_id| RiRangeResponse::Cancelled { request_id },
+    error: RiRangeResponse::Error,
+    done: RiRangeResponse::Range,
+    panic_message: "internal error while tracing the RI range",
+    no_result_message: "the RI range trace ended without a result",
+};
 
 /// Handles one `RiRangeRequest`: traces the range and writes one [`RiRangeResponse`].
 ///
@@ -72,148 +75,92 @@ enum Wait {
 /// a different threshold version gets one with `UNSUPPORTED_REQUEST`; a panic of the trace gets
 /// one with `super::connection::TRACE_PANIC_CODE`.
 ///
-/// Restores `stream`'s read timeout to `None` (blocking) on every return path, as
-/// [`super::handle_tilt_curves_request`] does, since [`poll_for_cancel`] leaves a short one.
+/// The `CANCEL` poll leaves a short read timeout on `stream`: the request loop arms its own
+/// before the next message.
 ///
 /// # Errors
 ///
 /// Returns [`NetError`] for a transport-level failure while polling for `CANCEL` or writing the
 /// reply. A validation failure, a refused version or a caught panic is NOT an error return: each
 /// is reported as `RiRangeResponse::Error` and this returns `Ok(())`.
-pub fn handle_ri_range_request<S: Read + Write + TimeoutRead>(
+pub fn handle_ri_range_request<S: Read + Write + TimeoutRead + TimeoutWrite>(
     stream: &mut S,
     request: &RiRangeRequest,
+    library: Option<&LibraryHandle>,
+    timeouts: &ConnectionTimeouts,
 ) -> Result<(), NetError> {
-    let result = handle_inner(stream, request);
-    let _ = stream.set_read_timeout(None);
-    result
+    handle_inner(stream, request, library, (timeouts, SystemClock))
 }
 
-/// Answers a wait that did not end with a finished trace.
-///
-/// Returns `None` for [`Wait::Finished`], where the caller answers with the traced range.
-fn answer_unfinished<S: Write>(
+/// [`handle_ri_range_request`] with the reply deadline read against the clock of `deadline`.
+pub(super) fn handle_inner<S, C>(
     stream: &mut S,
     request: &RiRangeRequest,
-    wait: Wait,
-) -> Option<Result<(), NetError>> {
-    match wait {
-        Wait::Closed => Some(Ok(())),
-        Wait::Failed(error) => Some(Err(error)),
-        Wait::Cancelled => {
-            tracing::debug!("request_id={}: CANCEL honored", request.request_id);
-            Some(pleochroma_net::messages::write_message(
-                stream,
-                &RiRangeResponse::Cancelled {
-                    request_id: request.request_id,
-                },
-            ))
-        }
-        Wait::Finished => None,
-    }
-}
-
-/// The work [`handle_ri_range_request`] wraps; the timeout restore lives in the wrapper.
-fn handle_inner<S: Read + Write + TimeoutRead>(
-    stream: &mut S,
-    request: &RiRangeRequest,
-) -> Result<(), NetError> {
-    let refuse = |stream: &mut S, code: u32, message: String| {
-        pleochroma_net::messages::write_message(
-            stream,
-            &RiRangeResponse::Error(ErrorMsg {
-                code,
-                message,
-                request_id: Some(request.request_id),
-            }),
-        )
-    };
+    library: Option<&LibraryHandle>,
+    deadline: (&ConnectionTimeouts, C),
+) -> Result<(), NetError>
+where
+    S: Read + Write + TimeoutRead + TimeoutWrite,
+    C: Clock,
+{
+    let request_id = request.request_id;
     if request.threshold_version != THRESHOLD_VERSION {
-        return refuse(
+        return analysis::refuse(
             stream,
+            request_id,
+            &REPLIES,
             error_codes::UNSUPPORTED_REQUEST,
             format!(
                 "this worker traces RI ranges under thresholds version {THRESHOLD_VERSION}, not \
                  the requested {}",
                 request.threshold_version
             ),
+            deadline,
         );
     }
     if let Err(message) = validate::validate_scene(&request.scene) {
-        return refuse(stream, super::connection::VALIDATION_FAILED_CODE, message);
+        return analysis::refuse(
+            stream,
+            request_id,
+            &REPLIES,
+            super::connection::VALIDATION_FAILED_CODE,
+            message,
+            deadline,
+        );
     }
 
-    // The range is a property of the stone as designed: the stone, its tools and its authored
-    // frosting (the finishes a `RENDER` of this scene would use), and the design's own index.
+    let outcome = analysis::run(
+        stream,
+        request_id,
+        (library, deadline.0),
+        TRACE_THREADS,
+        |_granted, cancel| trace_range(request, cancel),
+    );
+    analysis::answer(stream, request_id, &REPLIES, outcome, deadline)
+}
+
+/// Traces the range of `request`'s stone, `None` only when `cancel` stopped the work.
+///
+/// The range is a property of the stone as designed: the stone, its tools and its authored
+/// frosting (the finishes a `RENDER` of this scene would use), and the design's own index. The
+/// request is expected to have passed `validate_scene`.
+pub(super) fn trace_range(request: &RiRangeRequest, cancel: &AtomicBool) -> Option<RiRangeResult> {
     let scene = &request.scene;
+    #[cfg(test)]
+    analysis::note_material(&scene.material);
     let finishes = render_core::resolve_facet_finishes(scene);
+    let stone = FinishedStone::new(
+        StoneGeometry {
+            planes: &scene.planes,
+            tools: &scene.tools,
+        },
+        &finishes,
+    );
     let n0 = f64::from(scene.material.dispersion.n_d());
-    let cancel = AtomicBool::new(false);
-
-    let (wait, traced) = thread::scope(|scope| {
-        let trace = scope.spawn(|| {
-            // `None` only when a cancel arrived while waiting for permits.
-            let _threads = render_core::hold_cpu_threads(TRACE_THREADS, &cancel)?;
-            compute(
-                FinishedStone::new(
-                    StoneGeometry {
-                        planes: &scene.planes,
-                        tools: &scene.tools,
-                    },
-                    &finishes,
-                ),
-                n0,
-                &cancel,
-            )
-        });
-        let wait = loop {
-            if trace.is_finished() {
-                break Wait::Finished;
-            }
-            match poll_for_cancel(stream, request.request_id) {
-                Ok(CancelPoll::Pending) => thread::sleep(CANCEL_POLL_INTERVAL),
-                Ok(CancelPoll::Cancelled) => break Wait::Cancelled,
-                Ok(CancelPoll::Closed) => break Wait::Closed,
-                Err(error) => break Wait::Failed(error),
-            }
-        };
-        if !matches!(wait, Wait::Finished) {
-            cancel.store(true, Ordering::Relaxed);
-        }
-        (wait, trace.join())
-    });
-
-    if let Some(outcome) = answer_unfinished(stream, request, wait) {
-        return outcome;
-    }
-    match traced {
-        Ok(Some(range)) => pleochroma_net::messages::write_message(
-            stream,
-            &RiRangeResponse::Range(RiRangeResult {
-                request_id: request.request_id,
-                n_low: range.n_low,
-                n_high: range.n_high,
-                threshold_version: range.threshold_version,
-            }),
-        ),
-        // `compute` (and the wait for permits) gives `None` only for a raised cancel flag, which
-        // this path never raised.
-        Ok(None) => refuse(
-            stream,
-            super::connection::TRACE_PANIC_CODE,
-            "the RI range trace ended without a result".to_string(),
-        ),
-        Err(_) => {
-            tracing::warn!(
-                "RI range computation panicked for a request that passed validation \
-                 (request_id={})",
-                request.request_id
-            );
-            refuse(
-                stream,
-                super::connection::TRACE_PANIC_CODE,
-                "internal error while tracing the RI range".to_string(),
-            )
-        }
-    }
+    compute(stone, n0, cancel).map(|range| RiRangeResult {
+        request_id: request.request_id,
+        n_low: range.n_low,
+        n_high: range.n_high,
+        threshold_version: range.threshold_version,
+    })
 }

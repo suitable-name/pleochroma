@@ -11,15 +11,28 @@
 //! high just before the next one). A least-squares line over a rolling window of
 //! `(time, fraction_done)` observations averages the steps into a steady rate, which is
 //! what a "how much longer" readout needs.
+//!
+//! # Finished steps, and the three states of the pace
+//!
+//! Only a finished step (a fraction that rose) is recorded, so the window covers the last
+//! steps of a slow job however far apart they lie. From them the pace is one of three states:
+//! unknown (too little history), stalled (no rise worth the name, or no step for much longer
+//! than one usually takes) or moving.
 
 use std::{
+    cmp::Ordering,
     collections::VecDeque,
     time::{Duration, Instant},
 };
 
 /// Observations older than this are dropped once the window also has more than
-/// [`MAX_OBSERVATIONS`] entries -- see [`EtaEstimator::observe`]'s own doc comment.
+/// [`MAX_OBSERVATIONS`] entries (see [`EtaEstimator::observe`]). It is also the shortest
+/// wait without a step that counts as a stall, so that a job with many steps a second is not
+/// called stalled after a hiccup.
 const MIN_WINDOW: Duration = Duration::from_secs(30);
+
+/// A job is stalled once no step has finished for more than this many usual steps.
+const STALL_STEPS: u32 = 3;
 
 /// Cap on the observations kept once [`MIN_WINDOW`] is covered; bounds the cost of the fit.
 const MAX_OBSERVATIONS: usize = 64;
@@ -28,12 +41,23 @@ const MAX_OBSERVATIONS: usize = 64;
 /// extrapolate noise (two ticks of the same batch) into a wildly wrong slope.
 const MIN_SPAN_FOR_ESTIMATE: Duration = Duration::from_secs(5);
 
+/// What the finished steps say about the pace at a given time.
+enum Pace {
+    /// Fewer than two steps, or too short a span.
+    Unknown,
+    /// No step for much longer than one usually takes.
+    Stalled,
+    /// The fitted rate, in fraction per second.
+    Moving { per_second: f64 },
+}
+
 /// A rolling window of `(time, fraction_done)` observations for one running job,
 /// used to fit a least-squares line and read off "how much longer until
 /// `fraction_done` reaches 1.0". See this module's own doc comment for why a
 /// regression over a window, rather than a single instantaneous rate.
 ///
-/// Feed it with [`observe`](Self::observe) on every progress tick, read
+/// Feed it with [`observe`](Self::observe), which may be called on every progress tick (an
+/// unchanged fraction adds nothing), read
 /// [`eta`](Self::eta) whenever the UI needs a fresh estimate, and
 /// [`reset`](Self::reset) it when a new, unrelated run starts (a fresh export job or
 /// video sweep) -- carrying a previous run's observations into a new one would fit a
@@ -41,118 +65,179 @@ const MIN_SPAN_FOR_ESTIMATE: Duration = Duration::from_secs(5);
 #[derive(Debug, Default, Clone)]
 pub struct EtaEstimator {
     observations: VecDeque<(Instant, f64)>,
-    /// Whether the latest [`Self::observe_stretch`] report belonged to the opening stretch.
-    #[cfg(feature = "beam")]
-    opening: bool,
 }
 
 impl EtaEstimator {
-    /// Records one `(now, fraction_done)` observation, trimming the window afterward.
+    /// Records one finished step, trimming the window afterward.
+    ///
+    /// A fraction equal to the newest one is not stored. A lower one is another run: the
+    /// window starts again with it.
     ///
     /// Keeps at least the last [`MIN_WINDOW`] of history, and at most
     /// [`MAX_OBSERVATIONS`] once that span is covered: a chatty job stays bounded, and
     /// a sparse one keeps enough points to fit a line.
+    ///
+    /// A non-finite fraction and an observation older than the newest one are refused
+    /// (a fit across out-of-order times has no meaning). Storage is hard-capped at
+    /// [`MAX_OBSERVATIONS`]: when the whole window lies inside [`MIN_WINDOW`], adjacent
+    /// observations are merged pairwise, so the covered time span is kept and only the
+    /// resolution drops.
     pub fn observe(&mut self, now: Instant, fraction_done: f64) {
-        self.observations
-            .push_back((now, fraction_done.clamp(0.0, 1.0)));
+        if !fraction_done.is_finite() {
+            return;
+        }
+        let fraction = fraction_done.clamp(0.0, 1.0);
+        if let Some(&(last_time, last_fraction)) = self.observations.back() {
+            if now < last_time {
+                return;
+            }
+            match fraction.total_cmp(&last_fraction) {
+                Ordering::Equal => return,
+                Ordering::Less => self.observations.clear(),
+                Ordering::Greater => {}
+            }
+        }
+        self.observations.push_back((now, fraction));
         while self.observations.len() > MAX_OBSERVATIONS {
             let Some(&(oldest, _)) = self.observations.front() else {
                 break;
             };
             if now.saturating_duration_since(oldest) <= MIN_WINDOW {
-                // Still inside the required 30-second window -- keep it even
-                // though the count is already over the cap.
+                // Still inside the required 30-second window: keep its span, but
+                // halve the resolution so the storage stays bounded.
+                self.merge_adjacent();
                 break;
             }
             self.observations.pop_front();
         }
     }
 
-    /// [`Self::observe`] for a job whose reports come in two unrelated stretches: an opening one
-    /// (`opening` true: a beam render, whose probe may give the render up) and the render proper.
+    /// Replaces every adjacent pair by its midpoint, except that the first and the last
+    /// observation stay exactly where they are.
     ///
-    /// The first report after the opening stretch clears the history, so one line never fits
-    /// both: a silent probe followed by the render would predict a far too long remaining time.
-    /// A job without an opening stretch uses [`Self::observe`].
-    #[cfg(feature = "beam")]
-    pub fn observe_stretch(&mut self, now: Instant, fraction_done: f64, opening: bool) {
-        if self.opening && !opening {
-            self.observations.clear();
+    /// Merging the oldest pair each time would drag the oldest entry toward the newer ones on
+    /// every merge, so a chatty job would lose its span and with it the estimate. The pinned
+    /// ends keep the covered span through any number of merges.
+    fn merge_adjacent(&mut self) {
+        let mut old = std::mem::take(&mut self.observations);
+        let last = old.pop_back();
+        let mut merged = VecDeque::with_capacity(old.len() / 2 + 2);
+        if let Some(first) = old.pop_front() {
+            merged.push_back(first);
         }
-        self.opening = opening;
-        self.observe(now, fraction_done);
+        let mut iter = old.into_iter();
+        while let Some((first_time, first_value)) = iter.next() {
+            match iter.next() {
+                Some((second_time, second_value)) => merged.push_back((
+                    first_time + second_time.saturating_duration_since(first_time) / 2,
+                    f64::midpoint(first_value, second_value),
+                )),
+                None => merged.push_back((first_time, first_value)),
+            }
+        }
+        merged.extend(last);
+        self.observations = merged;
     }
 
-    /// Fits a least-squares line across the current window and reads off the
-    /// remaining time until it reaches `fraction_done == 1.0`, evaluated at `now`
-    /// (not necessarily the time of the last observation -- the caller may ask for
-    /// an estimate between ticks).
+    /// The number of stored observations (bounded by [`MAX_OBSERVATIONS`] plus one).
+    #[cfg(test)]
+    #[must_use]
+    pub fn stored_observations(&self) -> usize {
+        self.observations.len()
+    }
+
+    /// The remaining time until `fraction_done` reaches 1.0, seen at `now` (the caller may
+    /// ask between two steps).
     ///
-    /// Returns `None` when there isn't enough history to trust a fit yet (fewer
-    /// than two observations, or a span under [`MIN_SPAN_FOR_ESTIMATE`]), when the
-    /// window's own timestamps are all identical (a zero-variance fit has no
-    /// slope to read), or when the fitted slope is zero or negative -- a stalled
-    /// or regressing job has no forward rate to project from, so no number is
-    /// better than a wrong one.
+    /// It is counted from the last finished step at the fitted rate. Between two steps the
+    /// estimate counts down by at most one usual step; an overdue step holds it at one step or
+    /// more. `None` while the pace is unknown and once the job is stalled: no number is better
+    /// than a wrong one.
     #[must_use]
     pub fn eta(&self, now: Instant) -> Option<Duration> {
-        let fit = self.fit()?;
-        let now_x = now.duration_since(fit.first_time).as_secs_f64();
-        let fitted_now = fit.slope.mul_add(now_x, fit.intercept).max(0.0);
-        let remaining_fraction = (1.0 - fitted_now).max(0.0);
-        let remaining_secs = remaining_fraction / fit.slope;
-        if !remaining_secs.is_finite() {
+        let Pace::Moving { per_second } = self.pace(now) else {
             return None;
-        }
-        Some(Duration::from_secs_f64(remaining_secs))
+        };
+        let &(last_time, last_fraction) = self.observations.back()?;
+        let step = self.mean_step()?;
+        let since = now.saturating_duration_since(last_time);
+        let left = (1.0 - last_fraction) / per_second - since.min(step).as_secs_f64();
+        let left = if since >= step {
+            left.max(step.as_secs_f64())
+        } else {
+            left.max(0.0)
+        };
+        checked_eta(left)
     }
 
-    /// The fitted progress rate in fraction per second, under the same conditions as
-    /// [`Self::eta`] (`None` without a trustworthy forward slope).
+    /// The progress rate in fraction per second seen at `now`: `None` while the pace is
+    /// unknown, 0 once the job is stalled.
     #[must_use]
-    pub fn rate(&self) -> Option<f64> {
-        self.fit().map(|fit| fit.slope)
+    pub fn rate(&self, now: Instant) -> Option<f64> {
+        match self.pace(now) {
+            Pace::Unknown => None,
+            Pace::Stalled => Some(0.0),
+            Pace::Moving { per_second } => Some(per_second),
+        }
     }
 
-    /// The least-squares line across the window, `None` when [`Self::eta`] has nothing to say.
-    fn fit(&self) -> Option<Fit> {
+    /// The span of the window divided by its steps, `None` below two observations.
+    fn mean_step(&self) -> Option<Duration> {
         let &(first_time, _) = self.observations.front()?;
         let &(last_time, _) = self.observations.back()?;
+        let steps = u32::try_from(self.observations.len() - 1).ok()?;
+        last_time
+            .saturating_duration_since(first_time)
+            .checked_div(steps)
+    }
+
+    /// The least-squares line across the window and what it says at `now`.
+    fn pace(&self, now: Instant) -> Pace {
+        let (Some(&(first_time, _)), Some(&(last_time, _))) =
+            (self.observations.front(), self.observations.back())
+        else {
+            return Pace::Unknown;
+        };
         let span = last_time.duration_since(first_time);
         if self.observations.len() < 2 || span < MIN_SPAN_FOR_ESTIMATE {
-            return None;
+            return Pace::Unknown;
         }
 
-        let xs_ys: Vec<(f64, f64)> = self
+        // Two passes over the window, no allocation on a read.
+        let point = |&(t, f): &(Instant, f64)| (t.duration_since(first_time).as_secs_f64(), f);
+        let count = self.observations.len() as f64;
+        let (sum_x, sum_y) = self
             .observations
             .iter()
-            .map(|&(t, f)| (t.duration_since(first_time).as_secs_f64(), f))
-            .collect();
-        let count = xs_ys.len() as f64;
-        let mean_x = xs_ys.iter().map(|&(x, _)| x).sum::<f64>() / count;
-        let mean_y = xs_ys.iter().map(|&(_, y)| y).sum::<f64>() / count;
+            .map(point)
+            .fold((0.0, 0.0), |(sx, sy), (x, y)| (sx + x, sy + y));
+        let mean_x = sum_x / count;
+        let mean_y = sum_y / count;
 
         let mut covariance = 0.0;
         let mut variance = 0.0;
-        for &(x, y) in &xs_ys {
+        for (x, y) in self.observations.iter().map(point) {
             let dx = x - mean_x;
             covariance = dx.mul_add(y - mean_y, covariance);
             variance = dx.mul_add(dx, variance);
         }
         if variance <= f64::EPSILON {
-            return None;
+            return Pace::Unknown;
         }
         let slope = covariance / variance;
-        if slope <= 0.0 {
-            return None;
+        // Progress that is statistically negligible over the span is a stall, not a rate.
+        if !slope.is_finite() || slope * span.as_secs_f64() < MIN_RISE_FOR_ESTIMATE {
+            return Pace::Stalled;
         }
-
-        let intercept = slope.mul_add(-mean_x, mean_y);
-        Some(Fit {
-            first_time,
-            slope,
-            intercept,
-        })
+        let since = now.saturating_duration_since(last_time);
+        let overdue = self.mean_step().is_some_and(|step| {
+            since > step.saturating_mul(STALL_STEPS) && since > MIN_WINDOW
+        });
+        if overdue {
+            Pace::Stalled
+        } else {
+            Pace::Moving { per_second: slope }
+        }
     }
 
     /// Clears every recorded observation -- called when a new, unrelated run starts
@@ -161,18 +246,22 @@ impl EtaEstimator {
     /// estimate. See this struct's own doc comment.
     pub fn reset(&mut self) {
         self.observations.clear();
-        #[cfg(feature = "beam")]
-        {
-            self.opening = false;
-        }
     }
 }
 
-/// A least-squares line over an [`EtaEstimator`] window.
-struct Fit {
-    first_time: Instant,
-    slope: f64,
-    intercept: f64,
+/// The smallest fitted rise (fraction) across the window that counts as progress.
+const MIN_RISE_FOR_ESTIMATE: f64 = 1e-6;
+
+/// The longest estimate shown; beyond it the rate is too small to trust.
+const MAX_ETA_SECS: f64 = 100.0 * 24.0 * 3600.0;
+
+/// Converts remaining seconds to a [`Duration`] without panicking: `None` for a non-finite,
+/// negative or implausibly long (above [`MAX_ETA_SECS`]) value.
+fn checked_eta(remaining_secs: f64) -> Option<Duration> {
+    if !remaining_secs.is_finite() || remaining_secs > MAX_ETA_SECS {
+        return None;
+    }
+    Duration::try_from_secs_f64(remaining_secs).ok()
 }
 
 /// Two estimators for one batch whose designs finish on two engines: the local GPU or CPU and
@@ -198,14 +287,16 @@ impl SplitEta {
             .observe(now, f64::from(remote_done) / f64::from(total));
     }
 
-    /// The time left for the `total - completed` designs still open, from the summed rates.
+    /// The time left for the `total - completed` designs still open, from the summed rates
+    /// seen at `now`.
     ///
-    /// An engine that has finished nothing yet adds no rate; one that has but lacks a trustworthy
-    /// fit makes the whole estimate `None` ("estimating"). `None` also when the summed rate is
-    /// not positive.
+    /// An engine that has finished nothing yet adds no rate. An engine that stalled adds no
+    /// rate; one that finished designs but has no trustworthy history yet makes the estimate
+    /// `None` ("estimating"). `None` also when the summed rate is not positive.
     #[must_use]
     pub fn eta(
         &self,
+        now: Instant,
         local_done: u32,
         remote_done: u32,
         completed: u32,
@@ -218,7 +309,7 @@ impl SplitEta {
             if done == 0 {
                 Some(0.0)
             } else {
-                estimator.rate()
+                estimator.rate(now)
             }
         };
         let rate_sum = rate(&self.local, local_done)? + rate(&self.remote, remote_done)?;
@@ -227,9 +318,34 @@ impl SplitEta {
         }
         let remaining_fraction = f64::from(total - completed) / f64::from(total);
         let remaining_secs = remaining_fraction / rate_sum;
-        remaining_secs
-            .is_finite()
-            .then(|| Duration::from_secs_f64(remaining_secs))
+        checked_eta(remaining_secs)
+    }
+}
+
+/// Passes on a share only when its whole percent has changed.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct PercentSteps {
+    last: Option<u32>,
+}
+
+impl PercentSteps {
+    /// The share to show, when its whole percent has changed.
+    ///
+    /// `share` is limited to 0..=1 and rounded down to a whole percent. A smaller percent is a
+    /// change too.
+    ///
+    /// `None` for a repeated percent and for NaN, which is not remembered.
+    pub fn step(&mut self, share: f32) -> Option<f32> {
+        if share.is_nan() {
+            return None;
+        }
+        let whole = (share.clamp(0.0, 1.0) * 100.0).floor();
+        let percent = pleochroma::cast::f32_to_i32(whole).unsigned_abs();
+        if self.last == Some(percent) {
+            return None;
+        }
+        self.last = Some(percent);
+        Some(percent as f32 / 100.0)
     }
 }
 
@@ -244,31 +360,21 @@ pub fn format_eta(eta: Option<Duration>) -> String {
     let Some(remaining) = eta else {
         return String::new();
     };
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "the value is rounded and at least 1.0 above; an ETA never nears u64::MAX seconds"
-    )]
-    let total_secs = remaining.as_secs_f64().round().max(1.0) as u64;
+    let total_secs = (remaining.as_secs() + u64::from(remaining.subsec_millis() >= 500)).max(1);
 
     if total_secs < 60 {
-        format!("about {total_secs} s left")
-    } else if total_secs < 3600 {
-        #[expect(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "total_secs is below 3600, so the rounded minute count is a small positive value"
-        )]
-        let minutes = (total_secs as f64 / 60.0).round() as u64;
-        format!("about {minutes} min left")
+        return format!("about {total_secs} s left");
+    }
+    // Round to whole minutes first, then choose the unit.
+    let minutes = total_secs.saturating_add(30) / 60;
+    if minutes < 60 {
+        return format!("about {minutes} min left");
+    }
+    let (hours, minutes) = (minutes / 60, minutes % 60);
+    if minutes == 0 {
+        format!("about {hours} h left")
     } else {
-        let hours = total_secs / 3600;
-        let minutes = (total_secs % 3600) / 60;
-        if minutes == 0 {
-            format!("about {hours} h left")
-        } else {
-            format!("about {hours} h {minutes} min left")
-        }
+        format!("about {hours} h {minutes} min left")
     }
 }
 
@@ -289,8 +395,28 @@ pub fn batch_eta_label(completed: u32, total: u32, eta: Option<Duration>) -> Str
 
 #[cfg(test)]
 mod tests {
-    use super::{EtaEstimator, SplitEta, batch_eta_label, format_eta};
+    use super::{EtaEstimator, PercentSteps, SplitEta, batch_eta_label, format_eta};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_percent_is_told_once() {
+        let mut steps = PercentSteps::default();
+        for (share, expected) in [
+            (0.0, Some(0.0)),
+            (0.004, None),
+            (0.0099, None),
+            (0.01, Some(0.01)),
+            (0.999, Some(0.99)),
+            (1.0, Some(1.0)),
+            (1.0, None),
+            (0.0, Some(0.0)),
+            (-1.0, None),
+            (7.0, Some(1.0)),
+            (f32::NAN, None),
+        ] {
+            assert_eq!(steps.step(share), expected, "{share}");
+        }
+    }
 
     /// Local and remote at 0.01 design fraction per second each add up: 0.5 left at 0.02 per
     /// second is 25 s, where the local rate alone would say 50 s.
@@ -308,7 +434,8 @@ mod tests {
             );
         }
         // After 9 s: 90 local + 90 remote = 180 done; 820 left at 20 per second = 41 s.
-        let remaining = eta.eta(90, 90, 180, 1000).expect("both rates are known");
+        let now = start + Duration::from_secs(9);
+        let remaining = eta.eta(now, 90, 90, 180, 1000).expect("both rates are known");
         assert!(
             (remaining.as_secs_f64() - 41.0).abs() < 1e-6,
             "expected 41 s, got {remaining:?}"
@@ -323,14 +450,16 @@ mod tests {
             eta.observe(start + Duration::from_secs(u64::from(t)), 10 * t, 0, 1000);
         }
         // Local only: 10 per second, 910 left is 91 s.
-        let local_only = eta.eta(90, 0, 90, 1000).expect("local rate alone");
+        let now = start + Duration::from_secs(9);
+        let local_only = eta.eta(now, 90, 0, 90, 1000).expect("local rate alone");
         assert!((local_only.as_secs_f64() - 91.0).abs() < 1e-6);
         // The remote claims a finished design but has no window yet: no estimate.
         let fresh = SplitEta::default();
-        assert!(fresh.eta(0, 1, 1, 1000).is_none());
-        // Nothing finished anywhere, or everything finished: no estimate.
-        assert!(eta.eta(0, 0, 0, 1000).is_none());
-        assert!(eta.eta(500, 500, 1000, 1000).is_none());
+        assert!(fresh.eta(now, 0, 1, 1, 1000).is_none());
+        // Nothing finished anywhere, or everything finished, or nothing to do: no estimate.
+        assert!(eta.eta(now, 0, 0, 0, 1000).is_none());
+        assert!(eta.eta(now, 500, 500, 1000, 1000).is_none());
+        assert!(eta.eta(now, 0, 0, 0, 0).is_none());
     }
 
     /// Perfectly linear progress (a constant rate the whole way) must produce an
@@ -409,37 +538,63 @@ mod tests {
         );
     }
 
-    /// The render after an opening stretch (a beam probe that gave up) gets its own estimate;
-    /// without the stretch flag the same reports fit one line through both and overestimate.
-    #[cfg(all(feature = "beam", beam_tests))]
+    /// A tiny positive slope from almost flat data would give a duration beyond u64 seconds,
+    /// on which `Duration::from_secs_f64` panics; it is a stall instead, in both estimators.
     #[test]
-    fn the_stretch_after_an_opening_starts_its_own_estimate() {
+    fn nearly_flat_progress_gives_no_estimate_instead_of_panicking() {
         let start = Instant::now();
         let mut eta = EtaEstimator::default();
-        // Six seconds of an opening stretch that does not advance.
-        for t in 0..=6u64 {
-            eta.observe_stretch(start + Duration::from_secs(t), 0.0, true);
+        for t in 0..=9u64 {
+            eta.observe(start + Duration::from_secs(t), 1e-300 * t as f64);
         }
-        // The render proper: 0.05 per second from t = 6 s.
-        for t in 7..=16u64 {
-            eta.observe_stretch(start + Duration::from_secs(t), 0.05 * (t - 6) as f64, false);
+        assert!(eta.eta(start + Duration::from_secs(9)).is_none());
+        assert_eq!(eta.rate(start + Duration::from_secs(9)), Some(0.0));
+        // A rate whose finish lies beyond any plausible job is refused too.
+        let mut slow = EtaEstimator::default();
+        for t in 0..=9u64 {
+            slow.observe(start + Duration::from_secs(t), 1e-9 * t as f64);
         }
-        let now = start + Duration::from_secs(16);
-        let remaining = eta.eta(now).expect("nine seconds of the render");
-        // At t = 16 s the render is at 0.5: ten seconds left at 0.05 per second.
+        assert!(slow.eta(start + Duration::from_secs(9)).is_none());
+        assert_eq!(slow.rate(start + Duration::from_secs(9)), Some(0.0));
+        let mut split = SplitEta::default();
+        for t in 0..=9u32 {
+            split.observe(start + Duration::from_secs(u64::from(t)), 1, 0, u32::MAX);
+        }
         assert!(
-            (remaining.as_secs_f64() - 10.0).abs() < 1e-6,
-            "expected 10 s, got {remaining:?}"
+            split
+                .eta(start + Duration::from_secs(9), 1, 0, 1, u32::MAX)
+                .is_none()
         );
-        let mut mixed = EtaEstimator::default();
-        for t in 0..=6u64 {
-            mixed.observe(start + Duration::from_secs(t), 0.0);
+    }
+
+    /// A high-rate signal inside the first 30 s stays within the storage cap, keeps its time
+    /// span and still yields the steady ETA.
+    #[test]
+    fn high_rate_observations_stay_bounded_and_keep_the_span() {
+        let start = Instant::now();
+        let mut eta = EtaEstimator::default();
+        for i in 0..10_000u64 {
+            let seconds = i as f64 * 0.002; // 20 s in total, 500 events per second
+            eta.observe(start + Duration::from_secs_f64(seconds), seconds * 0.01);
         }
-        for t in 7..=16u64 {
-            mixed.observe(start + Duration::from_secs(t), 0.05 * (t - 6) as f64);
-        }
-        // One line through both stretches: slope 0.0337 per second, 16.9 s left.
-        assert!(mixed.eta(now).expect("history").as_secs_f64() > 11.0);
+        assert!(eta.stored_observations() <= super::MAX_OBSERVATIONS + 1);
+        let now = start + Duration::from_secs(20);
+        let remaining = eta.eta(now).expect("a steady rate over 20 s");
+        assert!(
+            (remaining.as_secs_f64() - 80.0).abs() < 1.0,
+            "expected about 80 s, got {remaining:?}"
+        );
+    }
+
+    /// Non-finite and out-of-order observations are refused.
+    #[test]
+    fn non_finite_and_out_of_order_observations_are_ignored() {
+        let start = Instant::now();
+        let mut eta = EtaEstimator::default();
+        eta.observe(start + Duration::from_secs(5), 0.5);
+        eta.observe(start + Duration::from_secs(6), f64::NAN);
+        eta.observe(start + Duration::from_secs(1), 0.1);
+        assert_eq!(eta.stored_observations(), 1);
     }
 
     #[test]
@@ -456,18 +611,32 @@ mod tests {
     #[test]
     fn format_eta_renders_each_bucket() {
         assert_eq!(format_eta(None), "");
-        assert_eq!(format_eta(Some(Duration::from_secs(5))), "about 5 s left");
-        assert_eq!(
-            format_eta(Some(Duration::from_secs(120))),
-            "about 2 min left"
-        );
-        assert_eq!(
-            format_eta(Some(Duration::from_hours(1) + Duration::from_mins(20))),
-            "about 1 h 20 min left"
-        );
-        assert_eq!(
-            format_eta(Some(Duration::from_millis(400))),
-            "about 1 s left"
-        );
+        let cases = [
+            (0, "about 1 s left"),
+            (400, "about 1 s left"),
+            (5_000, "about 5 s left"),
+            (59_000, "about 59 s left"),
+            (59_600, "about 1 min left"),
+            (60_000, "about 1 min left"),
+            (89_000, "about 1 min left"),
+            (90_000, "about 2 min left"),
+            (3_569_000, "about 59 min left"),
+            (3_570_000, "about 1 h left"),
+            (3_599_000, "about 1 h left"),
+            (3_600_000, "about 1 h left"),
+            (3_689_000, "about 1 h 1 min left"),
+            (4_800_000, "about 1 h 20 min left"),
+            (7_170_000, "about 2 h left"),
+        ];
+        for (millis, text) in cases {
+            assert_eq!(
+                format_eta(Some(Duration::from_millis(millis))),
+                text,
+                "{millis} ms"
+            );
+        }
     }
 }
+
+#[cfg(test)]
+mod pace_tests;

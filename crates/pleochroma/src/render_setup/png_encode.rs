@@ -102,6 +102,14 @@ mod tests {
         assert!(err.contains("did not match dimensions"));
     }
 
+    /// Dimensions whose pixel count overflows `usize` are refused with the size error, not
+    /// wrapped into a length that passes the check.
+    #[test]
+    fn rejects_dimensions_whose_byte_count_overflows() {
+        let err = encode_png_with_icc(&[], u32::MAX, u32::MAX, ColorSpace::Srgb).unwrap_err();
+        assert!(err.contains("did not match dimensions"));
+    }
+
     #[test]
     fn srgb_and_display_p3_encode_to_different_bytes_for_the_same_pixels() {
         let rgba = fixed_rgba(4, 3);

@@ -1,0 +1,300 @@
+import { Theme } from "../components/theme.slint";
+import { UserGuideModel } from "../components/user_guide_dialog.slint";
+import { RoughPlanModel } from "../models/rough_plan_model.slint";
+import { KitIcon, KitIcons, KitIconButton, KitButton, KitSegmentBar } from "@pleochroma-kit/components/kit/kit.slint";
+import { PlannerUi } from "state.slint";
+import { KitMenu, KitMenuItem } from "@pleochroma-kit/components/kit/menu.slint";
+import { PopupPlace } from "@pleochroma-kit/components/kit/popup_place.slint";
+import { PlanField, HalfSegment, LinkText } from "parts.slint";
+import { NoteText } from "fields.slint";
+import { WrapText } from "@pleochroma-kit/components/kit/wrap_text.slint";
+import { RuleEditor } from "rule_editor.slint";
+
+// Step 2 of the left column: the Crystal Axis of the rough and the rule the stones are oriented
+// by. Shown for a material with a crystal axis only. The axis is Unknown until you set it (a plan
+// that never sets it is planned as before). Setting it, Align to Face, Align to Edge and Fit to
+// Crystal Length are each one undo step, like every edit of the rough. A drag on the axis line in
+// the 3D view turns it too.
+export component AxisCard inherits VerticalLayout {
+    property <bool> editable: !RoughPlanModel.running && !RoughPlanModel.mesh-busy;
+
+    padding-left: 12px;
+    padding-right: 12px;
+    padding-bottom: 12px;
+    spacing: 10px;
+
+    HorizontalLayout {
+        spacing: 8px;
+        KitSegmentBar {
+            horizontal-stretch: 1;
+            HorizontalLayout {
+                padding: 2px;
+                spacing: 2px;
+                HalfSegment {
+                    text: "Unknown";
+                    hint: "The direction of the crystal axis in the rough is not known. Stones are not oriented to it.";
+                    on: !RoughPlanModel.axis_set;
+                    enabled: root.editable && RoughPlanModel.axis_available;
+                    picked => { RoughPlanModel.axis_unknown(); }
+                }
+                HalfSegment {
+                    text: "Known";
+                    hint: "Give the direction of the crystal axis in the rough. Stones are then oriented to it by the rule below.";
+                    on: RoughPlanModel.axis_set;
+                    enabled: root.editable && RoughPlanModel.axis_available;
+                    picked => {
+                        if !RoughPlanModel.axis_set {
+                            RoughPlanModel.axis_make_set();
+                        }
+                    }
+                }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            KitIconButton {
+                d: KitIcons.help;
+                label: "Help";
+                hint: "Open the manual page on the crystal axis of the rough and the orientation rule";
+                size: 28px;
+                icon_size: 16px;
+                clicked => { UserGuideModel.open = true; }
+            }
+        }
+    }
+
+    // The state card: the axis in words, or what the view is waiting for while a pick runs.
+    Rectangle {
+        border-radius: 10px;
+        background: Theme.bg-input;
+        min-height: state_lay.preferred-height;
+
+        state_lay := HorizontalLayout {
+            padding: 10px;
+            spacing: 12px;
+            VerticalLayout {
+                alignment: start;
+                Rectangle {
+                    width: 48px;
+                    height: 48px;
+                    border-radius: 24px;
+                    background: RoughPlanModel.axis_pick != 0 ? Theme.accent-cyan-surface : Theme.bg-elevated;
+                    KitIcon {
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        d: KitIcons.axis;
+                        size: 30px;
+                        stroke: 1.8px;
+                        ink: RoughPlanModel.axis_set || RoughPlanModel.axis_pick != 0 ? Theme.accent-cyan : Theme.text-muted;
+                    }
+                }
+            }
+            VerticalLayout {
+                horizontal-stretch: 1;
+                min-width: 0px;
+                alignment: center;
+                spacing: 4px;
+                if RoughPlanModel.axis_pick == 0: WrapText {
+                    text: RoughPlanModel.axis_set
+                        ? (RoughPlanModel.axis_sentence != "" ? RoughPlanModel.axis_sentence : "The crystal axis is set.")
+                        : "The crystal axis is not known, so stones are not oriented to it.";
+                    font_size: 12px;
+                    font_weight: 600;
+                    text_color: Theme.text-primary;
+                }
+                if RoughPlanModel.axis_pick != 0: WrapText {
+                    text: RoughPlanModel.axis_pick == 1 ? "Click a face in the view"
+                        : (RoughPlanModel.axis_pick == 2 ? "Click the first end of an edge in the view" : "Click the second end of the edge");
+                    font_size: 12px;
+                    font_weight: 600;
+                    text_color: Theme.text-primary;
+                }
+                if RoughPlanModel.axis_pick != 0 && RoughPlanModel.axis_note_level == 0: WrapText {
+                    text: RoughPlanModel.axis_pick == 1
+                        ? "The crystal axis is set along the face's normal."
+                        : "The crystal axis is set along the line between the two points.";
+                    font_size: 11px;
+                    text_color: Theme.text-secondary;
+                }
+                if RoughPlanModel.axis_note != "" && (RoughPlanModel.axis_pick == 0 || RoughPlanModel.axis_note_level > 0): NoteText {
+                    text: RoughPlanModel.axis_note;
+                    level: RoughPlanModel.axis_note_level;
+                }
+                if RoughPlanModel.axis_pick != 0: HorizontalLayout {
+                    alignment: start;
+                    KitButton {
+                        text: "Cancel";
+                        h: 28px;
+                        accessible-label: "Cancel the Pick";
+                        hint: "Stop picking in the view. Escape does the same.";
+                        clicked => { RoughPlanModel.axis_pick_start(0); }
+                    }
+                }
+            }
+        }
+    }
+
+    if RoughPlanModel.axis_set: HorizontalLayout {
+        spacing: 6px;
+        PlanField {
+            field: "axis-tilt";
+            label: "Tilt";
+            alabel: "Tilt (deg)";
+            unit: "\u{00B0}";
+            hint: "The angle between the crystal axis and the rough's Y axis, 0 to 90 degrees.";
+            editable: root.editable;
+            value <=> RoughPlanModel.axis_tilt;
+            committed => { RoughPlanModel.axis_edit(0, RoughPlanModel.axis_tilt); }
+        }
+        PlanField {
+            field: "axis-turn";
+            label: "Turn";
+            alabel: "Turn (deg)";
+            unit: "\u{00B0}";
+            hint: "The direction of the crystal axis around the rough's Y axis, from X toward Z, 0 to 360 degrees.";
+            editable: root.editable;
+            value <=> RoughPlanModel.axis_azimuth;
+            committed => { RoughPlanModel.axis_edit(1, RoughPlanModel.axis_azimuth); }
+        }
+        if RoughPlanModel.axis_biaxial: PlanField {
+            field: "axis-second";
+            label: "Second Axis";
+            alabel: "Second Axis (deg)";
+            unit: "\u{00B0}";
+            hint: "How far the second principal direction is turned about the crystal axis, 0 to 180 degrees. Leave it empty for the material's own.";
+            placeholder: "own";
+            editable: root.editable;
+            value <=> RoughPlanModel.axis_second;
+            committed => { RoughPlanModel.axis_edit(2, RoughPlanModel.axis_second); }
+        }
+    }
+
+    // The ways to find the axis: a menu (Align to Face, Align to Edge, Fit to Crystal Length).
+    HorizontalLayout {
+        alignment: start;
+        Rectangle {
+            width: find_button.width;
+            height: find_button.height;
+            find_button := KitButton {
+                text: "Find the Axis";
+                chevron: true;
+                h: 30px;
+                active: menu.is-open;
+                enabled: root.editable;
+                hint: "Find the crystal axis from the rough: click a face or an edge in the view, or fit it to the crystal's length.";
+                clicked => { menu.show(); }
+            }
+            menu := PopupWindow {
+                x: 0px;
+                y: PopupPlace.offset_y(find_button.absolute-position.y, find_button.height, self.height, 4px);
+                width: 210px;
+                height: PopupPlace.fit_height(find_button.absolute-position.y, find_button.height, entries.wanted_height, 4px);
+                close-policy: close-on-click-outside;
+
+                entries := KitMenu {
+                    title: "Find the Axis";
+                    close => { menu.close(); }
+
+                    KitMenuItem {
+                        text: "Align to Face";
+                        hint: "Click a face of the rough in the 3D view to set the crystal axis along that face's normal.";
+                        activated => {
+                            menu.close();
+                            RoughPlanModel.axis_pick_start(1);
+                        }
+                    }
+                    KitMenuItem {
+                        text: "Align to Edge";
+                        hint: "Click two points on the rough in the 3D view to set the crystal axis along the line between them.";
+                        activated => {
+                            menu.close();
+                            RoughPlanModel.axis_pick_start(2);
+                        }
+                    }
+                    KitMenuItem {
+                        text: "Fit to Crystal Length";
+                        hint: "Set the crystal axis along the longest direction of the rough. A crystal is usually longest along its axis; the note says how clear that direction is.";
+                        activated => {
+                            menu.close();
+                            RoughPlanModel.axis_fit_length();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // The rule: visible once the axis is set.
+    if RoughPlanModel.axis_set: Rectangle {
+        border-radius: 8px;
+        background: Theme.tint-cyan;
+        min-height: rule_lay.preferred-height;
+
+        rule_lay := VerticalLayout {
+            padding: 8px;
+            spacing: 6px;
+            HorizontalLayout {
+                spacing: 8px;
+                VerticalLayout {
+                    alignment: start;
+                    KitIcon {
+                        d: KitIcons.info;
+                        size: 15px;
+                        ink: Theme.accent-cyan;
+                    }
+                }
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                    spacing: 2px;
+                    Text {
+                        text: "Orientation rule";
+                        font-size: 12px;
+                        font-weight: 600;
+                        color: Theme.text-primary;
+                    }
+                    if RoughPlanModel.rule_line != "": WrapText {
+                        text: RoughPlanModel.rule_line;
+                        font_size: 11px;
+                        text_color: Theme.text-secondary;
+                    }
+                }
+                VerticalLayout {
+                    alignment: start;
+                    LinkText {
+                        text: PlannerUi.rule_open ? "Done" : "Change";
+                        accessible-label: PlannerUi.rule_open ? "Done with the Orientation Rule" : "Change the Orientation Rule";
+                        hint: "Choose another rule for how stones sit to the crystal axis.";
+                        // Folding the editor away applies what is typed in it first.
+                        clicked => {
+                            if !PlannerUi.rule_open || RoughPlanModel.settle-fields() {
+                                PlannerUi.rule_open = !PlannerUi.rule_open;
+                            }
+                        }
+                    }
+                }
+            }
+            if PlannerUi.rule_open: RuleEditor {
+                entry: -1;
+                id_prefix: "plan";
+                follow_text: "Material Default";
+                follow_hint: "Use the rule this material starts with.";
+                choice: RoughPlanModel.plan_rule_choice;
+                kind <=> RoughPlanModel.plan_rule_kind;
+                hold: RoughPlanModel.plan_rule_hold;
+                tolerance <=> RoughPlanModel.plan_rule_tolerance;
+                weight <=> RoughPlanModel.plan_rule_weight;
+                tilt <=> RoughPlanModel.plan_rule_tilt;
+                azimuth <=> RoughPlanModel.plan_rule_azimuth;
+                reason <=> RoughPlanModel.plan_rule_reason;
+                kind_names: RoughPlanModel.rule_kind_names;
+                editable: root.editable;
+            }
+        }
+    }
+    if RoughPlanModel.axis_set && RoughPlanModel.axis_stale_text != "": WrapText {
+        text: RoughPlanModel.axis_stale_text;
+        font_size: 11px;
+        text_color: Theme.accent-amber;
+    }
+}

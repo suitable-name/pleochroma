@@ -13,13 +13,25 @@ impl CudaState {
         &mut self,
         requests: &[ToneRequest<'_>],
     ) -> Result<Vec<FaceUpTone>, OpticalError> {
+        let mut tones = Vec::with_capacity(requests.len());
+        for chunk in requests.chunks(crate::gpu_optics::capacity::TONE_CHUNK) {
+            // Spectral evaluation consumes the current resident paths before reuse.
+            tones.extend(self.finish_tone_chunk(chunk)?);
+        }
+        Ok(tones)
+    }
+
+    fn finish_tone_chunk(
+        &mut self,
+        requests: &[ToneRequest<'_>],
+    ) -> Result<Vec<FaceUpTone>, OpticalError> {
         let mut inputs = Vec::with_capacity(requests.len());
         let mut configs = Vec::with_capacity(requests.len());
         for request in requests {
             let tensor = &request.material.absorption;
             let input = super::super::tone_cuda::ToneInput {
                 paths: Vec::new(),
-                alpha: vec![[0.0; 3]; 401],
+                alpha: Vec::new(),
                 principal: tensor.is_pleochroic,
                 channels: if tensor.is_pleochroic {
                     1
@@ -28,7 +40,7 @@ impl CudaState {
                 } else {
                     1
                 },
-                scale: f64::from(request.material.absorption_path_scale.max(0.0)),
+                scale: f64::from(request.material.absorption_path_scale),
                 denominator: 0.0,
             };
             configs.push([

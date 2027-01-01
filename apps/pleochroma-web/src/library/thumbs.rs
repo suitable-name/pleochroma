@@ -6,7 +6,6 @@
 //! drawing one costs a raster and never a solve. It is cached in `IndexedDB` as PNG bytes
 //! (`storage::library::put_thumbnail`) and decoded when its row is drawn.
 
-use crate::app::coalesce_now;
 use pleochroma::{
     color::ColorSpace,
     geometry::meet_solver::SolvedTier,
@@ -14,28 +13,16 @@ use pleochroma::{
     render_setup::encode_png_with_icc,
 };
 use pleochroma_cut_core::Design;
-use pleochroma_solid::{
-    live_update::{Clock, DEFAULT_PREVIEW_BUDGET},
-    preview::{
-        CameraPose, PreviewPipeline,
-        view::{ReplanBasis, ReplanInputs, plan_job},
-    },
+use pleochroma_solid::preview::{
+    CameraPose, PreviewPipeline, ViewMode,
+    view::{ReplanBasis, ReplanInputs, plan_job},
 };
 use pleochroma_web_core::{
     library_view::THUMBNAIL_SIZE,
     settings::{DEFAULT_CAMERA_PITCH, DEFAULT_CAMERA_YAW},
 };
 use slint::{Image, Rgba8Pixel, SharedPixelBuffer};
-use std::{collections::BTreeSet, sync::Arc};
-
-/// `performance.now()` as the planner's budget clock.
-struct PerfClock;
-
-impl Clock for PerfClock {
-    fn now_ms(&self) -> f64 {
-        coalesce_now().as_secs_f64() * 1000.0
-    }
-}
+use std::sync::Arc;
 
 /// The Solid view of `design` (solved as `masts`) at thumbnail size, PNG-encoded.
 ///
@@ -53,9 +40,9 @@ pub fn render_png(
     let job = plan_job(ReplanInputs {
         design: Arc::new(design.clone()),
         generation: 0,
-        basis: ReplanBasis::Chain {
-            last_solved: masts.to_vec(),
-            dirty: BTreeSet::new(),
+        // The masts are the solve of this very design: drawn as they are, no solve.
+        basis: ReplanBasis::Current {
+            masts: masts.to_vec(),
         },
         camera: CameraPose {
             yaw: DEFAULT_CAMERA_YAW,
@@ -67,13 +54,13 @@ pub fn render_png(
         size: THUMBNAIL_SIZE,
         selected_tier: None,
         custom_materials: custom,
-        view_mode: 0,
-        show_preform: false,
-        enlarged_panel: -1,
-        tier_cutoff: -1,
+        view_mode: ViewMode::Solid,
+        tint_preform: false,
+        enlarged_panel: None,
+        cut_steps: None,
     });
     let mut pipeline = PreviewPipeline::new();
-    let frame = pipeline.replan(job, DEFAULT_PREVIEW_BUDGET, &PerfClock)?;
+    let frame = pipeline.replan(job)?;
     if !frame.has_solid {
         return None;
     }

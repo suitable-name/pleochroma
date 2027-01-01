@@ -12,9 +12,12 @@ use std::{
 };
 
 use glam::DVec3;
-use pleochroma::optics::{
-    absorption::{AbsorptionBand, AbsorptionTensor},
-    zoning::{Zone, ZoneAbsorption, ZoneShape, ZonedAbsorption},
+use pleochroma::{
+    cast::f64_to_f32,
+    optics::{
+        absorption::{AbsorptionBand, AbsorptionTensor},
+        zoning::{Zone, ZoneAbsorption, ZoneShape, ZonedAbsorption},
+    },
 };
 
 use super::{
@@ -126,7 +129,7 @@ impl Fixture {
     }
 
     fn scene(&self) -> Scene<'_> {
-        Scene::new(&self.mesh, &self.rig.rig, Rigid::IDENTITY)
+        Scene::try_new(&self.mesh, &self.rig.rig, Rigid::IDENTITY).expect("a sound rig")
     }
 }
 
@@ -151,10 +154,6 @@ fn bicolour(offset: f64) -> ZonedAbsorption {
 
 /// Photos of `records` for the absorption `alpha(zone, lambda)`, the per-view `gains` and the
 /// noise standard deviation `sigma` (also the stated variance).
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "the synthetic photos are stored as f32 like real observations; values are in the normal float range"
-)]
 fn synthesize(
     records: &ForwardRecords,
     alpha: &dyn Fn(usize, f64) -> f64,
@@ -175,7 +174,7 @@ fn synthesize(
                 }
                 for c in 0..3 {
                     let clean = gains[slot] * f64::from(prediction.rgb[p][c]);
-                    values[p][c] = (clean + sigma * noise.gauss()) as f32;
+                    values[p][c] = f64_to_f32(sigma.mul_add(noise.gauss(), clean));
                 }
             }
             ObservedView {
@@ -183,7 +182,7 @@ fn synthesize(
                 width: prediction.grid.width,
                 height: prediction.grid.height,
                 values,
-                variance: vec![[(sigma * sigma) as f32; 3]; n],
+                variance: vec![[f64_to_f32(sigma * sigma); 3]; n],
             }
         })
         .collect()
@@ -201,7 +200,7 @@ fn log_linear(a0: f64, slope: f64) -> Vec<f64> {
 // Segmentation and suggestion
 // ---------------------------------------------------------------------------------------------
 
-fn two_colour_view() -> SuggestView {
+pub(super) fn two_colour_view() -> SuggestView {
     let grid = WorkingGrid {
         width: 10,
         height: 10,
@@ -228,6 +227,8 @@ fn two_colour_view() -> SuggestView {
     }
 }
 
+/// Each cluster count is run only when the rule needs it (`inertia` lists only the counts
+/// that ran: 1 and 2, not 3 and 4).
 #[test]
 fn two_colours_are_segmented_with_the_darker_cluster_first() {
     let segmentation =
@@ -249,18 +250,14 @@ fn two_colours_are_segmented_with_the_darker_cluster_first() {
 
 /// A residual image of `side` x `side` pixels of seeded Gaussian noise with unit variance: a
 /// stone without zones, as the residual map of a good fit shows it.
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "the synthetic residuals are stored as f32 like real maps"
-)]
 fn noise_only_view(side: usize) -> SuggestView {
     let mut noise = Rng(11);
     let values: Vec<[f32; 3]> = (0..side * side)
         .map(|_| {
             [
-                noise.gauss() as f32,
-                noise.gauss() as f32,
-                noise.gauss() as f32,
+                f64_to_f32(noise.gauss()),
+                f64_to_f32(noise.gauss()),
+                f64_to_f32(noise.gauss()),
             ]
         })
         .collect();
@@ -278,6 +275,7 @@ fn noise_only_view(side: usize) -> SuggestView {
     }
 }
 
+/// Images without structure (noise) give one cluster and no suggestion.
 #[test]
 fn images_without_structure_give_one_cluster_and_no_suggestion() {
     let view = noise_only_view(40);
@@ -312,6 +310,7 @@ fn a_fit_without_structure_silences_the_suggestions() {
     );
 }
 
+/// A boundary that only follows the mesh skin is not offered as a zone.
 #[test]
 fn a_disc_on_one_face_is_not_suggested_as_the_plane_of_that_face() {
     // One camera in front of the cube sees a darker disc in the photo, as the thickness contours
@@ -361,7 +360,7 @@ fn a_disc_on_one_face_is_not_suggested_as_the_plane_of_that_face() {
 
 #[test]
 fn a_boundary_that_follows_the_skin_is_not_a_zone() {
-    use super::suggest::{BoundaryPoint, lies_in_skin};
+    use super::candidates::{BoundaryPoint, lies_in_skin};
     // Points on the cylinder of radius 3 about Z, on a mesh whose normals there are radial: the
     // boundary is the skin. The same points against normals along Z (the cap): the boundary
     // crosses the surface.
@@ -405,7 +404,7 @@ fn a_boundary_that_follows_the_skin_is_not_a_zone() {
 /// the boundary, and only its own points are kept.
 #[test]
 fn stray_points_do_not_hide_the_plane_most_points_agree_on() {
-    use super::suggest::{BoundaryPoint, half_space_candidate};
+    use super::candidates::{BoundaryPoint, half_space_candidate};
     let on_mesh = |point: DVec3| BoundaryPoint {
         point,
         view: 0,
@@ -455,7 +454,7 @@ fn stray_points_do_not_hide_the_plane_most_points_agree_on() {
 /// points agree on is looked for only when the plain fit is poor.
 #[test]
 fn a_plane_that_fits_its_points_keeps_all_of_them() {
-    use super::suggest::{BoundaryPoint, half_space_candidate};
+    use super::candidates::{BoundaryPoint, half_space_candidate};
     // The points scatter by 0.2 mm about the plane x = 0, in a fixed pattern.
     let points: Vec<BoundaryPoint> = (0..30)
         .map(|i| BoundaryPoint {
@@ -483,7 +482,7 @@ fn a_plane_that_fits_its_points_keeps_all_of_them() {
 /// cuts through the first cluster.
 #[test]
 fn a_plane_with_more_points_loses_to_the_plane_that_divides_the_clusters() {
-    use super::suggest::{BoundaryPoint, half_space_candidate};
+    use super::candidates::{BoundaryPoint, half_space_candidate};
     let on_mesh = |point: DVec3| BoundaryPoint {
         point,
         view: 0,
@@ -557,6 +556,8 @@ fn a_plane_with_more_points_loses_to_the_plane_that_divides_the_clusters() {
     );
 }
 
+/// A zero or NaN `c_axis` and a side count outside 3..=12 are refused by `validate`
+/// instead of making every radial candidate vanish silently.
 #[test]
 fn unusable_axes_and_side_counts_are_refused() {
     let view = two_colour_view();
@@ -620,7 +621,7 @@ fn unused_pixels_keep_no_label_and_bad_input_is_refused() {
 
 #[test]
 fn a_bicolour_boundary_is_found_in_synthetic_forward_data() {
-    // Three cameras whose viewing directions lie in the boundary plane x = 0: the colour step in
+    // Three cameras whose viewing directions lie in the boundary plane x = 0: the color step in
     // their photos is exactly at the surface trace of the plane (see the module docs of
     // `suggest` for why oblique views are biased).
     let positions = [(0.0, -100.0, 0.0), (0.0, -80.0, 60.0), (0.0, 80.0, -60.0)];
@@ -630,7 +631,7 @@ fn a_bicolour_boundary_is_found_in_synthetic_forward_data() {
         if zone == 0 {
             0.002
         } else {
-            0.02 + 0.25 * (-((lambda - 570.0) / 70.0).powi(2)).exp()
+            0.25f64.mul_add((-((lambda - 570.0) / 70.0).powi(2)).exp(), 0.02)
         }
     };
     let views: Vec<SuggestView> = evaluate(&records, &alpha)
@@ -723,7 +724,7 @@ impl Heartbeat {
 }
 
 #[test]
-#[ignore = "slow colour-fit test (over 60 s); run with --ignored"]
+#[ignore = "slow color-fit test (over 60 s); run with --ignored"]
 fn the_refinement_moves_a_boundary_offset_of_0_3_mm_to_within_0_1_mm() {
     let positions = [
         (0.0, -100.0, 0.0),

@@ -83,12 +83,16 @@ fn a_custom_material_is_made_with_the_editor_and_leaves_the_design_alone() {
         "viewing-custom-material",
         vec![read(), event(events::CUSTOM_MATERIAL_SAVED), read()],
     );
-    let fresh = Sim::start(&guide_named("viewing-custom-material").starting_state);
+    let guide = guide_named("viewing-custom-material");
+    let fresh = Sim::start(&guide.starting_state);
+    assert_eq!(sim.session.design.tiers.len(), fresh.session.design.tiers.len());
     assert_eq!(
-        sim.session.design.tiers.len(),
-        fresh.session.design.tiers.len(),
+        sim.session.design.material, fresh.session.design.material,
         "saving a material only adds it to the lists"
     );
+    let pick = &guide.steps[2];
+    assert!(pick.allow.contains(&Group::DesignSettings));
+    assert!(pick.actions[0].contains("alphabetical list"));
 }
 
 #[test]
@@ -122,6 +126,7 @@ fn a_watermelon_tourmaline_is_made_in_the_editor_and_looked_at_in_path_traced() 
                 sim.fire(events::PATTERN_EDITOR_OPENED);
                 sim.fire(events::PATTERN_TEMPLATE_PICKED);
                 sim.fire(events::PATTERN_SAVED);
+                sim.fire(events::PATTERN_WATERMELON_SAVED);
             }),
             // The Path-Traced pill of the viewport toolbar.
             act(Sim::click_path),
@@ -141,7 +146,10 @@ fn the_pattern_step_needs_the_window_a_template_and_a_save() {
         !sim.met(&step.goal),
         "saving the plain Uniform pattern is not the Watermelon lesson"
     );
+    // A picked template and a save of something else is not it either.
     sim.fire(events::PATTERN_TEMPLATE_PICKED);
+    assert!(!sim.met(&step.goal));
+    sim.fire(events::PATTERN_WATERMELON_SAVED);
     assert!(sim.met(&step.goal));
     // A slider material saved earlier does not make the pattern.
     let mut other = Sim::start(&guide.starting_state);
@@ -155,6 +163,7 @@ fn the_pattern_step_needs_the_window_a_template_and_a_save() {
     assert!(other.met(&look.goal));
 }
 
+/// The real label "Core and Rim" (not "Core + Rim") is named, marked as a control.
 #[test]
 fn the_first_step_names_every_template_the_window_offers() {
     let guide = guide_named("viewing-color-pattern");
@@ -168,11 +177,19 @@ fn the_first_step_names_every_template_the_window_offers() {
     }
 }
 
+/// The optical diagnostics lesson looks at the traced picture first and then waits for the
+/// Diagnostics switch; its last three steps are reading steps.
 #[test]
-fn optical_diagnostics_has_five_explicit_interpretation_checkpoints() {
+fn optical_diagnostics_needs_the_traced_view_and_the_switch() {
     walk(
         "viewing-optical-diagnostics",
-        vec![read(), read(), read(), read(), read()],
+        vec![
+            act(Sim::click_path),
+            event(events::OPTICAL_DIAGNOSTICS_ENABLED),
+            read(),
+            read(),
+            read(),
+        ],
     );
 }
 
@@ -201,6 +218,39 @@ fn a_step_that_shows_an_advanced_control_allows_the_advanced_group() {
         assert!(
             step.allow.contains(&Group::Advanced),
             "{title:?} must show its Advanced controls"
+        );
+    }
+}
+
+#[test]
+fn the_coefficients_step_allows_the_advanced_controls() {
+    // The Refractive Index Curve switch is an Advanced control, so the step that turns it to
+    // Coefficients leaves Advanced open, beside the Stone tab's material controls and Undo.
+    let guide = guide_named("viewing-material-coefficients");
+    let step = guide
+        .steps
+        .iter()
+        .find(|step| step.title == "Type a curve")
+        .expect("the coefficients lesson has its curve step");
+    assert_eq!(
+        step.allow.as_slice(),
+        [Group::DesignSettings, Group::Advanced, Group::History]
+    );
+    assert!(
+        step.why.contains("Advanced"),
+        "the step explains why it shows its Advanced control: {:?}",
+        step.why
+    );
+    for other in guide
+        .steps
+        .iter()
+        .filter(|other| other.title != "Type a curve" && other.title != "Errors and warnings")
+    {
+        assert!(
+            !other.allow.contains(&Group::Advanced),
+            "{:?} names no Advanced control: {:?}",
+            other.title,
+            other.allow
         );
     }
 }

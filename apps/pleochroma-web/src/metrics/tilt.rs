@@ -5,13 +5,14 @@
 //! # Flow
 //!
 //! Opening the dialog sweeps automatically when the curves on screen were not swept for
-//! the current inputs (the desktop does the same); Run sweeps again. The sweep runs in
-//! the analysis Worker as `SolveRequest::Tilt` (`TiltWithTools` for a concave stone, which
-//! the sweep scores with its tools like the desktop), streaming a stage line and a fraction, and
-//! Cancel stops it between points (`SolveClient::request_cancel`) -- the curves already on
-//! screen stay. The inputs are the desktop's key: the stone's solved planes and concave tools, its
-//! frosting (the frosted-girdle setting and the design's frosted facets, which scatter light),
-//! the material, and the light; the camera is not one (the sweep moves it). While the dialog is
+//! the current inputs (the desktop does the same); Run sweeps again. The sweep runs on the
+//! analysis lane (`pleochroma_web_core::jobs`, `JobKey::Tilt`) as `SolveRequest::Tilt`
+//! (`TiltWithTools` for a concave stone, which the sweep scores with its tools like the
+//! desktop), streaming a stage line and a fraction, and Cancel asks the lane to stop the
+//! sweep between points (`WorkerPool::cancel_job`) -- the curves already on screen stay.
+//! The inputs are the desktop's key: the stone's solved planes and concave tools, its
+//! frosting (the design's frosted-girdle effect and its frosted facets, which scatter light),
+//! and the material; the camera is not one (the sweep moves it), and neither is the light. While the dialog is
 //! open a short poll compares them with the swept ones and marks the curves stale.
 //!
 //! # Lighting
@@ -27,17 +28,20 @@
 //! Not ported: the hover preview thumbnail (a render per hovered tilt would stall the live
 //! view's render pool), "Copy data table", and the tilt-video export.
 
-use super::hud;
 use crate::{AppWindow, TiltModel, app::Ctx, workers};
 use pleochroma::color::metrics::AxisProfile;
-use pleochroma_editor::view_model::curve_path::full_axis_curve_path;
+use pleochroma_editor::{
+    tilt_to_window::tilt_to_window_text, view_model::curve_path::full_axis_curve_path,
+};
 use pleochroma_web_core::{
-    host::{SolveClient, WorkerPool},
+    host::{Job, SolveProgress},
+    jobs::{JobKey, refusal},
+    scene::glow_figures_note,
     solve::{SolveResponse, TiltAxisData, TiltJob, TiltResultData, tilt_lighting_note},
     solve_error::SolveError,
 };
 use slint::{ComponentHandle, ModelRc, SharedString, Timer, TimerMode, VecModel};
-use std::{cell::RefCell, time::Duration};
+use std::{cell::RefCell, rc::Rc, time::Duration};
 
 /// How often an open dialog compares the swept inputs with the current ones.
 const STALE_POLL: Duration = Duration::from_millis(400);
@@ -49,6 +53,9 @@ struct Runtime {
     running: bool,
     /// The inputs the curves on screen were swept for.
     computed: Option<TiltJob>,
+    /// The Tilt to Window badge of those curves, from the answer that brought them; empty
+    /// from the start of a sweep until it has one.
+    badge: String,
     /// The dialog opened before there was a stone to sweep: sweep as soon as there is.
     wants_run: bool,
     poll: Timer,
@@ -58,9 +65,9 @@ thread_local! {
     static RUNTIME: RefCell<Runtime> = RefCell::new(Runtime::default());
 }
 
-/// Whether a sweep is running in the analysis Worker (the HUD then waits).
+/// Whether the sweep is running (the stale poll and Run read it).
 #[must_use]
-pub fn is_running() -> bool {
+fn is_running() -> bool {
     RUNTIME.with(|rt| rt.borrow().running)
 }
 
@@ -92,6 +99,7 @@ fn opened(ctx: &Ctx) {
         }
         Err(reason) => {
             RUNTIME.with(|rt| rt.borrow_mut().wants_run = true);
+            show_badge(ctx, false);
             set_status(ctx, &reason);
         }
     }
@@ -102,13 +110,31 @@ fn show_inputs(ctx: &Ctx, material: &str) {
     if let Some(ui) = ctx.ui.upgrade() {
         let model = ui.global::<TiltModel>();
         model.set_material_name(material.into());
-        model.set_lighting_note(tilt_lighting_note().into());
+        let mut note = tilt_lighting_note().to_string();
+        if let Some(glow) = glow_figures_note(&ctx.state.borrow().custom_records, [material]) {
+            note = format!("{note} {glow}");
+        }
+        model.set_lighting_note(note.into());
     }
 }
 
+/// Marks the curves stale or current; only current curves have their badge.
 fn set_stale(ctx: &Ctx, stale: bool) {
     if let Some(ui) = ctx.ui.upgrade() {
         ui.global::<TiltModel>().set_curves_stale(stale);
+    }
+    show_badge(ctx, !stale);
+}
+
+/// Shows the badge of the curves on screen when they are `current`, else none.
+fn show_badge(ctx: &Ctx, current: bool) {
+    let words = if current {
+        RUNTIME.with(|rt| rt.borrow().badge.clone())
+    } else {
+        String::new()
+    };
+    if let Some(ui) = ctx.ui.upgrade() {
+        ui.global::<TiltModel>().set_tilt_to_window(words.into());
     }
 }
 
@@ -140,6 +166,7 @@ fn poll(ctx: &Ctx) {
         return;
     }
     let Ok((params, name)) = current_inputs(ctx) else {
+        show_badge(ctx, false);
         return;
     };
     show_inputs(ctx, &name);
@@ -154,7 +181,7 @@ fn poll(ctx: &Ctx) {
     set_stale(ctx, computed.is_some_and(|c| c != params));
 }
 
-/// Run: sweeps the current inputs in the analysis Worker.
+/// Run: sweeps the current inputs on the analysis lane.
 fn run(ctx: &Ctx) {
     if is_running() {
         return;
@@ -167,30 +194,16 @@ fn run(ctx: &Ctx) {
             return;
         }
     };
-    let client = match workers::pool().and_then(|pool| WorkerPool::analysis(&pool)) {
-        Ok(client) => client,
+    let pool = match workers::pool() {
+        Ok(pool) => pool,
         Err(message) => {
             set_status(ctx, &message);
             return;
         }
     };
-    let epoch = RUNTIME.with(|rt| {
-        let mut rt = rt.borrow_mut();
-        rt.epoch += 1;
-        rt.running = true;
-        rt.wants_run = false;
-        rt.epoch
-    });
-    show_inputs(ctx, &name);
-    if let Some(ui) = ctx.ui.upgrade() {
-        let model = ui.global::<TiltModel>();
-        model.set_running(true);
-        model.set_cancelling(false);
-        model.set_progress(0.0);
-        model.set_status_text("Starting the tilt sweep...".into());
-    }
+    let epoch = RUNTIME.with(|rt| rt.borrow().epoch + 1);
     let weak = ctx.ui.clone();
-    let future = client.solve_with_progress(String::new(), params.request(), move |progress| {
+    let on_progress: Rc<dyn Fn(SolveProgress)> = Rc::new(move |progress| {
         if RUNTIME.with(|rt| rt.borrow().epoch) != epoch {
             return;
         }
@@ -200,8 +213,37 @@ fn run(ctx: &Ctx) {
             model.set_progress(progress.fraction.unwrap_or(-1.0));
         }
     });
+    let future = match pool.submit_job(Job {
+        key: JobKey::Tilt,
+        design_toml: String::new(),
+        request: params.request(),
+        progress: Some(on_progress),
+    }) {
+        Ok(future) => future,
+        Err(holder) => {
+            set_status(ctx, &refusal(holder));
+            return;
+        }
+    };
+    RUNTIME.with(|rt| {
+        let mut rt = rt.borrow_mut();
+        rt.epoch = epoch;
+        rt.running = true;
+        rt.wants_run = false;
+        rt.badge.clear();
+    });
+    show_badge(ctx, false);
+    show_inputs(ctx, &name);
+    crate::editor::paths::holder_changed(ctx);
+    if let Some(ui) = ctx.ui.upgrade() {
+        let model = ui.global::<TiltModel>();
+        model.set_running(true);
+        model.set_cancelling(false);
+        model.set_progress(0.0);
+        model.set_status_text("Starting the tilt sweep...".into());
+    }
     let ctx = ctx.clone();
-    wasm_bindgen_futures::spawn_local(async move {
+    crate::platform::spawn_local(async move {
         let result = future.await;
         finish(&ctx, epoch, params, result);
     });
@@ -234,7 +276,6 @@ fn finish(ctx: &Ctx, epoch: u64, params: TiltJob, result: Result<SolveResponse, 
     set_status(ctx, &status);
     // The inputs may have moved while it ran.
     poll_now(ctx);
-    hud::resume(ctx);
 }
 
 fn cancelled_text() -> String {
@@ -269,8 +310,13 @@ fn install(ctx: &Ctx, params: TiltJob, data: &TiltResultData) -> String {
     model.set_brilliance_paths(paths(&profiles, |p| &p.brilliance));
     model.set_extinction_paths(paths(&profiles, |p| &p.extinction));
     model.set_windowing_paths(paths(&profiles, |p| &p.windowing));
-    model.set_curves_stale(false);
-    RUNTIME.with(|rt| rt.borrow_mut().computed = Some(params));
+    let badge = tilt_to_window_text(data.tilt_to_window()).unwrap_or_default();
+    RUNTIME.with(|rt| {
+        let mut rt = rt.borrow_mut();
+        rt.computed = Some(params);
+        rt.badge = badge;
+    });
+    set_stale(ctx, false);
     "Swept 4 axes of 181 points.".to_string()
 }
 
@@ -300,7 +346,7 @@ fn paths(
     ))
 }
 
-/// Cancel: asks the sweep to stop between points; it then answers `Cancelled`.
+/// Cancel: asks the lane to stop the sweep between points; it then answers `Cancelled`.
 fn cancel(ctx: &Ctx) {
     let Some(ui) = ctx.ui.upgrade() else {
         return;
@@ -309,27 +355,13 @@ fn cancel(ctx: &Ctx) {
     if !model.get_running() || model.get_cancelling() {
         return;
     }
-    let asked = workers::pool()
-        .and_then(|pool| WorkerPool::analysis(&pool))
-        .and_then(|client| SolveClient::request_cancel(&client));
-    match asked {
-        Ok(()) => {
-            model.set_cancelling(true);
-            model.set_status_text("Cancelling...".into());
-        }
-        Err(message) => {
-            // The replacement Worker could not start: the sweep is gone either way.
-            RUNTIME.with(|rt| {
-                let mut rt = rt.borrow_mut();
-                rt.epoch += 1;
-                rt.running = false;
-            });
-            model.set_running(false);
-            model.set_progress(-1.0);
-            model.set_status_text(format!("Could not cancel cleanly: {message}").into());
-            hud::resume(ctx);
-        }
-    }
+    // A sweep runs only while the pool exists.
+    let Ok(pool) = workers::pool() else {
+        return;
+    };
+    pool.cancel_job(JobKey::Tilt);
+    model.set_cancelling(true);
+    model.set_status_text("Cancelling...".into());
 }
 
 /// Registers the dialog's callbacks.
@@ -338,7 +370,11 @@ pub fn wire(ui: &AppWindow, ctx: &Ctx) {
     let c = ctx.clone();
     model.on_opened(move || opened(&c));
     let c = ctx.clone();
-    model.on_run(move || run(&c));
+    model.on_run(move || {
+        if crate::editor::settle_typed(&c) {
+            run(&c);
+        }
+    });
     let c = ctx.clone();
     model.on_cancel(move || cancel(&c));
 }

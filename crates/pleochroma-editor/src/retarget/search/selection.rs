@@ -1,6 +1,10 @@
 //! Picks the candidates the search offers: a small, deterministic optics/shape frontier.
-use super::{CandidateKind, CandidateRole, SearchCandidate};
-use pleochroma_cut_core::meet_preservation::{MeetPreservationBaseline, PreservationPolicy};
+use super::{CandidateKind, CandidateRole, SearchCandidate, SearchError};
+use crate::retarget::validity::InvalidReason;
+use pleochroma_cut_core::meet_preservation::{
+    MeetPreservationBaseline, PreservationPolicy, PreservationViolation,
+};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// A full-fidelity weighted score must improve by this many percentage-score points.
 /// This prevents rounding noise from being presented as an improvement.
@@ -13,6 +17,28 @@ fn range(values: impl Iterator<Item = f64>) -> (f64, f64) {
     })
 }
 
+/// The distance of every frontier point from the ideal corner: score and shape distance each
+/// scaled to `0..=1` over the frontier's own range (a range of zero width scales to 0), then
+/// added. Lower is nearer the ideal corner.
+fn knee_costs(frontier: &[(f32, f64)]) -> Vec<f64> {
+    let (score_lo, score_hi) = range(frontier.iter().map(|point| f64::from(point.0)));
+    let (distance_lo, distance_hi) = range(frontier.iter().map(|point| point.1));
+    let scaled = |value: f64, lo: f64, hi: f64| {
+        if hi > lo {
+            (value - lo) / (hi - lo)
+        } else {
+            0.0
+        }
+    };
+    frontier
+        .iter()
+        .map(|&(score, distance)| {
+            scaled(f64::from(score), score_lo, score_hi)
+                + scaled(distance, distance_lo, distance_hi)
+        })
+        .collect()
+}
+
 /// The role of every point of a frontier given as `(score, shape_distance)` in score order
 /// (best score first; lower is better for both numbers).
 ///
@@ -20,9 +46,8 @@ fn range(values: impl Iterator<Item = f64>) -> (f64, f64) {
 /// - the point with the least shape distance is [`CandidateRole::Closest`] (unless it is also
 ///   the first, which keeps the better-optics name);
 /// - [`CandidateRole::Balanced`] is the remaining point nearest the ideal corner of the
-///   frontier, where both numbers are scaled to `0..=1` over the frontier's own range and
-///   added. Ties go to the earlier (better-scoring) point. A frontier of one or two points
-///   has none.
+///   frontier ([`knee_costs`]). Ties go to the earlier (better-scoring) point. A frontier of
+///   one or two points has none.
 pub(super) fn roles(frontier: &[(f32, f64)]) -> Vec<Option<CandidateRole>> {
     let mut roles = vec![None; frontier.len()];
     if frontier.is_empty() {
@@ -35,71 +60,117 @@ pub(super) fn roles(frontier: &[(f32, f64)]) -> Vec<Option<CandidateRole>> {
     if closest != 0 {
         roles[closest] = Some(CandidateRole::Closest);
     }
-    let (score_lo, score_hi) = range(frontier.iter().map(|point| f64::from(point.0)));
-    let (distance_lo, distance_hi) = range(frontier.iter().map(|point| point.1));
-    let scaled = |value: f64, lo: f64, hi: f64| {
-        if hi > lo {
-            (value - lo) / (hi - lo)
-        } else {
-            0.0
-        }
-    };
-    let cost = |index: usize| {
-        scaled(f64::from(frontier[index].0), score_lo, score_hi)
-            + scaled(frontier[index].1, distance_lo, distance_hi)
-    };
+    let costs = knee_costs(frontier);
     let balanced = (0..frontier.len())
         .filter(|&index| index != 0 && index != closest)
-        .min_by(|&a, &b| cost(a).total_cmp(&cost(b)));
+        .min_by(|&a, &b| costs[a].total_cmp(&costs[b]));
     if let Some(index) = balanced {
         roles[index] = Some(CandidateRole::Balanced);
     }
     roles
 }
 
-/// The options a search offers, out of `candidates`.
+/// The two scores the options are compared with: the live design's in the target material
+/// (the design as it is) and the start stone's.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct Scores {
+    /// The combined score of the live design in the target material, lower is better.
+    pub(super) design: f32,
+    /// The combined score of the stone the search started from, lower is better.
+    pub(super) start: f32,
+}
+
+/// What [`select`] kept and what it removed.
+#[derive(Debug, Default)]
+pub(super) struct Selection {
+    /// The options the search offers, in the report's order.
+    pub(super) offered: Vec<SearchCandidate>,
+    /// Results better than the start stone but not better than the design as it is: they
+    /// beat what the search started from, not what the cutter has already.
+    pub(super) not_better: usize,
+    /// Results whose score was not a finite number.
+    pub(super) not_scored: usize,
+    /// The reasons of the candidates whose meet network failed the preservation check.
+    pub(super) refused: Vec<Vec<InvalidReason>>,
+}
+
+/// The options a search offers, out of `candidates`, and what was removed.
 ///
 /// Every candidate has to change something, to have a finite score and to keep the original
-/// meet network; a result of the search also has to beat `original_score` by
-/// [`IMPROVEMENT_FLOOR`]. What is left forms a frontier of score against shape distance
-/// ([`frontier_of`]), cut to `capacity` options.
+/// meet network; a result of the search also has to beat `scores.design` by
+/// [`IMPROVEMENT_FLOOR`]. A result that only beats the start stone (`scores.start`) is counted
+/// under `not_better`; a candidate whose meet network fails the preservation check is counted
+/// with its reason under `refused`; a candidate without a finite score is counted under
+/// `not_scored`. A candidate that carries its preservation facts
+/// (`SearchCandidate::preservation`) is not validated again. What is left forms a frontier of
+/// score against shape distance ([`frontier_of`]), cut to `capacity` options.
 ///
 /// With `prefer_look`, the options that keep the design's look
 /// (`RetargetValidity::keeps_look`) are a frontier of their own and come first; options that
 /// change it follow while there is room, best score first and without a role. When no
 /// candidate keeps the look, the options are the plain frontier.
+///
+/// # Errors
+///
+/// [`SearchError::Cancelled`] when `cancel` was raised before the options were picked or
+/// while a candidate's meet network was validated.
 pub(super) fn select(
     candidates: Vec<SearchCandidate>,
     baseline: &MeetPreservationBaseline,
-    original_score: f32,
+    scores: Scores,
     capacity: usize,
     prefer_look: bool,
-) -> Vec<SearchCandidate> {
-    if !original_score.is_finite() {
-        return Vec::new();
+    cancel: &AtomicBool,
+) -> Result<Selection, SearchError> {
+    let mut selection = Selection::default();
+    if cancel.load(Ordering::Relaxed) {
+        return Err(SearchError::Cancelled);
     }
-    let mut measured: Vec<_> = candidates
-        .into_iter()
-        .filter_map(|mut candidate| {
-            if !candidate.numbers.score.is_finite() {
-                return None;
+    if !scores.design.is_finite() {
+        selection.not_scored = candidates.len();
+        return Ok(selection);
+    }
+    let mut measured: Vec<_> = Vec::new();
+    for mut candidate in candidates {
+        if !candidate.numbers.score.is_finite() {
+            selection.not_scored += 1;
+            continue;
+        }
+        if candidate.angles.is_empty() && candidate.anchors.is_empty() {
+            continue;
+        }
+        if candidate.kind == CandidateKind::Optimized
+            && candidate.numbers.score + IMPROVEMENT_FLOOR >= scores.design
+        {
+            if candidate.numbers.score + IMPROVEMENT_FLOOR < scores.start {
+                selection.not_better += 1;
             }
-            if candidate.angles.is_empty() && candidate.anchors.is_empty() {
-                return None;
-            }
-            if candidate.kind == CandidateKind::Optimized
-                && candidate.numbers.score + IMPROVEMENT_FLOOR >= original_score
-            {
-                return None;
-            }
-            let facts = baseline
-                .validate(&candidate.design, PreservationPolicy::RETARGET)
-                .ok()?;
-            candidate.preservation = Some(facts);
-            candidate.validity.warnings.push(facts.summary());
-            Some((candidate, facts.shape_distance))
-        })
-        .collect();
+            continue;
+        }
+        if crate::session::check_delivered_relations(&candidate.design).is_err() {
+            continue;
+        }
+        let facts = match candidate.preservation {
+            Some(facts) => facts,
+            None => match baseline.validate_with(
+                &candidate.design,
+                PreservationPolicy::RETARGET,
+                Some(cancel),
+            ) {
+                Ok(facts) => facts,
+                Err(PreservationViolation::Cancelled) => return Err(SearchError::Cancelled),
+                Err(error) => {
+                    selection
+                        .refused
+                        .push(vec![InvalidReason::Preservation(error)]);
+                    continue;
+                }
+            },
+        };
+        let distance = facts.shape_distance;
+        candidate.preservation = Some(facts);
+        measured.push((candidate, distance));
+    }
     measured.sort_by(|a, b| {
         a.0.numbers
             .score
@@ -108,13 +179,15 @@ pub(super) fn select(
     });
     let capacity = capacity.max(1);
     if !prefer_look {
-        return frontier_of(measured, capacity);
+        selection.offered = frontier_of(measured, capacity);
+        return Ok(selection);
     }
     let (kept, changed): (Vec<_>, Vec<_>) = measured
         .into_iter()
         .partition(|(candidate, _)| candidate.validity.keeps_look() == Some(true));
     if kept.is_empty() {
-        return frontier_of(changed, capacity);
+        selection.offered = frontier_of(changed, capacity);
+        return Ok(selection);
     }
     let mut offered = frontier_of(kept, capacity);
     let room = capacity.saturating_sub(offered.len());
@@ -126,13 +199,20 @@ pub(super) fn select(
             candidate
         }));
     }
-    offered
+    selection.offered = offered;
+    Ok(selection)
 }
 
 /// The frontier of `measured` (candidates with their shape distance, best score first): every
 /// candidate no other one beats on both numbers, each with its role ([`roles`]), cut to
-/// `capacity` by keeping the three named roles.
-fn frontier_of(measured: Vec<(SearchCandidate, f64)>, capacity: usize) -> Vec<SearchCandidate> {
+/// `capacity` options. The named roles come first (best optics, closest, balanced, as many as
+/// fit); the remaining room goes to the unnamed points nearest the ideal corner of the
+/// frontier ([`knee_costs`]; ties go to the better score). The options kept come in score
+/// order, and the options beyond the named roles carry no role.
+pub(super) fn frontier_of(
+    measured: Vec<(SearchCandidate, f64)>,
+    capacity: usize,
+) -> Vec<SearchCandidate> {
     let mut frontier: Vec<(SearchCandidate, f64)> = Vec::new();
     for (candidate, distance) in measured {
         if frontier
@@ -159,9 +239,9 @@ fn frontier_of(measured: Vec<(SearchCandidate, f64)>, capacity: usize) -> Vec<Se
     if frontier.len() <= capacity {
         return frontier.into_iter().map(|(c, _)| c).collect();
     }
-    // Keep the three named roles, best optics first, and drop the rest; with room for only
-    // two, the extremes.
-    let mut indices: Vec<usize> = [
+    // The named roles first, best optics first, then the unnamed points nearest the ideal
+    // corner of the frontier.
+    let mut keep: Vec<usize> = [
         CandidateRole::BestOptics,
         CandidateRole::Closest,
         CandidateRole::Balanced,
@@ -169,13 +249,29 @@ fn frontier_of(measured: Vec<(SearchCandidate, f64)>, capacity: usize) -> Vec<Se
     .into_iter()
     .filter_map(|role| roles.iter().position(|&assigned| assigned == Some(role)))
     .collect();
-    indices.truncate(capacity);
-    indices.sort_unstable();
+    keep.truncate(capacity);
+    let mut named = vec![false; frontier.len()];
+    for &index in &keep {
+        named[index] = true;
+    }
+    let costs = knee_costs(&points);
+    let mut rest: Vec<usize> = named
+        .iter()
+        .enumerate()
+        .filter_map(|(index, &is_named)| (!is_named).then_some(index))
+        .collect();
+    rest.sort_by(|&a, &b| costs[a].total_cmp(&costs[b]).then(a.cmp(&b)));
+    keep.extend(rest.into_iter().take(capacity - keep.len()));
+    keep.sort_unstable();
+    let mut chosen = vec![false; frontier.len()];
+    for &index in &keep {
+        chosen[index] = true;
+    }
     frontier
         .into_iter()
         .enumerate()
-        .filter(|(i, _)| indices.contains(i))
-        .map(|(_, (c, _))| c)
+        .filter(|(index, _)| chosen[*index])
+        .map(|(_, (candidate, _))| candidate)
         .collect()
 }
 

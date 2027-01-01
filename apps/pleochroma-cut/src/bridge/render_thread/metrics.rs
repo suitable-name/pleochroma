@@ -1,8 +1,8 @@
-//! The gemological-metrics cache -- see [`compute_or_reuse_metrics`].
+//! The gemological-metrics cache -- see `compute_or_reuse_pose_metrics_finished`.
 //!
-//! Recomputing `evaluate_gem_optical_metrics`/`evaluate_angular_profile` is expensive
-//! (single-threaded analytical raytracing), and its result depends only on a handful of inputs
-//! that don't change between progressive-accumulation samples.
+//! Recomputing `evaluate_gem_optical_metrics` is expensive (single-threaded analytical
+//! raytracing), and its result depends only on a handful of inputs that don't change between
+//! progressive-accumulation samples.
 //!
 //! The cache itself lives in `pleochroma::color::metrics`, shared with the browser app's
 //! solve worker so both recompute on the same changes; this module only names it for the

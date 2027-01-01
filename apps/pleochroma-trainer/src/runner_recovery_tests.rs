@@ -1,7 +1,11 @@
 //! Recovery must retain the optimizer trajectory, replay masks and lagged rollout policy.
 
 use super::*;
-use crate::runner::{Algorithm, IterationReport, RunConfig, tests::fixture_runner_with};
+use crate::{
+    runner::{Algorithm, IterationReport, RunConfig, slot_tests, tests::fixture_runner_with},
+    stats::HoldoutLineage,
+};
+use pleochroma_ai::model::TrainingMode;
 
 fn small_run(algo: Algorithm) -> TrainingRunner {
     fixture_runner_with(|cfg| {
@@ -48,7 +52,7 @@ fn update_figures(runner: &TrainingRunner) -> Option<UpdateFigures> {
 fn assert_same_learning_state(a: &TrainingRunner, b: &TrainingRunner) {
     assert_eq!(a.net, b.net);
     assert_eq!(a.rng, b.rng);
-    assert_eq!(a.label_phase, b.label_phase);
+    assert_eq!(a.label_phases, b.label_phases);
     assert_eq!(a.stats.iteration, b.stats.iteration);
     assert_eq!(a.stats.total_steps, b.stats.total_steps);
     assert_eq!(a.stats.episodes, b.stats.episodes);
@@ -105,7 +109,7 @@ fn recovery_restores_the_scheduled_position_independently_of_the_built_design() 
         let encoded = rmp_serde::to_vec_named(&state).unwrap();
         let restored = rmp_serde::from_slice::<SlotState>(&encoded)
             .unwrap()
-            .restore(&run.cfg, &run.split, 0);
+            .restore(&run.cfg, &run.split, 0, None);
         if let Some(expected_start) = expected_start {
             let restored = restored.unwrap();
             assert_eq!(restored.entry, 1);
@@ -239,7 +243,10 @@ fn old_rollout_scheduler_revision_migrates_without_discarding_exact_replay() {
     first.save_recovery(directory.path()).unwrap();
     let path = directory.path().join("runner-state.mpk");
     let mut state: RunnerState = read_state(&path).unwrap();
-    state.rollout_scheduler_revision = 0;
+    state.version = SEMANTIC_VERSION;
+    state.rollout_scheduler_revision = 2;
+    state.label_phase = Some(7);
+    state.label_phases.clear();
     write_state(&path, &state).unwrap();
 
     let mut restored =
@@ -250,10 +257,105 @@ fn old_rollout_scheduler_revision_migrates_without_discarding_exact_replay() {
         rmp_serde::to_vec(&first.aggregate).unwrap()
     );
     assert_eq!(restored.rng, first.rng);
+    let phases: Vec<_> = (0..restored.slots.len())
+        .map(|slot| super::super::teacher::slot_phase(restored.cfg.label_every, 7, slot))
+        .collect();
+    assert_eq!(restored.label_phases, phases);
     assert!(restored.warnings.iter().any(|warning| {
-        warning.contains("Recovery scheduler revision 0 migrated to 1")
-            && warning.contains("replay were retained")
+        warning.contains("Historical teacher cadence")
+            && warning.contains("Earlier attempts cannot be reconstructed")
     }));
+}
+
+/// P1-01 (subtask 7781057e477dbcbe): a version 1 trainer snapshot with a positive step count
+/// and a nonzero configured Adam decay has ambiguous history; restoring it must report that,
+/// while the same history with zero decay is not ambiguous.
+#[test]
+fn ambiguous_decay_history_is_reported_on_restore() {
+    for (weight_decay, reported) in [(0.1_f32, true), (0.0_f32, false)] {
+        let mut first = fixture_runner_with(|cfg| {
+            cfg.algo = Algorithm::Ppo;
+            cfg.workers = 1;
+            cfg.rollout_size = 2;
+            cfg.label_every = 1;
+            cfg.ppo.mini_batch_size = 2;
+            cfg.ppo.epochs_per_batch = 1;
+            cfg.ppo.weight_decay = weight_decay;
+        });
+        round(&mut first);
+        assert!(
+            first.updater.update_count().unwrap() > 0,
+            "the trainer must step before its snapshot can carry ambiguous decay history"
+        );
+        let directory = tempfile::tempdir().unwrap();
+        first.save_recovery(directory.path()).unwrap();
+        let meta_path = directory.path().join("trainer.json");
+        let mut meta: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&meta_path).unwrap()).unwrap();
+        let fields = meta.as_object_mut().unwrap();
+        fields.insert("version".to_owned(), serde_json::Value::from(1));
+        for field in [
+            "shuffle_seed",
+            "schedule_offset",
+            "schedule_source_iteration",
+            "ambiguous_decay_history",
+            "inherited_adam_state",
+        ] {
+            assert!(fields.remove(field).is_some(), "trainer.json lacks {field}");
+        }
+        std::fs::write(&meta_path, serde_json::to_vec(&meta).unwrap()).unwrap();
+
+        let mut restored =
+            TrainingRunner::new_for_recovery(first.cfg.clone(), first.split.clone()).unwrap();
+        restored.restore_recovery(directory.path()).unwrap();
+        let warned = restored
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("predates explicit Adam decay provenance"));
+        assert_eq!(
+            warned, reported,
+            "weight decay {weight_decay}: {:?}",
+            restored.warnings
+        );
+    }
+}
+
+/// P1-06 (subtask d235911e66e1d855): an older recovery without surviving exposure evidence
+/// cannot establish a clean history, whatever lineage it claims, and a mode switch keeps that
+/// unverified status.
+#[test]
+fn older_recovery_without_evidence_is_unverified_and_mode_switch_keeps_status() {
+    for lineage in [HoldoutLineage::Exposed, HoldoutLineage::Isolated] {
+        let mut runner =
+            TrainingRunner::new(slot_tests::cpu_config(), slot_tests::isolated_split()).unwrap();
+        assert_eq!(runner.holdout_lineage, HoldoutLineage::Isolated);
+        let directory = tempfile::tempdir().unwrap();
+        runner.save_recovery(directory.path()).unwrap();
+        let path = directory.path().join("runner-state.mpk");
+        let mut state: RunnerState = read_state(&path).unwrap();
+        assert!(state.stats.best.is_none() && state.stats.best_improvement.is_none());
+        state.version = SEMANTIC_VERSION;
+        state.rollout_scheduler_revision = 2;
+        state.label_phase = Some(0);
+        state.label_phases.clear();
+        state.holdout_lineage = lineage;
+        write_state(&path, &state).unwrap();
+
+        let mut restored =
+            TrainingRunner::new_for_recovery(runner.cfg.clone(), runner.split.clone()).unwrap();
+        restored.restore_recovery(directory.path()).unwrap();
+        assert_eq!(
+            restored.holdout_lineage,
+            HoldoutLineage::Unverified,
+            "{lineage:?}"
+        );
+        restored.set_mode(TrainingMode::Retarget).unwrap();
+        assert_eq!(
+            restored.holdout_lineage,
+            HoldoutLineage::Unverified,
+            "{lineage:?}"
+        );
+    }
 }
 
 #[test]
@@ -271,18 +373,17 @@ fn legacy_custom_scale_replay_keeps_sensitivities_and_drops_unit_scale_targets()
         TrainingRunner::new_for_recovery(first.cfg.clone(), first.split.clone()).unwrap();
     restored.restore_recovery(directory.path()).unwrap();
     assert_eq!(restored.aggregate.len(), first.aggregate.len());
-    let batch = restored.aggregate.batch();
+    let rows = || (0..restored.aggregate.len()).map(|i| restored.aggregate.row(i).unwrap());
     assert!(
-        batch
-            .sensitivities
-            .iter()
-            .flatten()
-            .flatten()
+        rows()
+            .flat_map(|row| row.sensitivities.iter().flatten())
             .any(|v| v.is_finite())
     );
-    assert!(batch.action_targets.iter().flatten().all(|v| v.is_nan()));
-    assert!(batch.oracle_gain.iter().all(|gain| gain.is_nan()));
-    assert!(batch.rejected_actions.iter().all(|rejected| !*rejected));
+    assert!(
+        rows().all(|row| row.actions.iter().all(|v| v.is_nan())
+            && row.gain.is_nan()
+            && !row.rejected)
+    );
     assert!(restored.oracle_cache.is_none());
 }
 
@@ -290,23 +391,104 @@ fn legacy_custom_scale_replay_keeps_sensitivities_and_drops_unit_scale_targets()
 fn old_imitation_objective_explicitly_migrates_and_retains_learning_state() {
     let mut first = small_run(Algorithm::Imitation);
     round(&mut first);
+    first.warnings.push("saved fixture warning".into());
     let directory = tempfile::tempdir().unwrap();
     first.save_recovery(directory.path()).unwrap();
     let path = directory.path().join("runner-state.mpk");
     let mut state: RunnerState = read_state(&path).unwrap();
-    state.imitation_objective_revision = 1;
-    write_state(&path, &state).unwrap();
+    assert_eq!(
+        state.imitation_objective_revision,
+        IMITATION_OBJECTIVE_REVISION
+    );
+    let mut current = restore_objective_fixture(&first, directory.path());
+    assert_eq!(current.warnings, first.warnings);
+    let mut expected = restore_objective_fixture(&first, directory.path());
+    round(&mut expected);
+    expected.sync_update().unwrap();
+    assert!(expected.updater.update_count().unwrap() > first.updater.update_count().unwrap());
+
+    for revision in (legacy_imitation_objective_revision()..IMITATION_OBJECTIVE_REVISION)
+        .map(Some)
+        .chain(std::iter::once(None))
+    {
+        if let Some(revision) = revision {
+            state.imitation_objective_revision = revision;
+            write_state(&path, &state).unwrap();
+        } else {
+            // Omit just this key from the named MessagePack map. Unlike JSON, this preserves
+            // optional-value types and all floating-point bits in the rest of the payload.
+            write_state(&path, &LegacyObjectiveState(&state)).unwrap();
+        }
+        let decoded: RunnerState = read_state(&path).unwrap();
+        let historical = revision.unwrap_or_else(legacy_imitation_objective_revision);
+        assert_eq!(decoded.imitation_objective_revision, historical);
+        assert_objective_migration(&first, &expected, directory.path(), historical);
+    }
+
+    let prior_warnings = current.warnings.clone();
+    let prior_count = current.updater.update_count().unwrap();
+    for invalid in [0, IMITATION_OBJECTIVE_REVISION + 1] {
+        state.imitation_objective_revision = invalid;
+        write_state(&path, &state).unwrap();
+        let error = current
+            .restore_recovery(directory.path())
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            error,
+            format!("unsupported imitation objective revision {invalid}")
+        );
+        assert_same_learning_state(&first, &current);
+        assert_eq!(current.warnings, prior_warnings);
+        assert_eq!(current.updater.update_count().unwrap(), prior_count);
+        assert!(current.recovery_safe);
+    }
+}
+
+fn restore_objective_fixture(first: &TrainingRunner, directory: &Path) -> TrainingRunner {
     let mut restored =
         TrainingRunner::new_for_recovery(first.cfg.clone(), first.split.clone()).unwrap();
-    restored.restore_recovery(directory.path()).unwrap();
-    assert_same_learning_state(&first, &restored);
-    assert!(restored.warnings.iter().any(|warning| {
-        warning.contains(&format!(
-            "objective revision 1 migrated to {IMITATION_OBJECTIVE_REVISION}"
-        )) && warning.contains("weights and optimizer moments were retained")
-    }));
-    // Saving the migrated run records the new objective, so the warning is not repeated on
-    // every future resume (the retained warning remains part of the run's history).
+    restored.restore_recovery(directory).unwrap();
+    assert_same_learning_state(first, &restored);
+    assert_eq!(
+        restored.updater.update_count().unwrap(),
+        first.updater.update_count().unwrap()
+    );
+    restored
+}
+
+fn assert_objective_migration(
+    first: &TrainingRunner,
+    expected: &TrainingRunner,
+    directory: &Path,
+    historical: u32,
+) {
+    let mut restored = restore_objective_fixture(first, directory);
+    let prefix = format!(
+        "Recovery imitation objective revision {historical} migrated to {IMITATION_OBJECTIVE_REVISION}"
+    );
+    let warning = restored
+        .warnings
+        .iter()
+        .find(|line| line.starts_with(&prefix))
+        .unwrap();
+    assert!(warning.contains("weights and optimizer moments were retained"));
+    assert!(
+        restored
+            .warnings
+            .iter()
+            .any(|line| line == "saved fixture warning")
+    );
+    restored.restore_recovery(directory).unwrap();
+    assert_eq!(
+        restored
+            .warnings
+            .iter()
+            .filter(|line| line.starts_with(&prefix))
+            .count(),
+        1
+    );
+
     let migrated = tempfile::tempdir().unwrap();
     restored.save_recovery(migrated.path()).unwrap();
     let saved: RunnerState = read_state(&migrated.path().join("runner-state.mpk")).unwrap();
@@ -314,6 +496,66 @@ fn old_imitation_objective_explicitly_migrates_and_retains_learning_state() {
         saved.imitation_objective_revision,
         IMITATION_OBJECTIVE_REVISION
     );
+    let mut again = restore_objective_fixture(&restored, migrated.path());
+    assert_eq!(again.warnings, restored.warnings);
+    assert_eq!(
+        again
+            .warnings
+            .iter()
+            .filter(|line| line.starts_with(&prefix))
+            .count(),
+        1
+    );
+    round(&mut again);
+    again.sync_update().unwrap();
+    assert_same_learning_state(expected, &again);
+    assert_eq!(
+        expected.updater.update_count().unwrap(),
+        again.updater.update_count().unwrap()
+    );
+}
+
+struct LegacyObjectiveState<'a>(&'a RunnerState);
+
+impl Serialize for LegacyObjectiveState<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        macro_rules! fields {
+            ($($field:ident),+ $(,)?) => {{
+                let mut map = serializer.serialize_map(Some([$(stringify!($field)),+].len()))?;
+                $(map.serialize_entry(stringify!($field), &self.0.$field)?;)+
+                map.end()
+            }};
+        }
+        fields!(
+            version,
+            rollout_scheduler_revision,
+            ppo_return_revision,
+            obs_layout_version,
+            environment_math,
+            config,
+            corpus,
+            network,
+            rollout_network,
+            installed_update,
+            slots,
+            label_phase,
+            label_phases,
+            environment_contract_revision,
+            holdout_lineage,
+            weight_source,
+            legacy_evaluation_counts,
+            normalizer,
+            rng,
+            focus_entry,
+            warnings,
+            stats,
+            oracle_cache,
+            semantic_config,
+            semantic_corpus,
+            verifies_rollout_scale,
+        )
+    }
 }
 
 #[test]
@@ -471,7 +713,7 @@ fn a_legacy_snapshot_with_unknown_backend_rebuilds_labels_on_cpu() {
 }
 
 /// `RunnerState` without the fields added later (revisions, environment arithmetic and the
-/// field-level identities). It serializes through MessagePack, so NaN label masks stay exact.
+/// field-level identities). It serializes through `MessagePack`, so NaN label masks stay exact.
 struct LegacyRunnerState<'a>(&'a RunnerState);
 
 impl Serialize for LegacyRunnerState<'_> {
@@ -515,6 +757,8 @@ fn assert_changed_revision_rebuilds_labels(revision: Option<&str>) {
         state.environment_math = revision.to_owned();
         write_state(&path, &state).unwrap();
     } else {
+        state.version = LEGACY_VERSION;
+        state.label_phase = Some(5);
         write_state(&path, &LegacyRunnerState(&state)).unwrap();
         let decoded: RunnerState = read_state(&path).unwrap();
         assert_eq!(decoded.environment_math, "legacy-unknown");
@@ -583,181 +827,60 @@ fn ppo_recovery_keeps_adam_rng_and_return_normalization() {
     recovery_continues_algorithm(Algorithm::Ppo);
 }
 
-#[test]
-fn a_fresh_run_can_be_saved_before_the_first_optimizer_step() {
-    let mut first = small_run(Algorithm::Imitation);
-    let directory = tempfile::tempdir().unwrap();
-    first.save_recovery(directory.path()).unwrap();
-    let mut second = small_run(Algorithm::Imitation);
-    second.restore_recovery(directory.path()).unwrap();
-    assert_same_learning_state(&first, &second);
-}
+// Keep the test paths stable for recovery filters while grouping compatibility contracts.
+include!("runner_recovery_contract_tests.rs");
 
+/// MET-06: re-synchronising after a failure and switching the device reload the trainer with
+/// fresh Adam moments; the next update starts a new generation and counts from zero steps.
 #[test]
-fn changed_data_or_hyperparameters_are_refused_before_resume() {
-    let mut first = small_run(Algorithm::Imitation);
-    let directory = tempfile::tempdir().unwrap();
-    first.save_recovery(directory.path()).unwrap();
-    let mut changed = small_run(Algorithm::Imitation);
-    changed.cfg.label_every += 1;
-    assert!(
-        changed
-            .restore_recovery(directory.path())
-            .unwrap_err()
-            .to_string()
-            .contains("configuration")
-    );
-    changed.cfg = first.cfg.clone();
-    changed.split.entries[0].title.push_str(" changed");
-    assert!(
-        changed
-            .restore_recovery(directory.path())
-            .unwrap_err()
-            .to_string()
-            .contains("dataset")
-    );
-}
-
-#[test]
-fn device_and_imitation_step_size_are_the_only_ignored_config_fields() {
+fn resync_and_device_switch_advance_the_adam_generation_for_later_updates() {
     let mut runner = small_run(Algorithm::Imitation);
-    let saved = config_identity(&runner);
-    let semantic = recovery_identity::config_identity(&runner.cfg);
-    let accepted = |cfg: &RunConfig| {
-        matches_legacy_config(&saved, cfg)
-            && semantic
-                .changes(
-                    &recovery_identity::config_identity(cfg),
-                    recovery_identity::ADDED_CONFIG_FIELDS,
-                )
-                .is_empty()
-    };
-    runner.cfg.device = DeviceChoice::Cuda;
-    runner.cfg.imitation.learning_rate *= 0.5;
-    runner.cfg.imitation.max_grad_norm *= 4.0;
-    assert!(accepted(&runner.cfg));
-    let changes: [fn(&mut RunConfig); 5] = [
-        |cfg| cfg.seed += 1,
-        |cfg| cfg.ppo.learning_rate *= 0.5,
-        |cfg| cfg.imitation.mini_batch_size += 1,
-        |cfg| cfg.ppo.lr_floor = 0.1,
-        |cfg| cfg.imitation.lr_floor = 0.5,
-    ];
-    for change in changes {
-        let mut changed = runner.cfg.clone();
-        change(&mut changed);
-        assert!(!matches_legacy_config(&saved, &changed));
-        assert!(!accepted(&changed));
-    }
-}
-
-#[test]
-fn a_bundle_whose_legacy_identities_no_longer_match_resumes_by_its_field_identities() {
-    let mut first = small_run(Algorithm::Imitation);
-    round(&mut first);
-    let directory = tempfile::tempdir().unwrap();
-    first.save_recovery(directory.path()).unwrap();
-    let path = directory.path().join("runner-state.mpk");
-    let mut state: RunnerState = read_state(&path).unwrap();
-    // Stale `Debug` strings: the field-level identities must still accept the bundle.
-    state.config = state
-        .config
-        .replacen("RunConfig {", "RunConfig { retired_field: 1,", 1);
-    state.corpus.push_str(" (older layout)");
-    write_state(&path, &state).unwrap();
-
-    let mut restored =
-        TrainingRunner::new_for_recovery(first.cfg.clone(), first.split.clone()).unwrap();
-    restored.restore_recovery(directory.path()).unwrap();
-    assert_same_learning_state(&first, &restored);
-
-    // A real change is refused under both forms, and the message names the field.
-    let mut changed =
-        TrainingRunner::new_for_recovery(first.cfg.clone(), first.split.clone()).unwrap();
-    changed.cfg.label_every += 1;
-    let error = changed
-        .restore_recovery(directory.path())
-        .unwrap_err()
-        .to_string();
-    assert!(error.contains("original run configuration"), "{error}");
-    assert!(error.contains("label_every: 1 -> 2"), "{error}");
-    let mut renamed =
-        TrainingRunner::new_for_recovery(first.cfg.clone(), first.split.clone()).unwrap();
-    renamed.split.entries[0].title.push_str(" renamed");
-    let error = renamed
-        .restore_recovery(directory.path())
-        .unwrap_err()
-        .to_string();
-    assert!(error.contains("unchanged dataset"), "{error}");
-    assert!(error.contains("entries[0].title"), "{error}");
-}
-
-#[test]
-fn restoring_keeps_the_new_process_warnings_beside_the_saved_ones() {
-    let mut first = small_run(Algorithm::Imitation);
-    first.warnings = vec!["saved warning".to_owned()];
-    let directory = tempfile::tempdir().unwrap();
-    first.save_recovery(directory.path()).unwrap();
-    let mut restored =
-        TrainingRunner::new_for_recovery(first.cfg.clone(), first.split.clone()).unwrap();
-    let fallback = "GPU unavailable, training on the CPU: no adapter".to_owned();
-    restored.warnings = vec![fallback.clone(), "saved warning".to_owned()];
-    restored.restore_recovery(directory.path()).unwrap();
+    round(&mut runner);
+    runner.sync_update().unwrap();
+    let trained = runner.updater.update_count().unwrap();
+    assert!(trained >= 1);
+    let first = runner.stats().telemetry.updates.last().unwrap().clone();
     assert_eq!(
-        restored.warnings,
-        vec!["saved warning".to_owned(), fallback]
+        (first.adam_generation, first.adam_before, first.adam_after),
+        (0, 0, trained)
     );
-}
+    break_first_slot(&mut runner);
+    assert!(runner.iterate(&mut || true).is_err());
+    assert!(runner.needs_resync());
+    runner.resync_after_failure().unwrap();
+    assert_eq!(runner.stats().telemetry.adam_generation, 1);
+    assert_eq!(runner.updater.update_count().unwrap(), 0);
+    round(&mut runner);
+    runner.drain_update().unwrap();
+    let telemetry = &runner.stats().telemetry;
+    assert_eq!(telemetry.updates.len(), 2);
+    let next = telemetry.updates.last().unwrap();
+    assert_eq!((next.adam_generation, next.adam_before), (1, 0));
+    assert_eq!(next.adam_after, runner.updater.update_count().unwrap());
+    assert!(next.adam_after >= 1);
+    assert!(telemetry.valid("imitation", runner.stats().iteration));
 
-#[test]
-fn corpus_reporting_metadata_can_resume_but_changed_sampling_inputs_cannot() {
-    let mut first = small_run(Algorithm::Imitation);
-    let directory = tempfile::tempdir().unwrap();
-    first.save_recovery(directory.path()).unwrap();
-    let mut same =
-        TrainingRunner::new_for_recovery(first.cfg.clone(), first.split.clone()).unwrap();
-    same.split.entries[0].physical_size_augmented = !same.split.entries[0].physical_size_augmented;
-    same.restore_recovery(directory.path()).unwrap();
-    assert_same_learning_state(&first, &same);
-
-    for material_change in [false, true] {
-        let mut changed =
-            TrainingRunner::new_for_recovery(first.cfg.clone(), first.split.clone()).unwrap();
-        let entry = &mut changed.split.entries[0];
-        if material_change {
-            entry.authored_material =
-                Some(pleochroma_ai::env::design_source_material(&entry.design));
-        } else {
-            entry.design.girdle_diameter_mm =
-                Some(entry.design.girdle_diameter_mm.unwrap_or(7.0) + 1.0);
-        }
-        let error = changed
-            .restore_recovery(directory.path())
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("unchanged dataset"));
-        assert!(error.contains("--warm-start"));
-        assert!(
-            changed.slots.is_empty(),
-            "incompatible inputs cannot restore saved episodes"
-        );
-    }
-}
-
-#[test]
-fn warm_start_ignores_legacy_iteration_and_preserves_new_schedule() {
-    let source = small_run(Algorithm::Ppo);
-    let mut checkpoint = source.checkpoint();
-    checkpoint.iteration = 999;
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("weights.json");
-    checkpoint.save(&path).unwrap();
-    let mut target = small_run(Algorithm::Ppo);
-    let original_config: RunConfig = target.cfg.clone();
-    let original_rng = target.rng.clone();
-    target.warm_start_checkpoint(&path).unwrap();
-    assert_eq!(target.stats.iteration, 0);
-    assert_eq!(target.rng, original_rng);
-    assert_eq!(target.cfg.ppo.lr_schedule, original_config.ppo.lr_schedule);
-    assert_eq!(target.net, source.net);
+    let mut switched = small_run(Algorithm::Imitation);
+    round(&mut switched);
+    switched
+        .set_device(crate::runner::DeviceChoice::Cpu)
+        .unwrap();
+    assert_eq!(switched.stats().telemetry.adam_generation, 1);
+    assert_eq!(switched.updater.update_count().unwrap(), 0);
+    round(&mut switched);
+    switched.drain_update().unwrap();
+    let telemetry = &switched.stats().telemetry;
+    assert_eq!(telemetry.updates.len(), 2);
+    let first = &telemetry.updates[0];
+    assert_eq!(
+        (first.rollout, first.adam_generation, first.adam_before),
+        (0, 0, 0)
+    );
+    let next = telemetry.updates.last().unwrap();
+    assert_eq!(
+        (next.rollout, next.adam_generation, next.adam_before),
+        (1, 1, 0)
+    );
+    assert!(next.adam_after >= 1);
+    assert!(telemetry.valid("imitation", switched.stats().iteration));
 }

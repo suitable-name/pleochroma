@@ -20,6 +20,8 @@ pub enum InferenceError {
     Weights(WeightError),
     /// The final design (or the starting design) could not be scored for the report.
     Unscorable(String),
+    /// The total candidate evaluation count cannot be represented.
+    EvaluationCountOverflow,
     /// The baseline plan the retarget starts from could not be built.
     Baseline(String),
     /// The final proposal failed exact original-relative meet-preservation certification.
@@ -38,6 +40,7 @@ impl fmt::Display for InferenceError {
             Self::Model(error) => write!(f, "the network rejected the observation: {error}"),
             Self::Weights(error) => write!(f, "unusable network: {error}"),
             Self::Unscorable(why) => write!(f, "cannot score the design for the report: {why}"),
+            Self::EvaluationCountOverflow => f.write_str("candidate evaluation count overflow"),
             Self::Baseline(why) => write!(f, "cannot build the retarget baseline: {why}"),
             Self::Preservation(why) => {
                 write!(f, "retarget preservation certification failed: {why}")
@@ -55,6 +58,7 @@ impl std::error::Error for InferenceError {
             Self::Model(error) => Some(error),
             Self::Weights(error) => Some(error),
             Self::Unscorable(_)
+            | Self::EvaluationCountOverflow
             | Self::Baseline(_)
             | Self::Preservation(_)
             | Self::Roundtrip(_)

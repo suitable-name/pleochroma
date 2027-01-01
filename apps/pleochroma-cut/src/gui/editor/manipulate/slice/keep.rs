@@ -1,9 +1,9 @@
 //! Keeping the provisional slice: the one `Edit::AddTier` that turns the session into a
 //! committed tier, and the cleanup after it.
 
+use crate::gui::messages::MessageKind;
 use super::{
-    NO_DEPTH_HINT, Shared, expire_if_stale, handles, provisional::keep_allowed, resting_hint,
-    set_hint, tear_down, tier_label, with_provisional_ref,
+    Shared, expire_if_stale, handles, resting_hint, set_hint, tear_down, with_provisional_ref,
 };
 use crate::{
     EditorModel, MainWindow, ManipulateModel,
@@ -13,34 +13,39 @@ use crate::{
     },
 };
 use pleochroma_cut_core::{ConstraintTier, Edit};
-use pleochroma_editor::manipulate::text;
+use pleochroma_editor::manipulate::{gesture::tier_label, text};
 use slint::ComponentHandle as _;
 use std::collections::BTreeSet;
 
 /// `ManipulateModel.slice_keep`: commits the provisional tier as ONE `Edit::AddTier`.
 pub(in super::super) fn keep(ui: &MainWindow, ctx: &Shared) {
-    if ui.global::<ManipulateModel>().get_dragging() || expire_if_stale(ui, ctx) {
+    if ui.global::<ManipulateModel>().get_dragging() {
         return;
     }
-    let Some((tier, facet_count, surviving)) = with_provisional_ref(|p| {
+    // Before the staleness check, which then ends a slice of the design before the typed change.
+    if !crate::gui::editor::drain_pending_edits(ui) || expire_if_stale(ui, ctx) {
+        return;
+    }
+    let Some((tier, facet_count, refusal)) = with_provisional_ref(|p| {
         p.tier()
-            .map(|tier| (tier.clone(), p.facet_count(), p.surviving))
+            .map(|tier| (tier.clone(), p.facet_count(), p.keep_refusal()))
     })
     .flatten() else {
         return;
     };
     // A tier sliced at the tangency mast has a facet with no area and would cut
+    // nothing, and a picture that is still awaited (or older than the last edit) proves
     // nothing. Enter and the button both reach this check.
-    if !keep_allowed(surviving) {
-        set_hint(ui, NO_DEPTH_HINT);
-        show_toast(ui, NO_DEPTH_HINT, "info");
+    if let Some(hint) = refusal {
+        set_hint(ui, hint);
+        show_toast(ui, hint, MessageKind::Info);
         return;
     }
     let Ok(mut st) = ctx.state.try_borrow_mut() else {
         return;
     };
     let index = st.design.tiers.len();
-    st.history.end_coalesce_run();
+    st.end_coalesce_run();
     match st.apply(Edit::AddTier {
         index,
         tier: tier.clone(),
@@ -48,6 +53,7 @@ pub(in super::super) fn keep(ui: &MainWindow, ctx: &Shared) {
         Ok(()) => {
             let dirty = BTreeSet::from([index]);
             refresh_editor_panel_stale(ui, &ctx.render_ctx, &st, &dirty);
+            drop(tear_down(ui, ctx));
             submit_preview_replan(
                 ui,
                 &ctx.render_ctx,
@@ -62,15 +68,13 @@ pub(in super::super) fn keep(ui: &MainWindow, ctx: &Shared) {
         }
         Err(error) => {
             drop(st);
-            show_toast(ui, &error.to_string(), "error");
+            show_toast(ui, &error.to_string(), MessageKind::Error);
         }
     }
 }
 
-/// After a successful Keep: drops the session, selects the new row, leaves Slice mode
-/// and says what happened (and that Undo removes it).
+/// After the slice session ends, selects the kept row, leaves Slice mode and confirms the edit.
 fn finish_keep(ui: &MainWindow, ctx: &Shared, index: usize, tier: &ConstraintTier, count: usize) {
-    drop(tear_down(ui, ctx));
     let model = ui.global::<ManipulateModel>();
     model.set_slice_mode(false);
     ui.global::<EditorModel>()
@@ -78,5 +82,5 @@ fn finish_keep(ui: &MainWindow, ctx: &Shared, index: usize, tier: &ConstraintTie
     handles::refresh_handles(ui, ctx);
     resting_hint(ui);
     let toast = text::slice_kept_toast(&tier_label(tier, index), count, tier.angle_deg);
-    show_toast(ui, &toast, "info");
+    show_toast(ui, &toast, MessageKind::Info);
 }

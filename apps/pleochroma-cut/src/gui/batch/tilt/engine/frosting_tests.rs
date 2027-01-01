@@ -3,12 +3,26 @@
 //! The batch resolves its frosted planes (as the preview batch does), the local sweep sees the
 //! finishes they make, and the curves differ from the same stone swept polished.
 
-use super::{BatchContext, ResolvedDesign, resolve_design, sweep::compute_tilt_curves_locally};
-use crate::gui::{
-    batch::test_records::store_design_file,
-    library::local::test_gem::{SYNTHETIC_GEM_TIERS, encode_gem},
+use super::{
+    BatchContext, LaneShared, LiveProgress, ResolvedDesign, local_sweep, resolve_design,
+    run_local_lane, sweep::compute_tilt_curves_locally,
+};
+use crate::{
+    bridge::preview_render::ri_candidates,
+    gui::{
+        batch::{
+            batch_queue::WorkQueue,
+            design_tally::{Outcome, Tally},
+            remote_dispatch::LaneClock,
+            remote_peer::RemotePeer,
+            test_records::{design_file_text, store_design_file, store_titled_design_file},
+        },
+        editor::{GeometryFidelity, resolve_catalogue_planes},
+        library::local::test_gem::{SYNTHETIC_GEM_TIERS, encode_gem},
+    },
 };
 use pleochroma::{color::metrics::FinishedStone, optics::raytracer::FacetFinish};
+use pleochroma_cut_core::material::MaterialSelection;
 use pleochroma_vault::{
     db::sqlite::Database,
     model::{frosting::StoredTierFrosting, material_match::RiPresetCandidate},
@@ -42,12 +56,97 @@ fn resolve(db: &Mutex<Database>, entry_id: i64) -> ResolvedDesign {
     }];
     let angle_table_entries = Mutex::new(BTreeSet::new());
     let ctx = BatchContext {
-        db,
         material_candidates: &candidates,
-        custom_materials: &[],
-        angle_table_entries: &angle_table_entries,
+        ..BatchContext::for_tests(db, &angle_table_entries)
     };
-    resolve_design(&ctx, entry_id).expect("the design resolves")
+    resolve_design(&ctx, entry_id, &AtomicBool::new(false)).expect("the design resolves")
+}
+
+/// The tilt engine takes the cancel flag to the pick: a raised one gives no design, no
+/// sentence and no stored material.
+#[test]
+fn a_cancelled_choice_leaves_no_tilt_curves() {
+    let db = Database::new(Some(":memory:")).expect("in-memory database opens");
+    let text = design_file_text(MaterialSelection::none(), None, None);
+    let entry_id = store_design_file(&db, "unnamed.psdd", text.into_bytes());
+    let db = Mutex::new(db);
+    let candidates = ri_candidates();
+    let angle_table_entries = Mutex::new(BTreeSet::new());
+    let ctx = BatchContext {
+        material_candidates: &candidates,
+        ..BatchContext::for_tests(&db, &angle_table_entries)
+    };
+    assert!(matches!(
+        resolve_design(&ctx, entry_id, &AtomicBool::new(true)),
+        Err(Outcome::Cancelled)
+    ));
+    assert_eq!(ctx.failures.summary(), "");
+    assert_eq!(
+        db.lock()
+            .expect("the database lock is not poisoned")
+            .get_preview_material(entry_id)
+            .expect("the material reads"),
+        None
+    );
+    assert_eq!(resolve(&db, entry_id).material_name, "Quartz");
+}
+
+/// A design whose stone cannot be rebuilt is skipped, not failed, and the summary names it.
+#[test]
+fn a_design_that_cannot_be_rebuilt_is_skipped_and_named() {
+    let db = Database::new(Some(":memory:")).expect("in-memory database opens");
+    let selection = MaterialSelection {
+        name: Some("Sapphire".to_string()),
+        ..MaterialSelection::none()
+    };
+    let text = design_file_text(selection, Some(9.0), None);
+    let good = store_titled_design_file(&db, "Good", "good.psdd", text.into_bytes());
+    let broken =
+        store_titled_design_file(&db, "Broken", "broken.asc", b"not a schedule".to_vec());
+    let full = db
+        .get_diagram_full(broken)
+        .expect("the record reads")
+        .expect("the record exists");
+    let planes = resolve_catalogue_planes(&full);
+    let GeometryFidelity::Approximate(reason) = planes.fidelity() else {
+        panic!("the broken design has no exact geometry");
+    };
+    let db = Mutex::new(db);
+    let angle_table_entries = Mutex::new(BTreeSet::new());
+    let ctx = BatchContext::for_tests(&db, &angle_table_entries);
+    let queue = WorkQueue::new([good, broken]);
+    let tally = Tally::default();
+    let progress = Mutex::new(LiveProgress::default());
+    let cancel = AtomicBool::new(false);
+    let sweep = local_sweep(1);
+    let peer = RemotePeer::new(true);
+    let shared = LaneShared {
+        ctx: &ctx,
+        queue: &queue,
+        tally: &tally,
+        progress: &progress,
+        cancel: &cancel,
+        design_total: 2,
+        local_lane_total: 1,
+        remote_lane_total: 0,
+        sweep: &sweep,
+        fetch: None,
+        peer: &peer,
+        clock: LaneClock::real(),
+    };
+
+    run_local_lane(&shared, &slint::Weak::default());
+
+    let counts = tally.counts();
+    assert_eq!((counts.computed, counts.failed, counts.skipped), (1, 0, 1));
+    assert_eq!(counts.completed(), 2);
+    assert_eq!(
+        ctx.skipped.summary(),
+        format!(
+            " Skipped 1 design: 1 whose stone cannot be rebuilt exactly (first: \"Broken\": {}).",
+            reason.trim_end_matches('.')
+        )
+    );
 }
 
 /// The stored frosting of a library design becomes the frosted planes of its resolved stone,

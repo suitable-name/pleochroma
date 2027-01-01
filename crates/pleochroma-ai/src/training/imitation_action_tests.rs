@@ -49,7 +49,7 @@ fn rejected_proposal_is_directional_evidence_and_never_a_positive_target() {
         ))
         .unwrap()
     };
-    assert!((loss(0.75, 0.0) - 0.140625).abs() < 1e-6);
+    assert!((loss(0.75, 0.0) - 0.140_625).abs() < 1e-6);
     assert_eq!(loss(0.25, 0.0), 0.0);
     assert_eq!(loss(-0.5, 1.0), 0.0);
     assert_eq!(loss(0.0, -1.0), 0.0);
@@ -133,9 +133,7 @@ fn a_bounded_search_miss_alone_does_not_count_as_a_label() {
     // A sample whose only label is `oracle_gain == 0.0` (a search miss) teaches nothing: its
     // mini-batch is skipped without an optimizer step and without touching the weights.
     let mut fx = Fixture::blank(2, MAX_TIERS);
-    for sample in 0..2 {
-        fx.oracle_gain[sample] = 0.0;
-    }
+    fx.oracle_gain[..2].fill(0.0);
     let mut student = trainer(MAX_TIERS, 1);
     let before = export(&student);
     let metrics = student

@@ -1,0 +1,30 @@
+// Two angle cells of the browser app's tier table, one above the other.
+import { TierAngleCell } from "../../../ui/editor/tier_table_angle_cell.slint";
+import { TierTableModel } from "../../../ui/editor/tier_table_model.slint";
+
+export component WebAngleCellUnit inherits Window {
+    width: 300px;
+    height: 80px;
+    default-font-family: "FixedTestFont";
+    in property <string> value: "41.00";
+    first := TierAngleCell {
+        x: 0px;
+        y: 0px;
+        width: 90px;
+        height: 24px;
+        identity: "1:flat:1";
+        value: root.value;
+        index: 0;
+        commit(text) => { return TierTableModel.commit-angle(0, text); }
+    }
+    second := TierAngleCell {
+        x: 0px;
+        y: 40px;
+        width: 90px;
+        height: 24px;
+        identity: "1:flat:2";
+        value: "42.00";
+        index: 1;
+        commit(text) => { return TierTableModel.commit-angle(1, text); }
+    }
+}

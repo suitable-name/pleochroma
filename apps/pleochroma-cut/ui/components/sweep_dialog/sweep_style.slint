@@ -1,12 +1,11 @@
-// The colours of the Angle Sweep dialog's figures, shared by the pills, the chart lines and
+// The colors of the Angle Sweep dialog's figures, shared by the pills, the chart lines and
 // the table header so a figure looks the same everywhere.
 import { Theme } from "../../theme.slint";
 
 export global SweepStyle {
-    // The colour of figure `series` (numbered like `pleochroma_editor::sweep::SweepMetric`:
+    // The color of figure `series` (numbered like `pleochroma_editor::sweep::SweepMetric`:
     // 0 brilliance, 1 windowing, 2 extinction, 3 fire, 4 scintillation, 5 yield, 6..8 the
-    // tilt averages, 9 Contrast, last so the older numbers keep their meaning). Brilliance, windowing and extinction
-    // match the tilt graph.
+    // tilt averages, 9 Contrast). Brilliance, windowing and extinction match the tilt graph.
     public pure function series_color(series: int) -> color {
         return series == 0 ? Theme.accent-cyan
             : series == 1 ? Theme.accent-amber
@@ -20,10 +19,9 @@ export global SweepStyle {
             : Theme.text-secondary;
     }
 
-    // Whether figure `series` is drawn dashed (Contrast, 9). It is the neutral light color,
-    // not the old blue, because the blue sat too close to Fire's purple among ten thin lines;
-    // the dash also keeps it apart from Yield's solid light line, and it survives
-    // color-blindness. `present.rs` cuts the line into dashes; the legend chip shows one.
+    // Whether figure `series` is drawn dashed (Contrast, 9). Its neutral light color is close
+    // to Yield's; the dashes keep the two apart, also for readers who do not see colors well.
+    // `present.rs` cuts the line into dashes, and the figure's pill above the chart shows two.
     public pure function series_dashed(series: int) -> bool {
         return series == 9;
     }

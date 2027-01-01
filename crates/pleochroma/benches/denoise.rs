@@ -1,6 +1,6 @@
 //! Cost of one A-Trous denoise per frame size, with and without the path signature.
 //!
-//! The guides come from the real guide pass on a round brilliant. The colour is
+//! The guides come from the real guide pass on a round brilliant. The color is
 //! deterministic synthetic noise at 16 spp, so the edge-stopping terms do real work. The
 //! "sig" variants add the path signature (`n_d = 1.76`). One persistent [`AtrousDenoiser`]
 //! is reused across iterations, as in the live loop. The 4K case shows the cost at the largest
@@ -23,7 +23,7 @@ fn main() {
     divan::main();
 }
 
-/// Deterministic noisy colour: xorshift32 per pixel, values in `0.0..2.0` per channel.
+/// Deterministic noisy color: xorshift32 per pixel, values in `0.0..2.0` per channel.
 fn noisy_color(len: usize) -> Vec<Vec3> {
     let mut state = 0x9e37_79b9_u32;
     let mut next = move || {
@@ -57,7 +57,7 @@ fn run_with_passes(
     num_passes: u32,
 ) {
     let planes = StandardGemCuts::standard_round_brilliant();
-    let camera = Camera::new(0.60, 0.45, 2.4, 42.0);
+    let camera = Camera::new(0.60, 0.45, 2.4, 42.0).expect("a fixed pose is a valid camera");
     let n_d = if use_sig { 1.76 } else { 0.0 };
     let guide = generate_guide_buffers_with_index(width, height, &camera, &planes, n_d);
     let color = noisy_color(width as usize * height as usize);

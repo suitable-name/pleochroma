@@ -9,15 +9,17 @@
 //! -> CANCEL   { request_id }
 //! -> PING     { nonce }
 //! <- FRAME    { request_id, first_sample, samples, payload_len, encoding, raw_len,
-//!                width, height } + payload -- DELTA, full-res
-//! <- PREVIEW  { request_id, width, height, samples_done, payload_len, encoding, raw_len }
-//!              + payload -- CUMULATIVE, reduced-res
-//! <- PROGRESS { request_id, samples_done }
+//!                width, height, lost } + payload -- DELTA, full-res
+//! <- PREVIEW  { request_id, width, height, samples_done, payload_len, encoding, raw_len,
+//!                lost } + payload -- CUMULATIVE, reduced-res
+//! <- PROGRESS { request_id, samples_done, rows_done }
 //! <- DONE     { request_id, cancelled, stats: Stats }
 //! <- ERROR    { code, message }
 //! <- PONG     { nonce }
-//! <- DISPLAY_FRAME { request_id, samples_done, width, height, encoding, payload_len } + payload
-//! <- FINAL_IMAGE   { request_id, width, height, samples_done, encoding, payload_len } + payload
+//! <- DISPLAY_FRAME { request_id, samples_done, width, height, encoding, payload_len, lost }
+//!              + payload
+//! <- FINAL_IMAGE   { request_id, width, height, samples_done, encoding, payload_len, lost }
+//!              + payload
 //! <- CAPABILITY_CHANGED { render: Option<RenderCapability> }
 //!                          (between stream requests, only on a connection that has made one)
 //! <- NEED_ASSET { content_hash }
@@ -26,16 +28,13 @@
 //!                   payload_len, raw_len } + payload    (see crate::messages::contribution)
 //! -> BATCH_RENDER_REQUEST { request_id, reply, items }    (see crate::messages::batch)
 //! <- BATCH_ITEM_PROGRESS  { request_id, item_id, samples_done }
-//! <- BATCH_ITEM_DONE      { request_id, item_id, samples_done, payload_len } + PNG
+//! <- BATCH_ITEM_DONE      { request_id, item_id, samples_done, payload_len, lost } + PNG
 //! <- BATCH_ITEM_FAILED    { request_id, item_id, reason }
 //! <- BATCH_DONE           { request_id, cancelled }
 //! -> LIVE_PASS_REQUEST    { request_id, scene, first_sample, samples, live }
 //!                          (see crate::messages::live_pass)
-//! <- LIVE_PASS            { request_id, first_sample, samples, live_pixels, payload_len }
+//! <- LIVE_PASS            { request_id, first_sample, samples, live_pixels, payload_len, lost }
 //!              + payload
-//! -> BEAM_TILE_REQUEST    { request_id, scene, tiles, beam, adaptive, sample_offset }
-//!                          (see crate::messages::beam_tiles)
-//! <- BEAM_TILES           { request_id, sample_offset, pixels, stats, payload_len } + payload
 //! ```
 //!
 //! `FRAME`/`PREVIEW` payloads are encoded per their header's `encoding` (see
@@ -114,18 +113,31 @@
 //! - [`types`]: the data types -- header/message structs, [`ClientMessage`],
 //!   [`StreamEvent`].
 //! - [`wire`]: read/write helpers for [`StreamEvent`] and its `FRAME`/`PREVIEW` variants.
+//! - [`reader`]: [`StreamEventReader`], which reads a reply piece by piece.
 //!
 //! Every item is re-exported here at its original flat `stream::` path.
 
+mod inbound;
+mod lost_light;
+mod reader;
 #[cfg(test)]
 mod tests;
 mod types;
 mod wire;
 
+pub use inbound::{Inbound, ReplyFamily, RequestKind};
+pub use lost_light::LostLight;
+pub use reader::{EventPoll, ReadLimits, StreamEventReader};
+// Read outside `types` only by the `render`-gated contribution messages (and the tests).
+#[cfg(any(test, feature = "render"))]
+pub use types::payload_len_u32;
 pub use types::{
-    BatchDone, BatchItemDoneHeader, BatchItemFailed, BatchItemProgress, BeamTileStats,
-    BeamTilesHeader, Cancel, ClientMessage, DisplayFrameHeader, Done, ErrorMsg, FinalImageHeader,
-    FrameHeader, LivePassHeader, MAX_BATCH_PICTURE_LEN, MAX_BEAM_TILES_PAYLOAD_LEN,
-    MAX_LIVE_PASS_PAYLOAD_LEN, Preparing, PreviewHeader, Progress, Stats, StreamEvent,
+    BatchDone, BatchItemDoneHeader, BatchItemFailed, BatchItemProgress, Cancel, ClientMessage,
+    DisplayFrameHeader, Done, ErrorMsg, FinalImageHeader, FrameHeader, LivePassHeader,
+    MAX_BATCH_PICTURE_LEN, MAX_DISPLAY_PAYLOAD_LEN, MAX_FINAL_IMAGE_PAYLOAD_LEN,
+    MAX_FRAME_PAYLOAD_LEN, MAX_LIVE_PASS_PAYLOAD_LEN, MAX_PREVIEW_PAYLOAD_LEN, Preparing,
+    PreviewHeader, Progress, Stats, StreamEvent,
 };
-pub use wire::{read_stream_event, write_stream_event};
+pub use wire::{
+    read_stream_event, read_stream_event_with, read_stream_event_within, write_stream_event,
+};

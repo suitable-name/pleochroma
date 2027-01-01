@@ -46,15 +46,30 @@ fn render_job_columns(conn: &Connection) -> Vec<(String, i64, Option<String>)> {
     .unwrap()
 }
 
-/// The `revision` column declared last, `NOT NULL DEFAULT 0`, in the table a fresh library has.
+/// The position of `name` in `columns`.
+fn position_of(columns: &[(String, i64, Option<String>)], name: &str) -> usize {
+    columns
+        .iter()
+        .position(|(column, _, _)| column == name)
+        .unwrap_or_else(|| panic!("no column {name}: {columns:?}"))
+}
+
+/// The `revision` column `NOT NULL DEFAULT 0`, in front of `snapshot`, in the table a fresh
+/// library has.
 #[test]
-fn a_fresh_database_has_the_revision_column_last_with_a_zero_default() {
+fn a_fresh_database_has_the_revision_column_before_the_snapshot_with_a_zero_default() {
     let db = Database::new(Some(":memory:")).expect("create in-memory db");
     let columns = render_job_columns(&db.conn);
+    let revision = position_of(&columns, "revision");
     assert_eq!(
-        columns.last().cloned(),
-        Some(("revision".to_string(), 1, Some("0".to_string()))),
-        "revision must be the last column: {columns:?}"
+        columns[revision],
+        ("revision".to_string(), 1, Some("0".to_string()))
+    );
+    assert!(revision < position_of(&columns, "snapshot"), "{columns:?}");
+    assert_eq!(
+        columns.last().map(|(name, _, _)| name.as_str()),
+        Some("snapshot"),
+        "the snapshot is the last column: {columns:?}"
     );
 }
 
@@ -75,10 +90,14 @@ fn an_old_render_jobs_table_gets_the_revision_column_and_keeps_its_jobs_at_zero(
 
     let db = Database::new(Some(path_text)).expect("open + migrate");
     let columns = render_job_columns(&db.conn);
+    let revision = position_of(&columns, "revision");
     assert_eq!(
-        columns.last().cloned(),
-        Some(("revision".to_string(), 1, Some("0".to_string()))),
-        "the migration appends revision: {columns:?}"
+        columns[revision],
+        ("revision".to_string(), 1, Some("0".to_string()))
+    );
+    assert!(
+        revision < position_of(&columns, "snapshot"),
+        "the migration puts revision in front of the snapshot: {columns:?}"
     );
     let jobs: Vec<(String, i64)> = db
         .conn
@@ -98,7 +117,6 @@ fn an_old_render_jobs_table_gets_the_revision_column_and_keeps_its_jobs_at_zero(
     let reopened = Database::new(Some(path_text)).expect("second open changes nothing");
     assert_eq!(render_job_columns(&reopened.conn), columns);
     drop(reopened);
-    let _ = std::fs::remove_file(&path);
 }
 
 /// A database without the table (a read-only reader's file never opened by this build) is left

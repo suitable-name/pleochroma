@@ -1,8 +1,9 @@
-import { ComboBox, Slider, SpinBox } from "std-widgets.slint";
 import { Theme } from "../../theme.slint";
 import { FormRow } from "../editor_inspector/form_row.slint";
 import { GuideModel } from "../../models/guide.slint";
 import { ActionButton } from "../chip_toggle.slint";
+import { FollowCombo, FollowSpin } from "../follow_controls.slint";
+import { ValueSlider } from "../value_slider.slint";
 
 // One family of oriented scatterers (needles, plates or random needles) of a custom material, as
 // the editor shows it. Rust owns the conversion to and from `Family`
@@ -18,7 +19,7 @@ export struct FamilyRow {
     tilt: float,
     // The density of the family: its extinction per model unit.
     strength: float,
-    // 0 = Grey, 1 = Slightly Blue, 2 = Blue, 3 = Strong Blue.
+    // 0 = Gray, 1 = Slightly Blue, 2 = Blue, 3 = Strong Blue.
     color: int,
     // The cone width of needles, or the gloss width of plates.
     cone: float,
@@ -31,8 +32,9 @@ export struct FamilyRow {
 // the same rules.
 export global InclusionFamiliesModel {
     in-out property <[FamilyRow]> rows: [];
-    // The most families a stone carries.
-    out property <int> max_families: 4;
+    // The most families a stone carries, and the hint of Add Family that says so.
+    in property <int> max_families;
+    in property <string> add_hint;
     callback add_family();
     callback remove_family(int);
     // (row index, field, value). Fields: 0 kind, 1 direction, 2 color, 3 turn, 4 tilt,
@@ -44,7 +46,7 @@ export global InclusionFamiliesModel {
     pure callback signature([FamilyRow]) -> string;
 }
 
-// The Inclusion Families section of the Gem Material Editor: up to four families of silk, growth
+// The Inclusion Families section of the Gem Material Editor: a few families of silk, growth
 // tubes or plates, each with a kind, a direction, a density, a color and a cone. They render in
 // the traced views when a design turns Inclusions on for this material.
 export component MaterialInclusionFamilies inherits VerticalLayout {
@@ -53,7 +55,10 @@ export component MaterialInclusionFamilies inherits VerticalLayout {
 
     spacing: 8px;
 
-    property <bool> shown: GuideModel.shows_advanced() || InclusionFamiliesModel.rows.length > 0;
+    // A family was removed here: the Simple interface keeps the section until the dialog closes, so
+    // the keyboard has a place and the removal can be made good with "Add Family".
+    property <bool> was_used: false;
+    property <bool> shown: GuideModel.shows_advanced() || InclusionFamiliesModel.rows.length > 0 || root.was_used;
     property <string> baseline_signature;
     out property <bool> dirty: InclusionFamiliesModel.signature(InclusionFamiliesModel.rows) != root.baseline_signature;
 
@@ -74,11 +79,11 @@ export component MaterialInclusionFamilies inherits VerticalLayout {
                 vertical-alignment: center;
                 horizontal-stretch: 1;
             }
-            ActionButton {
-                width: 100px;
+            add_family_button := ActionButton {
+                width: max(100px, self.natural_width);
                 height: 24px;
                 text: "Add Family";
-                hint: "Add a family of needles, plates or random needles. A stone holds up to four.";
+                hint: InclusionFamiliesModel.add_hint;
                 fill: Theme.surface-raised;
                 hover_fill: Theme.surface-control-hover;
                 font_size: 10px;
@@ -94,7 +99,9 @@ export component MaterialInclusionFamilies inherits VerticalLayout {
             wrap: word-wrap;
         }
 
-        for row[i] in InclusionFamiliesModel.rows : Rectangle {
+        for row[i] in InclusionFamiliesModel.rows : family_row := Rectangle {
+            // The caption of the family; the name of each of its controls starts with it.
+            property <string> family: "Family \{i + 1}";
             background: Theme.surface-raised;
             border-radius: Theme.radius-sm;
             VerticalLayout {
@@ -104,21 +111,30 @@ export component MaterialInclusionFamilies inherits VerticalLayout {
                 HorizontalLayout {
                     spacing: 8px;
                     Text {
-                        text: "Family \{i + 1}";
+                        text: family_row.family;
                         font-size: 11px;
                         font-weight: 700;
                         color: Theme.text-primary;
                         vertical-alignment: center;
                         horizontal-stretch: 1;
                     }
-                    ActionButton {
-                        width: 70px;
+                    family_remove := ActionButton {
+                        width: max(70px, self.natural_width);
                         height: 22px;
                         text: "Remove";
+                        reader_label: "Remove " + family_row.family;
                         hint: "Remove this family from the material.";
                         font_size: 10px;
                         ink: Theme.danger;
-                        clicked => { InclusionFamiliesModel.remove_family(i); }
+                        clicked => {
+                            // Read before the removal: the row is the last one.
+                            let last = i == InclusionFamiliesModel.rows.length - 1;
+                            root.was_used = true;
+                            InclusionFamiliesModel.remove_family(i);
+                            // "Add Family" is greyed with every family in use until one is
+                            // gone, so it is focused after the removal.
+                            if last { add_family_button.focus(); }
+                        }
                     }
                 }
 
@@ -126,11 +142,13 @@ export component MaterialInclusionFamilies inherits VerticalLayout {
                     label: "Kind";
                     tooltip: "Needles scatter light into a cone around their axis. Plates reflect like tiny mirrors. Random needles point every way, like the rutile in rutilated quartz.";
                     label_width: 70px;
-                    ComboBox {
-                        model: ["Needles", "Plates", "Random Needles"];
-                        current-index: row.kind;
-                        accessible-label: "Inclusion Family Kind";
-                        selected(value) => { InclusionFamiliesModel.edit_family(i, 0, self.current-index); }
+                    family_kind := FollowCombo {
+                        options: ["Needles", "Plates", "Random Needles"];
+                        index: row.kind;
+                        label: family_row.family + " Kind";
+                        hint: "Needles scatter light into a cone around their axis. Plates reflect like tiny mirrors. Random needles point every way, like the rutile in rutilated quartz.";
+                        show_hint: false;
+                        picked(pick) => { InclusionFamiliesModel.edit_family(i, 0, pick); }
                     }
                 }
 
@@ -138,11 +156,13 @@ export component MaterialInclusionFamilies inherits VerticalLayout {
                     label: row.kind == 1 ? "Plate Normal" : "Needle Axis";
                     tooltip: "The direction of the needles, or the direction a plate faces, measured in the crystal. The crystal axis is the one set in the Crystal Axis row above.";
                     label_width: 70px;
-                    ComboBox {
-                        model: ["Along the Crystal Axis", "In the Basal Plane", "Along the Alpha Axis", "Tilted"];
-                        current-index: row.dir;
-                        accessible-label: "Inclusion Family Direction";
-                        selected(value) => { InclusionFamiliesModel.edit_family(i, 1, self.current-index); }
+                    family_direction := FollowCombo {
+                        options: ["Along the Crystal Axis", "In the Basal Plane", "Along the Alpha Axis", "Tilted"];
+                        index: row.dir;
+                        label: family_row.family + " Direction";
+                        hint: "The direction of the needles, or the direction a plate faces, measured in the crystal. The crystal axis is the one set in the Crystal Axis row above.";
+                        show_hint: false;
+                        picked(pick) => { InclusionFamiliesModel.edit_family(i, 1, pick); }
                     }
                 }
 
@@ -150,11 +170,13 @@ export component MaterialInclusionFamilies inherits VerticalLayout {
                     label: "Turn (°)";
                     tooltip: "Turn around the crystal axis, from the reference direction, in degrees.";
                     label_width: 70px;
-                    SpinBox {
+                    family_turn := FollowSpin {
                         minimum: 0;
                         maximum: 360;
                         value: Math.round(row.turn);
-                        accessible-label: "Inclusion Family Turn in Degrees";
+                        label: family_row.family + " Turn in Degrees";
+                        hint: "Turn around the crystal axis, from the reference direction, in degrees.";
+                        show_hint: false;
                         edited(v) => { InclusionFamiliesModel.edit_family(i, 3, v); }
                     }
                 }
@@ -163,11 +185,13 @@ export component MaterialInclusionFamilies inherits VerticalLayout {
                     label: "Tilt (°)";
                     tooltip: "Angle from the crystal axis, in degrees.";
                     label_width: 70px;
-                    SpinBox {
+                    family_tilt := FollowSpin {
                         minimum: 0;
                         maximum: 90;
                         value: Math.round(row.tilt);
-                        accessible-label: "Inclusion Family Tilt in Degrees";
+                        label: family_row.family + " Tilt in Degrees";
+                        hint: "Angle from the crystal axis, in degrees.";
+                        show_hint: false;
                         edited(v) => { InclusionFamiliesModel.edit_family(i, 4, v); }
                     }
                 }
@@ -176,12 +200,15 @@ export component MaterialInclusionFamilies inherits VerticalLayout {
                     label: "Density";
                     tooltip: "How strongly this family scatters light. The design's Density slider scales it further.";
                     label_width: 70px;
-                    Slider {
+                    family_density := ValueSlider {
                         minimum: 0.01;
                         maximum: 1.0;
+                        step: 0.01;
+                        fine_step: 0.01;
                         value: row.strength;
-                        accessible-label: "Inclusion Family Density";
-                        changed(v) => { InclusionFamiliesModel.edit_family(i, 5, v); }
+                        value_text: "\{Math.round(row.strength * 100) / 100}";
+                        label: family_row.family + " Density";
+                        moved(v) => { InclusionFamiliesModel.edit_family(i, 5, v); }
                     }
                     Text {
                         width: 34px;
@@ -196,11 +223,13 @@ export component MaterialInclusionFamilies inherits VerticalLayout {
                     label: "Color";
                     tooltip: "The color of the scattered light. Fine silk looks bluish; coarse silk looks gray.";
                     label_width: 70px;
-                    ComboBox {
-                        model: ["Gray", "Slightly Blue", "Blue", "Strong Blue"];
-                        current-index: row.color;
-                        accessible-label: "Inclusion Family Color";
-                        selected(value) => { InclusionFamiliesModel.edit_family(i, 2, self.current-index); }
+                    family_color := FollowCombo {
+                        options: ["Gray", "Slightly Blue", "Blue", "Strong Blue"];
+                        index: row.color;
+                        label: family_row.family + " Color";
+                        hint: "The color of the scattered light. Fine silk looks bluish; coarse silk looks gray.";
+                        show_hint: false;
+                        picked(pick) => { InclusionFamiliesModel.edit_family(i, 2, pick); }
                     }
                 }
 
@@ -210,12 +239,16 @@ export component MaterialInclusionFamilies inherits VerticalLayout {
                         ? "How wide the mirror-like flash of the plates is."
                         : "How wide the cone of scattered light is. A small value gives a sharp streak, a large one a soft glow.";
                     label_width: 70px;
-                    Slider {
+                    family_width := ValueSlider {
                         minimum: 0.005;
                         maximum: 0.8;
+                        // Use the same grid for the limits and the usual 0.150 width.
+                        step: 0.005;
+                        fine_step: 0.005;
                         value: row.cone;
-                        accessible-label: "Inclusion Family Cone Width";
-                        changed(v) => { InclusionFamiliesModel.edit_family(i, 6, v); }
+                        value_text: "\{Math.round(row.cone * 1000) / 1000}";
+                        label: family_row.family + (row.kind == 1 ? " Gloss Width" : " Cone Width");
+                        moved(v) => { InclusionFamiliesModel.edit_family(i, 6, v); }
                     }
                     Text {
                         width: 34px;
@@ -230,12 +263,15 @@ export component MaterialInclusionFamilies inherits VerticalLayout {
                     label: "Forwardness";
                     tooltip: "How far the scattered light is thrown forward along the needle's cone. 0 spreads it evenly around the cone.";
                     label_width: 70px;
-                    Slider {
+                    family_forwardness := ValueSlider {
                         minimum: 0.0;
                         maximum: 0.95;
+                        step: 0.01;
+                        fine_step: 0.01;
                         value: row.forward;
-                        accessible-label: "Inclusion Family Forwardness";
-                        changed(v) => { InclusionFamiliesModel.edit_family(i, 7, v); }
+                        value_text: "\{Math.round(row.forward * 100) / 100}";
+                        label: family_row.family + " Forwardness";
+                        moved(v) => { InclusionFamiliesModel.edit_family(i, 7, v); }
                     }
                     Text {
                         width: 34px;

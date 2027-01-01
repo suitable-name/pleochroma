@@ -1,6 +1,9 @@
 //! The types of the direct-invoke table: one [`Row`] per global callback.
 
-use pleochroma_cut::{CompareWindow, HelpWindow, MainWindow, RoughPlannerWindow};
+use pleochroma_cut::{
+    CompareWindow, HelpWindow, MainWindow, RoughPlannerWindow,
+    harness_effects::judges::captures::Captures,
+};
 
 /// The state a group of rows runs in; the app is relaunched into it once per group (and again
 /// before every `fresh` row).
@@ -8,8 +11,8 @@ use pleochroma_cut::{CompareWindow, HelpWindow, MainWindow, RoughPlannerWindow};
 pub enum Setup {
     /// The freshly started app: no design, an empty library.
     Startup,
-    /// The four fixture designs in the library, the first one selected (the click has opened it
-    /// for editing: see `setups::wait_click_open`).
+    /// The fixture designs (`support::library_designs`: at least two) in the library, the first
+    /// one selected. The click has opened it for editing: see `setups::wait_click_open`.
     Library,
     /// `Library`, plus the first design in the editor (opened by the click; Load Selected when the
     /// click held back).
@@ -76,6 +79,8 @@ pub struct Row {
     pub fresh: bool,
     /// The call.
     pub invoke: Invoke,
+    /// What the call hands to the captured clipboard or opener.
+    pub captures: Captures,
 }
 
 impl Row {
@@ -92,8 +97,8 @@ impl Row {
     }
 }
 
-/// Builds a `&[Row]` of [`Invoke::Checked`] rows from `Model.method => function;` lines. A checked
-/// row replaces the generated row with the same key (see `all_rows`).
+/// Builds a `&[Row]` of [`Invoke::Checked`] rows from `Model.method => function;` lines. A
+/// callback with a checked row has no generated row.
 macro_rules! checked_rows {
     ($setup:ident, $fresh:expr;
      $( $model:ident . $method:ident => $check:path ; )*) => {
@@ -103,15 +108,27 @@ macro_rules! checked_rows {
             setup: Setup::$setup,
             fresh: $fresh,
             invoke: Invoke::Checked($check),
+            captures: pleochroma_cut::harness_effects::judges::captures::Captures::ItsOwnCheck,
         } ),* ]
     };
 }
 
-/// Builds a `&[Row]` from `Model.invoke_method(args);` lines. `$win` is the window type the
-/// closures take, `$variant` the [`Invoke`] variant, `$setup` the [`Setup`] variant.
+/// The capture of a line of `rows!`; nothing when the line names none.
+macro_rules! captures {
+    () => {
+        pleochroma_cut::harness_effects::judges::captures::Captures::Nothing
+    };
+    ($captures:expr) => {
+        $captures
+    };
+}
+
+/// Builds a `&[Row]` from `Model.invoke_method(args);` lines, each optionally ending in
+/// `=> Captures::..` for what the call copies or opens. `$win` is the window type the closures
+/// take, `$variant` the [`Invoke`] variant, `$setup` the [`Setup`] variant.
 macro_rules! rows {
     ($win:ident, $variant:ident, $setup:ident, $fresh:expr;
-     $( $model:ident . $method:ident ( $($arg:expr),* ) ; )*) => {
+     $( $model:ident . $method:ident ( $($arg:expr),* $(,)? ) $( => $captures:expr )? ; )*) => {
         &[ $( Row {
             model: stringify!($model),
             callback: stringify!($method),
@@ -120,6 +137,7 @@ macro_rules! rows {
             invoke: Invoke::$variant(|w: &$win| {
                 std::hint::black_box(w.global::<$model>().$method($($arg),*));
             }),
+            captures: captures!($($captures)?),
         } ),* ]
     };
 }

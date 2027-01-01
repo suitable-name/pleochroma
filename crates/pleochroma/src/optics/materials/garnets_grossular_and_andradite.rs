@@ -17,7 +17,7 @@ impl GemMaterial {
         vec![
             // Grossular (Tsavorite variety, Ca3Al2(SiO4)3:V/Cr): n_d=1.734, B-G 0.028
             // -> Delta n(F-C) = 0.01621, A=1.734-0.008486/0.5893^2=1.709564,
-            // B=0.008486. Abbe V_d~45.71.
+            // B=0.008486. Abbe V_d = 0.734 / 0.01621 = 45.28.
             Self {
                 name: "Grossular Garnet (Tsavorite)".to_string(),
                 crystal_system: CrystalSystem::Cubic,
@@ -36,12 +36,16 @@ impl GemMaterial {
                 // stored peaks are 0.25 x the sample's vanadium times that path: the fit of the
                 // CSV gives 2.21 mm = 0.25 x 8.83 mm). The per-model-unit tensor is that fit times
                 // 9.905 / 8.8 (the face-up path of one model unit over the fitted path), so the
-                // stone renders the measured density. Peaks are halved from the sample's vanadium (0.25 x it), and the
-                // `.scaled(0.7)` applies on top: 0.175 x the sample's vanadium.
-                // Swatch (7 mm, D65): L*80 C*62 h 137.
-                // The strength is set by the median hue of dealer photos (139). Saturation is
-                // a little below the x 1 render (s_uv 0.88 against 1.11) because tsavorite is
-                // sold small, and the shorter paths of those stones are not the 7 mm reference.
+                // stone renders the measured density. Peaks are halved from the sample's vanadium
+                // (0.25 x it), and the `.scaled(0.7)` applies on top: 0.175 x the sample's
+                // vanadium.
+                // Swatch (7 mm, D65): L*77.7 C*65.6 h 137.5.
+                // The `.scaled(0.7)` comes from dealer photos of tsavorite (median hue 139,
+                // CIELUV saturation s_uv 0.88). It was chosen on renders of the fitted-path
+                // tensor (x 1 gave s_uv 1.11, x 0.7 gave 0.92; x 0.63 matched) and rounded
+                // toward 1, because tsavorite is sold small and those stones have shorter
+                // paths than the 7 mm reference. Both render figures predate the 9.905 / 8.8
+                // path factor and are not this entry's.
                 // Calibration record: docs/chromophores/calibration-records.md#tsavorite
                 // Calibration record: docs/chromophores/calibration-records.md#saturation-round-2026-11-04
                 absorption: AbsorptionTensor::isotropic(vec![
@@ -85,13 +89,13 @@ impl GemMaterial {
                 // windows. Eight energy-Gaussian bands fitted to the sum of THREE components:
                 // two measured and one tuned. Measured: the Russian demantoid slab (Caltech
                 // GIA 2952, `caltech_demantoid_gia2952_2p5mm.csv`) at 0.19 x and the Topazolite
-                // variant (Fe3+ andradite GRR 48, Fe3+ only) at 0.15 x, in the units of the
-                // dealer-photo mix of 2026-11-03 (0.15 x and 0.35 x, then x 0.35, which is gone).
+                // variant (Fe3+ andradite GRR 48, Fe3+ only) at 0.15 x, in the units of a
+                // dealer-photo mix (0.15 x and 0.35 x, then x 0.35) that is not part of the entry.
                 // TUNED, NOT MEASURED: one extra energy Gaussian at 613 nm, FWHM 4880 cm^-1, peak
                 // 0.473 per model unit, a Cr3+-region stand-in with no spectrum behind it. It
                 // takes yellow-orange light out of the stone to lower the chroma at constant hue:
                 // the two measured spectra alone cannot reach the target, which is the CIELAB
-                // midpoint of the slab alone (L*41 C*92 h 140, 2026-10-19) and the dealer-photo
+                // midpoint of the slab alone (L*41 C*92 h 140) and the dealer-photo
                 // mix (L*85 C*59 h 115). Target L*63 a*-47.7 b*56.3 (C*74 h 130); the three
                 // strengths were solved together for L*, a*, b*. Swatch L*63.0 C*73.8 h 130.2
                 // (dE2000 0.03 from the target; the eight-band fit is 0.005 from the sum).

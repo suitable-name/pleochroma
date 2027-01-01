@@ -6,14 +6,21 @@
 
 use std::sync::Arc;
 
-use pleochroma::renderer::env_map::EnvironmentMap;
+use pleochroma::{
+    color::metrics::figure_head_deg,
+    optics::raytracer::{LightingPreset, camera::FACE_UP_PITCH},
+    renderer::env_map::EnvironmentMap,
+};
 use pleochroma_web_core::{
-    scene::SceneSpec,
+    scene::{LightingSpec, SceneSpec},
     settings::{SceneInputs, render_material, scene_spec_with_frosting},
 };
 
 use super::Kind;
-use crate::{app_state::AppState, design_props::render_settings};
+use crate::{
+    app_state::AppState,
+    design_props::{narrow, render_settings},
+};
 
 /// Every custom material of the session: those opened files brought, then those made in
 /// the Stone tab (a name in both lists counts once).
@@ -35,8 +42,14 @@ pub(super) struct Inputs {
 
 /// The scene the Checks tab measures, from the current solve, material and lighting.
 ///
-/// The pose is the renderer's default camera (about 66 degrees, near face-up, as on the
-/// desktop): the numbers describe the stone, not the angle the viewport happens to show.
+/// The pose is that of the ratings, table up (yaw 0, [`FACE_UP_PITCH`]), whatever the
+/// picture's camera shows: the numbers describe the stone and are the rated figures under
+/// the Grading tray. The tilt sweep moves the camera itself and ignores this pose.
+///
+/// Under an HDR map that turns with the camera, the reading takes the turn of its own
+/// camera, the one at yaw 0: the map's own turn and no more. So orbiting the picture moves
+/// no figure, and the Turns with the Camera switch moves them only through the map turn it
+/// rewrites to keep the picture.
 ///
 /// # Errors
 ///
@@ -61,9 +74,10 @@ pub(super) fn scene_inputs(state: &AppState) -> Result<Inputs, String> {
     let hdr = state.hdr.active();
     // The finishes travel with the scene: the metrics pass and the tilt sweep both score the
     // frosted facets.
-    let spec = scene_spec_with_frosting(
+    let mut spec = scene_spec_with_frosting(
         &settings,
         &SceneInputs {
+            library: &[],
             planes,
             material: &material,
             custom_materials: &customs,
@@ -73,6 +87,8 @@ pub(super) fn scene_inputs(state: &AppState) -> Result<Inputs, String> {
         },
         &state.session.design.frosted_planes_from_solved(tiers),
     );
+    spec.camera.yaw = 0.0;
+    spec.camera.pitch = FACE_UP_PITCH;
     let (tools, _) = state
         .session
         .design
@@ -96,37 +112,117 @@ pub struct Key {
     /// stone as oriented.
     axis: [u32; 3],
     c_axis_on: bool,
-    /// The lighting rig (metrics only: the tilt sweep is scored under the tilt standard).
-    preset: String,
-    /// The light position (metrics only, as `preset`).
-    light: [u32; 2],
-    /// [`crate::hdr::HdrState::identity`] (metrics only).
-    hdr: usize,
-    /// The HDR map's turn in degrees (as bits) and whether it follows the camera (metrics
-    /// only: the tilt sweep never uses the map).
-    hdr_turn: [u32; 2],
+    /// What lights the view and where its head is (metrics only: the tilt sweep is scored
+    /// under the tilt standard).
+    light: LightKey,
     /// The frosted-girdle toggle and the design's frosted planes (both measurements score the
     /// frosted stone, so both keys carry them).
     frosting: (bool, Vec<u32>),
     customs: crate::operations::InputFingerprint,
 }
 
+/// The parts of the lighting that move the figures of the view; all empty for the tilt
+/// sweep.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct LightKey {
+    /// The preset (`LightingPreset::index`); `None` under a loaded HDR map. The Contrast
+    /// view counts as the Grading tray, whose figures it has.
+    preset: Option<i32>,
+    /// The light position of a rig that the light moves: zero under the Grading tray (and the
+    /// Contrast view), whose standard sky stays with the viewer, and under a map.
+    pose: [u32; 2],
+    /// The head shadow the figures are scored with ([`figure_head_deg`]); zero for a
+    /// lighting whose figures have none.
+    head: u32,
+    /// [`crate::hdr::HdrState::identity`].
+    map: usize,
+    /// The turn of the chosen map in degrees (as bits); zero without one. A map that follows
+    /// the camera adds nothing: the figures are those of the camera at yaw 0.
+    turn: u32,
+    /// The file name of the loaded map, for the caption of the reading stored under this key.
+    map_name: Option<Arc<str>>,
+}
+
+impl LightKey {
+    /// The key of the lighting `spec` for the map `identity`, its turn `turn_deg` and its
+    /// file name `map_name`.
+    fn new(
+        spec: &LightingSpec,
+        identity: usize,
+        turn_deg: f32,
+        map_name: Option<Arc<str>>,
+    ) -> Self {
+        let turn = if identity == 0 { 0 } else { turn_deg.to_bits() };
+        // An identity above 1 is a loaded map, which lights the view alone. At 1 the map is
+        // chosen but not loaded, and the preset still counts.
+        if identity > 1 {
+            return Self {
+                map: identity,
+                turn,
+                map_name,
+                ..Self::default()
+            };
+        }
+        let preset = LightingPreset::from_index(spec.preset_index);
+        let head = figure_head_deg(
+            &preset
+                .studio(1.0, spec.light_yaw, spec.light_pitch)
+                .with_head_shadow(spec.head_shadow_deg),
+        )
+        .map_or(0, f32::to_bits);
+        let (preset, pose) = if preset.stays_with_viewer() {
+            (LightingPreset::IsoHemisphere, [0, 0])
+        } else {
+            (
+                preset,
+                [spec.light_yaw.to_bits(), spec.light_pitch.to_bits()],
+            )
+        };
+        Self {
+            preset: Some(preset.index()),
+            pose,
+            head,
+            map: identity,
+            turn,
+            // The preset lights this reading, whatever map is chosen.
+            map_name: None,
+        }
+    }
+}
+
 impl Key {
+    /// The file name of the map in this key, `None` for a preset or a map without a name.
+    pub(super) fn map_name(&self) -> Option<&str> {
+        self.light.map_name.as_deref()
+    }
+
     /// The key of `kind` for the app as it stands, `None` while no solve is current.
     ///
-    /// The tilt sweep ignores inclusions, edge rounding, the lighting rig, the light position,
-    /// the HDR map and its turn (it is scored under the tilt standard), so those parts of its
-    /// key stay empty and changing them does not stale its curves. It does honour
-    /// the crystal orientation (the axis and the Second Axis), so those are part of the tilt
-    /// key too. The frosting is part of both keys: the metrics pass scores the frosted stone
-    /// as the tilt sweep does.
+    /// The tilt sweep ignores inclusions, edge rounding, the lighting rig, the light
+    /// position, the head shadow, the HDR map and its turn (it is scored under the tilt
+    /// standard), so those parts of its key stay empty and changing them does not stale its
+    /// curves. Of the lighting the metrics key holds what moves the figures of the view and
+    /// no more. The crystal orientation (the axis and the Second Axis) and the frosting are
+    /// part of both keys. A design edit moves the generation, which is part of both.
     pub(super) fn new(state: &AppState, kind: Kind) -> Option<Self> {
         let generation = state.session.current_generation();
         state.solve.current_planes(generation)?;
         let tiers = state.solve.current_tiers(generation)?;
         let settings = render_settings(state, true);
+        // The inclusion haze, edge rounding and frosted girdle belong to the design.
+        let effects = state.session.design.render_effects;
         let metrics = kind == Kind::Metrics;
         let effect = |on: bool, value: f32| if on { value.to_bits() } else { 0 };
+        let light = if metrics {
+            LightKey::new(
+                &settings.lighting_spec(),
+                state.hdr.identity(),
+                settings.hdr_yaw_deg,
+                state.hdr.name(),
+            )
+        } else {
+            LightKey::default()
+        };
         Some(Self {
             document: state.operations.document_id(),
             generation,
@@ -134,43 +230,22 @@ impl Key {
             linked: settings.link_material,
             stone_width: settings.stone_width_mm.to_bits(),
             effects: [
-                effect(metrics, settings.inclusion_sigma_s),
-                effect(metrics, settings.edge_rounding_radius),
+                effect(metrics, narrow(effects.inclusion_sigma_s)),
+                effect(metrics, narrow(effects.edge_rounding_radius)),
             ],
             axis: [
-                effect(settings.c_axis_override, settings.c_axis_tilt_deg),
-                effect(settings.c_axis_override, settings.c_axis_azimuth_deg),
-                if settings.c_axis_override && settings.c_axis_second_on {
+                effect(settings.axis.c_axis_override, settings.c_axis_tilt_deg),
+                effect(settings.axis.c_axis_override, settings.c_axis_azimuth_deg),
+                if settings.axis.c_axis_override && settings.axis.c_axis_second_on {
                     settings.c_axis_second_deg.to_bits()
                 } else {
                     u32::MAX
                 },
             ],
-            c_axis_on: settings.c_axis_override,
-            preset: if metrics {
-                settings.lighting
-            } else {
-                String::new()
-            },
-            light: if metrics {
-                [
-                    settings.light_yaw_deg.to_bits(),
-                    settings.light_pitch_deg.to_bits(),
-                ]
-            } else {
-                [0, 0]
-            },
-            hdr: if metrics { state.hdr.identity() } else { 0 },
-            hdr_turn: if metrics {
-                [
-                    settings.hdr_yaw_deg.to_bits(),
-                    u32::from(settings.hdr_follows_camera),
-                ]
-            } else {
-                [0, 0]
-            },
+            c_axis_on: settings.axis.c_axis_override,
+            light,
             frosting: (
-                settings.frosted_girdle,
+                effects.girdle_frosted,
                 state.session.design.frosted_planes_from_solved(tiers),
             ),
             customs: crate::operations::InputFingerprint::from_parts([serde_json::to_vec(

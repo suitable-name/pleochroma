@@ -3,25 +3,19 @@
 //! and the inline angle commit.
 
 use super::*;
+use crate::{
+    session::tests::saved::{seed_pending_notice, session_state},
+    test_support::{imported, named, tier},
+    view_model::live_margin::relation_angle_deg,
+};
 use pleochroma::geometry::meet_solver::MeetConstraint;
-use pleochroma_cut_core::{ConstraintTier, EditRefusal, PreformSpec};
-use pleochroma_formats::asc::is_asc_safe_tier_name;
+use pleochroma_cut_core::PreformSpec;
 
-fn tier(name: &str, angle_deg: f64, constraint: MeetConstraint) -> ConstraintTier {
-    ConstraintTier {
-        angle_deg,
-        name: name.to_string(),
-        indices: vec![0.0, 12.0, 24.0, 36.0, 48.0, 60.0, 72.0, 84.0],
-        constraint,
-        imported_meet: None,
-        original_notes: None,
-        detached: Vec::new(),
-    }
-}
-
-fn named(names: &[&str]) -> MeetConstraint {
-    MeetConstraint::MeetNamed(names.iter().map(|name| (*name).to_string()).collect())
-}
+mod adopt;
+mod copies;
+mod generated_meets;
+mod ladder;
+mod mirror_reason;
 
 fn fresh_session() -> EditorSession {
     let spec = crate::loading::parse_new_design_form(
@@ -44,6 +38,7 @@ fn session_with_two_tiers() -> EditorSession {
         .design
         .tiers
         .push(tier("P1", -41.0, MeetConstraint::ScaleReference(0.9)));
+    session.design.ensure_tier_ids();
     session
 }
 
@@ -78,22 +73,6 @@ fn selection_follows_a_removal() {
     assert_eq!(selection_after_remove(Some(3), 2), Some(2));
     assert_eq!(selection_after_remove(Some(1), 2), Some(1));
     assert_eq!(selection_after_remove(None, 2), None);
-}
-
-#[test]
-fn duplicate_inserts_after_the_source_with_a_counted_name() {
-    let mut session = session_with_two_tiers();
-    let outcome = session.duplicate_tier(0).unwrap().expect("tier 0 exists");
-    assert_eq!(outcome.new_index, 1);
-    assert_eq!(outcome.source_label, "C1");
-    assert_eq!(outcome.duplicate_label, "C1 (2)");
-    assert_eq!(session.design.tiers[1].name, "C1 (2)");
-    assert!(session.design.tiers[1].imported_meet.is_none());
-    assert_eq!(session.design.tiers.len(), 3);
-    assert!(session.duplicate_tier(9).unwrap().is_none());
-    // One undo step.
-    session.undo().unwrap();
-    assert_eq!(session.design.tiers.len(), 2);
 }
 
 #[test]
@@ -144,6 +123,51 @@ fn removing_a_met_tier_is_refused_and_names_the_dependants() {
 }
 
 #[test]
+fn removing_a_tier_named_only_in_an_imported_meet_is_refused() {
+    let mut session = session_with_two_tiers();
+    let pinned = session.design.tiers[1].clone();
+    session
+        .apply(Edit::ModifyTier {
+            index: 1,
+            tier: imported(pinned.clone(), named(&["C1"])),
+        })
+        .unwrap();
+    session.multi_selected.insert(0);
+    seed_pending_notice(&mut session);
+    let before = session_state(&session);
+    assert_eq!(session.design.tiers[1].imported_meet, Some(named(&["C1"])));
+    assert!(matches!(
+        session.remove_tier(0),
+        Err(RemoveTierError::HasDependants { dependants, .. }) if dependants == [1]
+    ));
+    assert_eq!(session_state(&session), before);
+    assert!(matches!(
+        session.remove_multi_selected(),
+        Err(RemoveTierError::HasDependants { dependants, .. }) if dependants == [1]
+    ));
+    assert_eq!(session_state(&session), before);
+
+    let original = session.design.clone();
+    let steps = session.history_position();
+    session.remove_tier_with(0, true).unwrap();
+    assert_eq!(session.history_position(), steps + 1);
+    assert_eq!(
+        session.design.tiers,
+        [imported(pinned, MeetConstraint::MeetExisting)]
+    );
+    assert_eq!(session.design.tier_ids, [original.tier_ids[1]]);
+    assert!(session.take_relation_notice().is_none());
+    let after = session.design.clone();
+    session.undo().unwrap().unwrap();
+    assert_eq!(session.design, original);
+    assert_eq!(session.design.tier_ids, original.tier_ids);
+    assert_eq!(session.design.tiers[1].imported_meet, Some(named(&["C1"])));
+    session.redo().unwrap().unwrap();
+    assert_eq!(session.design, after);
+    assert_eq!(session.design.tier_ids, after.tier_ids);
+}
+
+#[test]
 fn a_cascading_removal_clears_the_references_in_one_undo_step() {
     let mut session = session_with_dependants();
     let removed = session.remove_tier_with(0, true).unwrap();
@@ -166,7 +190,10 @@ fn a_cascading_removal_clears_the_references_in_one_undo_step() {
 fn a_multi_delete_is_refused_while_an_unselected_tier_meets_a_selected_one() {
     let mut session = session_with_dependants();
     session.multi_selected.extend([0, 1]);
+    seed_pending_notice(&mut session);
+    let before = session_state(&session);
     let err = session.remove_multi_selected().unwrap_err();
+    assert_eq!(session_state(&session), before);
     let RemoveTierError::HasDependants { dependants, .. } = &err else {
         panic!("expected the dependants error, got {err:?}");
     };
@@ -176,7 +203,7 @@ fn a_multi_delete_is_refused_while_an_unselected_tier_meets_a_selected_one() {
 
     // Selecting the dependant too leaves nobody pointing at a removed name.
     session.multi_selected.insert(2);
-    assert_eq!(session.remove_multi_selected().unwrap(), 3);
+    assert_eq!(session.remove_multi_selected().unwrap().unwrap().count, 3);
     assert_eq!(tier_names(&session), ["C1"]);
     assert!(session.multi_selected.is_empty());
 }
@@ -185,12 +212,161 @@ fn a_multi_delete_is_refused_while_an_unselected_tier_meets_a_selected_one() {
 fn a_cascading_multi_delete_clears_the_outside_references() {
     let mut session = session_with_dependants();
     session.multi_selected.extend([0, 1]);
-    assert_eq!(session.remove_multi_selected_with(true).unwrap(), 2);
+    let removed = session.remove_multi_selected_with(true).unwrap().unwrap();
+    assert_eq!(removed.count, 2);
     assert_eq!(tier_names(&session), ["P3", "C1"]);
     assert_eq!(
         session.design.tiers[0].constraint,
         MeetConstraint::MeetExisting
     );
+}
+
+#[test]
+fn a_multi_delete_is_one_undo_step() {
+    let mut session = session_with_dependants();
+    session.multi_selected.extend([0, 1, 2]);
+    session.mark_saved();
+    seed_pending_notice(&mut session);
+    let original = session.design.clone();
+    let steps = session.history_position();
+    let generation = session.current_generation();
+    let removed = session.remove_multi_selected().unwrap().unwrap();
+    assert_eq!(removed.count, 3);
+    assert_eq!(removed.notice, None);
+    assert_eq!(removed.sentence(), "Removed 3 tiers.");
+    assert_eq!(removed.change.tier_count_before, 4);
+    assert_eq!(removed.change.tier_count_after, 1);
+    assert_eq!(removed.change.generation, generation + 1);
+    assert_eq!(session.current_generation(), generation + 1);
+    assert_eq!(session.history_position(), steps + 1);
+    assert!(session.multi_selected.is_empty());
+    assert!(session.take_relation_notice().is_none());
+    assert!(session.is_dirty());
+    assert_eq!(tier_names(&session), ["C1"]);
+    assert_eq!(session.design.tier_ids, [original.tier_ids[3]]);
+
+    session.undo().unwrap().unwrap();
+    assert_eq!(session.history_position(), steps);
+    assert!(!session.is_dirty());
+    assert_eq!(session.design, original);
+    assert_eq!(session.design.tier_ids, original.tier_ids);
+    assert_eq!(session.design.tiers[2].constraint, named(&["p1", "P2"]));
+
+    // The next undo is the fixture's last addition, C1.
+    session.undo().unwrap().unwrap();
+    assert_eq!(tier_names(&session), ["P1", "P2", "P3"]);
+    session.redo().unwrap().unwrap();
+    assert_eq!(session.design, original);
+    assert_eq!(session.design.tier_ids, original.tier_ids);
+    session.redo().unwrap().unwrap();
+    assert_eq!(tier_names(&session), ["C1"]);
+    assert_eq!(session.design.tier_ids, [original.tier_ids[3]]);
+    assert!(session.is_dirty());
+}
+
+#[test]
+fn a_failed_multi_delete_changes_nothing() {
+    for cascade in [false, true] {
+        let mut session = session_with_dependants();
+        session.mark_saved();
+        seed_pending_notice(&mut session);
+        let empty = session_state(&session);
+        assert_eq!(session.remove_multi_selected_with(cascade), Ok(None));
+        assert_eq!(session_state(&session), empty);
+        for selection in [vec![9], vec![0, 9], vec![3, 9]] {
+            session.multi_selected = selection.into_iter().collect();
+            let before = session_state(&session);
+            let error = session.remove_multi_selected_with(cascade).unwrap_err();
+            let expected = SessionEditError::Edit(EditError::at(9, 4));
+            assert_eq!(error, RemoveTierError::Edit(expected.clone()));
+            assert_eq!(
+                std::error::Error::source(&error)
+                    .and_then(|e| e.downcast_ref::<SessionEditError>()),
+                Some(&expected)
+            );
+            assert_eq!(session_state(&session), before);
+        }
+        assert!(session.take_relation_notice().is_some());
+    }
+}
+
+#[test]
+fn the_multi_delete_sentence_counts_and_carries_the_notice() {
+    let mut session = session_with_two_tiers();
+    session.multi_selected.insert(1);
+    let removed = session.remove_multi_selected().unwrap().unwrap();
+    assert_eq!(removed.count, 1);
+    assert_eq!(removed.notice, None);
+    assert_eq!(removed.sentence(), "Removed 1 tier.");
+
+    seed_pending_notice(&mut session);
+    let notice = session.take_relation_notice().unwrap();
+    let expected = format!("Removed 1 tier. {notice}");
+    let with_notice = RemovedTiers {
+        notice: Some(notice),
+        ..removed
+    };
+    assert_eq!(with_notice.sentence(), expected);
+}
+
+#[test]
+fn a_cascade_rewrites_both_meets_against_the_entire_selection() {
+    let mut session = fresh_session();
+    let pinned = |name| tier(name, -40.0, MeetConstraint::ScaleReference(0.5));
+    let tiers = [
+        pinned("A"),
+        pinned("B"),
+        pinned("C"),
+        pinned("A-B"),
+        imported(tier("X", 40.0, named(&["A-B-C", "A-B"])), named(&["A-B-C"])),
+    ];
+    for (index, tier) in tiers.into_iter().enumerate() {
+        session.apply(Edit::AddTier { index, tier }).unwrap();
+    }
+    session.multi_selected.insert(2);
+    seed_pending_notice(&mut session);
+    let before = session_state(&session);
+    // Removing only C would turn the shortened compound into the unrelated tier A-B.
+    let plan = MeetPlanError::Binding {
+        index: 4,
+        token: "A-B".to_string(),
+    };
+    for multiple in [false, true] {
+        let error = if multiple {
+            session.remove_multi_selected_with(true).unwrap_err()
+        } else {
+            session.remove_tier_with(2, true).unwrap_err()
+        };
+        assert_eq!(error, RemoveTierError::Plan(plan.clone()));
+        assert_eq!(
+            std::error::Error::source(&error).and_then(|e| e.downcast_ref::<MeetPlanError>()),
+            Some(&plan)
+        );
+        assert_eq!(session_state(&session), before);
+    }
+
+    session.multi_selected.insert(0);
+    let original = session.design.clone();
+    let steps = session.history_position();
+    let removed = session.remove_multi_selected_with(true).unwrap().unwrap();
+    assert_eq!(removed.count, 2);
+    assert_eq!(removed.notice, None);
+    assert_eq!(session.history_position(), steps + 1);
+    assert_eq!(tier_names(&session), ["B", "A-B", "X"]);
+    assert_eq!(session.design.tiers[2].constraint, named(&["B", "A-B"]));
+    assert_eq!(session.design.tiers[2].imported_meet, Some(named(&["B"])));
+    let after = session.design.clone();
+    session.undo().unwrap().unwrap();
+    assert_eq!(session.design, original);
+    assert_eq!(session.design.tier_ids, original.tier_ids);
+    assert_eq!(
+        session.design.tiers[4].imported_meet,
+        Some(named(&["A-B-C"]))
+    );
+    session.redo().unwrap().unwrap();
+    assert_eq!(session.design, after);
+    assert_eq!(session.design.tier_ids, after.tier_ids);
+    assert_eq!(session.design.tiers[2].imported_meet, Some(named(&["B"])));
 }
 
 #[test]
@@ -201,208 +377,6 @@ fn move_stops_at_the_ends() {
     let moved = session.move_tier(0, 1).unwrap().expect("can move down");
     assert_eq!(moved.target, 1);
     assert_eq!(session.design.tiers[1].name, "C1");
-}
-
-/// C1, C2 and C3 (crown) and P1 (the pavilion's only tier), all pinned to a depth; C1, C2 and
-/// P1 with a meet their file stated.
-fn session_with_imported_tiers() -> EditorSession {
-    let mut session = fresh_session();
-    for (name, angle_deg, mast, stated) in [
-        ("C1", 41.0, 0.5, true),
-        ("C2", 30.0, 0.4, true),
-        ("C3", 20.0, 0.3, false),
-        ("P1", -41.0, 0.9, true),
-    ] {
-        let mut added = tier(name, angle_deg, MeetConstraint::ScaleReference(mast));
-        if stated {
-            added.imported_meet = Some(MeetConstraint::MeetExisting);
-        }
-        session.design.tiers.push(added);
-    }
-    session
-}
-
-/// Which tiers of the session are pinned to a depth, in tier order.
-fn pinned(session: &EditorSession) -> Vec<bool> {
-    session
-        .design
-        .tiers
-        .iter()
-        .map(|tier| matches!(tier.constraint, MeetConstraint::ScaleReference(_)))
-        .collect()
-}
-
-#[test]
-fn adopt_switches_only_tiers_with_an_imported_meet() {
-    let mut session = session_with_imported_tiers();
-    // C3 has no meet its file stated.
-    session.multi_selected.insert(2);
-    assert_eq!(session.adopt_selected_imported_meets().unwrap(), 0);
-    // C1 and C2 switch and C3 keeps the crown's depth. P1 is the pavilion's only tier, so it
-    // stays pinned and is not counted.
-    assert_eq!(session.adopt_all_imported_meets().unwrap(), 2);
-    assert_eq!(pinned(&session), [false, false, true, true]);
-    assert_eq!(
-        session.design.tiers[0].constraint,
-        MeetConstraint::MeetExisting
-    );
-}
-
-#[test]
-fn adopt_all_leaves_the_first_pinned_tier_of_a_block_it_would_empty() {
-    let mut session = session_with_imported_tiers();
-    // Without C3 every pinned crown tier has a meet to adopt.
-    drop(session.design.tiers.remove(2));
-    assert_eq!(session.adopt_all_imported_meets().unwrap(), 1);
-    assert_eq!(pinned(&session), [true, false, true]);
-    // Only the depths the blocks keep are left: a second Adopt All says so and changes nothing.
-    let refused = session
-        .adopt_all_imported_meets()
-        .expect_err("only the kept depths are left");
-    assert_eq!(refused.reason, EditRefusal::LastFixedDepth);
-    assert_eq!(
-        refused.to_string(),
-        "Nothing is adopted: C1 and P1 are the only fixed depths of their blocks, and every \
-         block needs one."
-    );
-    assert_eq!(pinned(&session), [true, false, true]);
-}
-
-#[test]
-fn a_rows_adopt_is_refused_on_the_last_pinned_tier_of_its_block() {
-    let mut session = session_with_imported_tiers();
-    let refused = session
-        .adopt_imported_meet(3)
-        .expect_err("the pavilion would lose its only depth");
-    assert_eq!(refused.reason, EditRefusal::LastFixedDepth);
-    assert_eq!(
-        refused.to_string(),
-        "P1 stays pinned: it is the only fixed depth of the pavilion, and every block needs \
-         one. To adopt it, pin another pavilion tier to a depth first."
-    );
-    assert_eq!(pinned(&session), [true, true, true, true]);
-    // C1 adopts: C2 and C3 stay pinned.
-    assert!(session.adopt_imported_meet(0).unwrap());
-    assert_eq!(pinned(&session), [false, true, true, true]);
-    // Nothing to adopt: a tier that follows its meet, one without a meet, one that is not there.
-    assert!(!session.adopt_imported_meet(0).unwrap());
-    assert!(!session.adopt_imported_meet(2).unwrap());
-    assert!(!session.adopt_imported_meet(9).unwrap());
-}
-
-#[test]
-fn mirror_appends_the_negated_tier() {
-    let mut session = session_with_two_tiers();
-    let outcome = session
-        .mirror_tier_to_other_block(0, "'")
-        .unwrap()
-        .expect("tier 0 exists");
-    assert_eq!(outcome.new_index, 2);
-    assert!(session.design.tiers[2].angle_deg < 0.0);
-    assert_eq!(outcome.label, "C1'");
-}
-
-#[test]
-fn mirroring_twice_never_repeats_a_name() {
-    let mut session = session_with_two_tiers();
-    let first = session.mirror_tier_to_other_block(0, "'").unwrap().unwrap();
-    let second = session.mirror_tier_to_other_block(0, "'").unwrap().unwrap();
-    assert_eq!(first.label, "C1'");
-    assert_eq!(second.label, "C1'2");
-    assert_eq!(session.design.tiers[second.new_index].name, "C1'2");
-    // The label clashes case-insensitively with a tier that is only a token of a
-    // multi-name too.
-    session.design.tiers[0].name = "x/p1'".to_string();
-    let third = session.mirror_tier_to_other_block(1, "'").unwrap().unwrap();
-    assert_eq!(third.label, "P1'2");
-}
-
-#[test]
-fn a_mirrored_name_is_whitespace_free_and_an_unnamed_source_gets_a_block_name() {
-    let mut session = session_with_two_tiers();
-    session.design.tiers[0].name = "Crown Main".to_string();
-    let spaced = session
-        .mirror_tier_to_other_block(0, " a b")
-        .unwrap()
-        .unwrap();
-    assert_eq!(spaced.label, "Crown_Maina_b");
-    assert!(is_asc_safe_tier_name(&spaced.label));
-
-    session.design.tiers[1].name = String::new();
-    let unnamed = session.mirror_tier_to_other_block(1, "'").unwrap().unwrap();
-    assert_eq!(
-        unnamed.label, "C1",
-        "the mirror of a pavilion tier is a crown tier"
-    );
-    assert!(session.design.tiers[unnamed.new_index].angle_deg > 0.0);
-}
-
-#[test]
-fn generate_appends_a_ladder_in_one_step() {
-    let mut session = session_with_two_tiers();
-    let series = session
-        .generate_step_series("Step", "30", "2", 3, "0", "")
-        .unwrap();
-    assert_eq!((series.start_index, series.added), (2, 3));
-    assert_eq!(session.design.tiers.len(), 5);
-    assert_eq!(
-        tier_names(&session),
-        ["C1", "P1", "Step1", "Step2", "Step3"]
-    );
-    session.undo().unwrap();
-    assert_eq!(session.design.tiers.len(), 2);
-    assert!(
-        session
-            .generate_step_series("Step", "x", "2", 3, "0", "")
-            .is_err()
-    );
-}
-
-#[test]
-fn a_second_ladder_with_the_same_prefix_continues_the_numbering() {
-    let mut session = session_with_two_tiers();
-    session
-        .generate_step_series("Step", "30", "2", 2, "0", "")
-        .unwrap();
-    session
-        .generate_step_series("step", "20", "2", 2, "0", "")
-        .unwrap();
-    assert_eq!(
-        tier_names(&session),
-        ["C1", "P1", "Step1", "Step2", "step3", "step4"]
-    );
-}
-
-#[test]
-fn a_blank_prefix_names_the_ladder_by_block() {
-    let mut session = session_with_two_tiers();
-    session
-        .generate_step_series("", "30", "2", 2, "0", "")
-        .unwrap();
-    assert_eq!(tier_names(&session), ["C1", "P1", "C2", "C3"]);
-}
-
-#[test]
-fn generate_refuses_a_runaway_count_and_bad_angles_without_touching_the_design() {
-    let mut session = session_with_two_tiers();
-    for count in [0, 65, i32::MAX] {
-        let message = session
-            .generate_step_series("Step", "30", "1", count, "0", "")
-            .unwrap_err();
-        assert!(message.contains("1 to 64"), "{message}");
-    }
-    // 80, 85, 90, 95: past a right angle.
-    let past_ninety = session
-        .generate_step_series("Step", "80", "5", 4, "0", "")
-        .unwrap_err();
-    assert!(past_ninety.contains("Tier 4"), "{past_ninety}");
-    // -40, -10, +20: the third rung crosses into the crown block.
-    let crossing = session
-        .generate_step_series("Step", "-40", "30", 3, "0", "")
-        .unwrap_err();
-    assert!(crossing.contains("Tier 3"), "{crossing}");
-    assert_eq!(session.design.tiers.len(), 2);
-    assert_eq!(session.current_generation(), 0, "nothing was applied");
 }
 
 #[test]
@@ -481,6 +455,217 @@ fn inline_zero_keeps_the_side_of_the_tier_it_is_typed_on() {
     session.set_tier_angle_from_text(1, "+0").unwrap();
     let table = session.design.tiers[1].angle_deg;
     assert!(table == 0.0 && !table.is_sign_negative(), "{table}");
+}
+
+#[test]
+fn inline_angle_text_with_a_negative_result_is_refused_on_either_block() {
+    let mut session = session_with_two_tiers();
+    seed_pending_notice(&mut session);
+    let before = session_state(&session);
+    for (index, text) in [
+        (0, "-41"),
+        (0, "-40.5"),
+        (0, "C1 - 50"),
+        (1, "C1 - 50"),
+        (1, "-P1"),
+        (1, "-40.5 + 0"),
+    ] {
+        assert_eq!(
+            session.set_tier_angle_from_text(index, text).unwrap_err(),
+            "Angle must be more than 0: the cell takes the angle without its sign. \
+             Type -0 or +0 to move the tier to the other block.",
+            "{index} {text}"
+        );
+        assert_eq!(session_state(&session), before);
+    }
+    assert_eq!(session.design.tiers[0].angle_deg, 41.0);
+    assert_eq!(session.design.tiers[1].angle_deg, -41.0);
+    for (index, text, expected) in [
+        (0, "P1 - 2", 39.0),
+        (1, " -40.5 ", -40.5),
+        (1, "-4.1e1", -41.0),
+    ] {
+        assert!(matches!(
+            session.set_tier_angle_from_text(index, text),
+            Ok(InlineAngle::Applied(_))
+        ));
+        assert_eq!(session.design.tiers[index].angle_deg, expected, "{text}");
+    }
+}
+
+#[test]
+fn only_signed_zero_literals_change_the_inline_block() {
+    let mut session = session_with_two_tiers();
+    for (index, text, expected) in [
+        (0, "-(41 - 41)", 0.0_f64),
+        (1, "+41 - 41", -0.0),
+        (0, "-1e-500", 0.0),
+        (1, "+1e-500", -0.0),
+        (0, " -0.00 ", -0.0),
+        (1, "+0.0e2", 0.0),
+    ] {
+        session.set_tier_angle_from_text(index, text).unwrap();
+        assert_eq!(
+            session.design.tiers[index].angle_deg.to_bits(),
+            expected.to_bits(),
+            "{text}"
+        );
+    }
+    assert_eq!(session.history().len_undo(), 4);
+}
+
+#[test]
+fn the_inline_cell_copies_another_tiers_angle_by_name() {
+    let mut session = session_with_two_tiers();
+    session.design.tiers[1].angle_deg = -37.0;
+    let original = session.design.clone();
+    assert!(matches!(
+        session.set_tier_angle_from_text(1, "C1"),
+        Ok(InlineAngle::Applied(_))
+    ));
+    assert_eq!(session.design.tiers[1].angle_deg, -41.0);
+    assert!(!session.is_driven(1));
+    assert_eq!(session.history().len_undo(), 1);
+    let before = session_state(&session);
+    assert_eq!(
+        session.set_tier_angle_from_text(1, "C1"),
+        Ok(InlineAngle::NoChange)
+    );
+    assert_eq!(
+        session.set_tier_angle_from_text(1, "Q9").unwrap_err(),
+        "Angle 'Q9' cannot be calculated: there is no tier called 'Q9'."
+    );
+    assert_eq!(session_state(&session), before);
+    session.undo().unwrap().unwrap();
+    assert_eq!(session.design, original);
+    assert_eq!(session.design.tier_ids, original.tier_ids);
+    assert_eq!(session.history().len_undo(), 0);
+}
+
+#[test]
+fn inline_text_naming_a_shared_name_says_it_is_ambiguous() {
+    let mut session = session_with_two_tiers();
+    session.design.tiers[0].name = "C1/P1".into();
+    session
+        .design
+        .tiers
+        .push(tier("C2", 30.0, MeetConstraint::MeetExisting));
+    session.design.ensure_tier_ids();
+    let before = session_state(&session);
+    for (text, reason) in [
+        (
+            "P1 - 2",
+            "more than one tier is called 'P1' -- rename one of them first",
+        ),
+        (
+            "P1",
+            "more than one tier is called 'P1' -- rename one of them first",
+        ),
+        ("Q9 - 2", "there is no tier called 'Q9'"),
+    ] {
+        assert_eq!(
+            session.set_tier_angle_from_text(2, text).unwrap_err(),
+            format!("Angle '{text}' cannot be calculated: {reason}.")
+        );
+        assert_eq!(session_state(&session), before);
+    }
+}
+
+fn session_with_padded_aliases() -> EditorSession {
+    let mut session = session_with_two_tiers();
+    session.design.tiers[0].name = "C1 / MAIN / Shared".into();
+    session.design.tiers[1].name = " /  / ".into();
+    session.design.tiers.push(tier(
+        " C2 / Main / / M1 / Main Cut / Shared / ",
+        35.0,
+        MeetConstraint::ScaleReference(0.7),
+    ));
+    session
+        .design
+        .tiers
+        .push(tier("C3", 30.0, MeetConstraint::MeetExisting));
+    session.design.ensure_tier_ids();
+    session
+}
+
+#[test]
+fn padded_aliases_drive_the_same_tier_in_copies_previews_and_relations() {
+    for name in ["Main", "M1", "m1", "[Main Cut]", "[main cut]"] {
+        let mut session = session_with_padded_aliases();
+        let original = session.design.clone();
+        let driver = original.tier_ids[2];
+        let follower = original.tier_ids[3];
+        let relation = format!("={name} - 2");
+        assert_eq!(relation_angle_deg(&session.design, &relation), Some(33.0));
+        assert!(matches!(
+            session.set_tier_angle_from_text(3, name),
+            Ok(InlineAngle::Applied(_))
+        ));
+        assert_eq!(session.design.tiers[3].angle_deg, 35.0, "{name}");
+        assert!(!session.is_driven(3));
+        assert!(session.set_tier_relation(3, &relation).unwrap().is_some());
+        assert_eq!(session.design.tiers[3].angle_deg, 33.0);
+        assert_eq!(
+            session.design.tier_relations[&follower].references(),
+            BTreeSet::from([driver])
+        );
+        assert_eq!(session.design.tiers[..3], original.tiers[..3]);
+        assert_eq!(session.design.tier_ids, original.tier_ids);
+
+        // A row move changes the position of the driver, never its identity.
+        session.move_tier(2, -1).unwrap().unwrap();
+        assert_eq!(session.drivers_of(3), [1]);
+        assert_eq!(session.design.tier_ids[1], driver);
+        session.set_tier_angle_from_text(1, "39.5").unwrap();
+        assert_eq!(session.design.tiers[1].name, original.tiers[2].name);
+        assert_eq!(session.design.tiers[3].angle_deg, 37.5);
+        assert_eq!(relation_angle_deg(&session.design, &relation), Some(37.5));
+        assert_eq!(session.history().len_undo(), 4);
+
+        session.undo().unwrap().unwrap();
+        assert_eq!(session.design.tiers[1], original.tiers[2]);
+        assert_eq!(session.design.tiers[3].angle_deg, 33.0);
+        session.undo().unwrap().unwrap();
+        assert_eq!(session.drivers_of(3), [2]);
+        session.undo().unwrap().unwrap();
+        assert!(!session.is_driven(3));
+        assert_eq!(session.design.tiers[3].angle_deg, 35.0);
+        session.undo().unwrap().unwrap();
+        assert_eq!(session.design, original);
+        assert_eq!(session.design.tier_ids, original.tier_ids);
+    }
+}
+
+#[test]
+fn unusable_aliases_give_no_preview_and_leave_the_session_untouched() {
+    let mut session = session_with_padded_aliases();
+    seed_pending_notice(&mut session);
+    let before = session_state(&session);
+    for (name, reason) in [
+        (
+            "Shared",
+            "more than one tier is called 'Shared' -- rename one of them first",
+        ),
+        (
+            "main",
+            "more than one tier is called 'main' -- rename one of them first",
+        ),
+        ("Missing", "there is no tier called 'Missing'"),
+    ] {
+        let relation = format!("={name} - 2");
+        assert_eq!(relation_angle_deg(&session.design, &relation), None);
+        assert_eq!(
+            session.set_tier_angle_from_text(3, name).unwrap_err(),
+            format!("Angle '{name}' cannot be calculated: {reason}.")
+        );
+        let error = session.set_tier_relation(3, &relation).unwrap_err();
+        assert!(error.to_string().contains(reason), "{error}");
+        assert_eq!(session_state(&session), before);
+    }
+    assert_eq!(relation_angle_deg(&session.design, "=[/]"), None);
+    assert!(session.set_tier_angle_from_text(3, "[/]").is_err());
+    assert!(session.set_tier_angle_from_text(3, "=[/]").is_err());
+    assert_eq!(session_state(&session), before);
 }
 
 fn session_with_concave_fixture() -> EditorSession {

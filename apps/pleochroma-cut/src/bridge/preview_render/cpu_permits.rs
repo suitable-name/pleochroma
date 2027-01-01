@@ -1,9 +1,8 @@
-//! A process-wide permit pool bounding the CPU-fallback tracer threads of the batch
-//! preview lanes.
+//! A process-wide permit pool bounding the tracer threads a preview batch starts on the
+//! processor.
 //!
-//! The batch lanes (`gui::batch::batch_queue::local_lane_count`) share one `GpuBackend`.
-//! When the GPU is unavailable or refuses an item, each lane falls back to
-//! `export_thread::batch::render_batch_with_threads`. Unbounded, every lane spawns
+//! Two kinds of pictures are traced there: every Ray-Traced one, and a path-traced one the
+//! graphics card does not draw. Both split one picture over threads. Unbounded, every lane spawns
 //! `available_parallelism` threads: on a 16-core host, 15 lanes ran 240 threads that
 //! thrash each other's caches.
 //!
@@ -77,6 +76,21 @@ impl CpuPermits {
         drop(available);
         self.freed.notify_all();
     }
+
+    /// Registers this lane, then blocks until at least one permit is free and claims up to
+    /// `min(cores, max(1, cores / lanes))` of them.
+    ///
+    /// Called around one CPU-fallback render. The grant shrinks as lanes arrive and grows as
+    /// they leave: one active lane gets every core, and 15 lanes on 16 cores get one thread
+    /// each.
+    fn share(&self) -> CpuPermitGuard<'_> {
+        let lanes = self.lanes.fetch_add(1, Ordering::AcqRel) + 1;
+        let share = (self.capacity / lanes).max(1);
+        CpuPermitGuard {
+            pool: self,
+            held: self.acquire(share),
+        }
+    }
 }
 
 /// The pool, sized once to this machine's `available_parallelism`.
@@ -85,29 +99,99 @@ static CPU_PERMITS: LazyLock<CpuPermits> = LazyLock::new(|| {
 });
 
 /// RAII guard returning its permits to the pool on drop, including on an unwind.
-pub(super) struct CpuPermitGuard(usize);
+pub(super) struct CpuPermitGuard<'a> {
+    /// The pool the permits came from and go back to.
+    pool: &'a CpuPermits,
+    held: usize,
+}
 
-impl CpuPermitGuard {
+impl CpuPermitGuard<'_> {
     /// How many tracer threads the holder may run.
     pub(super) const fn threads(&self) -> usize {
-        self.0
+        self.held
     }
 }
 
-impl Drop for CpuPermitGuard {
+impl Drop for CpuPermitGuard<'_> {
     fn drop(&mut self) {
-        CPU_PERMITS.release(self.0);
-        CPU_PERMITS.lanes.fetch_sub(1, Ordering::AcqRel);
+        self.pool.release(self.held);
+        self.pool.lanes.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
-/// Registers this lane, then blocks until at least one permit is free and claims up to
-/// `min(cores, max(1, cores / lanes))` of them.
-///
-/// Called around one CPU-fallback render. The grant shrinks as lanes arrive and grows as
-/// they leave: one active lane gets every core, and 15 lanes on 16 cores get one thread each.
-pub(super) fn acquire_share() -> CpuPermitGuard {
-    let lanes = CPU_PERMITS.lanes.fetch_add(1, Ordering::AcqRel) + 1;
-    let share = (CPU_PERMITS.capacity / lanes).max(1);
-    CpuPermitGuard(CPU_PERMITS.acquire(share))
+/// [`CpuPermits::share`] of the program's one pool.
+pub(super) fn acquire_share() -> CpuPermitGuard<'static> {
+    CPU_PERMITS.share()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        panic::{self, AssertUnwindSafe},
+        sync::mpsc::{self, TryRecvError},
+        time::Duration,
+    };
+
+    /// The free permits and the registered lanes of `pool`.
+    fn books(pool: &CpuPermits) -> (usize, usize) {
+        let available = *pool.available.lock().unwrap_or_else(PoisonError::into_inner);
+        (available, pool.lanes.load(Ordering::Acquire))
+    }
+
+    #[test]
+    fn a_lane_gets_its_fair_share_of_the_cores() {
+        for (capacity, lanes, expected) in [(8, 0, 8), (8, 3, 2), (16, 38, 1), (0, 0, 1)] {
+            let pool = CpuPermits::new(capacity);
+            pool.lanes.store(lanes, Ordering::Release);
+            let before = books(&pool);
+            let guard = pool.share();
+            assert_eq!(guard.threads(), expected, "{capacity} cores, {lanes} lanes");
+            drop(guard);
+            assert_eq!(books(&pool), before, "{capacity} cores, {lanes} lanes");
+        }
+
+        let pool = CpuPermits::new(8);
+        assert_eq!(pool.acquire(0), 1);
+        assert_eq!(pool.acquire(99), 7, "what is left");
+
+        let pool = CpuPermits::new(8);
+        assert_eq!(pool.acquire(7), 7);
+        assert_eq!(pool.share().threads(), 1, "the only free one");
+        assert_eq!(books(&pool), (1, 0));
+    }
+
+    #[test]
+    fn a_lane_waits_for_a_free_permit_and_is_woken() {
+        let pool = CpuPermits::new(2);
+        let first = pool.share();
+        assert_eq!(first.threads(), 2);
+        let (tx, rx) = mpsc::channel();
+        thread::scope(|scope| {
+            let waiting = &pool;
+            scope.spawn(move || {
+                let guard = waiting.share();
+                tx.send(guard.threads()).expect("the test listens");
+            });
+            while pool.lanes.load(Ordering::Acquire) != 2 {
+                thread::yield_now();
+            }
+            assert_eq!(rx.try_recv(), Err(TryRecvError::Empty));
+            drop(first);
+            // The minute only turns a hang into a failure.
+            assert_eq!(rx.recv_timeout(Duration::from_secs(60)), Ok(1));
+        });
+    }
+
+    #[test]
+    fn a_panic_gives_the_permits_back() {
+        let pool = CpuPermits::new(4);
+        let ended = panic::catch_unwind(AssertUnwindSafe(|| {
+            let _guard = pool.share();
+            panic!("the tracer died");
+        }));
+        assert!(ended.is_err());
+        assert_eq!(books(&pool), (4, 0));
+        assert_eq!(pool.share().threads(), 4);
+    }
 }

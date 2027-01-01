@@ -5,40 +5,31 @@
 //! stone is measured. The time the dialog quotes per step is therefore the time of one projection
 //! plus one fast optical measurement, not of one bare solve.
 
+use super::{SearchInputs, SearchSettings, bounds::prepared_search};
 use crate::retarget::{
-    anchors::fold_relations, metrics::measure_analysis_column, validity::analyze,
+    RetargetPlan,
+    anchors::fold_relations,
+    metrics::{MetricColumn, measure_column_finished},
+    validity::analyze,
 };
-use pleochroma::{
-    geometry::meet_solver::MeetConstraint,
-    optics::{LightingPreset, materials::GemMaterial},
-};
-use pleochroma_cut_core::{
-    Design, OptimizeOptions,
-    design::hinge::tier_hinges,
-    meet_preservation::{MeetPreservationBaseline, PreservationPolicy, SearchDiagnostics},
-    optimize::project_preserved_design,
-};
-use std::sync::Arc;
+use pleochroma::{geometry::meet_solver::MeetConstraint, optics::materials::GemMaterial};
+use pleochroma_cut_core::{Design, optimize::project_preserved_design};
 
 /// The common y stretch the probe's proposal asks for. Small, like the first proposals of the
 /// search's axial family, so the projection has the same kind of work to do.
 const PROBE_STRETCH: f64 = 1.001;
 
-/// What one probe found.
-pub(super) struct Probe {
-    /// `true` when the design solves and closes.
-    pub(super) solved: bool,
-    /// The baseline's counters after the one projection; `None` when no projection could run
-    /// (the baseline could not be captured, or the stretched proposal does not settle its
-    /// relations).
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "only the test that checks a projection ran reads it"
-        )
-    )]
-    pub(super) diagnostics: Option<SearchDiagnostics>,
+/// The timing probe measures the original stone and counts its independent angles.
+#[derive(Debug, Default)]
+pub struct ProbeOutcome {
+    /// Measured only for a usable finished stone.
+    pub column: Option<MetricColumn>,
+    /// An unusable stone has no count. Zero is a known empty search.
+    pub free_tiers: Option<usize>,
+    /// Whether the original stone solved and closed.
+    pub solved: bool,
+    /// Whether the proposal reached projection, including a refused projection.
+    pub projected: bool,
 }
 
 /// `design` stretched by [`PROBE_STRETCH`] along y: every free angle and every pinned depth
@@ -57,61 +48,83 @@ fn stretched(design: &Design) -> Option<Design> {
                 .to_degrees()
                 .copysign(tier.angle_deg);
         }
-        if design.tier_target(index).is_none()
-            && let MeetConstraint::ScaleReference(mast) = &mut tier.constraint
-        {
-            *mast /= norm;
+        if let Some(mast) = crate::retarget::anchors::scale_reference_mast(design, index) {
+            tier.constraint = MeetConstraint::ScaleReference(mast / norm);
         }
     }
     fold_relations(&mut candidate).ok()?;
     Some(candidate)
 }
 
-/// One probe: solve and measure `design`, project one stretched proposal against its own meet
-/// network, and take one fast optical measurement.
+/// Projects a stretched proposal and measures the original stone once to time the work.
 ///
-/// The projection's own result does not matter here (a refused proposal costs its solves all
-/// the same); only that it ran.
-pub(super) fn run_probe(design: &Design, gem: &GemMaterial, lighting: LightingPreset) -> Probe {
-    let Ok(analysis) = analyze(design, false) else {
-        return Probe {
-            solved: false,
-            diagnostics: None,
+/// Supply `gem` already oriented and sized for `design`. The time also includes analysis and
+/// capture of the original network, so it errs on the long side.
+///
+/// The probe and the optimizer use the same search settings. A later run counts again
+/// against its own starting stone, which may have changed shape during Shift.
+#[must_use]
+pub fn probe_evaluation(
+    design: &Design,
+    gem: &GemMaterial,
+    plan: &RetargetPlan,
+    settings: &SearchSettings,
+) -> ProbeOutcome {
+    let Ok(analysis) = analyze(design, true) else {
+        return ProbeOutcome::default();
+    };
+    let Ok(stone) = analysis.prepare_rating(design) else {
+        return ProbeOutcome {
+            solved: true,
+            ..ProbeOutcome::default()
         };
     };
-    let diagnostics = if let Ok(baseline) = MeetPreservationBaseline::capture(design)
-        && let Some(proposal) = stretched(design)
-    {
-        let baseline = Arc::new(baseline);
-        let options = OptimizeOptions {
-            preservation_baseline: Some(baseline.clone()),
-            preservation_policy: PreservationPolicy::RETARGET,
-            vary_anchored: true,
-            anchor_hinges: tier_hinges(design, &analysis.solved)
-                .iter()
-                .map(|(&index, hinge)| (index, hinge.point))
-                .collect(),
-            ..OptimizeOptions::default()
-        };
+    let inputs = SearchInputs {
+        design,
+        plan,
+        settings,
+        current_gem: None,
+        checked: None,
+    };
+    let (options, count) = prepared_search(&inputs, &analysis, design, &analysis);
+    let projected = stretched(design).is_some_and(|proposal| {
         let _ = project_preserved_design(design, &proposal, &options, None);
-        Some(baseline.diagnostics())
-    } else {
-        None
-    };
-    let _ = measure_analysis_column(&analysis, gem, lighting);
-    Probe {
+        // Phase 1 counts projections. This analysis captured a fresh baseline.
+        analysis
+            .preservation
+            .as_ref()
+            .is_some_and(|baseline| baseline.diagnostics().phase_calls[1] > 0)
+    });
+    ProbeOutcome {
+        column: measure_column_finished(stone.finished(), gem),
+        free_tiers: Some(count),
         solved: true,
-        diagnostics,
+        projected,
     }
 }
 
-/// Runs one step of the kind a search repeats (a projected proposal and one fast optical
-/// measurement) so the caller can time it. `false` when the design does not solve and close.
-///
-/// The time includes capturing the design's meet network, which a search pays once and not
-/// per step, so the estimate it gives errs on the long side. The editor crate keeps no clock
-/// of its own: the caller takes the time around this call.
-#[must_use]
-pub fn probe_evaluation(design: &Design, gem: &GemMaterial, lighting: LightingPreset) -> bool {
-    run_probe(design, gem, lighting).solved
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{PAVILION_MAIN, brilliant_session, with_target};
+
+    #[test]
+    fn stretching_changes_only_the_real_mast_next_to_a_target() {
+        let mut session = brilliant_session();
+        with_target(
+            &mut session,
+            PAVILION_MAIN,
+            pleochroma_cut_core::TierTarget::DepthMm(1.0),
+        );
+        let design = &mut session.design;
+        // A nonzero dormant mast makes accidental scaling observable.
+        design.tiers[PAVILION_MAIN].constraint = MeetConstraint::ScaleReference(0.7);
+        let candidate = stretched(design).expect("no conflicting relations");
+        assert_eq!(candidate.tier_targets, design.tier_targets);
+        assert_eq!(
+            candidate.tiers[PAVILION_MAIN].constraint,
+            MeetConstraint::ScaleReference(0.7)
+        );
+        assert_ne!(candidate.tiers[2].constraint, design.tiers[2].constraint);
+    }
 }

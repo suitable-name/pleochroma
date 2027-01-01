@@ -26,18 +26,15 @@
 //! strictly after every earlier submission that reads the buffer, and strictly before the
 //! next one. A buffer that has to GROW (`FrameSceneBuffers::update`) or an HDR environment
 //! that changes is replaced by a new `wgpu::Buffer`; the in-flight chunk's bind group keeps
-//! the old one alive until it completes. Nothing in the stepper ever waits for the GPU
-//! before uploading the next picture's scene.
+//! the old one alive until it completes. When the ring and configuration already fit the
+//! next picture, its scene can upload with earlier chunks in flight.
 //!
 //! The per-chunk OUTPUT side (`outputs`/`pixel_outputs`/`staging`/`params_buffers`) is the
 //! ring of `R` slots, indexed by a batch-global chunk counter instead of the per-picture
 //! `chunk_index`, so consecutive chunks always land in different slots even across a picture
-//! boundary. [`GpuFrameRenderer::batch_begin_turn`] sizes the ring ONCE for the largest
-//! picture of the batch before anything is in flight, so no `ensure_*` call during the batch
-//! can replace a buffer a pending chunk still uses. A stream cannot know its largest picture;
-//! it asks [`GpuFrameRenderer::ring_need`] and [`GpuFrameRenderer::ring_holds`] before binding
-//! each picture and drains every pending chunk before [`GpuFrameRenderer::grow_ring`] (the ring
-//! barrier).
+//! boundary. Batches and streams check [`GpuFrameRenderer::ring_need`] and
+//! [`GpuFrameRenderer::ring_holds`] before binding each picture and drain pending chunks before
+//! [`GpuFrameRenderer::grow_ring`].
 //!
 //! # Determinism
 //!
@@ -52,24 +49,29 @@ use std::{collections::VecDeque, sync::atomic::Ordering};
 use glam::Vec3;
 
 use super::{
-    ChunkCursor, ChunkFrameState, GpuFrameError, GpuPipelineKind, PendingChunk, TurnRequest,
-    TurnSetup, accumulate::validate_turn_request, dispatch::chunk_pixels_for,
-    renderer::GpuFrameRenderer,
+    ChunkCursor, ChunkFrameState, GpuFrameError, GpuPipelineKind, PendingChunk, PictureGeneration,
+    TurnRequest, TurnSetup, accumulate::validate_turn_request, dispatch::chunk_pixels_for,
+    error_reason, renderer::GpuFrameRenderer,
 };
+use crate::optics::raytracer::FrameSolveReport;
 
 #[cfg(not(target_arch = "wasm32"))]
 mod stream_ops;
+#[cfg(test)]
+mod tests;
 #[cfg(not(target_arch = "wasm32"))]
 pub use stream_ops::StreamBound;
 
 /// What one [`GpuFrameRenderer::batch_step`] learned about the pictures, in input order.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BatchEvent {
-    /// Every sample of this picture is traced and summed into its scratch buffer.
-    Done(usize),
+    /// Every sample of this picture is traced and summed into its scratch buffer; the report
+    /// holds what this picture, and no other, lost to crystal boundary solves.
+    Done(usize, FrameSolveReport),
     /// The renderer cannot serve this picture (unsupported material or environment, an empty
-    /// plane list, a scratch buffer of the wrong length); nothing of it was summed. Later pictures are unaffected.
-    Declined(usize),
+    /// plane list, a scratch buffer of the wrong length); nothing of it was summed. Later
+    /// pictures are unaffected. The text is the fixed reason of the decline.
+    Declined(usize, &'static str),
     /// `cancel` fired: this picture and every later one are cancelled; nothing of them
     /// was summed. Earlier pictures keep their `Done`.
     Cancelled(usize),
@@ -112,13 +114,27 @@ pub struct BatchState<'a> {
     /// The chunks queued but not yet read back, oldest first: at most `ring - 1` between steps.
     pending: VecDeque<BatchPending>,
     setup: Option<BatchSetup<'a>>,
-    /// The pipeline kind the output ring was sized for (see
-    /// [`GpuFrameRenderer::batch_begin_turn`]).
-    sized_for: GpuPipelineKind,
+    /// The pipeline and byte limit last used for this batch's ring.
+    sized_for: Option<(GpuPipelineKind, usize)>,
+    generation: Option<PictureGeneration>,
     finished: bool,
+    preflight_declines: Vec<Option<&'static str>>,
+    /// The picture whose chunks are being read back and what they lost so far. Chunks drain in
+    /// picture order, so one entry is enough; a chunk of another picture replaces it.
+    lost: (usize, FrameSolveReport),
 }
 
 impl BatchState<'_> {
+    /// Discards the per-turn scene binding and checks the ring again on the next step.
+    pub(crate) fn begin_turn(&mut self) {
+        debug_assert!(
+            self.pending.is_empty(),
+            "a turn must start with nothing in flight"
+        );
+        self.setup = None;
+        self.sized_for = None;
+    }
+
     /// A fresh batch cursor: first picture, first chunk, nothing pending or finished.
     pub(crate) fn new() -> Self {
         Self {
@@ -127,9 +143,28 @@ impl BatchState<'_> {
             global_chunk: 0,
             pending: VecDeque::new(),
             setup: None,
-            sized_for: GpuPipelineKind::default(),
+            sized_for: None,
+            generation: None,
             finished: false,
+            preflight_declines: Vec::new(),
+            lost: (0, FrameSolveReport::default()),
         }
+    }
+
+    pub(crate) fn with_preflight_declines(mut self, declines: Vec<Option<&'static str>>) -> Self {
+        self.preflight_declines = declines;
+        self
+    }
+
+    pub(crate) fn preflight_decline(&self, index: usize) -> Option<&'static str> {
+        self.preflight_declines.get(index).copied().flatten()
+    }
+
+    pub(crate) fn record_preflight_decline(&mut self, index: usize, reason: &'static str) {
+        if index >= self.preflight_declines.len() {
+            self.preflight_declines.resize(index + 1, None);
+        }
+        self.preflight_declines[index] = Some(reason);
     }
 
     /// The picture the next step works on (the batch length once all are dispatched).
@@ -144,26 +179,6 @@ impl BatchState<'_> {
 }
 
 impl GpuFrameRenderer {
-    /// Starts (or resumes after another request's turn) a batch turn: forgets the cached
-    /// per-picture setup, because another request may have overwritten the scene buffers
-    /// since, and sizes the output ring for the largest picture of `requests`.
-    ///
-    /// Must be called with nothing in flight (`state` has no pending chunk) -- true at the
-    /// start of every turn, since a yielded turn drains via [`Self::batch_yield`].
-    pub(crate) fn batch_begin_turn<'a>(
-        &mut self,
-        requests: &[TurnRequest<'a>],
-        state: &mut BatchState<'a>,
-    ) {
-        debug_assert!(
-            state.pending.is_empty(),
-            "a turn must start with nothing in flight"
-        );
-        state.setup = None;
-        self.batch_reserve(requests);
-        state.sized_for = self.pipeline_kind;
-    }
-
     /// The per-slot buffer sizes one picture of `num_pixels` pixels at `spp` samples needs:
     /// `(pixels, tuples)` per chunk, exactly the sizing [`Self::prepare_turn`] applies when it binds
     /// the picture, so the `ensure_*` calls inside it are no-ops while the ring already holds them.
@@ -176,35 +191,72 @@ impl GpuFrameRenderer {
             return None;
         }
         let budget = chunk_pixels_for(self.chunk_budget_bytes, spp, num_pixels);
-        let budget = self.cap_byte_budget_for_wavefront(budget, spp);
+        let budget = self.storage_chunk_pixels(budget, spp).ok()?;
         Some((budget, budget * spp as usize))
     }
 
-    /// Grows the output ring to the largest picture of `requests`, using exactly the sizing
-    /// [`Self::prepare_turn`] applies per picture, so the per-picture `ensure_*` calls inside it
-    /// are no-ops while a chunk is in flight.
-    fn batch_reserve(&mut self, requests: &[TurnRequest<'_>]) {
-        let mut max_tuples = 0usize;
-        let mut max_pixels = 0usize;
-        for request in requests {
-            if !request.scene.material.gpu_supported() {
-                continue;
+    fn batch_picture_size(
+        &self,
+        request: &TurnRequest<'_>,
+        limits: &wgpu::Limits,
+    ) -> Result<Option<(usize, usize)>, GpuFrameError> {
+        use crate::renderer::{
+            gpu_backend::{GpuSceneDecline, admission},
+            scene_admission::FrameLayout,
+        };
+        let layout = FrameLayout::new(request.scene.width, request.scene.height)
+            .map_err(GpuSceneDecline::Invalid)?;
+        admission::check_sample_range(request.sample_offset, request.spp)?;
+        if layout.pixels() == 0 || request.spp == 0 {
+            return Ok(None);
+        }
+        admission::check_geometry_binding(request.scene, request.tools, limits)?;
+        let budget = chunk_pixels_for(self.chunk_budget_bytes, request.spp, layout.pixels());
+        let pixels = self.storage_chunk_pixels(budget, request.spp)?;
+        Ok(Some((pixels, pixels * request.spp as usize)))
+    }
+
+    /// Checks the current picture's device requirements before allocating host scratch.
+    pub(crate) fn batch_scratch_pixels(
+        &mut self,
+        request: &TurnRequest<'_>,
+        state: &BatchState<'_>,
+    ) -> Result<usize, GpuFrameError> {
+        use crate::renderer::{gpu_backend::GpuSceneDecline, scene_admission::FrameLayout};
+
+        let pixels = FrameLayout::new(request.scene.width, request.scene.height)
+            .map_err(GpuSceneDecline::Invalid)?
+            .pixels();
+        validate_turn_request(request, pixels)?;
+        let check = |renderer: &mut Self| {
+            renderer.batch_picture_size(request, &renderer.ctx.device.limits())?;
+            Ok(pixels)
+        };
+        match &state.generation {
+            Some(generation) => self.with_picture_generation(generation, check),
+            None => check(self),
+        }
+    }
+
+    fn settle_batch_ring(
+        &mut self,
+        request: &TurnRequest<'_>,
+        scratches: &mut [Vec<Vec3>],
+        state: &mut BatchState<'_>,
+        step: &mut BatchStep,
+    ) -> Result<(), GpuFrameError> {
+        let dimensions = Some((self.pipeline_kind, self.chunk_budget_bytes));
+        let need = self.ring_need(scratches[state.next_item].len(), request.spp);
+        let grow = need.filter(|&(pixels, tuples)| !self.ring_holds(pixels, tuples));
+        if state.sized_for != dimensions || grow.is_some() {
+            self.drain_batch_pending(state, scratches, true, step)?;
+            state.setup = None;
+            if let Some((pixels, tuples)) = grow {
+                self.grow_ring(pixels, tuples, 0);
             }
-            let num_pixels = request.scene.width as usize * request.scene.height as usize;
-            let Some((pixels, tuples)) = self.ring_need(num_pixels, request.spp) else {
-                continue;
-            };
-            max_pixels = max_pixels.max(pixels);
-            max_tuples = max_tuples.max(tuples);
+            state.sized_for = dimensions;
         }
-        if max_pixels == 0 {
-            return;
-        }
-        self.ensure_capacity(max_tuples);
-        self.ensure_pixel_capacity(max_pixels);
-        self.ensure_staging_capacity(max_pixels);
-        self.ensure_params_buffers();
-        self.ensure_reduce_params_buffers();
+        Ok(())
     }
 
     /// One step of the batch: queues at most one chunk of the picture at
@@ -251,7 +303,22 @@ impl GpuFrameRenderer {
         }
         self.check_uncaptured_error()?;
         self.turn_in_progress = true;
-        let result = self.batch_step_body(requests, scratches, state);
+        let index = state.next_item;
+        let generation = state.generation.take().or_else(|| {
+            requests
+                .get(index)
+                .map(|request| self.picture_generation(request.estimator))
+        });
+        let result = if let Some(generation) = &generation {
+            self.with_picture_generation(generation, |renderer| {
+                renderer.batch_step_body(requests, scratches, state)
+            })
+        } else {
+            self.batch_step_body(requests, scratches, state)
+        };
+        if state.next_item == index && !state.finished {
+            state.generation = generation;
+        }
         self.turn_in_progress = false;
         if let Err(error) = &result {
             self.settle_after_error(error);
@@ -278,7 +345,11 @@ impl GpuFrameRenderer {
         }
         self.check_uncaptured_error()?;
         let mut step = BatchStep::default();
-        self.drain_batch_pending(state, scratches, true, &mut step)?;
+        let drained = self.drain_batch_pending(state, scratches, true, &mut step);
+        if let Err(error) = drained {
+            self.settle_after_error(&error);
+            return Err(error);
+        }
         state.setup = None;
         self.check_uncaptured_error()?;
         Ok(step.events)
@@ -286,11 +357,9 @@ impl GpuFrameRenderer {
 
     /// Settles a picture that never reaches the GPU and reports whether it did.
     ///
-    /// Decided before the cancel poll, as the single path does: it returns `Done` or `Declined`
-    /// before its chunk loop polls `cancel`. The previous pictures' chunks are read back first
-    /// so events stay in input order. A picture whose scratch buffer has the wrong length (or
-    /// that no dispatch can hold) is declined like an unsupported one; summing into it would
-    /// index out of bounds.
+    /// The previous pictures' chunks are read back first so events stay in input order.
+    /// Preflight declines are settled after the cancellation poll. Zero-work and invalid
+    /// scratch requests retain the single-picture behavior before that poll.
     fn settle_unqueued_picture<'a>(
         &mut self,
         request: &TurnRequest<'a>,
@@ -298,16 +367,25 @@ impl GpuFrameRenderer {
         state: &mut BatchState<'a>,
         step: &mut BatchStep,
     ) -> Result<bool, GpuFrameError> {
-        let num_pixels = request.scene.width as usize * request.scene.height as usize;
-        let trivial = request.spp == 0 || num_pixels == 0;
-        let unusable = !trivial
-            && (!request.scene.material.gpu_supported()
-                || validate_turn_request(
-                    request,
-                    scratches.get(state.next_item).map_or(0, Vec::len),
-                )
-                .is_err());
-        if !(trivial || unusable) {
+        let layout = crate::renderer::scene_admission::FrameLayout::new(
+            request.scene.width,
+            request.scene.height,
+        );
+        let trivial = request.spp == 0 || layout.is_ok_and(|layout| layout.pixels() == 0);
+        let unusable = if let Some(reason) = state.preflight_decline(state.next_item()) {
+            Some(reason)
+        } else if let Err(error) = layout {
+            Some(error.message())
+        } else if trivial {
+            None
+        } else if scratches.get(state.next_item).is_some_and(Vec::is_empty) {
+            Some(crate::renderer::scene_admission::SCRATCH_ALLOCATION_FAILED)
+        } else {
+            validate_turn_request(request, scratches.get(state.next_item).map_or(0, Vec::len))
+                .err()
+                .map(|error| error_reason(&error))
+        };
+        if !trivial && unusable.is_none() {
             return Ok(false);
         }
         if !state.pending.is_empty() {
@@ -315,10 +393,9 @@ impl GpuFrameRenderer {
             self.check_uncaptured_error()?;
             return Ok(true);
         }
-        step.events.push(if trivial {
-            BatchEvent::Done(state.next_item)
-        } else {
-            BatchEvent::Declined(state.next_item)
+        step.events.push(match unusable {
+            None => BatchEvent::Done(state.next_item, FrameSolveReport::default()),
+            Some(reason) => BatchEvent::Declined(state.next_item, reason),
         });
         state.next_item += 1;
         state.cursor = ChunkCursor::default();
@@ -345,7 +422,12 @@ impl GpuFrameRenderer {
             self.check_uncaptured_error()?;
             return Ok(step);
         };
-        if self.settle_unqueued_picture(request, scratches, state, &mut step)? {
+        // A preflight verdict is reported in order, at the same cancellation boundary as a
+        // picture that would otherwise dispatch.
+        let preflight_declined = state.preflight_decline(state.next_item()).is_some();
+        if !preflight_declined
+            && self.settle_unqueued_picture(request, scratches, state, &mut step)?
+        {
             return Ok(step);
         }
 
@@ -357,14 +439,13 @@ impl GpuFrameRenderer {
             self.cancel_batch(scratches, state, &mut step)?;
             return Ok(step);
         }
+        if preflight_declined {
+            self.settle_unqueued_picture(request, scratches, state, &mut step)?;
+            return Ok(step);
+        }
 
-        // A pipeline-kind change from another thread would invalidate the sizing from
-        // `batch_reserve`, so re-size with nothing in flight.
-        if self.pipeline_kind != state.sized_for {
-            self.drain_batch_pending(state, scratches, true, &mut step)?;
-            state.setup = None;
-            self.batch_reserve(requests);
-            state.sized_for = self.pipeline_kind;
+        if state.setup.is_none() {
+            self.settle_batch_ring(request, scratches, state, &mut step)?;
         }
 
         // New picture, or this turn was just resumed: (re)upload its scene.
@@ -392,7 +473,7 @@ impl GpuFrameRenderer {
         let current = state.next_item;
         while let Some(pending) = state.pending.pop_front() {
             let keep = pending.item != current;
-            self.drain_one(pending, scratches, keep, step)?;
+            self.drain_one(pending, scratches, keep, (&mut state.lost, step))?;
         }
         step.events.push(BatchEvent::Cancelled(current));
         state.finished = true;
@@ -421,7 +502,7 @@ impl GpuFrameRenderer {
             request.spp,
             num_pixels,
         );
-        let pixels_this_chunk = chunk_pixels.min(num_pixels - first_pixel);
+        let pixels_this_chunk = super::dispatch::chunk_len(chunk_pixels, first_pixel, num_pixels);
         self.ensure_chunk_engine(&setup.state, pixels_this_chunk);
         let Some(frame_buffers) = self.scene_buffers.as_ref() else {
             return Err(GpuFrameError::InvalidRequest(
@@ -457,7 +538,7 @@ impl GpuFrameRenderer {
             let Some(oldest) = state.pending.pop_front() else {
                 break;
             };
-            self.drain_one(oldest, scratches, true, step)?;
+            self.drain_one(oldest, scratches, true, (&mut state.lost, step))?;
         }
         Ok(())
     }
@@ -499,7 +580,8 @@ impl GpuFrameRenderer {
             Err(error) => {
                 tracing::debug!("GPU declined a batch picture, using CPU tracer: {error}");
                 self.drain_batch_pending(state, scratches, true, step)?;
-                step.events.push(BatchEvent::Declined(state.next_item));
+                step.events
+                    .push(BatchEvent::Declined(state.next_item, error_reason(&error)));
                 state.next_item += 1;
                 state.cursor = ChunkCursor::default();
                 state.setup = None;
@@ -519,7 +601,7 @@ impl GpuFrameRenderer {
         step: &mut BatchStep,
     ) -> Result<(), GpuFrameError> {
         while let Some(pending) = state.pending.pop_front() {
-            self.drain_one(pending, scratches, sum, step)?;
+            self.drain_one(pending, scratches, sum, (&mut state.lost, step))?;
         }
         Ok(())
     }
@@ -532,7 +614,7 @@ impl GpuFrameRenderer {
         pending: BatchPending,
         scratches: &mut [Vec<Vec3>],
         sum: bool,
-        step: &mut BatchStep,
+        (lost, step): (&mut (usize, FrameSolveReport), &mut BatchStep),
     ) -> Result<(), GpuFrameError> {
         let BatchPending {
             chunk,
@@ -541,12 +623,20 @@ impl GpuFrameRenderer {
             last_of_item,
         } = pending;
         let accum = sum.then(|| scratches[item].as_mut_slice());
-        if let Err(error) = self.drain_pending_chunk(&chunk, spp, accum) {
-            self.settle_after_error(&error);
-            return Err(error);
+        let own = match self.drain_chunk_reported(&chunk, spp, accum) {
+            Ok(own) => own,
+            Err(error) => {
+                self.settle_after_error(&error);
+                return Err(error);
+            }
+        };
+        if lost.0 != item {
+            *lost = (item, FrameSolveReport::default());
         }
+        lost.1.merge(own);
         if sum && last_of_item {
-            step.events.push(BatchEvent::Done(item));
+            step.events
+                .push(BatchEvent::Done(item, std::mem::take(&mut lost.1)));
         }
         Ok(())
     }

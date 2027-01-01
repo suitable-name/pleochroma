@@ -33,6 +33,8 @@ export global LibraryModel {
     // "Showing 120 of 340 designs."
     in property <string> list-text: "";
     in property <[LibraryRow]> rows: [];
+    // The position of the selected design in `rows`, -1 for none.
+    in property <int> selected-row: -1;
     // More matches than rows drawn: the list ends with a "Show More" button.
     in property <bool> more: false;
     // The library holds no design at all (so the empty list explains how to add one).
@@ -42,14 +44,17 @@ export global LibraryModel {
     in-out property <string> search-text: "";
     in property <[string]> sort-options: [];
     in-out property <int> sort-index: 0;
-    in property <[string]> shape-options: ["All"];
+    in property <[string]> shape-options: ["All Shapes"];
     in-out property <int> shape-index: 0;
-    in property <[string]> gear-options: ["All"];
+    in property <[string]> gear-options: ["All Gears"];
     in-out property <int> gear-index: 0;
-    in property <[string]> tag-options: ["All"];
+    in property <[string]> tag-options: ["All Tags"];
     in-out property <int> tag-index: 0;
     in-out property <bool> concave-only: false;
     in-out property <bool> show-ignored: false;
+    // The Rough Planner's "Show in Library" banner: the ids shown and the banner text; empty
+    // when no id filter is set.
+    in property <string> id-filter-label: "";
 
     // -- The selected design's detail pane -------------------------------------------------
     in property <bool> has-selection: false;
@@ -87,6 +92,10 @@ export global LibraryModel {
     callback open-selected();
     callback export-selected();
     callback delete-selected();
+    // Clears the Rough Planner's id filter and its banner.
+    callback clear-id-filter();
+    // Excludes the selected design from the Rough Planner's candidates, or restores it.
+    callback toggle-planner-excluded();
     callback apply-detail();
     callback revert-detail();
 }

@@ -35,12 +35,14 @@ filesystem access, so it links unchanged into a `wasm32-unknown-unknown` build.
   web app's) changes nothing.
 - **`edges_layer::render_edges_layer`** — the transparent-fill, opaque-edges render
   for compositing solid edges over a path-traced image.
-- **`live_update::plan_preview`** — chooses which geometry to draw after an edit
-  (pinned / fresh / stale / unsolvable), budgeted via an injected
-  **`live_update::Clock`** rather than `std::time::Instant` (which panics at runtime
-  on `wasm32-unknown-unknown`): the desktop passes `live_update::InstantClock`, the
-  web app passes one backed by `performance.now()`.
-- **`pixel_font`** — the shared 5x7 bitmap font `diagram2d`'s panel labels draw with.
+- **`live_update::plan_preview_limited`** — chooses which geometry to draw after an edit
+  (pinned / fresh / failed tiers / unsolvable). The solve always finishes and its result
+  is always the one drawn: there is no time budget and no clock, so nothing in this crate
+  reads `std::time::Instant` (which panics at runtime on `wasm32-unknown-unknown`).
+  With masts that are already current (an empty dirty set) no solve runs at all.
+- **`text`** — the size table and the `Typesetter` through which the Solid raster and the 2D
+  diagram shape, measure and draw every text (facet labels, tooth numbers, captions) with
+  the fonts of `pleochroma-text`, at a size that follows the display scale factor.
 
 ## Not in this crate
 

@@ -9,130 +9,50 @@
 
 use super::{
     super::host::with_host,
-    canvas::{CanvasView, rows_model, slot, slots_model, strings_model},
-    jobs,
-    photo::{Decoded, Photo, spawn_decode},
+    canvas::{CanvasView, empty_list, report_rows, slot, strings, strings_model},
+    photo::{Photo, read_photo},
     stored_rigs, update_rigs, window,
 };
 use crate::{
-    MainWindow, RigViewRow, RigWindow,
-    gui::pickers::{PickerFilter, PickerKind, PickerRequest, pick},
+    PhotoSlot, RigViewRow, RigWindow,
+    gui::{
+        background::{Asked, Question},
+        model_sync::{self, change_row, set_options},
+        pickers::{PickerFilter, PickerKind, PickerRequest, pick},
+        rough_plan::format::to_i32,
+    },
     locate_io::{
-        calib_marks::{CalibMarks, CalibMode},
-        overlay::{calibration_drawing, to_pixel},
-        report::{Row, SCALE_CAVEAT, calibration_rows},
+        calib_marks::CalibMode,
+        overlay::calibration_drawing,
+        report::SCALE_CAVEAT,
+        photo_fit::{refusal, same_shape},
         rig_form::{
-            FIELD_LABELS, RigForm, cube_from_texts, default_stone_n, focal_sigma_from_percent,
-            layout_views,
+            DEFAULT_LAYOUT, FIELD_LABELS, RigForm, ViewForm, default_stone_n, layout_views,
         },
         rig_store,
     },
 };
-use pleochroma_cut_core::rough_plan::locate::{
-    Calibrated, CalibrationOptions, CubeSpec, RigProfile, ViewPose, calibrate_rig,
-};
-use slint::{CloseRequestResponse, ComponentHandle, ModelRc, VecModel, Weak};
-use std::{
-    cell::RefCell,
-    path::PathBuf,
-    rc::Rc,
-    sync::atomic::{AtomicU64, Ordering},
-};
+use pleochroma_cut_core::rough_plan::locate::RigProfile;
+use slint::{CloseRequestResponse, ComponentHandle, Model, ModelRc, VecModel};
+use question::{Next, RigQuestion};
+use state::{CalibFields, CalibReport, CalibStamp, Edit, State, Unsaved};
+use std::{cell::RefCell, path::PathBuf, rc::Rc};
 use tracing::warn;
-
-/// The next job ticket, process-wide (see the locate window).
-static NEXT_TICKET: AtomicU64 = AtomicU64::new(1);
-
-/// What the calibration tab shows of a result.
-#[derive(Default, Clone)]
-struct CalibReport {
-    text: String,
-    rows: Vec<Row>,
-}
-
-/// Everything the window remembers.
-struct State {
-    rigs: Vec<RigProfile>,
-    rig_index: Option<usize>,
-    /// The form being edited: the texts of the rig.
-    form: RigForm,
-    /// The stored rig the form was opened from, for keeping its calibration.
-    original: Option<RigProfile>,
-    photos: Vec<Option<Photo>>,
-    marks: CalibMarks,
-    active: usize,
-    calibrated: Option<Calibrated>,
-    report: CalibReport,
-    job: Option<u64>,
-}
-
-impl State {
-    fn new(form: RigForm) -> Self {
-        let views = form.views.len();
-        Self {
-            rigs: Vec::new(),
-            rig_index: None,
-            form,
-            original: None,
-            photos: (0..views).map(|_| None).collect(),
-            marks: CalibMarks::new(views),
-            active: 0,
-            calibrated: None,
-            report: CalibReport::default(),
-            job: None,
-        }
-    }
-
-    /// Makes the photos and marks match the form's view count.
-    fn sync_views(&mut self) {
-        let count = self.form.views.len();
-        self.photos.resize_with(count, || None);
-        self.marks.resize(count);
-        self.active = self.active.min(count.saturating_sub(1));
-    }
-
-    fn view_name(&self, view: usize) -> String {
-        self.form
-            .views
-            .get(view)
-            .and_then(|form| form.fields.first())
-            .filter(|name| !name.trim().is_empty())
-            .map_or_else(
-                || format!("View {}", view + 1),
-                |name| name.trim().to_owned(),
-            )
-    }
-
-    /// Forgets a calibration result (the marks, the cube or the rig changed).
-    fn forget_calibration(&mut self) {
-        self.calibrated = None;
-        self.report = CalibReport::default();
-    }
-
-    /// Opens `form` (a stored rig, or a new one) and forgets what belonged to the old one.
-    fn open_form(&mut self, form: RigForm, original: Option<RigProfile>) {
-        self.form = form;
-        self.original = original;
-        self.sync_views();
-        self.forget_calibration();
-    }
-}
 
 /// The window and its state.
 struct RigHost {
     window: RigWindow,
-    main: Weak<MainWindow>,
     state: RefCell<State>,
 }
 
-thread_local! {
+crate::gui::window_local::window_local! {
     /// The one rig window of the app session, created on first open.
-    static RIGS: RefCell<Option<Rc<RigHost>>> = const { RefCell::new(None) };
+    static RIGS: Option<Rc<RigHost>>, holds: Option::is_some;
 }
 
 /// Runs `f` with the rig host, or returns `None` when the window does not exist.
 fn with_rigs<R>(f: impl FnOnce(&Rc<RigHost>) -> R) -> Option<R> {
-    let host = RIGS.with(|cell| cell.borrow().clone())?;
+    let host = RIGS.with(Clone::clone)?;
     Some(f(&host))
 }
 
@@ -149,14 +69,29 @@ fn on_rigs(f: impl FnOnce(&Rc<RigHost>)) {
 
 /// Hides the window for good (the planner is closing).
 pub(super) fn close() {
-    if let Some(host) = RIGS.with(|cell| cell.borrow_mut().take()) {
+    if let Some(host) = RIGS.take() {
         let _ = host.window.hide();
     }
 }
 
-/// The index to show for `index`, `-1` for none.
-fn index_to_i32(index: usize) -> i32 {
-    i32::try_from(index).unwrap_or(i32::MAX)
+/// What closing the program would lose in this window: a sentence when the open rig has changes
+/// that are not saved. `None` without a window.
+pub(super) fn work_at_risk() -> Option<String> {
+    with_rigs(|host| {
+        // A state that is being written to right now cannot be read.
+        if host.state.try_borrow_mut().is_err() {
+            return None;
+        }
+        read_header(host);
+        let state = host.state.try_borrow().ok()?;
+        (state.unsaved() == Some(Unsaved::Rig)).then(|| {
+            format!(
+                "The camera rig \"{}\" has changes that are not saved.",
+                state.form.name
+            )
+        })
+    })
+    .flatten()
 }
 
 /// The refractive index a new rig starts with: the planner's material.
@@ -170,21 +105,19 @@ fn blank_form(rigs: &[RigProfile]) -> RigForm {
 }
 
 /// Opens the window (the locate window's "Edit rigs..."): creates it on the first call,
-/// otherwise shows the existing one with what the user was editing.
-pub(super) fn open(main: &Weak<MainWindow>) {
-    let Some(host) = with_rigs(Rc::clone).or_else(|| create(main)) else {
+/// otherwise brings the open one to the front with what the user was editing.
+pub(super) fn open() {
+    let Some(host) = with_rigs(Rc::clone).or_else(create) else {
         return;
     };
     reload_rigs(&host);
-    if let Err(error) = host.window.show() {
+    if let Err(error) = crate::gui::window_front::show_in_front(&host.window) {
         warn!("Could not show the rig window: {error}");
-        return;
     }
-    host.window.window().set_minimized(false);
 }
 
 /// Creates the window and wires every callback once.
-fn create(main: &Weak<MainWindow>) -> Option<Rc<RigHost>> {
+fn create() -> Option<Rc<RigHost>> {
     let window = match RigWindow::new() {
         Ok(window) => window,
         Err(error) => {
@@ -192,24 +125,62 @@ fn create(main: &Weak<MainWindow>) -> Option<Rc<RigHost>> {
             return None;
         }
     };
-    crate::gui::preferences::bind_rig_window_theme(&window);
-    window
-        .window()
-        .on_close_requested(|| CloseRequestResponse::HideWindow);
+    crate::gui::keyboard_home::watch(&window);
+    crate::gui::messages::install(&window);
+    let main = with_host(|planner| planner.main.clone()).unwrap_or_default();
+    crate::gui::help::wire_help_buttons(&window, &main);
+    crate::gui::preferences::bind_window_theme(&window);
+    wire_close(&window);
     window.set_field_labels(strings_model(
         FIELD_LABELS.iter().map(ToString::to_string).collect(),
     ));
+    let [distance, elevation, scale, width, height] = DEFAULT_LAYOUT;
+    window.set_gen_distance(distance.into());
+    window.set_gen_elevation(elevation.into());
+    window.set_gen_scale(scale.into());
+    window.set_gen_width(width.into());
+    window.set_gen_height(height.into());
+    // Each list gets a model of its own here, so a push changes rows instead of the model.
+    window.set_slots(empty_list());
+    window.set_markers(empty_list());
+    window.set_paths(empty_list());
+    window.set_calib_rows(empty_list());
     let rigs = stored_rigs();
-    let mut state = State::new(blank_form(&rigs));
+    let mut state = rigs.first().cloned().map_or_else(
+        || State::new(blank_form(&rigs)),
+        |first| {
+            let mut state = State::new(RigForm::from_profile(&first));
+            state.original = Some(first);
+            state.rig_index = Some(0);
+            state
+        },
+    );
     state.rigs = rigs;
     let host = Rc::new(RigHost {
         window,
-        main: main.clone(),
         state: RefCell::new(state),
     });
     wire(&host);
-    RIGS.with(|cell| *cell.borrow_mut() = Some(Rc::clone(&host)));
+    RIGS.set(Some(Rc::clone(&host)));
+    push_all(&host);
     Some(host)
+}
+
+/// Escape and the title bar hide the window; its photos, marks and texts stay.
+fn wire_close(window: &RigWindow) {
+    let weak = window.as_weak();
+    window.on_close_window(move || {
+        if let Some(window) = weak.upgrade() {
+            crate::gui::window_front::hide_kept(&window);
+        }
+    });
+    let weak = window.as_weak();
+    window.window().on_close_requested(move || {
+        if let Some(window) = weak.upgrade() {
+            crate::gui::keyboard_home::hidden(&window);
+        }
+        CloseRequestResponse::HideWindow
+    });
 }
 
 /// Registers the window's callbacks.
@@ -218,7 +189,14 @@ fn wire(host: &Rc<RigHost>) {
     window.on_rig_selected(|index| on_rigs(|host| select_rig(host, index)));
     window.on_new_rig(|| on_rigs(new_rig));
     window.on_delete_rig(|| on_rigs(delete_rig));
-    window.on_save_rig(|| on_rigs(save_rig));
+    window.on_save_rig(|| {
+        on_rigs(|host| {
+            save_rig(host);
+        });
+    });
+    window.on_question_yes(|| on_rigs(question::answer_yes));
+    window.on_question_no(|| on_rigs(question::answer_no));
+    window.on_question_cancel(|| on_rigs(|host| question::answer_cancel(host)));
     window.on_field_edited(|row, field, text| {
         on_rigs(|host| field_edited(host, row, field, &text));
     });
@@ -229,8 +207,12 @@ fn wire(host: &Rc<RigHost>) {
     window.on_canvas_clicked(|fx, fy| on_rigs(|host| canvas_clicked(host, fx, fy)));
     window.on_undo_click(|| on_rigs(|host| edit_marks(host, Edit::Undo)));
     window.on_clear_view(|| on_rigs(|host| edit_marks(host, Edit::Clear)));
-    window.on_calibrate(|| on_rigs(start_calibration));
-    window.on_save_calibrated(|| on_rigs(save_calibrated));
+    window.on_calibrate(|| on_rigs(calibration::start_calibration));
+    window.on_save_calibrated(|| {
+        on_rigs(|host| {
+            calibration::save_calibrated(host);
+        });
+    });
 }
 
 fn set_message(host: &RigHost, text: &str) {
@@ -256,12 +238,15 @@ fn push_list(host: &RigHost) {
     let (names, index) = {
         let state = host.state.borrow();
         (
-            rig_store::names(&state.rigs),
-            state.rig_index.map_or(-1, index_to_i32),
+            strings(rig_store::names(&state.rigs)),
+            state.rig_index.map_or(-1, to_i32),
         )
     };
-    host.window.set_rig_names(strings_model(names));
-    host.window.set_rig_index(index);
+    let window = &host.window;
+    set_options(&window.get_rig_names(), &names, |list| {
+        window.set_rig_names(list);
+    });
+    window.set_rig_index(index);
 }
 
 /// The name and the two refractive indices, and what is known of the rig's calibration.
@@ -323,40 +308,46 @@ fn push_rows(host: &RigHost) {
 fn push_calibration(host: &RigHost) {
     let (slots, view, title, report, can_save) = {
         let state = host.state.borrow();
-        let slots = (0..state.form.views.len())
+        let slots: Vec<PhotoSlot> = (0..state.form.views.len())
             .map(|view| {
                 slot(
                     &state.view_name(view),
                     state.photos.get(view).and_then(Option::as_ref),
                     state.marks.summary(view),
                     view == state.active,
+                    state.photo_problem(view),
                 )
             })
             .collect();
         let photo = state.photos.get(state.active).and_then(Option::as_ref);
+        let size = state.canvas_size(state.active);
         let drawing = photo.map_or_else(
             || (Vec::new(), Vec::new()),
-            |photo| calibration_drawing(state.active, photo.size, &state.marks),
+            |_| calibration_drawing(state.active, size, &state.marks),
         );
         (
             slots,
-            CanvasView::new(photo, drawing),
+            CanvasView::new(photo, size, drawing),
             state.view_name(state.active),
             state.report.clone(),
             state.calibrated.is_some(),
         )
     };
     let window = &host.window;
-    window.set_slots(slots_model(slots));
+    model_sync::push_rows(&window.get_slots(), slots, |list| window.set_slots(list));
     window.set_photo(view.image);
     window.set_image_w(view.width);
     window.set_image_h(view.height);
     window.set_has_photo(view.has_photo);
-    window.set_markers(view.markers);
-    window.set_paths(view.paths);
+    model_sync::push_rows(&window.get_markers(), view.markers, |list| {
+        window.set_markers(list);
+    });
+    model_sync::push_rows(&window.get_paths(), view.paths, |list| window.set_paths(list));
     window.set_view_title(title.into());
     window.set_calib_text(report.text.into());
-    window.set_calib_rows(rows_model(report.rows));
+    model_sync::push_rows(&window.get_calib_rows(), report_rows(report.rows), |list| {
+        window.set_calib_rows(list);
+    });
     let caveat = if can_save { SCALE_CAVEAT } else { "" };
     window.set_caveat(caveat.into());
     window.set_can_save_calibrated(can_save);
@@ -364,9 +355,10 @@ fn push_calibration(host: &RigHost) {
 
 // --- Rigs ------------------------------------------------------------------------------------
 
-/// Reads the stored rigs again. The form being edited stays; the list and the picked name are
-/// brought up to date, and when no stored rig is picked yet the first one is opened.
+/// Reads the stored rigs again. The form being edited stays; the list and the picked entry are
+/// brought up to date.
 fn reload_rigs(host: &Rc<RigHost>) {
+    read_header(host);
     {
         let mut state = host.state.borrow_mut();
         let name = state.original.as_ref().map(|rig| rig.name.clone());
@@ -374,48 +366,44 @@ fn reload_rigs(host: &Rc<RigHost>) {
         state.rig_index = name
             .as_deref()
             .and_then(|name| rig_store::position(&state.rigs, name));
-        if state.rig_index.is_none() && state.original.is_none() && !state.rigs.is_empty() {
-            let first = state.rigs[0].clone();
-            state.rig_index = Some(0);
-            state.open_form(RigForm::from_profile(&first), Some(first));
-        }
     }
     push_all(host);
 }
 
 fn select_rig(host: &Rc<RigHost>, index: i32) {
-    {
-        let mut state = host.state.borrow_mut();
+    let name = {
+        let state = host.state.borrow();
+        if state.inputs_frozen() {
+            return;
+        }
         let Ok(position) = usize::try_from(index) else {
             return;
         };
-        let Some(rig) = state.rigs.get(position).cloned() else {
+        // The picker reports a click on the rig that is already shown.
+        if state.rig_index == Some(position) {
+            return;
+        }
+        let Some(rig) = state.rigs.get(position) else {
             return;
         };
-        state.rig_index = Some(position);
-        state.open_form(RigForm::from_profile(&rig), Some(rig));
-    }
-    set_message(host, "");
-    push_all(host);
+        rig.name.clone()
+    };
+    question::leave_form(host, Next::Open(name));
 }
 
 fn new_rig(host: &Rc<RigHost>) {
-    {
-        let mut state = host.state.borrow_mut();
-        let form = blank_form(&state.rigs);
-        state.rig_index = None;
-        state.open_form(form, None);
+    if host.state.borrow().inputs_frozen() {
+        return;
     }
-    set_message(
-        host,
-        "A new rig with the default eight views. Edit them to match your rig, then press Save Rig.",
-    );
-    push_all(host);
+    question::leave_form(host, Next::New);
 }
 
 fn delete_rig(host: &Rc<RigHost>) {
     let name = {
         let state = host.state.borrow();
+        if state.inputs_frozen() {
+            return;
+        }
         state
             .rig_index
             .and_then(|index| state.rigs.get(index))
@@ -425,28 +413,7 @@ fn delete_rig(host: &Rc<RigHost>) {
         set_error(host, "Pick a stored rig to delete.");
         return;
     };
-    if !update_rigs(|rigs| {
-        rig_store::remove(rigs, &name);
-    }) {
-        set_error(
-            host,
-            "The settings are not available, so the rig cannot be deleted.",
-        );
-        return;
-    }
-    {
-        let mut state = host.state.borrow_mut();
-        state.rigs = stored_rigs();
-        let first = state.rigs.first().cloned();
-        let form = first
-            .as_ref()
-            .map_or_else(|| blank_form(&state.rigs), RigForm::from_profile);
-        state.rig_index = first.as_ref().map(|_| 0);
-        state.open_form(form, first);
-    }
-    set_message(host, &format!("Deleted the rig {name}."));
-    push_all(host);
-    window::rigs_changed();
+    question::ask(host, RigQuestion::Delete(name));
 }
 
 /// Copies what the window's own fields hold (the name and the two indices are bound to it, so
@@ -461,7 +428,9 @@ fn read_header(host: &RigHost) {
     state.form.surround_n = surround;
 }
 
-fn save_rig(host: &Rc<RigHost>) {
+/// Stores the form as it reads. `false` when nothing is stored (yet): it could not be read or
+/// stored (the error line says why), or a question is up first.
+fn save_rig(host: &Rc<RigHost>) -> bool {
     read_header(host);
     let profile = {
         let state = host.state.borrow();
@@ -471,14 +440,44 @@ fn save_rig(host: &Rc<RigHost>) {
         Ok(profile) => profile,
         Err(message) => {
             set_error(host, &message);
-            return;
+            return false;
         }
     };
-    store_profile(host, profile, "Saved");
+    store_or_ask(host, profile, "Saved the rig", false)
+}
+
+/// Stores `profile`, or asks first when that would replace another stored rig. `false`: nothing
+/// is stored (yet).
+fn store_or_ask(
+    host: &Rc<RigHost>,
+    profile: RigProfile,
+    said: &'static str,
+    calibrated: bool,
+) -> bool {
+    let replaces_another = rig_store::position(&stored_rigs(), &profile.name).is_some()
+        && host
+            .state
+            .borrow()
+            .original
+            .as_ref()
+            .is_none_or(|original| original.name != profile.name);
+    if !replaces_another {
+        return store_now(host, profile, said);
+    }
+    question::ask(
+        host,
+        RigQuestion::Replace {
+            rig: Box::new(profile),
+            said,
+            calibrated,
+        },
+    );
+    false
 }
 
 /// Stores `profile` in the settings, makes it the picked rig and tells the locate window.
-fn store_profile(host: &Rc<RigHost>, profile: RigProfile, verb: &str) {
+/// `said` begins the message that names the rig. `false` when the settings refused.
+fn store_now(host: &Rc<RigHost>, profile: RigProfile, said: &str) -> bool {
     let name = profile.name.clone();
     let calibration_lost = profile.calibration.is_none()
         && host
@@ -495,40 +494,55 @@ fn store_profile(host: &Rc<RigHost>, profile: RigProfile, verb: &str) {
             host,
             "The settings are not available, so the rig cannot be saved.",
         );
-        return;
+        return false;
     }
     {
         let mut state = host.state.borrow_mut();
         state.rigs = stored_rigs();
         state.rig_index = rig_store::position(&state.rigs, &name);
         state.original = Some(stored);
+        state.opened = state.form.clone();
     }
     let note = if calibration_lost {
         " Its calibration is cleared because the poses changed."
     } else {
         ""
     };
-    set_message(host, &format!("{verb} the rig {name}.{note}"));
+    set_message(host, &format!("{said} {name}.{note}"));
     push_list(host);
     push_header(host);
     window::rigs_changed();
+    true
 }
 
 fn field_edited(host: &Rc<RigHost>, row: i32, field: i32, text: &str) {
-    let mut state = host.state.borrow_mut();
-    let slot = usize::try_from(row)
-        .ok()
-        .and_then(|row| state.form.views.get_mut(row))
-        .zip(usize::try_from(field).ok())
-        .and_then(|(view, field)| view.fields.get_mut(field));
-    if let Some(slot) = slot {
+    let (Ok(row), Ok(field)) = (usize::try_from(row), usize::try_from(field)) else {
+        return;
+    };
+    {
+        let mut state = host.state.borrow_mut();
+        if state.inputs_frozen() {
+            return;
+        }
+        let views = &mut state.form.views;
+        let Some(slot) = views.get_mut(row).and_then(|view| view.fields.get_mut(field)) else {
+            return;
+        };
         text.clone_into(slot);
     }
+    if let Some(view) = host.window.get_view_rows().row_data(row) {
+        change_row(&view.fields, field, |shown| *shown = text.into());
+    }
+    // The photo rows depend on the size fields and the names.
+    push_calibration(host);
 }
 
 fn projection_toggled(host: &Rc<RigHost>, row: i32) {
     {
         let mut state = host.state.borrow_mut();
+        if state.inputs_frozen() {
+            return;
+        }
         let Some(view) = usize::try_from(row)
             .ok()
             .and_then(|row| state.form.views.get_mut(row))
@@ -541,6 +555,9 @@ fn projection_toggled(host: &Rc<RigHost>, row: i32) {
 }
 
 fn fill_layout(host: &Rc<RigHost>) {
+    if host.state.borrow().inputs_frozen() {
+        return;
+    }
     let window = &host.window;
     let views = layout_views(
         window.get_gen_distance().as_str(),
@@ -575,9 +592,6 @@ fn load_photo(host: &Rc<RigHost>, view: i32) {
     let Ok(view) = usize::try_from(view) else {
         return;
     };
-    let Some(main) = host.main.upgrade() else {
-        return;
-    };
     set_error(host, "");
     let request = PickerRequest {
         kind: PickerKind::OpenFile,
@@ -587,10 +601,10 @@ fn load_photo(host: &Rc<RigHost>, view: i32) {
             extensions: ["png", "jpg", "jpeg"].map(str::to_string).to_vec(),
         }],
         default_file_name: None,
-        starting_dir: None,
+        start_at: None,
     };
     // No borrow is held here: the dialog runs on its own thread and answers later.
-    pick(&main, request, move |_, path| {
+    pick(&host.window, request, move |_, path| {
         let Some(path) = path else {
             return;
         };
@@ -599,21 +613,29 @@ fn load_photo(host: &Rc<RigHost>, view: i32) {
 }
 
 fn decode_photo(host: &Rc<RigHost>, view: usize, path: PathBuf) {
+    let asked = host.state.borrow().photo_questions.get(view).map(Question::ask);
+    let Some(asked) = asked else {
+        return;
+    };
     set_message(host, "Reading the photo...");
-    spawn_decode(host.window.as_weak(), path, move |path, result| {
-        on_rigs(move |host| photo_ready(host, view, path, result));
+    read_photo(&host.window, path, move |photo| {
+        on_rigs(move |host| photo_ready(host, view, &asked, photo));
     });
 }
 
-fn photo_ready(host: &Rc<RigHost>, view: usize, path: PathBuf, result: Result<Decoded, String>) {
-    let decoded = match result {
-        Ok(decoded) => decoded,
+fn photo_ready(host: &Rc<RigHost>, view: usize, asked: &Asked, photo: Result<Photo, String>) {
+    // A newer photo was picked for this place: its own answer ends the reading.
+    if !asked.still_wanted() {
+        return;
+    }
+    set_message(host, "");
+    let photo = match photo {
+        Ok(photo) => photo,
         Err(message) => {
             set_error(host, &message);
             return;
         }
     };
-    let photo = Photo::new(path, decoded);
     let note = format!(
         "Loaded {} ({} x {} px).",
         photo.file_name(),
@@ -623,6 +645,28 @@ fn photo_ready(host: &Rc<RigHost>, view: usize, path: PathBuf, result: Result<De
     {
         let mut state = host.state.borrow_mut();
         if view >= state.photos.len() {
+            return;
+        }
+        if state.inputs_frozen() {
+            drop(state);
+            set_error(
+                host,
+                "Wait for the calibration to finish, then load the photo again.",
+            );
+            return;
+        }
+        if let Some(camera) = state.form.views.get(view).and_then(ViewForm::image_size)
+            && !same_shape(photo.size, camera)
+        {
+            let message = refusal(
+                &photo.file_name(),
+                photo.size,
+                &state.view_name(view),
+                camera,
+                "the Rig tab",
+            );
+            drop(state);
+            set_error(host, &message);
             return;
         }
         if state.photos[view].is_some() {
@@ -653,164 +697,24 @@ fn select_view(host: &Rc<RigHost>, view: i32) {
 
 fn canvas_clicked(host: &Rc<RigHost>, fx: f32, fy: f32) {
     let mode = CalibMode::from_index(host.window.get_mode_index());
-    {
-        let mut state = host.state.borrow_mut();
-        let active = state.active;
-        let Some(size) = state
-            .photos
-            .get(active)
-            .and_then(Option::as_ref)
-            .map(|photo| photo.size)
-        else {
-            return;
-        };
-        state.marks.click(active, mode, to_pixel([fx, fy], size));
-        state.forget_calibration();
+    let clicked = host.state.borrow_mut().click_marks(mode, [fx, fy]);
+    match clicked {
+        Ok(true) => push_calibration(host),
+        Ok(false) => {}
+        Err(problem) => set_error(host, &problem),
     }
-    push_calibration(host);
-}
-
-/// What the Undo and Clear buttons do in the shown view.
-#[derive(Clone, Copy)]
-enum Edit {
-    Undo,
-    Clear,
 }
 
 fn edit_marks(host: &Rc<RigHost>, edit: Edit) {
     let mode = CalibMode::from_index(host.window.get_mode_index());
-    {
-        let mut state = host.state.borrow_mut();
-        let active = state.active;
-        match edit {
-            Edit::Undo => state.marks.undo(active, mode),
-            Edit::Clear => state.marks.clear(active),
-        }
-        state.forget_calibration();
-    }
-    push_calibration(host);
-}
-
-// --- Calibration ---------------------------------------------------------------------------
-
-fn end_job(host: &RigHost) {
-    host.state.borrow_mut().job = None;
-    host.window.set_busy(false);
-    host.window.set_busy_text("".into());
-}
-
-/// The inputs of a calibration, read on the UI thread.
-type CalibrationInputs = (RigProfile, CubeSpec, CalibrationOptions, CalibMarks);
-
-fn prepare_calibration(host: &RigHost) -> Result<CalibrationInputs, String> {
-    read_header(host);
-    let window = &host.window;
-    let cube = cube_from_texts(
-        window.get_cube_edge().as_str(),
-        window.get_cube_tolerance().as_str(),
-        window.get_cube_n().as_str(),
-        window.get_diag_axis_index(),
-        window.get_diag_mirrored(),
-    )?;
-    let options = CalibrationOptions {
-        focal_sigma: focal_sigma_from_percent(window.get_focal_sigma().as_str())?,
-        ..CalibrationOptions::default()
-    };
-    let state = host.state.borrow();
-    let rig = state.form.to_profile(state.original.as_ref())?;
-    let marks = state.marks.clone();
-    if marks.observations().is_empty() {
-        return Err(
-            "Mark the cube's outer edges in the photos first (the Edge tool, two clicks per edge)."
-                .to_owned(),
-        );
-    }
-    Ok((rig, cube, options, marks))
-}
-
-fn start_calibration(host: &Rc<RigHost>) {
-    set_message(host, "");
-    let prepared = prepare_calibration(host);
-    let (rig, cube, options, marks) = match prepared {
-        Ok(prepared) => prepared,
-        Err(message) => {
-            set_error(host, &message);
-            return;
-        }
-    };
-    let views = rig.views.clone();
-    let ticket = NEXT_TICKET.fetch_add(1, Ordering::Relaxed);
-    host.state.borrow_mut().job = Some(ticket);
-    host.window.set_busy(true);
-    host.window.set_busy_text("Calibrating the rig...".into());
-    let spawned = jobs::spawn(
-        host.window.as_weak(),
-        move || {
-            calibrate_rig(
-                &rig,
-                &cube,
-                &marks.observations(),
-                &marks.diagonal_lines(),
-                &options,
-            )
-            .map_err(|error| error.to_string())
-        },
-        move |result| on_rigs(|host| calibration_done(host, ticket, &views, result)),
-    );
-    if let Err(error) = spawned {
-        warn!("Rig: could not start the calibration thread: {error}");
-        end_job(host);
-        set_error(host, &format!("Could not start a background task: {error}"));
+    if host.state.borrow_mut().edit_marks_of(mode, edit) {
+        push_calibration(host);
     }
 }
 
-fn calibration_done(
-    host: &Rc<RigHost>,
-    ticket: u64,
-    views: &[ViewPose],
-    result: Result<Calibrated, String>,
-) {
-    if host.state.borrow().job != Some(ticket) {
-        return;
-    }
-    end_job(host);
-    match result {
-        Ok(calibrated) => {
-            let text = if calibrated.result.scale_within_tolerance {
-                "Calibrated. Save the calibrated rig to keep the refined poses."
-            } else {
-                "Calibrated, but the fitted cube size is outside the datasheet's tolerance: see the scale line."
-            };
-            {
-                let mut state = host.state.borrow_mut();
-                state.report = CalibReport {
-                    text: text.to_owned(),
-                    rows: calibration_rows(&calibrated, views),
-                };
-                state.calibrated = Some(calibrated);
-            }
-            push_calibration(host);
-        }
-        Err(message) => {
-            host.state.borrow_mut().forget_calibration();
-            set_error(host, &format!("Calibration failed: {message}"));
-            push_calibration(host);
-        }
-    }
-}
+mod calibration;
+mod question;
+mod state;
 
-fn save_calibrated(host: &Rc<RigHost>) {
-    let calibrated = host.state.borrow().calibrated.clone();
-    let Some(calibrated) = calibrated else {
-        set_error(host, "Calibrate first.");
-        return;
-    };
-    {
-        // The refined poses become the form, so the table shows what was stored.
-        let mut state = host.state.borrow_mut();
-        state.form = RigForm::from_profile(&calibrated.rig);
-        state.sync_views();
-    }
-    store_profile(host, calibrated.rig, "Saved the calibrated rig");
-    push_rows(host);
-}
+#[cfg(test)]
+mod tests;

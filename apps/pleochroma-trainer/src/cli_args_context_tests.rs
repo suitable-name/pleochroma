@@ -213,12 +213,12 @@ fn verified_action_coefficient_reaches_imitation_and_is_ignored_by_ppo() {
 #[test]
 fn the_design_directory_flags_parse_and_are_cross_checked() {
     let defaults = run_args(&[]);
-    assert!(defaults.design_dir.is_none() && !defaults.include_library);
+    assert_eq!(defaults.dataset, DatasetSource::Library);
     let directory = run_args(&["--design-dir", "corpus"]);
-    assert_eq!(directory.design_dir.as_deref(), Some("corpus"));
-    assert!(!directory.include_library);
+    assert_eq!(directory.dataset.directory(), Some("corpus"));
+    assert!(!directory.dataset.uses_library());
     let both = run_args(&["--design-dir", "corpus", "--include-library"]);
-    assert!(both.include_library);
+    assert!(both.dataset.uses_library());
     assert!(parse(&["--design-dir"]).is_err());
     assert!(
         parse(&["--include-library"])
@@ -318,4 +318,20 @@ fn full_fidelity_mixture_is_explicit_bounded_and_forwarded() {
         assert!(parse(&["--full-fidelity-frac", value]).is_err(), "{value}");
     }
     assert!(parse(&["--full-fidelity-frac"]).is_err());
+}
+
+#[test]
+fn the_legacy_dataset_and_scope_fields_round_trip() {
+    let both = run_args(&["--design-dir", "corpus", "--include-library", "--no-corpus"]);
+    let mut document = serde_json::to_value(&*both).unwrap();
+    assert_eq!(document["fixture"], false);
+    assert_eq!(document["design_dir"], "corpus");
+    assert_eq!(document["include_library"], true);
+    assert_eq!(document["corpus"], false);
+    assert_eq!(document["spectrum"], true);
+    let restored: CliArgs = serde_json::from_value(document.clone()).unwrap();
+    assert_eq!(restored, *both);
+
+    document["fixture"] = serde_json::Value::Bool(true);
+    assert!(serde_json::from_value::<CliArgs>(document).is_err());
 }

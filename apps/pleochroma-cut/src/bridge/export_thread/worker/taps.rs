@@ -14,6 +14,10 @@ use glam::Vec3;
 use pleochroma::renderer::adaptive::AdaptiveSettings;
 use std::{fmt, sync::Arc};
 
+/// What the cutter reads when a build without adaptive sampling drops a request for it.
+const ADAPTIVE_UNAVAILABLE_NOTE: &str =
+    "Adaptive sampling off: this build has no adaptive sampling.";
+
 /// The first snapshot of a `--progress-raw` render is taken at this many samples per pixel.
 pub const FIRST_SNAPSHOT_SPP: u32 = 16;
 
@@ -106,7 +110,7 @@ pub struct RenderTaps {
     /// Adaptive sampling: `Some` renders every pixel only as long as its tile needs. The
     /// settings' `max_spp` is overridden by the render's own samples per pixel, which is the cap.
     /// `None` (the default) is the ordinary render. A build without the
-    /// `adaptive-sampling` feature renders `Some` as `None`, with a note.
+    /// `adaptive-sampling` feature drops it ([`Self::settle_for_this_build`]), with a note.
     pub adaptive: Option<AdaptiveSettings>,
     /// Adaptive sampling only: keep the frame's sums on the GPU and run the convergence check
     /// there (`GpuBackend::try_adaptive_resident`), reading back one value per live tile per
@@ -124,15 +128,23 @@ pub struct RenderTaps {
     /// The disk limit for persisted path caches in bytes; `None` uses the limit the Preferences
     /// dialog saved in the settings file (`path_cache_disk_limit_gb`, 50 GB when it has none).
     pub cache_disk_limit_bytes: Option<u64>,
-    /// Beam tracing: `Some` beam-traces eligible faceted stones with the
-    /// residual through the render's engines; `None` (the default) traces no beams.
-    /// Without the `beam` feature the field still exists (a job file's `accel.beam` fills it),
-    /// and a render whose taps carry beams renders without them, with the note of
-    /// `BeamOff::Unavailable`.
-    pub beam: Option<pleochroma::renderer::accel_beam::BeamSettings>,
+    /// The most bytes the path cache may hold in memory, at most what the placement found free;
+    /// `None` leaves the limit to the placement. Tiles past the limit are not built and their
+    /// pixels are traced.
+    pub cache_memory_cap_bytes: Option<u64>,
 }
 
 impl RenderTaps {
+    /// Takes away what this build cannot do and says so: without the `adaptive-sampling` feature
+    /// an adaptive request is dropped and the picture renders at its own samples per pixel.
+    pub const fn settle_for_this_build(&mut self) -> Option<&'static str> {
+        if cfg!(feature = "adaptive-sampling") || self.adaptive.is_none() {
+            return None;
+        }
+        self.adaptive = None;
+        Some(ADAPTIVE_UNAVAILABLE_NOTE)
+    }
+
     /// Whether the render should publish snapshots while it runs.
     #[must_use]
     pub const fn wants_snapshots(&self) -> bool {
@@ -242,10 +254,14 @@ impl Default for SnapshotSchedule {
     }
 }
 
-/// The element-wise sum of the CPU and GPU accumulation buffers.
+/// The element-wise sum of the CPU and GPU accumulation buffers; without a card, a copy of
+/// `cpu`.
 #[must_use]
-pub fn summed(cpu: &[Vec3], gpu: &[Vec3]) -> Vec<Vec3> {
-    cpu.iter().zip(gpu).map(|(a, b)| *a + *b).collect()
+pub fn summed(cpu: &[Vec3], gpu: Option<&[Vec3]>) -> Vec<Vec3> {
+    gpu.map_or_else(
+        || cpu.to_vec(),
+        |gpu| cpu.iter().zip(gpu).map(|(a, b)| *a + *b).collect(),
+    )
 }
 
 #[cfg(test)]
@@ -253,8 +269,15 @@ mod tests {
     use super::*;
     use std::sync::Mutex;
 
-    /// What a published image looked like: kind, samples, frame name, mean XYZ.
-    type Seen = (LinearImageKind, u32, Option<String>, Vec<[f32; 3]>);
+    /// What a published image looked like.
+    #[derive(Debug, PartialEq)]
+    struct Seen {
+        kind: LinearImageKind,
+        samples: u32,
+        frame_name: Option<String>,
+        means: Vec<[f32; 3]>,
+        counts: Vec<u32>,
+    }
 
     #[derive(Debug, Default)]
     struct Recorder {
@@ -263,12 +286,13 @@ mod tests {
 
     impl RawTapSink for Recorder {
         fn linear_image(&self, image: &LinearImage<'_>) {
-            self.seen.lock().unwrap().push((
-                image.kind,
-                image.samples_per_pixel,
-                image.frame_name.map(str::to_owned),
-                image.mean_xyz(),
-            ));
+            self.seen.lock().unwrap().push(Seen {
+                kind: image.kind,
+                samples: image.samples_per_pixel,
+                frame_name: image.frame_name.map(str::to_owned),
+                means: image.mean_xyz(),
+                counts: image.pixel_counts(),
+            });
         }
     }
 
@@ -279,6 +303,24 @@ mod tests {
         assert!(!taps.wants_snapshots());
         // Nothing to receive it: must not panic.
         taps.publish(LinearImageKind::Final, (1, 1), 4, &[Vec3::ONE]);
+        taps.publish_counted(LinearImageKind::Final, (1, 1), 4, &[Vec3::ONE], &[4]);
+        assert!(RenderTaps::default().adaptive.is_none(), "off by default");
+    }
+
+    #[test]
+    fn a_build_drops_only_what_it_cannot_do() {
+        let has = cfg!(feature = "adaptive-sampling");
+        let mut taps = RenderTaps {
+            adaptive: Some(AdaptiveSettings::provisional(8)),
+            sample_offset: 3,
+            ..RenderTaps::default()
+        };
+        let expected = (!has).then_some("Adaptive sampling off: this build has no adaptive sampling.");
+        assert_eq!(taps.settle_for_this_build(), expected);
+        assert_eq!(taps.settle_for_this_build(), None);
+        assert_eq!(taps.adaptive.is_some(), has);
+        assert_eq!(taps.sample_offset, 3);
+        assert_eq!(RenderTaps::default().settle_for_this_build(), None);
     }
 
     #[test]
@@ -315,12 +357,13 @@ mod tests {
         let seen = recorder.seen.lock().unwrap();
         assert_eq!(
             seen.as_slice(),
-            &[(
-                LinearImageKind::Final,
-                4,
-                Some("frame_0003".to_string()),
-                vec![[2.0, 1.0, 0.5], [0.0, 0.0, 0.0]],
-            )]
+            &[Seen {
+                kind: LinearImageKind::Final,
+                samples: 4,
+                frame_name: Some("frame_0003".to_string()),
+                means: vec![[2.0, 1.0, 0.5], [0.0, 0.0, 0.0]],
+                counts: vec![4, 4],
+            }]
         );
     }
 
@@ -365,14 +408,14 @@ mod tests {
         let seen = recorder.seen.lock().unwrap();
         assert_eq!(
             seen.as_slice(),
-            &[(
-                LinearImageKind::Snapshot,
-                32,
-                None,
-                vec![[2.0, 1.0, 0.5], [0.0, 0.0, 0.0]],
-            )]
+            &[Seen {
+                kind: LinearImageKind::Snapshot,
+                samples: 32,
+                frame_name: None,
+                means: vec![[2.0, 1.0, 0.5], [0.0, 0.0, 0.0]],
+                counts: vec![32, 16],
+            }]
         );
-        assert!(RenderTaps::default().adaptive.is_none(), "off by default");
     }
 
     #[test]
@@ -435,8 +478,14 @@ mod tests {
         let cpu = [Vec3::new(1.0, 2.0, 3.0), Vec3::ONE];
         let gpu = [Vec3::new(0.5, 0.5, 0.5), Vec3::ZERO];
         assert_eq!(
-            summed(&cpu, &gpu),
+            summed(&cpu, Some(&gpu)),
             vec![Vec3::new(1.5, 2.5, 3.5), Vec3::ONE]
         );
+    }
+
+    #[test]
+    fn summing_without_a_card_copies_the_processors_sums() {
+        let cpu = [Vec3::new(1.0, 2.0, 3.0), Vec3::ONE];
+        assert_eq!(summed(&cpu, None), cpu.to_vec());
     }
 }

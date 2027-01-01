@@ -5,16 +5,24 @@
 //! In memory an attachment is an [`AttachmentBlob`] (plain bytes); in the file it is an
 //! [`AttachmentTable`] carrying the same bytes as one-line standard base64 plus the
 //! declared size and SHA-256, both checked on read. The cap on the total payload is
-//! [`MAX_ATTACHMENT_BYTES`], enforced identically when writing and reading. The name rules are
-//! not: the writer also refuses names that are unsafe to extract on some file systems, while the
-//! reader keeps the rules it always had, so a file that opened before still opens.
+//! [`MAX_ATTACHMENT_BYTES`], enforced identically when writing and reading. The name rules (see
+//! the `names` module) are not: the writer also refuses names that are unsafe to extract on some
+//! file systems, while the reader keeps the rules it always had, so a file that opened before
+//! still opens.
 
-use super::base64;
+use super::{
+    base64,
+    names::{NameRules, check_name, make_names_writable},
+};
 use crate::native::sha256_hex;
 use std::{collections::BTreeSet, fmt};
 
 /// Upper bound on the summed decoded size of all attachments in one file: 64 MiB.
 pub const MAX_ATTACHMENT_BYTES: u64 = 64 * 1024 * 1024;
+
+/// The largest design file that is read: the attachments at their limit in base64 (4 bytes
+/// for 3) and 10 MiB for the rest.
+pub const MAX_DESIGN_TEXT_BYTES: u64 = 96 * 1024 * 1024;
 
 /// Upper bound on the number of attachments in one file.
 pub const MAX_ATTACHMENTS: usize = 1_000;
@@ -29,6 +37,7 @@ pub const MAX_ATTACHMENT_MIME_BYTES: usize = 127;
 /// without guessing from the file name.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum AttachmentRole {
     /// The design's diagram picture.
     DiagramImage,
@@ -47,9 +56,10 @@ pub enum AttachmentRole {
 /// One attachment with its bytes, the plain-data form the vault and apps handle.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AttachmentBlob {
-    /// File name, unique within a design (e.g. `"design.pdf"`). The reader keeps looser rules
-    /// than the writer, so a name read from a file may be unsafe as a path: check it with
-    /// [`is_extraction_safe_name`] before using it as one.
+    /// File name, unique within a design without regard to case (e.g. `"design.pdf"`). A name
+    /// of a blob read through [`attachment_blobs`] is always one the writer accepts and safe
+    /// as a file name; [`extraction_safe_name`](super::extraction_safe_name) makes any other
+    /// name so.
     pub name: String,
     /// What the file is for.
     pub role: AttachmentRole,
@@ -59,7 +69,46 @@ pub struct AttachmentBlob {
     pub source_url: String,
     /// The file's exact bytes.
     pub data: Vec<u8>,
+    /// What the entry this blob was read from holds beyond the fields above. It belongs to
+    /// these bytes: it goes with the blob through a rename and is written back with it.
+    pub extensions: AttachmentExtensions,
 }
+
+/// The keys of an attachment's entry that this build does not claim, and a `role` it does not
+/// know.
+///
+/// Read from a file only; a blob made from bytes has none.
+#[derive(Debug, Clone, Default)]
+pub struct AttachmentExtensions(toml::Table);
+
+impl AttachmentExtensions {
+    /// Whether the entry held nothing this build does not claim.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Whether the entry states a role this build does not know.
+    #[must_use]
+    pub fn holds_unknown_role(&self) -> bool {
+        self.0.contains_key(ROLE_KEY)
+    }
+
+    /// The keys and values as read.
+    #[must_use]
+    pub const fn table(&self) -> &toml::Table {
+        &self.0
+    }
+}
+
+impl PartialEq for AttachmentExtensions {
+    fn eq(&self, other: &Self) -> bool {
+        // TOML holds `nan`, which is unequal to itself; the text form keeps `eq` reflexive.
+        self.0 == other.0 || format!("{:?}", self.0) == format!("{:?}", other.0)
+    }
+}
+
+impl Eq for AttachmentExtensions {}
 
 impl AttachmentBlob {
     /// A blob with the media type guessed from the name by [`mime_type_for_name`] and
@@ -74,6 +123,7 @@ impl AttachmentBlob {
             mime_type,
             source_url: String::new(),
             data,
+            extensions: AttachmentExtensions::default(),
         }
     }
 }
@@ -108,8 +158,9 @@ pub enum AttachmentProblem {
         len: usize,
     },
     /// The name is not a plain file name: it holds a path separator or a control character
-    /// (refused on read and on write), or, on write only, a colon, is `.` or `..`, ends in a
-    /// dot or a space, or is a reserved device name (`NUL`, `CON.pdf`, `COM1`, ...).
+    /// (refused on read and on write), or, on write only, one of `: < > " | ? *`, is `.` or
+    /// `..`, ends in a dot or a space, or is a reserved device name (`NUL`, `CON.pdf`,
+    /// `COM1`, ...).
     NameInvalid,
     /// Another attachment has the same name: compared exactly on read, without regard to case
     /// on write.
@@ -291,7 +342,7 @@ impl AttachmentTable {
             size: blob.data.len() as u64,
             sha256: sha256_hex(&blob.data),
             data: base64::encode(&blob.data),
-            unknown: toml::Table::new(),
+            unknown: blob.extensions.0.clone(),
         }
     }
 
@@ -325,6 +376,7 @@ impl AttachmentTable {
             mime_type: self.mime_type.clone(),
             source_url: self.url.clone(),
             data,
+            extensions: AttachmentExtensions(self.unknown.clone()),
         })
     }
 
@@ -410,58 +462,6 @@ impl fmt::Display for AttachmentsError {
 
 impl std::error::Error for AttachmentsError {}
 
-/// Which name rules a check of the array applies.
-///
-/// A file that opened once must open again, so reading keeps the rules the reader always had
-/// (no path separator or control character; names that differ only in case are different
-/// names). Writing adds the rules that keep a name safe to extract on any file system.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum NameRules {
-    /// The reader's rules.
-    Read,
-    /// The writer's rules: the reader's, plus no colon, no `.` or `..`, no trailing dot or
-    /// space, no Windows device name, and no two names equal without regard to case.
-    Write,
-}
-
-fn check_name(name: &str, rules: NameRules) -> Result<(), AttachmentProblem> {
-    if name.is_empty() {
-        Err(AttachmentProblem::EmptyName)
-    } else if name.len() > MAX_ATTACHMENT_NAME_BYTES {
-        Err(AttachmentProblem::NameTooLong { len: name.len() })
-    } else if name
-        .chars()
-        .any(|c| matches!(c, '/' | '\\') || c.is_control())
-        || (rules == NameRules::Write
-            && (name.contains(':') || name.ends_with(['.', ' ']) || is_reserved_device_name(name)))
-    {
-        Err(AttachmentProblem::NameInvalid)
-    } else {
-        Ok(())
-    }
-}
-
-/// Whether `name` passes the writer's name rules, so it is safe as a file name anywhere.
-///
-/// The rules: no path separator, colon or control character, not `.` or `..`, no trailing dot
-/// or space, not a Windows device name.
-#[must_use]
-pub fn is_extraction_safe_name(name: &str) -> bool {
-    check_name(name, NameRules::Write).is_ok()
-}
-
-/// Whether `name` is a Windows device name (`NUL`, `CON.pdf`, `COM1`, ...), which names the
-/// device whatever the extension and the case.
-fn is_reserved_device_name(name: &str) -> bool {
-    let stem = name.split('.').next().unwrap_or_default().trim_end();
-    let upper = stem.to_ascii_uppercase();
-    match upper.as_bytes() {
-        b"CON" | b"PRN" | b"AUX" | b"NUL" => true,
-        [b'C', b'O', b'M', digit] | [b'L', b'P', b'T', digit] => matches!(*digit, b'1'..=b'9'),
-        _ => false,
-    }
-}
-
 fn check_mime(mime: &str) -> Result<(), AttachmentProblem> {
     let printable = mime.bytes().all(|b| b.is_ascii_graphic() || b == b' ');
     if mime.len() > MAX_ATTACHMENT_MIME_BYTES || !printable {
@@ -536,16 +536,17 @@ pub fn validate_attachments(tables: &[AttachmentTable]) -> Result<(), Attachment
 /// once (see [`attachment_blobs`]).
 ///
 /// The length of each entry's `data` is compared with its declared size and the hash is
-/// checked for shape. The names are held to the writer's rules, which are stricter than the
-/// reader's (see [`NameRules`]).
+/// checked for shape. The names are held to `rules`: the writer's for a document it writes,
+/// the reader's for a document stored as it was read.
 ///
 /// # Errors
 ///
 /// [`AttachmentsError`]; the first problem found, in file order.
 pub(super) fn check_attachments_encoded(
     tables: &[AttachmentTable],
+    rules: NameRules,
 ) -> Result<(), AttachmentsError> {
-    check_entries(tables, NameRules::Write)?;
+    check_entries(tables, rules)?;
     tables.iter().try_for_each(|table| {
         table
             .check_shallow()
@@ -565,6 +566,10 @@ pub fn attachment_tables(blobs: &[AttachmentBlob]) -> Vec<AttachmentTable> {
 /// Decodes and verifies every entry (see [`validate_attachments`]) into blobs, in file
 /// order.
 ///
+/// The names of the blobs are always ones the writer accepts and that are safe as file
+/// names (see [`make_names_writable`]): a file whose own entries hold looser names opens, and
+/// the blobs read from it save again. The entries in `tables` stay as read.
+///
 /// # Errors
 ///
 /// The same as [`validate_attachments`].
@@ -572,5 +577,10 @@ pub fn attachment_blobs(
     tables: &[AttachmentTable],
 ) -> Result<Vec<AttachmentBlob>, AttachmentsError> {
     check_entries(tables, NameRules::Read)?;
-    tables.iter().map(decode_entry).collect()
+    let mut blobs = tables
+        .iter()
+        .map(decode_entry)
+        .collect::<Result<Vec<_>, _>>()?;
+    make_names_writable(&mut blobs);
+    Ok(blobs)
 }

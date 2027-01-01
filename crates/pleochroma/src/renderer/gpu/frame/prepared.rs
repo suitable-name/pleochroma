@@ -20,25 +20,31 @@ use glam::Vec3;
 use crate::{
     geometry::{
         plane::GpuFacetPlane,
-        tool::{GPU_MAX_TOOL_PRIMITIVES, ToolPrimitive, pack_planes_and_tools},
+        tool::{ToolPrimitive, pack_planes_and_tools},
     },
     optics::{
         materials::GemMaterial,
         raytracer::{
             Camera, EnvironmentSource, Estimator, FacetFinish, LightingPreset,
-            environment::{EnvRotation, TrayMirror, TrayShadowMap, environment_white_balance},
+            environment::{EnvRotation, TrayMirror, TrayShadowMap},
             surface::{OwnedSurfaceScene, SurfaceScene},
         },
     },
     renderer::{
-        buffers::{GpuCameraParams, GpuGemMaterial, GpuSurfaceScene},
         env_map::EnvironmentMap,
-        gpu_backend::{GpuSceneRef, bragg_density_decline},
+        gpu_backend::{GpuSceneRef, InteriorExtent, admission},
     },
 };
+#[cfg(not(target_arch = "wasm32"))]
+use crate::{
+    optics::raytracer::{environment::environment_white_balance, surface::PreparedSurface},
+    renderer::buffers::{GpuCameraParams, GpuGemMaterial, GpuSurfaceScene},
+};
 
+use super::{GpuFrameError, GpuFrameScene, classify_material};
+#[cfg(not(target_arch = "wasm32"))]
 use super::{
-    GpuFrameError, GpuFrameScene, TurnRequest, TurnSetup, classify_material,
+    TurnRequest, TurnSetup,
     dispatch::{EnvironmentParams, environment_params},
     renderer::GpuFrameRenderer,
 };
@@ -59,8 +65,57 @@ pub const DECLINE_TOO_MANY_TOOLS: &str = "The stone has more concave tools than 
 /// The request is not valid for the GPU, for example a scene without facet planes.
 pub const DECLINE_INVALID: &str = "The request is not valid for the GPU";
 
-/// The scene is not supported by the GPU kernels, for example a zoned material.
+/// The scene is not supported by the GPU kernels, for example a zoned stone with a mesh-shell zone.
 pub const DECLINE_UNSUPPORTED: &str = "The scene is not supported by the GPU kernels";
+
+/// The device was lost and has not been re-acquired.
+pub const DECLINE_DEVICE_LOST: &str = "The GPU device was lost";
+
+/// The device rejected this request; the device stays in use.
+pub const DECLINE_REJECTED: &str = "The GPU rejected this request";
+
+/// The fixed reason a [`GpuFrameError`] stands for.
+#[must_use]
+pub const fn error_reason(error: &GpuFrameError) -> &'static str {
+    match error {
+        GpuFrameError::DeviceLost(_) => DECLINE_DEVICE_LOST,
+        GpuFrameError::Declined(_) => DECLINE_REJECTED,
+        GpuFrameError::InvalidRequest(_) => DECLINE_INVALID,
+        GpuFrameError::SceneDeclined(reason) => reason.message(),
+        GpuFrameError::LegacyWavefrontCollect => {
+            "The legacy GPU wavefront cannot collect exit leaves"
+        }
+        GpuFrameError::TrayVariant => {
+            "The active GPU kernels cannot render the tray shadow or reflection"
+        }
+        GpuFrameError::UnsupportedEnvironment => {
+            "The environment map exceeds the GPU storage binding limit"
+        }
+        _ => DECLINE_UNSUPPORTED,
+    }
+}
+
+/// Whether `error` says that this device never runs such a scene, so there is no kernel to
+/// build for it. `false` means a kernel is missing that a later attempt may build: the adapter
+/// or device was not there (`Acquire`, `DeviceLost`), the driver refused (`Declined`) or the
+/// request was invalid.
+#[cfg(not(target_arch = "wasm32"))]
+#[must_use]
+pub const fn nothing_to_build(error: &GpuFrameError) -> bool {
+    match error {
+        GpuFrameError::SceneDeclined(_)
+        | GpuFrameError::TrayVariant
+        | GpuFrameError::LegacyWavefrontCollect
+        | GpuFrameError::UnsupportedEnvironment
+        | GpuFrameError::UnsupportedMaterial(_)
+        | GpuFrameError::LivePassUnavailable(_)
+        | GpuFrameError::DeviceLimits { .. } => true,
+        GpuFrameError::Acquire(_)
+        | GpuFrameError::DeviceLost(_)
+        | GpuFrameError::Declined(_)
+        | GpuFrameError::InvalidRequest(_) => false,
+    }
+}
 
 /// The scene data a frame derives on the CPU before it touches the renderer.
 ///
@@ -68,19 +123,42 @@ pub const DECLINE_UNSUPPORTED: &str = "The scene is not supported by the GPU ker
 /// on the sample range or the renderer.
 pub(super) struct PreparedData {
     /// The planes followed by the packed tool records (the `planes` binding's content).
-    pub(super) packed: Vec<GpuFacetPlane>,
-    /// The encoded material with the surface finish applied.
-    pub(super) gpu_material: GpuGemMaterial,
-    /// One finish word per packed entry.
-    pub(super) gpu_finishes: Vec<u32>,
+    packed: Vec<GpuFacetPlane>,
+    /// The encoded material with the surface finish applied. Native only: the web build binds no
+    /// prepared picture.
+    #[cfg(not(target_arch = "wasm32"))]
+    gpu_material: GpuGemMaterial,
+    /// One finish word per packed entry. Native only.
+    #[cfg(not(target_arch = "wasm32"))]
+    gpu_finishes: Vec<u32>,
     /// The camera block; `num_samples` is zero here and set from the request when binding.
-    pub(super) camera: GpuCameraParams,
-    /// The megakernel's `env_mode` and studio-rig parameters.
-    pub(super) environment: EnvironmentParams,
-    /// The per-preset adaptation the CPU tracer applies.
-    pub(super) white_balance: Vec3,
-    /// Whether the surface is ideal for exit collection (see `GpuSurfaceScene::is_ideal_for_cpu`).
-    pub(super) ideal_surface: bool,
+    /// Native only.
+    #[cfg(not(target_arch = "wasm32"))]
+    camera: GpuCameraParams,
+    /// The megakernel's `env_mode` and studio-rig parameters. Native only.
+    #[cfg(not(target_arch = "wasm32"))]
+    environment: EnvironmentParams,
+    /// The per-preset adaptation the CPU tracer applies. Native only.
+    #[cfg(not(target_arch = "wasm32"))]
+    white_balance: Vec3,
+    /// Whether the resolved surface is ideal for exit collection.
+    /// Native only.
+    #[cfg(not(target_arch = "wasm32"))]
+    ideal_surface: bool,
+}
+
+/// Declines a frame whose plane list and tools hold `records` records in all: none.
+///
+/// # Errors
+///
+/// [`GpuFrameError::InvalidRequest`] when `records` is zero.
+pub(super) fn require_facets(records: usize) -> Result<(), GpuFrameError> {
+    if records == 0 {
+        return Err(GpuFrameError::InvalidRequest(
+            "the scene has no facet planes".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 impl PreparedData {
@@ -89,30 +167,52 @@ impl PreparedData {
     /// # Errors
     ///
     /// [`GpuFrameError::InvalidRequest`] when the scene has no facet planes and no tools.
+    ///
+    /// The web build keeps only the packed planes: it never binds a prepared picture.
+    #[cfg(target_arch = "wasm32")]
     pub(super) fn compute(
         scene: &GpuFrameScene<'_>,
         tools: &[ToolPrimitive],
-        surface: &GpuSurfaceScene,
+        _surface: SurfaceScene<'_>,
+    ) -> Result<Self, GpuFrameError> {
+        let packed = pack_planes_and_tools(scene.planes, tools).into_owned();
+        require_facets(packed.len())?;
+        Ok(Self { packed })
+    }
+
+    /// Derives the data of one frame from its scene, tools and surface finish.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuFrameError::InvalidRequest`] when the scene has no facet planes and no tools.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn compute(
+        scene: &GpuFrameScene<'_>,
+        tools: &[ToolPrimitive],
+        surface: SurfaceScene<'_>,
     ) -> Result<Self, GpuFrameError> {
         let packed = pack_planes_and_tools(scene.planes, tools).into_owned();
         // The shader takes its plane count from the binding's length and the plane buffer
         // never shrinks, so an empty list would trace the previous stone. Declined before any
         // buffer is touched.
-        if packed.is_empty() {
-            return Err(GpuFrameError::InvalidRequest(
-                "the scene has no facet planes".to_string(),
-            ));
-        }
+        require_facets(packed.len())?;
         let environment = environment_params(scene.environment);
         // The per-preset adaptation the CPU tracer applies (identity for an HDR map and
         // for the lit D65 models, Planckian for the rest), so a hybrid frame's CPU and
         // GPU tiles agree.
         let white_balance = environment_white_balance(scene.environment);
-        let gpu_material = surface.apply_to_material(GpuGemMaterial::encode(scene.material));
-        // One entry per packed `planes` entry, not per facet: the binding sizes `planes` and
-        // `facet_finishes` from the same length, and a facet id (planes, then tools) only
-        // ever indexes the first `planes + tools` of them -- the rest are never read.
-        let gpu_finishes = surface.encode_finishes(scene.facet_finishes, packed.len());
+        let material = GpuGemMaterial::try_encode(scene.material)
+            .map_err(crate::renderer::gpu_backend::GpuSceneDecline::Zone)?;
+        let facets = scene.planes.len() + tools.len();
+        let surface = PreparedSurface::new(scene.facet_finishes, surface, facets);
+        let gpu_material = GpuSurfaceScene::apply_prepared_to_material(&surface, material);
+        // Each tool occupies several packed records, but has only one active facet ID.
+        // Pad the remaining binding words with the default finish.
+        let gpu_finishes = crate::renderer::buffers::encode_facet_surfaces(
+            surface.surface().facet_surfaces,
+            surface.finishes(),
+            packed.len(),
+        );
         let camera = GpuCameraParams {
             origin: scene.camera.origin.to_array(),
             fov_tan: scene.camera.fov_tan,
@@ -130,9 +230,49 @@ impl PreparedData {
             camera,
             environment,
             white_balance,
-            ideal_surface: surface.is_ideal_for_cpu(),
+            ideal_surface: surface.is_ideal(),
         })
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl PreparedData {
+    pub(super) fn packed(&self) -> &[GpuFacetPlane] {
+        &self.packed
+    }
+
+    pub(super) const fn gpu_material(&self) -> GpuGemMaterial {
+        self.gpu_material
+    }
+
+    pub(super) fn gpu_finishes(&self) -> &[u32] {
+        &self.gpu_finishes
+    }
+
+    pub(super) const fn camera(&self) -> GpuCameraParams {
+        self.camera
+    }
+
+    pub(super) const fn environment(&self) -> EnvironmentParams {
+        self.environment
+    }
+
+    pub(super) const fn white_balance(&self) -> Vec3 {
+        self.white_balance
+    }
+
+    pub(super) const fn ideal_surface(&self) -> bool {
+        self.ideal_surface
+    }
+}
+
+fn active_facets<T>(values: &[T], facets: usize) -> &[T] {
+    &values[..values.len().min(facets)]
+}
+
+pub(super) fn active_surface(mut surface: SurfaceScene<'_>, facets: usize) -> SurfaceScene<'_> {
+    surface.facet_surfaces = active_facets(surface.facet_surfaces, facets);
+    surface
 }
 
 /// The lighting environment of a picture, owned: the studio rig with its tray data, or an HDR map
@@ -146,6 +286,7 @@ enum OwnedEnvironment {
         backdrop: f32,
         surface_glare: f32,
         head_shadow_deg: f32,
+        sky_axis: Vec3,
         /// Cloning a shadow map shares its texel allocations, so this copy is cheap.
         tray_shadow: Option<TrayShadowMap>,
         tray_mirror: Option<TrayMirror>,
@@ -159,7 +300,7 @@ enum OwnedEnvironment {
 
 impl OwnedEnvironment {
     /// An owned copy of `source`. An HDR map is shared through `shared` when that is the same map
-    /// (same id), and copied into a fresh [`Arc`] otherwise.
+    /// (identical radiance data), and copied into a fresh [`Arc`] otherwise.
     fn from_source(source: EnvironmentSource<'_>, shared: Option<&Arc<EnvironmentMap>>) -> Self {
         match source {
             EnvironmentSource::Studio {
@@ -170,6 +311,7 @@ impl OwnedEnvironment {
                 backdrop,
                 surface_glare,
                 head_shadow_deg,
+                sky_axis,
                 tray_shadow,
                 tray_mirror,
             } => Self::Studio {
@@ -180,6 +322,7 @@ impl OwnedEnvironment {
                 backdrop,
                 surface_glare,
                 head_shadow_deg,
+                sky_axis,
                 tray_shadow: tray_shadow.cloned(),
                 tray_mirror,
             },
@@ -189,7 +332,9 @@ impl OwnedEnvironment {
                 rotation,
             } => Self::Hdr {
                 map: shared
-                    .filter(|candidate| candidate.id() == map.id())
+                    .filter(|candidate| {
+                        std::ptr::eq(candidate.as_ref(), map) || candidate.bitwise_eq(map)
+                    })
                     .map_or_else(|| Arc::new(map.clone()), Arc::clone),
                 exposure,
                 rotation,
@@ -208,6 +353,7 @@ impl OwnedEnvironment {
                 backdrop,
                 surface_glare,
                 head_shadow_deg,
+                sky_axis,
                 tray_shadow,
                 tray_mirror,
             } => EnvironmentSource::Studio {
@@ -218,6 +364,7 @@ impl OwnedEnvironment {
                 backdrop: *backdrop,
                 surface_glare: *surface_glare,
                 head_shadow_deg: *head_shadow_deg,
+                sky_axis: *sky_axis,
                 tray_shadow: tray_shadow.as_ref(),
                 tray_mirror: *tray_mirror,
             },
@@ -250,6 +397,7 @@ pub struct PreparedPicture {
     width: u32,
     height: u32,
     max_bounces: u32,
+    num_pixels: usize,
     planes: Vec<GpuFacetPlane>,
     facet_finishes: Vec<FacetFinish>,
     material: GemMaterial,
@@ -257,6 +405,7 @@ pub struct PreparedPicture {
     tools: Vec<ToolPrimitive>,
     surface: OwnedSurfaceScene,
     estimator: Option<Estimator>,
+    interior_extent: Option<InteriorExtent>,
     pipeline_class: u32,
     data: PreparedData,
 }
@@ -270,9 +419,8 @@ impl PreparedPicture {
     /// # Errors
     ///
     /// [`DeclineReason`] when the GPU declines the picture outright: more than
-    /// [`GPU_MAX_TOOL_PRIMITIVES`] tools ([`DECLINE_TOO_MANY_TOOLS`]), a play-of-color structure too
-    /// dense for the GPU (`bragg_density_decline`), a material the kernels do not support
-    /// ([`DECLINE_UNSUPPORTED`]) or a scene without facet planes ([`DECLINE_INVALID`]).
+    /// [`crate::geometry::tool::GPU_MAX_TOOL_PRIMITIVES`] tools ([`DECLINE_TOO_MANY_TOOLS`]), a play-of-color structure too
+    /// dense for the GPU, a material the kernels do not support, or a scene without geometry.
     pub fn build(
         scene: &GpuSceneRef<'_>,
         tools: &[ToolPrimitive],
@@ -282,7 +430,7 @@ impl PreparedPicture {
     }
 
     /// [`Self::build`], sharing `shared_hdr` as the picture's HDR map when it is the scene's map
-    /// (same id) rather than copying the map.
+    /// (identical radiance data) rather than copying the map.
     ///
     /// # Errors
     ///
@@ -293,49 +441,52 @@ impl PreparedPicture {
         surface: SurfaceScene<'_>,
         shared_hdr: Option<&Arc<EnvironmentMap>>,
     ) -> Result<Self, DeclineReason> {
-        // The whole-batch declines of the batch entry point, now per picture. Checked before the
-        // material is encoded, like the single-picture path checks them before any turn.
-        if tools.len() > GPU_MAX_TOOL_PRIMITIVES {
-            return Err(DeclineReason(DECLINE_TOO_MANY_TOOLS));
-        }
-        if let Some(reason) = bragg_density_decline(scene.material, scene.planes) {
-            return Err(DeclineReason(reason));
-        }
-        if !scene.material.gpu_supported() {
-            return Err(DeclineReason(DECLINE_UNSUPPORTED));
-        }
-        let frame_scene = GpuFrameScene {
-            camera: scene.camera,
-            width: scene.width,
-            height: scene.height,
-            planes: scene.planes,
-            facet_finishes: scene.facet_finishes,
-            material: scene.material,
-            max_bounces: scene.max_bounces,
-            environment: scene.environment,
+        let frame_scene = scene.frame();
+        let accepted =
+            admission::admit(&frame_scene, tools, surface, scene.interior_extent.as_ref())
+                .map_err(|reason| DeclineReason(reason.message()))?;
+        let camera = Camera {
+            origin: scene.camera.origin,
+            forward: scene.camera.forward,
+            right: scene.camera.right,
+            up: scene.camera.up,
+            fov_tan: scene.camera.fov_tan,
         };
-        let data =
-            PreparedData::compute(&frame_scene, tools, &GpuSurfaceScene::from_scene(&surface))
-                .map_err(|_| DeclineReason(DECLINE_INVALID))?;
-        Ok(Self {
-            camera: Camera {
-                origin: scene.camera.origin,
-                forward: scene.camera.forward,
-                right: scene.camera.right,
-                up: scene.camera.up,
-                fov_tan: scene.camera.fov_tan,
-            },
+        let planes = scene.planes.to_vec();
+        let tools = tools.to_vec();
+        let facets = planes.len() + tools.len();
+        let facet_finishes = active_facets(scene.facet_finishes, facets).to_vec();
+        let material = scene.material.clone();
+        let environment = OwnedEnvironment::from_source(scene.environment, shared_hdr);
+        let surface = active_surface(surface, facets).to_owned_parts();
+        let snapshot = GpuFrameScene {
+            camera: &camera,
             width: scene.width,
             height: scene.height,
-            max_bounces: scene.max_bounces,
-            planes: scene.planes.to_vec(),
-            facet_finishes: scene.facet_finishes.to_vec(),
-            material: scene.material.clone(),
-            environment: OwnedEnvironment::from_source(scene.environment, shared_hdr),
-            tools: tools.to_vec(),
-            surface: surface.to_owned_parts(),
+            max_bounces: accepted.bounce_budget,
+            planes: &planes,
+            facet_finishes: &facet_finishes,
+            material: &material,
+            environment: environment.as_source(),
+        };
+        let data = PreparedData::compute(&snapshot, &tools, surface.as_ref())
+            .map_err(|_| DeclineReason(DECLINE_INVALID))?;
+        let pipeline_class = classify_material(&material);
+        Ok(Self {
+            camera,
+            width: scene.width,
+            height: scene.height,
+            max_bounces: accepted.bounce_budget,
+            num_pixels: accepted.layout.pixels(),
+            planes,
+            facet_finishes,
+            material,
+            environment,
+            tools,
+            surface,
             estimator: scene.estimator,
-            pipeline_class: classify_material(scene.material),
+            interior_extent: accepted.extent,
+            pipeline_class,
             data,
         })
     }
@@ -373,6 +524,12 @@ impl PreparedPicture {
         self.estimator
     }
 
+    /// The extent of the picture's planes its owner measured; `None` lets each check measure.
+    #[must_use]
+    pub fn interior_extent(&self) -> Option<InteriorExtent> {
+        self.interior_extent.clone()
+    }
+
     /// The pipeline class of the picture's material (see `classify_material`).
     #[must_use]
     pub const fn pipeline_class(&self) -> u32 {
@@ -388,14 +545,44 @@ impl PreparedPicture {
     /// The picture's size in pixels.
     #[must_use]
     pub const fn num_pixels(&self) -> usize {
-        self.width as usize * self.height as usize
+        self.num_pixels
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl GpuFrameRenderer {
+    pub(crate) fn preflight_prepared(
+        &self,
+        prepared: &PreparedPicture,
+        spp: u32,
+    ) -> Result<(), GpuFrameError> {
+        use crate::renderer::gpu_backend::admission::check_geometry_binding;
+        let scene = prepared.scene();
+        check_geometry_binding(&scene, prepared.tools(), &self.ctx.device.limits())?;
+        self.storage_chunk_pixels(prepared.num_pixels(), spp)?;
+        let request = TurnRequest {
+            estimator: prepared.estimator,
+            ..TurnRequest::whole_run(
+                &scene,
+                prepared.tools(),
+                prepared.pipeline_class,
+                0,
+                spp,
+                None,
+            )
+        };
+        let (env_mode, _, _, _, _, _, _, studio_model, _) = prepared.data.environment;
+        self.turn_estimator(
+            &request,
+            env_mode,
+            studio_model,
+            prepared.data.ideal_surface,
+        )?;
+        Ok(())
+    }
+
     /// Binds `prepared` to this renderer and sizes its buffers: `prepare_turn` without the CPU half.
     ///
-    /// `scene` must be `prepared.scene()`, held by the caller so the returned setup can borrow it.
     /// `sample_offset` and `spp` are the sample range to trace. Like `prepare_turn`, this uploads
     /// the scene buffers (taking them out of `self.scene_buffers`, which the caller puts back) and
     /// must run on every turn, with nothing of another picture's chunks still reading a buffer it
@@ -405,22 +592,19 @@ impl GpuFrameRenderer {
     ///
     /// As `prepare_turn`: [`GpuFrameError::UnsupportedEnvironment`], [`GpuFrameError::TrayVariant`],
     /// [`GpuFrameError::LegacyWavefrontCollect`] and [`GpuFrameError::DeviceLost`].
-    #[cfg_attr(
-        target_arch = "wasm32",
-        expect(
-            dead_code,
-            reason = "the stream feeder is native-only: the browser build never binds a prepared picture"
-        )
-    )]
+    ///
+    /// The stream feeder is native-only: the browser build never binds a prepared picture.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn bind_prepared<'a>(
         &mut self,
         prepared: &'a PreparedPicture,
-        scene: &'a GpuFrameScene<'a>,
         sample_offset: u32,
         spp: u32,
     ) -> Result<TurnSetup<'a>, GpuFrameError> {
+        admission::check_sample_range(sample_offset, spp)?;
+        let scene = prepared.scene();
         let request = TurnRequest {
-            scene,
+            scene: &scene,
             tools: &prepared.tools,
             pipeline_class: prepared.pipeline_class,
             sample_offset,
@@ -430,66 +614,20 @@ impl GpuFrameRenderer {
             // The picture's surface finish is already part of its data.
             surface: None,
             estimator: prepared.estimator,
+            interior_extent: prepared.interior_extent(),
         };
-        self.bind_data(&request, &prepared.data)
+        let TurnSetup {
+            state,
+            frame_buffers,
+            byte_budget_pixels,
+        } = self.bind_data(&request, &prepared.data)?;
+        Ok(TurnSetup {
+            state: super::ChunkFrameState { scene, ..state },
+            frame_buffers,
+            byte_budget_pixels,
+        })
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use bytemuck::Zeroable;
-
-    use super::{
-        DECLINE_INVALID, DECLINE_TOO_MANY_TOOLS, DeclineReason, GPU_MAX_TOOL_PRIMITIVES,
-        PreparedPicture, ToolPrimitive,
-    };
-    use crate::{
-        optics::{
-            materials::GemMaterial,
-            raytracer::{Camera, LightingPreset, surface::SurfaceScene},
-        },
-        renderer::gpu_backend::GpuSceneRef,
-    };
-
-    const fn assert_send_static<T: Send + 'static>() {}
-
-    #[test]
-    fn a_prepared_picture_is_send_and_static() {
-        assert_send_static::<PreparedPicture>();
-    }
-
-    fn scene<'a>(camera: &'a Camera, gem: &'a GemMaterial) -> GpuSceneRef<'a> {
-        GpuSceneRef {
-            camera,
-            width: 4,
-            height: 3,
-            planes: &[],
-            facet_finishes: &[],
-            material: gem,
-            max_bounces: 4,
-            environment: LightingPreset::Daylight.studio(1.0, 0.4, 0.35),
-            estimator: None,
-        }
-    }
-
-    #[test]
-    fn too_many_tool_primitives_decline_the_whole_picture() {
-        let camera = Camera::new(0.35, 0.28, 5.0, 18.0);
-        let gem = GemMaterial::diamond();
-        let tools = vec![ToolPrimitive::zeroed(); GPU_MAX_TOOL_PRIMITIVES + 1];
-        let result = PreparedPicture::build(&scene(&camera, &gem), &tools, SurfaceScene::IDEAL);
-        assert_eq!(
-            result.err(),
-            Some(DeclineReason(DECLINE_TOO_MANY_TOOLS)),
-            "a picture over the tool limit declines at build time"
-        );
-    }
-
-    #[test]
-    fn a_scene_without_planes_or_tools_declines_as_invalid() {
-        let camera = Camera::new(0.35, 0.28, 5.0, 18.0);
-        let gem = GemMaterial::diamond();
-        let result = PreparedPicture::build(&scene(&camera, &gem), &[], SurfaceScene::IDEAL);
-        assert_eq!(result.err(), Some(DeclineReason(DECLINE_INVALID)));
-    }
-}
+mod tests;

@@ -2,13 +2,19 @@
 //! read back by the GUI for analysis.
 
 use serde::{Deserialize, Serialize};
-use std::{
-    fs::File,
-    io::{BufReader, BufWriter, Write},
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::io::{BufWriter, Write};
 
-/// Version written into every stats file; a file whose major version differs is refused.
+#[path = "stats_matched.rs"]
+pub mod matched;
+#[path = "stats_observations.rs"]
+pub mod observations;
+#[path = "stats_time.rs"]
+mod time;
+#[cfg(test)]
+pub use time::rfc3339_from_unix;
+pub use time::rfc3339_utc_now;
+
+/// Package compatibility version. The nested observations have their own semantic revision.
 pub const STATS_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Wall-clock scheduling and host inference measurements for one streamed rollout.
@@ -65,16 +71,20 @@ pub struct RolloutTailBucket {
 
 /// One fixed-cohort validation or test evaluation saved alongside run telemetry.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[allow(
-    dead_code,
-    reason = "only the CLI binary records evaluations; this file is shared with the GUI binary"
-)]
 pub struct EvaluationSnapshot {
     pub iteration: usize,
     pub kind: String,
     pub fidelity: String,
     #[serde(default)]
     pub evaluation_revision: u32,
+    #[serde(default)]
+    pub observation: Option<observations::EvaluationIdentity>,
+    /// Matched train and validation family comparison, with coverage and any reason the
+    /// signed gap is unavailable. Historical files may omit the diagnostic.
+    #[serde(default)]
+    pub matched_diagnostic: Option<matched::MatchedDiagnostic>,
+    #[serde(default)]
+    pub mean_counts: Option<crate::runner::EvaluationMeanCounts>,
     /// Mean certified Full score under the default deployment rollout for a complete cohort.
     #[serde(default)]
     pub mean_deployed_score: Option<f32>,
@@ -90,10 +100,6 @@ pub struct EvaluationSnapshot {
 }
 
 /// Atomically writes per-design outcomes collected so far.
-#[allow(
-    dead_code,
-    reason = "only the CLI binary records evaluations; this file is shared with the GUI binary"
-)]
 pub fn save_evaluations(
     path: &std::path::Path,
     evaluations: &[EvaluationSnapshot],
@@ -124,6 +130,24 @@ pub struct TrainingDiagnostics {
     pub labels_added: usize,
     /// Requested teacher labels reused from the exact episode-local state cache.
     pub labels_reused: usize,
+    /// Committed states scheduled for teacher supervision, including exact cache hits.
+    #[serde(default)]
+    pub labels_eligible: usize,
+    /// Scheduled states for which a fresh teacher query actually ran.
+    #[serde(default)]
+    pub label_attempts: usize,
+    /// Fresh teacher responses carrying finite supervised targets.
+    #[serde(default)]
+    pub fresh_labels_usable: usize,
+    /// Requested scales reached by the step search, including invalid or unchanged proposals.
+    #[serde(default)]
+    pub candidate_scales_attempted: usize,
+    /// Scored candidates outside the serial decision prefix.
+    #[serde(default)]
+    pub speculative_evaluations: usize,
+    /// Completeness of the recorded work, absent in historical telemetry.
+    #[serde(default)]
+    pub evaluation_counts_exact: Option<bool>,
     /// Imitation episodes restarted at the consecutive rejection limit before their normal end.
     pub stalled_episodes: usize,
     /// Distinct loaded training entries that supplied a completed environment step.
@@ -137,9 +161,75 @@ pub struct TrainingDiagnostics {
     pub fresh_label_entries: usize,
 }
 
+/// Provenance of a run's weights for its current holdout population.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HoldoutLineage {
+    /// Initialized here, with every training family isolated.
+    Isolated,
+    /// Earlier exposure cannot be established from the available artifacts.
+    #[default]
+    Unverified,
+    /// Historical evidence identifies weights trained on a held-out family.
+    Exposed,
+    /// The explicit shared smoke fixture.
+    SharedSmokeFixture,
+}
+
+impl HoldoutLineage {
+    pub(crate) fn new(split: &crate::dataset::DatasetSplit) -> Self {
+        if split.is_shared_smoke_fixture() {
+            Self::SharedSmokeFixture
+        } else {
+            Self::Isolated
+        }
+    }
+
+    /// Reason this run cannot establish a clean holdout result.
+    #[must_use]
+    pub const fn exclusion_reason(self) -> Option<&'static str> {
+        match self {
+            Self::Isolated => None,
+            Self::Unverified => {
+                Some("Earlier exposure of these weights to held-out families is unverified.")
+            }
+            Self::Exposed => Some("Earlier training exposed these weights to a held-out family."),
+            Self::SharedSmokeFixture => {
+                Some("The smoke fixture shares its training and evaluation design.")
+            }
+        }
+    }
+}
+
+/// Metadata of weights imported into a fresh optimizer and sampling state.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WeightSource {
+    /// Iteration label recorded in the source checkpoint.
+    pub iteration: u64,
+    /// Seed recorded in the source checkpoint.
+    pub seed: u64,
+    /// Tier-slot layout recorded in the source checkpoint.
+    pub max_tiers: usize,
+    /// Teacher probe size recorded in the source checkpoint.
+    pub probe_scale_deg: Option<f64>,
+}
+
 /// A single recorded metrics point across training iterations.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct IterationMetricPoint {
+    /// Update availability was explicitly measured by the current producer.
+    #[serde(default)]
+    pub imitation_loss_availability: Option<observations::LossAvailability>,
+    #[serde(default)]
+    pub update_counts: Option<observations::UpdateCounts>,
+    #[serde(default)]
+    pub update_generation: Option<u64>,
+    /// Complete elapsed timing. Old partial measurements retain their original scalar fields.
+    #[serde(default)]
+    pub timing: Option<observations::IterationTiming>,
+    /// Model and cohort underlying the validation fields.
+    #[serde(default)]
+    pub validation_identity: Option<observations::EvaluationIdentity>,
     /// Iteration sequence number.
     pub iteration: usize,
     /// Collection diagnostics for this rollout (zero in older files).
@@ -260,8 +350,9 @@ pub struct IterationMetricPoint {
     /// minus final, points, higher is better); `None` until the first validation pass.
     #[serde(default)]
     pub val_improvement: Option<f32>,
-    /// Latest validation score drop of one sampled (stochastic) episode per design, same
-    /// stones and targets as `val_improvement`; `None` until the first validation pass.
+    /// Latest validation score drop of one sampled episode per design, using the same stones
+    /// and targets as `val_improvement`. This measures validation alone. The generalization gap
+    /// comes from a separate matched diagnostic. `None` when no sampled score is available.
     #[serde(default)]
     pub val_improvement_sampled: Option<f32>,
     /// Designs the latest validation pass evaluated (0 until the first pass).
@@ -390,42 +481,8 @@ pub struct IterationMetricPoint {
 /// them would only amplify the quantisation of the score (about 0.16 points per ray).
 const MIN_ORACLE_DROP: f32 = 1e-3;
 
-impl IterationMetricPoint {
-    /// Whether an update was installed during the iteration of this point. `false` in the first
-    /// iteration of an imitation run (the first update trains during the second rollout): the
-    /// loss, cosine and update figures of the point are then defaults, not measurements, and the
-    /// displays show a dash. Files that predate `update_of_iteration` count by `update_secs`.
-    #[must_use]
-    pub fn has_update(&self) -> bool {
-        self.update_of_iteration.is_some() || self.update_secs > 0.0
-    }
-
-    /// Wall seconds the main thread spent on the iteration: the rollout plus the time it stood
-    /// still for the update. An imitation update trains on its own thread during the next
-    /// rollout, so only the wait counts; a PPO update is waited for at once, so its wait already
-    /// holds the whole update and the same formula is right for both algorithms. A point without
-    /// `update_wait_secs` (an update, no `update_of_iteration`) counts the whole update.
-    #[must_use]
-    pub fn main_thread_secs(&self) -> f32 {
-        let legacy = self.update_of_iteration.is_none() && self.update_secs > 0.0;
-        let wait = if legacy {
-            self.update_secs
-        } else {
-            self.update_wait_secs
-        };
-        self.rollout_secs + wait
-    }
-
-    /// Candidate evaluations per second of the iteration: its evaluations over the wall time
-    /// the main thread spent ([`Self::main_thread_secs`]). `None` when no evaluation was
-    /// counted or no time was recorded (files that predate the fields).
-    #[must_use]
-    pub fn evaluations_per_sec(&self) -> Option<f32> {
-        let secs = self.main_thread_secs();
-        (self.evaluations_this_round > 0 && secs > 0.0)
-            .then_some(self.evaluations_this_round as f32 / secs)
-    }
-}
+#[path = "stats_point.rs"]
+mod point;
 
 /// The model's share of the oracle's score drop (`model / oracle`; 1 means the model matches the
 /// finite-difference oracle).
@@ -457,10 +514,14 @@ pub fn describe_drops(model: f32, oracle: Option<f32>, sampled: Option<f32>) -> 
 /// Serialized training run telemetry record.
 ///
 /// Exported by the CLI trainer on a remote headless machine or by the GUI worker, and loaded
-/// into the Slint GUI for visual analysis. Scores are `ObjectiveWeights::score` figures
-/// (`0..=100`, LOWER is better).
+/// into the Slint GUI for visual analysis. Scores are composite loss points. Lower is better.
+/// The configured objective can include measurable yield and a shape penalty. The scale depends
+/// on the active terms and can exceed 100 points.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TrainingRunStats {
+    /// Explicit observations added by current producers. Historical files leave this absent.
+    #[serde(default)]
+    pub telemetry: Option<observations::RunTelemetry>,
     /// Schema format version (the writer's crate version).
     pub version: String,
     /// RFC 3339 UTC timestamp of the export.
@@ -471,6 +532,9 @@ pub struct TrainingRunStats {
     pub model_tier: String,
     /// Execution backend device label.
     pub device: String,
+    /// The emitting build and active backend at export time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) build_provenance: Option<crate::provenance::BuildProvenance>,
     /// Human-readable title of the active gemstone design.
     pub active_design_title: String,
     /// Filename of the active gemstone design.
@@ -517,11 +581,14 @@ pub struct TrainingRunStats {
     /// Full endpoint score used for checkpoint selection, absent for incomplete cohorts.
     #[serde(default)]
     pub val_deployed_score: Option<f32>,
-    /// Mean train-episode score drop (sampled actions) minus the mean validation score drop of
-    /// the sampled validation episodes, so both sides carry the same exploration noise; files
-    /// written before the sampled validation pass compared against the deterministic drop
-    /// instead. `None` until enough designs were validated. (Older files hold `0.0` for "none"
-    /// and read back as `Some(0.0)`.)
+    /// Mean signed train-minus-validation score drop in points across independent family pairs
+    /// evaluated with the same frozen weights and sampled rollout conditions. `None` when the
+    /// current run lacks an eligible matched comparison. See `telemetry.generalization` for
+    /// coverage, uncertainty and reasons a gap is unavailable.
+    ///
+    /// Older exports compared rolling training episodes with sampled validation episodes.
+    /// Exports from before the sampled pass used deterministic validation. Some older files
+    /// also stored missing gaps as `0.0`, which still deserializes as `Some(0.0)`.
     #[serde(default)]
     pub generalization_gap: Option<f32>,
     /// Count of designs in the training split.
@@ -533,6 +600,18 @@ pub struct TrainingRunStats {
     /// Salt of the split hash, so the split can be reproduced.
     #[serde(default)]
     pub split_seed: u64,
+    /// Whether the weights support a clean holdout claim for this corpus.
+    #[serde(default)]
+    pub holdout_lineage: HoldoutLineage,
+    /// Canonical field identities of the effective split and connected families.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub corpus_identity: Option<std::collections::BTreeMap<String, String>>,
+    /// Origin metadata for a weight-only import.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weight_source: Option<WeightSource>,
+    /// Earlier evaluation counts may have saturated at the former per-step limit.
+    #[serde(default = "unknown_historical_counts")]
+    pub legacy_evaluation_counts: bool,
     /// Training algorithm of the run, `"imitation"` or `"ppo"` (empty in files that predate the
     /// field, which were all PPO runs).
     #[serde(default)]
@@ -585,129 +664,13 @@ pub struct TrainingRunStats {
     pub event_logs: Vec<(String, String, String)>,
 }
 
-/// Errors reading a stats file.
-#[derive(Debug)]
-pub enum StatsError {
-    /// The file could not be opened or read.
-    Io(std::io::Error),
-    /// The file is not valid stats JSON.
-    Json(serde_json::Error),
-    /// The file was written by an incompatible major version.
-    Version {
-        /// Version in the file.
-        file: String,
-        /// Version of this build.
-        current: &'static str,
-    },
-}
+#[path = "stats_io.rs"]
+mod io;
+#[cfg(test)]
+use io::major;
 
-impl std::fmt::Display for StatsError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Io(e) => write!(f, "{e}"),
-            Self::Json(e) => write!(f, "not a valid stats file: {e}"),
-            Self::Version { file, current } => write!(
-                f,
-                "stats file version {file} is not compatible with this build ({current})"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for StatsError {}
-
-fn major(version: &str) -> &str {
-    version.split('.').next().unwrap_or(version)
-}
-
-impl TrainingRunStats {
-    /// Save run statistics to a JSON file on disk.
-    ///
-    /// # Errors
-    ///
-    /// IO or serialization failures.
-    #[allow(
-        dead_code,
-        reason = "the CLI's path-string entry point; the GUI worker uses save_to_path"
-    )]
-    pub fn save_to_file(&self, path: &str) -> std::io::Result<()> {
-        self.save_to_path(std::path::Path::new(path))
-    }
-
-    /// Writes the run statistics to `path` as pretty JSON (an existing file is replaced). The
-    /// GUI worker takes a path from the file dialog, which need not be valid UTF-8.
-    ///
-    /// # Errors
-    ///
-    /// The I/O or serialization error, as [`std::io::Error`].
-    pub fn save_to_path(&self, path: &std::path::Path) -> std::io::Result<()> {
-        let parent = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| std::path::Path::new("."));
-        let mut temp = tempfile::NamedTempFile::new_in(parent)?;
-        {
-            let mut writer = BufWriter::new(temp.as_file_mut());
-            serde_json::to_writer_pretty(&mut writer, self)?;
-            writer.flush()?;
-        }
-        temp.as_file().sync_all()?;
-        temp.persist(path).map_err(|error| error.error)?;
-        Ok(())
-    }
-
-    /// Load run statistics from a JSON file on disk.
-    ///
-    /// # Errors
-    ///
-    /// [`StatsError`] for IO failures, invalid JSON, or a major-version mismatch.
-    #[allow(
-        dead_code,
-        reason = "used by the GUI binary only; the CLI binary shares this module"
-    )]
-    pub fn load_from_file(path: &str) -> Result<Self, StatsError> {
-        let file = File::open(path).map_err(StatsError::Io)?;
-        let stats: Self =
-            serde_json::from_reader(BufReader::new(file)).map_err(StatsError::Json)?;
-        if major(&stats.version) != major(STATS_VERSION) {
-            return Err(StatsError::Version {
-                file: stats.version,
-                current: STATS_VERSION,
-            });
-        }
-        Ok(stats)
-    }
-}
-
-/// The current time as an RFC 3339 UTC string (`2026-10-12T08:30:00Z`).
-#[must_use]
-pub fn rfc3339_utc_now() -> String {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_secs());
-    rfc3339_from_unix(secs)
-}
-
-/// Formats Unix seconds as RFC 3339 UTC (proleptic Gregorian, civil-from-days algorithm).
-#[must_use]
-pub fn rfc3339_from_unix(secs: u64) -> String {
-    let days = (secs / 86_400).cast_signed();
-    let rem = secs % 86_400;
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = yoe + era * 400 + i64::from(month <= 2);
-    format!(
-        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
-        rem / 3_600,
-        (rem / 60) % 60,
-        rem % 60
-    )
+const fn unknown_historical_counts() -> bool {
+    true
 }
 
 #[cfg(test)]

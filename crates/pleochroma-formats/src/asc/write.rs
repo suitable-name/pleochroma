@@ -2,6 +2,7 @@
 //! [`mark_reconstructed`]: marks a schedule as derived rather than authored.
 
 use super::{error::AscParseError, schedule::AscSchedule, tier::AscTier};
+use crate::limits::in_range;
 use std::{
     borrow::Cow,
     collections::HashSet,
@@ -53,10 +54,20 @@ pub enum AscWriteError {
         /// 0-based position of the offending tier in [`AscSchedule::tiers`], or
         /// `None` for a header-level number.
         tier_index: Option<usize>,
-        /// Which number: `"angle"`, `"mast"`, `"index"`, `"gear reference angle"` or
+        /// Which number: `"angle"`, `"mast"`, `"index"`, `"gear index offset"` or
         /// `"refractive index"`.
         field: &'static str,
         /// The value as `Display` writes it (`NaN`, `inf` or `-inf`).
+        value: String,
+    },
+    /// A number is finite but beyond 1e6 in magnitude, which [`super::parse_asc`] rejects.
+    ValueTooLarge {
+        /// 0-based position of the offending tier in [`AscSchedule::tiers`], or
+        /// `None` for a header-level number.
+        tier_index: Option<usize>,
+        /// Which number, as for [`Self::NonFiniteValue`].
+        field: &'static str,
+        /// The value as `Display` writes it.
         value: String,
     },
     /// The gear tooth count is zero or larger than [`AscParseError::MAX_GEAR_TEETH`] in
@@ -116,6 +127,23 @@ impl fmt::Display for AscWriteError {
                 field,
                 value,
             } => write!(f, "{field} is {value}, which cannot be read back"),
+            Self::ValueTooLarge {
+                tier_index: Some(tier_index),
+                field,
+                value,
+            } => write!(
+                f,
+                "tier #{tier_index}: {field} {value} is beyond 1e6 in magnitude, which cannot be \
+                 read back"
+            ),
+            Self::ValueTooLarge {
+                tier_index: None,
+                field,
+                value,
+            } => write!(
+                f,
+                "{field} {value} is beyond 1e6 in magnitude, which cannot be read back"
+            ),
             Self::GearTeethOutOfRange { gear_teeth } => write!(
                 f,
                 "the gear tooth count {gear_teeth} is zero or beyond +-{}, which cannot be read \
@@ -215,12 +243,21 @@ pub fn asc_safe_tier_name(name: &str) -> Cow<'_, str> {
 /// # Errors
 ///
 /// [`AscWriteError`] when the version, a header, a footnote, or tier notes string contains
-/// a line break, when a tier angle, mast or index, the gear reference angle, or the
-/// refractive index is `NaN` or infinite, or when the gear tooth count or symmetry order is
+/// a line break, when a tier angle, mast or index, the gear index offset, or the
+/// refractive index is `NaN`, infinite or beyond 1e6 in magnitude, or when the gear tooth count or symmetry order is
 /// zero or above [`AscParseError::MAX_GEAR_TEETH`] (in magnitude, for the gear), or the
 /// refractive index is not greater than `1.0`. [`AscSchedule::default`] is therefore not
 /// writable as is.
 pub fn to_asc_string(schedule: &AscSchedule) -> Result<String, AscWriteError> {
+    to_asc_string_observed(schedule, &mut || {})
+}
+
+/// [`to_asc_string`], calling `on_name` for every name entry read while the names are placed
+/// at their indices, so a test can bound that work.
+pub(super) fn to_asc_string_observed(
+    schedule: &AscSchedule,
+    on_name: &mut impl FnMut(),
+) -> Result<String, AscWriteError> {
     validate_writable(schedule)?;
 
     let eol = schedule.line_ending.as_str();
@@ -242,7 +279,7 @@ pub fn to_asc_string(schedule: &AscSchedule) -> Result<String, AscWriteError> {
     let _ = write!(
         out,
         "g {} {}{eol}",
-        schedule.gear_teeth, schedule.gear_reference_angle
+        schedule.gear_teeth, schedule.gear_index_offset
     );
     let _ = write!(
         out,
@@ -286,6 +323,7 @@ pub fn to_asc_string(schedule: &AscSchedule) -> Result<String, AscWriteError> {
             block_ordinal,
             schedule.gear_teeth_abs(),
             &mut used_names,
+            on_name,
         );
         out.push_str(eol);
     }
@@ -303,20 +341,27 @@ fn has_line_break(text: &str) -> bool {
     text.contains(['\n', '\r'])
 }
 
-/// An [`AscWriteError::NonFiniteValue`] unless `value` is finite.
-fn require_finite(
+/// An [`AscWriteError::NonFiniteValue`] unless `value` is finite, and an
+/// [`AscWriteError::ValueTooLarge`] unless it is also within the magnitude bound.
+fn require_in_range(
     tier_index: Option<usize>,
     field: &'static str,
     value: f64,
 ) -> Result<(), AscWriteError> {
-    if value.is_finite() {
-        Ok(())
-    } else {
+    if !value.is_finite() {
         Err(AscWriteError::NonFiniteValue {
             tier_index,
             field,
             value: value.to_string(),
         })
+    } else if !in_range(value) {
+        Err(AscWriteError::ValueTooLarge {
+            tier_index,
+            field,
+            value: value.to_string(),
+        })
+    } else {
+        Ok(())
     }
 }
 
@@ -355,8 +400,8 @@ fn validate_writable(schedule: &AscSchedule) -> Result<(), AscWriteError> {
             symmetry_order: schedule.symmetry_order,
         });
     }
-    require_finite(None, "gear reference angle", schedule.gear_reference_angle)?;
-    require_finite(None, "refractive index", schedule.refractive_index)?;
+    require_in_range(None, "gear index offset", schedule.gear_index_offset)?;
+    require_in_range(None, "refractive index", schedule.refractive_index)?;
     if schedule.refractive_index <= 1.0 {
         return Err(AscWriteError::RefractiveIndexOutOfRange {
             value: schedule.refractive_index.to_string(),
@@ -370,20 +415,16 @@ fn validate_writable(schedule: &AscSchedule) -> Result<(), AscWriteError> {
             });
         }
         let at = Some(tier_index);
-        require_finite(at, "angle", tier.angle_deg)?;
-        require_finite(at, "mast", tier.mast)?;
+        require_in_range(at, "angle", tier.angle_deg)?;
+        require_in_range(at, "mast", tier.mast)?;
         for &index in &tier.indices {
-            require_finite(at, "index", index)?;
+            require_in_range(at, "index", index)?;
         }
     }
     Ok(())
 }
 
 /// Whether `tier` is a girdle tier (`|angle| = 90` exactly, as the format writes it).
-#[expect(
-    clippy::float_cmp,
-    reason = "the format marks a girdle by the literal angle 90; the angle is parsed or stored exactly"
-)]
 fn is_girdle(tier: &AscTier) -> bool {
     tier.angle_deg.abs() == 90.0
 }
@@ -430,7 +471,7 @@ fn written_names(tier: &AscTier) -> Cow<'_, [(usize, String)]> {
 
 /// Whether `index_names` fold into `name` the way [`super::parse_asc`] folds them: in
 /// order, consecutive repeats collapsed, joined with `/`.
-fn folds_to(index_names: &[(usize, String)], name: &str) -> bool {
+pub fn folds_to(index_names: &[(usize, String)], name: &str) -> bool {
     let mut rest = name;
     let mut last: Option<&str> = None;
     let mut first = true;
@@ -481,6 +522,7 @@ fn write_tier(
     ordinal: usize,
     gear_teeth_abs: u32,
     used_names: &mut HashSet<String>,
+    on_name: &mut impl FnMut(),
 ) {
     let culet = tier.is_culet();
     if culet {
@@ -504,7 +546,7 @@ fn write_tier(
         }
     };
     if indices.is_empty() {
-        for (_, name) in names.iter() {
+        for (_, name) in names.iter().inspect(|_| on_name()) {
             write_name(out, name);
         }
     } else {
@@ -512,7 +554,7 @@ fn write_tier(
         // index rather than being dropped.
         let last = indices.len() - 1;
         let mut names_at: Vec<Vec<&str>> = vec![Vec::new(); indices.len()];
-        for (at, name) in names.iter() {
+        for (at, name) in names.iter().inspect(|_| on_name()) {
             names_at[(*at).min(last)].push(name);
         }
         for (idx, names_here) in indices.iter().zip(&names_at) {
@@ -527,6 +569,61 @@ fn write_tier(
     }
 }
 
+/// The text [`mark_reconstructed`] puts in front of its note.
+///
+/// A writer that replaces its own earlier marker compares whole lines that start with this.
+pub const RECONSTRUCTED_MARKER: &str =
+    "RECONSTRUCTED -- mast distances are solved, not original -- ";
+
+/// The note that follows [`RECONSTRUCTED_MARKER`] in a schedule exported from a stored
+/// angle/index table.
+pub const ANGLE_TABLE_EXPORT_NOTE: &str = "exported from a stored angle/index table, not an \
+    original .asc file -- mast distances and index-wheel/symmetry metadata beyond the \
+    gear-tooth count were not part of that table and are placeholders";
+
+/// The note that follows [`RECONSTRUCTED_MARKER`] on a design rebuilt from an angle table.
+pub const ANGLE_TABLE_NOTE: &str = "angle-table reconstruction";
+
+/// The header a closed-solid warning starts with, written by a confirmed save of an open design.
+pub const NOT_CLOSED_SOLID_MARKER: &str = "NOT A CLOSED SOLID";
+
+/// The text a header starts with when the design file could not be read and the design was
+/// opened from something stored beside it.
+pub const RECOVERED_MARKER: &str = "RECOVERED CATALOGUE SCHEDULE";
+
+/// Whether the header `line` says that the schedule was derived, not authored.
+#[must_use]
+pub fn is_reconstruction_marker(line: &str) -> bool {
+    line.starts_with("RECONSTRUCTED")
+}
+
+/// Whether the header `line` says that the schedule was rebuilt from an angle table, which
+/// holds no mast distances.
+#[must_use]
+pub fn is_angle_table_marker(line: &str) -> bool {
+    is_reconstruction_marker(line)
+        && (line.contains("angle/index table") || line.contains(ANGLE_TABLE_NOTE))
+}
+
+/// Whether `line` is a line this program puts in front of a design's own headers.
+#[must_use]
+pub fn is_marker_header(line: &str) -> bool {
+    is_reconstruction_marker(line)
+        || line.starts_with(RECOVERED_MARKER)
+        || line.starts_with(NOT_CLOSED_SOLID_MARKER)
+}
+
+/// The design's title: its first header that is no marker, trimmed; `None` when it is blank or
+/// missing.
+#[must_use]
+pub fn title_header(headers: &[String]) -> Option<&str> {
+    headers
+        .iter()
+        .find(|header| !is_marker_header(header))
+        .map(|header| header.trim())
+        .filter(|header| !header.is_empty())
+}
+
 /// Prepends a `RECONSTRUCTED` marker to `schedule`'s headers, so a schedule whose masts were solved
 /// rather than measured is not mistaken for authored cutting instructions.
 ///
@@ -537,12 +634,11 @@ pub fn mark_reconstructed(schedule: &mut AscSchedule, note: &str) {
     let already_marked = schedule
         .headers
         .first()
-        .is_some_and(|h| h.starts_with("RECONSTRUCTED"));
+        .is_some_and(|h| is_reconstruction_marker(h));
     if already_marked {
         return;
     }
-    schedule.headers.insert(
-        0,
-        format!("RECONSTRUCTED -- mast distances are solved, not original -- {note}"),
-    );
+    schedule
+        .headers
+        .insert(0, format!("{RECONSTRUCTED_MARKER}{note}"));
 }

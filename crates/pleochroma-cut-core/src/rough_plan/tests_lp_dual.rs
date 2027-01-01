@@ -48,6 +48,8 @@ fn test_lp_dual_scratch_reuse_and_mixing_keep_the_bits() {
     }
 }
 
+/// The dual solver reaches the known optima, among them the coplanar case where an
+/// artificial stays basic.
 #[test]
 fn test_lp_dual_matches_the_known_optima() {
     let (k, _) = max_scale_dual(&box_rows([1.0; 3], [0.5; 3], 0.0)).expect("unit cube");

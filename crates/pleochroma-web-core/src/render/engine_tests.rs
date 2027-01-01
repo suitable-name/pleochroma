@@ -21,6 +21,37 @@ fn ray(taps: u8) -> EngineSpec {
     }
 }
 
+/// The web and Android scene already carries the zone tint into the
+/// Ray-Traced chain, so a zoned stone shows its zones on the CPU path; nothing is sent separately.
+#[test]
+fn a_zoned_stone_shows_its_zones_under_ray_traced() {
+    let mut zoned_spec = self_check_scene();
+    zoned_spec.material = crate::scene::MaterialSpec::catalogue("Ametrine");
+    let mut zoned = OwnedScene::build(&zoned_spec, None).unwrap();
+    zoned.set_engine(ray(4)).unwrap();
+    assert!(zoned.whitted_prep().unwrap().zoned.is_some());
+
+    let mut plain_material =
+        pleochroma::optics::materials::GemMaterial::by_name("Ametrine").expect("built-in ametrine");
+    plain_material.name = "Ametrine without zones".to_owned();
+    plain_material.zoning = None;
+    let mut plain_spec = self_check_scene();
+    plain_spec.material = crate::scene::MaterialSpec {
+        name: plain_material.name.clone(),
+        custom_materials: vec![plain_material],
+        ..crate::scene::MaterialSpec::catalogue("Ametrine")
+    };
+    let mut plain = OwnedScene::build(&plain_spec, None).unwrap();
+    plain.set_engine(ray(4)).unwrap();
+    assert!(plain.whitted_prep().unwrap().zoned.is_none());
+
+    let with_zones =
+        super::handle_trace_chunk(&zoned, zoned.plane_soa(), 0, 1, 0, 2).expect("a valid frame");
+    let without =
+        super::handle_trace_chunk(&plain, plain.plane_soa(), 0, 1, 0, 2).expect("a valid frame");
+    assert_ne!(with_zones, without, "the zones change the traced picture");
+}
+
 #[test]
 fn numeric_engine_settings_survive_downgrades_and_targets_bypass_path_minima() {
     let restored =
@@ -91,10 +122,10 @@ fn ray_chunks_equal_the_core_for_absolute_taps_and_partitions() {
                 prep,
                 first,
                 stride,
-                2,
-                3,
+                pleochroma::renderer::frame_scene::SampleRange::new(2, 3),
             );
-            let actual = super::handle_trace_chunk(&scene, scene.plane_soa(), first, stride, 2, 3);
+            let actual = super::handle_trace_chunk(&scene, scene.plane_soa(), first, stride, 2, 3)
+                .expect("a valid frame");
             assert_eq!(actual, expected);
         }
     }
@@ -141,7 +172,8 @@ fn worker_engine_messages_are_scoped_to_their_scene() {
     ));
     let mut expected = OwnedScene::build(&self_check_scene(), None).unwrap();
     expected.set_engine(ray(4)).unwrap();
-    let sums = super::handle_trace_chunk(&expected, expected.plane_soa(), 0, 1, 0, 1);
+    let sums = super::handle_trace_chunk(&expected, expected.plane_soa(), 0, 1, 0, 1)
+        .expect("a valid frame");
     let result = worker.handle(
         ToWorker::TraceChunk {
             scene_id: 5,

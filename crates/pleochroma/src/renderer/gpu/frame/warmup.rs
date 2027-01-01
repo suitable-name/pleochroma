@@ -1,6 +1,6 @@
 //! Background preparation uses exactly the production setup, without dispatching
 //! transport or advancing an absolute sample index.
-use super::{GpuFrameError, TurnRequest, renderer::GpuFrameRenderer};
+use super::{GpuFrameError, TurnRequest, renderer::GpuFrameRenderer, sorted_plan::PoolGrowth};
 use crate::renderer::gpu_backend::GpuWarmFamilies;
 
 impl GpuFrameRenderer {
@@ -38,6 +38,7 @@ impl GpuFrameRenderer {
         let validation = pollster::block_on(scope.pop());
         self.turn_in_progress = false;
         if let Some(error) = validation {
+            self.forget_pipelines_after_decline();
             return Err(GpuFrameError::Declined(format!(
                 "GPU preparation validation: {error}"
             )));
@@ -68,12 +69,8 @@ impl GpuFrameRenderer {
                 "GPU preparation found poisoned renderer state".into(),
             ));
         }
+        super::accumulate::check_dispatch_bounds(request)?;
         self.check_uncaptured_error()?;
-        if !request.scene.material.gpu_supported() {
-            return Err(GpuFrameError::UnsupportedMaterial(
-                request.scene.material.name.clone(),
-            ));
-        }
         self.turn_in_progress = true;
         let scope = self
             .ctx
@@ -83,7 +80,9 @@ impl GpuFrameRenderer {
             // The chunk engine's pipelines as well (the sorted wavefront's or the staged
             // megakernel's while their switches are on), so the first chunk of the render does
             // not build them.
-            self.ensure_chunk_engine(&setup.state, 1);
+            // One pixel of work: the engine's buffer is allocated for it, not for a production
+            // chunk (the sorted pool and the survivor records grow in large steps otherwise).
+            self.ensure_chunk_engine_with(&setup.state, 1, PoolGrowth::Exact);
             let class = setup.state.pipeline_class;
             self.scene_buffers = Some(setup.frame_buffers);
             class
@@ -91,6 +90,7 @@ impl GpuFrameRenderer {
         let validation = pollster::block_on(scope.pop());
         self.turn_in_progress = false;
         if let Some(error) = validation {
+            self.forget_pipelines_after_decline();
             return Err(GpuFrameError::Declined(format!(
                 "GPU preparation validation: {error}"
             )));

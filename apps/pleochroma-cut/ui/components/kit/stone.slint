@@ -1,6 +1,8 @@
 import { Theme } from "../../theme.slint";
 import { KitIcon, KitIcons } from "icons.slint";
 import { KitInlineSlider, KitSwitchRow } from "panel.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
+import { KitPress } from "@pleochroma-kit/components/kit/press.slint";
 
 // Parts of the Design panel's Stone tab, built on the kit: a one-line slider and a switch row
 // that carry a tooltip, a text chip (and a clickable one), a menu entry and a color tile.
@@ -27,9 +29,10 @@ export component StoneSlider inherits Rectangle {
         step: root.step;
         enabled: root.enabled;
         note: root.note;
+        hint: root.hint;
         moved(v) => { root.moved(v); }
     }
-    if root.hint != "": Tooltip { text: @markdown("\{root.hint}"); }
+    if root.hint != "": Tooltip { TooltipText { text: @markdown("\{root.hint}"); } }
 }
 
 // A `KitSwitchRow` with a tooltip over the whole row.
@@ -47,9 +50,10 @@ export component StoneSwitchRow inherits Rectangle {
         on: root.on;
         enabled: root.enabled;
         reason: root.reason;
+        hint: root.hint;
         toggled => { root.toggled(); }
     }
-    if root.hint != "": Tooltip { text: @markdown("\{root.hint}"); }
+    if root.hint != "": Tooltip { TooltipText { text: @markdown("\{root.hint}"); } }
 }
 
 // A read-only outlined chip: "RI 1.7620", "View only". `label` is the accessible name (the text
@@ -75,7 +79,7 @@ export component StoneChip inherits Rectangle {
     accessible-role: AccessibleRole.text;
     accessible-label: root.label != "" ? root.label : root.text;
     accessible-description: root.hint;
-    if root.hint != "": Tooltip { text: @markdown("\{root.hint}"); }
+    if root.hint != "": Tooltip { TooltipText { text: @markdown("\{root.hint}"); } }
     chip_text := Text {
         x: 10px;
         width: parent.width - 20px;
@@ -94,7 +98,10 @@ export component StoneChipButton inherits Rectangle {
     in property <string> text;
     in property <string> label;
     in property <string> hint;
-    in property <bool> active: false;
+    // It opens and closes a section below.
+    in property <bool> expandable: false;
+    // That section is open.
+    in property <bool> open: false;
     callback clicked();
 
     height: 24px;
@@ -104,14 +111,15 @@ export component StoneChipButton inherits Rectangle {
     min-width: 36px;
     horizontal-stretch: 0;
     border-radius: 12px;
-    background: root.active || chip_touch.has-hover ? Theme.accent-cyan-surface : Theme.bg-input;
+    background: root.open || chip_touch.has-hover ? Theme.accent-cyan-surface : Theme.bg-input;
     border-width: chip_fs.has-focus ? 2px : 1px;
-    border-color: chip_fs.has-focus ? Theme.accent-cyan-hover : (root.active ? Theme.accent-cyan : Theme.border-subtle);
+    border-color: chip_fs.has-focus ? Theme.accent-cyan-hover : (root.open ? Theme.accent-cyan : Theme.border-subtle);
     accessible-role: AccessibleRole.button;
     accessible-label: root.label != "" ? root.label : root.text;
     accessible-description: root.hint;
+    accessible-expandable: root.expandable;
+    accessible-expanded: root.open;
     accessible-action-default => { root.clicked(); }
-    if root.hint != "": Tooltip { text: @markdown("\{root.hint}"); }
     chip_fs := FocusScope {
         key-pressed(event) => {
             if event.text == Key.Space || event.text == Key.Return {
@@ -128,7 +136,7 @@ export component StoneChipButton inherits Rectangle {
         text: root.text;
         font-size: 11px;
         font-weight: 600;
-        color: root.active || chip_touch.has-hover ? Theme.accent-cyan : Theme.text-secondary;
+        color: root.open || chip_touch.has-hover ? Theme.accent-cyan : Theme.text-secondary;
         vertical-alignment: center;
         overflow: elide;
     }
@@ -136,39 +144,36 @@ export component StoneChipButton inherits Rectangle {
         mouse-cursor: pointer;
         clicked => { root.clicked(); }
     }
+    if root.hint != "": Tooltip { TooltipText { text: @markdown("\{root.hint}"); } }
 }
 
 // One entry of a small inline menu, drawn under the control that opened it.
 export component StoneMenuItem inherits Rectangle {
     in property <string> text;
     in property <string> hint;
+    // Why it is greyed out; shown in place of the hint.
+    in property <string> reason;
     in property <bool> enabled: true;
-    in property <bool> on: false;
+    // It opens and closes a section below.
+    in property <bool> expandable: false;
+    // That section is open.
+    in property <bool> open: false;
     callback clicked();
 
     height: 28px;
     border-radius: 6px;
-    background: root.enabled && item_touch.has-hover ? Theme.bg-card-hover : (root.on ? Theme.accent-cyan-surface : transparent);
-    border-width: item_fs.has-focus ? 2px : 0px;
+    background: press.has_hover ? Theme.bg-card-hover : (root.open ? Theme.accent-cyan-surface : transparent);
+    border-width: press.held ? 2px : 0px;
     border-color: Theme.accent-cyan-hover;
     accessible-role: AccessibleRole.button;
     accessible-enabled: root.enabled;
     accessible-label: root.text;
-    accessible-description: root.hint;
+    accessible-description: press.said;
+    accessible-expandable: root.expandable;
+    accessible-expanded: root.open;
     accessible-action-default => {
         if root.enabled {
             root.clicked();
-        }
-    }
-    if root.hint != "": Tooltip { text: @markdown("\{root.hint}"); }
-    item_fs := FocusScope {
-        enabled: root.enabled;
-        key-pressed(event) => {
-            if event.text == Key.Space || event.text == Key.Return {
-                root.clicked();
-                return accept;
-            }
-            return reject;
         }
     }
     Text {
@@ -177,14 +182,15 @@ export component StoneMenuItem inherits Rectangle {
         height: parent.height;
         text: root.text;
         font-size: 12px;
-        color: !root.enabled ? Theme.text-disabled : (root.on ? Theme.accent-cyan : Theme.text-primary);
+        color: !root.enabled ? Theme.text-disabled : (root.open ? Theme.accent-cyan : Theme.text-primary);
         vertical-alignment: center;
         overflow: elide;
     }
-    item_touch := TouchArea {
+    press := KitPress {
         enabled: root.enabled;
-        mouse-cursor: pointer;
-        clicked => { root.clicked(); }
+        hint: root.hint;
+        reason: root.reason;
+        pressed => { root.clicked(); }
     }
 }
 
@@ -198,6 +204,8 @@ export component StoneColorTile inherits Rectangle {
     in property <string> text;
     in property <string> label;
     in property <string> hint;
+    // Why it is greyed out; shown in place of the hint.
+    in property <string> reason;
     in property <bool> on: false;
     in property <bool> custom: false;
     in property <bool> enabled: true;
@@ -212,7 +220,7 @@ export component StoneColorTile inherits Rectangle {
     accessible-role: AccessibleRole.radio-button;
     accessible-enabled: root.enabled;
     accessible-label: root.label != "" ? root.label : root.text;
-    accessible-description: root.hint;
+    accessible-description: press.said;
     accessible-checkable: true;
     accessible-checked: root.on;
     accessible-action-default => {
@@ -220,25 +228,14 @@ export component StoneColorTile inherits Rectangle {
             root.picked();
         }
     }
-    if root.hint != "": Tooltip { text: @markdown("\{root.hint}"); }
-    tile_fs := FocusScope {
-        enabled: root.enabled;
-        key-pressed(event) => {
-            if event.text == Key.Space || event.text == Key.Return {
-                root.picked();
-                return accept;
-            }
-            return reject;
-        }
-    }
     VerticalLayout {
         spacing: 4px;
         Rectangle {
             height: 42px;
             border-radius: 10px;
-            background: root.custom || !root.enabled || tile_touch.has-hover ? Theme.bg-input : transparent;
-            border-width: root.on || tile_fs.has-focus ? 2px : 1px;
-            border-color: tile_fs.has-focus ? Theme.accent-cyan-hover : (root.on ? Theme.accent-cyan : Theme.border-medium);
+            background: root.custom || !root.enabled || press.has_hover ? Theme.bg-input : transparent;
+            border-width: root.on || press.held ? 2px : 1px;
+            border-color: press.held ? Theme.accent-cyan-hover : (root.on ? Theme.accent-cyan : Theme.border-medium);
             if !root.custom: Rectangle {
                 x: 4px;
                 y: 4px;
@@ -281,9 +278,11 @@ export component StoneColorTile inherits Rectangle {
             overflow: elide;
         }
     }
-    tile_touch := TouchArea {
+    press := KitPress {
         enabled: root.enabled;
-        mouse-cursor: pointer;
-        clicked => { root.picked(); }
+        hint: root.hint;
+        reason: root.reason;
+        takes_click: true;
+        pressed => { root.picked(); }
     }
 }

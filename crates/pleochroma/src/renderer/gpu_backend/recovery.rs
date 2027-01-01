@@ -1,12 +1,79 @@
 //! When [`super::backend::GpuBackend`] may try to re-acquire a device it lost.
 //!
-//! Pure bookkeeping over caller-supplied [`Instant`]s -- no GPU, no clock reads -- so the
-//! policy is unit-testable without hardware (see `super::tests`).
+//! The policy is pure bookkeeping over caller-supplied [`Instant`]s -- no GPU, no clock reads --
+//! so it is unit-testable without hardware (see `super::tests`). The backends read the time from
+//! their own [`Clock`] and claim an attempt with [`RecoveryClaim`].
 
 use std::{
     collections::VecDeque,
+    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
+
+/// The clock one backend reads its losses and attempts from.
+///
+/// It is the monotonic clock. A test build can hold it and move it forward, so no test of the
+/// cool-down depends on how long the machine has been up.
+#[derive(Debug)]
+pub(super) struct Clock {
+    source: fn() -> Instant,
+    #[cfg(test)]
+    held: std::sync::Mutex<Option<Instant>>,
+}
+
+impl Clock {
+    /// The monotonic clock.
+    pub(super) const fn new() -> Self {
+        Self {
+            source: Instant::now,
+            #[cfg(test)]
+            held: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// The time of this clock.
+    pub(super) fn now(&self) -> Instant {
+        #[cfg(test)]
+        {
+            let held = *self
+                .held
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(held) = held {
+                return held;
+            }
+        }
+        (self.source)()
+    }
+
+    /// Holds the clock and moves it `by` forward; from then on only this moves it.
+    #[cfg(test)]
+    pub(super) fn advance(&self, by: Duration) {
+        let mut held = self
+            .held
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let from = held.unwrap_or_else(|| (self.source)());
+        *held = Some(from + by);
+    }
+}
+
+/// The claim on a re-acquisition attempt; dropping it releases the claim, however the attempt
+/// ends, a panic included.
+pub(super) struct RecoveryClaim<'a>(&'a AtomicBool);
+
+impl<'a> RecoveryClaim<'a> {
+    /// Claims `flag`: `None` while another claim holds it.
+    pub(super) fn take(flag: &'a AtomicBool) -> Option<Self> {
+        (!flag.swap(true, Ordering::AcqRel)).then(|| Self(flag))
+    }
+}
+
+impl Drop for RecoveryClaim<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
 
 /// How long after a loss (or after a failed re-acquisition) the backend waits before it
 /// tries to acquire a device again.
@@ -61,6 +128,11 @@ impl RecoveryPolicy {
             .cool_down_started
             .is_some_and(|started| now.saturating_duration_since(started) >= COOL_DOWN);
         cooled && self.attempts.len() < MAX_ATTEMPTS_PER_WINDOW
+    }
+
+    /// Whether a loss (or a failed attempt) is on record whose device is not back yet.
+    pub(super) const fn has_pending_loss(&self) -> bool {
+        self.cool_down_started.is_some()
     }
 
     /// Records that an attempt began at `now`. Restarts the cool-down, so a failed

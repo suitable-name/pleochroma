@@ -8,7 +8,7 @@
 // offsets and padding from field order and types
 // (https://www.w3.org/TR/WGSL/#alignment-and-size), while `#[repr(C)]` needs the padding written
 // out. The kernel echoes every named field to an output buffer, and `layout_check` compares the
-// raw bytes, padding included, which catches any mismatch. The zone table (592..2720) is echoed
+// raw bytes, padding included, which catches any mismatch. The zone table (592..3168) is echoed
 // by `zoning/zone_table_echo.wgsl`; here it is never written and stays zero.
 
 @group(0) @binding(0) var<storage, read> input_material: GpuGemMaterial;
@@ -28,7 +28,7 @@ fn main() {
 
     output_material.crystal_system = input_material.crystal_system;
     output_material.optical_character = input_material.optical_character;
-    output_material.is_pleochroic = input_material.is_pleochroic;
+    output_material.reserved_120 = input_material.reserved_120;
     output_material.o_ray_band_count = input_material.o_ray_band_count;
     output_material.e_ray_band_count = input_material.e_ray_band_count;
 

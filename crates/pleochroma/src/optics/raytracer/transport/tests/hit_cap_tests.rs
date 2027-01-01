@@ -7,7 +7,7 @@
 
 use super::super::{
     super::{MAX_TRACER_BOUNCES, camera::Ray, environment::LightingPreset, sampling::hash_u32},
-    PathTermination, trace_spectral_ray_with_finish_instrumented,
+    PathTermination, TraceRay, trace_spectral_ray_with_finish_instrumented,
 };
 use crate::{
     geometry::cuts::StandardGemCuts,
@@ -29,7 +29,10 @@ fn table_ray() -> Ray {
 /// The seed and hero draw of sample `i`.
 fn draws(i: u32) -> (u32, f32) {
     let seed = hash_u32(0xCA9 ^ i);
-    (seed, (hash_u32(seed) as f32) / 4_294_967_295.0)
+    (
+        seed,
+        crate::optics::raytracer::unit_from_u32(hash_u32(seed)),
+    )
 }
 
 /// A path that never leaves the stone runs to the cap: with a budget of 1000 the loop runs
@@ -47,14 +50,16 @@ fn the_hit_cap_count_is_the_clamped_budget() {
     for i in 0..300u32 {
         let (seed, hero_rand) = draws(i);
         let (radiance, count, termination) = trace_spectral_ray_with_finish_instrumented(
-            table_ray(),
+            TraceRay {
+                initial_ray: table_ray(),
+                max_bounces: 1000,
+                environment,
+                rng_seed: seed,
+                hero_rand,
+            },
             &planes,
             &[],
             &trap,
-            1000,
-            environment,
-            seed,
-            hero_rand,
         );
         total += 1;
         assert!(radiance.is_finite(), "seed {seed}: {radiance:?}");
@@ -85,14 +90,16 @@ fn a_nan_hero_draw_ends_without_hanging() {
             .unwrap_or_else(|| panic!("{name} must be a built-in material"));
         for i in 0..16u32 {
             let (radiance, count, termination) = trace_spectral_ray_with_finish_instrumented(
-                table_ray(),
+                TraceRay {
+                    initial_ray: table_ray(),
+                    max_bounces: 64,
+                    environment,
+                    rng_seed: draws(i).0,
+                    hero_rand: f32::NAN,
+                },
                 &planes,
                 &[],
                 &material,
-                64,
-                environment,
-                draws(i).0,
-                f32::NAN,
             );
             assert!(
                 !radiance.to_array().iter().any(|c| c.is_infinite()),
@@ -120,14 +127,16 @@ fn a_nan_intensity_mid_path_ends_without_hanging() {
     for i in 0..64u32 {
         let (seed, hero_rand) = draws(i);
         let (radiance, count, termination) = trace_spectral_ray_with_finish_instrumented(
-            table_ray(),
+            TraceRay {
+                initial_ray: table_ray(),
+                max_bounces: 64,
+                environment,
+                rng_seed: seed,
+                hero_rand,
+            },
             &planes,
             &[],
             &poisoned,
-            64,
-            environment,
-            seed,
-            hero_rand,
         );
         assert!(
             !radiance.to_array().iter().any(|c| c.is_infinite()),

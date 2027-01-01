@@ -7,6 +7,7 @@ use super::{
         BounceContext, BounceRay, BounceState, ExitEvent, ExitSplitCtx, RayMaterialContext,
         UniaxialBounceContext,
     },
+    dispatch::{EntryModeSelectionInputs, resolve_entry_mode_selection},
     geometry::{BounceRefractionGeometry, compute_bounce_refraction_geometry},
     reflect_refract::{RefractSelection, apply_refract_bounce},
     tir::tir_phase_delta,
@@ -22,7 +23,7 @@ use crate::optics::{
     raytracer::{
         NUM_CHANNELS,
         environment::EnvironmentSource,
-        sampling::{BIREFRINGENT_SPLIT_STREAM, hash_u32},
+        sampling::hash_u32,
         uniaxial_fresnel::{self, UniaxialFrame},
     },
 };
@@ -82,7 +83,7 @@ mod tir_phase_retardation_tests {
 /// algebra both sites share (the `[0][0]` entries of `MuellerMatrix::fresnel_*`), at the
 /// ordinary and extraordinary index across several incidence angles.
 #[cfg(test)]
-mod p2_fresnel_energy_conservation_tests {
+mod fresnel_energy_conservation_tests {
     use crate::optics::{materials::GemMaterial, polarization::MuellerMatrix};
 
     #[test]
@@ -153,9 +154,152 @@ mod p2_fresnel_energy_conservation_tests {
 /// looser tolerance, by `uniaxial_fresnel::tests::
 /// internal_exit_energy_conservation_holds_including_tir`).
 #[cfg(test)]
-mod p2_uniaxial_internal_wiring_energy_conservation_tests {
+mod uniaxial_internal_wiring_energy_conservation_tests {
     use super::*;
     use crate::optics::materials::GemMaterial;
+
+    /// Runs `run` on an empty-arena, disabled `ExitSplitCtx`.
+    ///
+    /// The sweep below reads only `stokes_t[0]` (the hero channel), whose `direction_match` is
+    /// trivially true regardless of splitting, so no real gem geometry or environment is needed:
+    /// an empty arena and `enabled: false` (the split path is never reached) keep the sweep
+    /// unaffected by the split-transmission machinery.
+    fn with_disabled_exit_ctx<R>(
+        lambdas: [f32; NUM_CHANNELS],
+        run: impl FnOnce(&mut ExitSplitCtx<'_>) -> R,
+    ) -> R {
+        let empty_soa = crate::simd::PlanesSoA32::from_normals_d(std::iter::empty(), 0);
+        let mut split_radiance_t = [0.0f32; NUM_CHANNELS];
+        let mut exit_ctx = ExitSplitCtx {
+            plane_soa: &empty_soa,
+            tools: crate::geometry::tool::PreparedTools::none(),
+            environment: EnvironmentSource::Studio {
+                preset: crate::optics::LightingPreset::RingLights,
+                exposure: 1.0,
+                light_yaw: 0.0,
+                light_pitch: 0.85,
+                backdrop: 0.0,
+                surface_glare: 1.0,
+                tray_shadow: None,
+                tray_mirror: None,
+                head_shadow_deg: crate::optics::raytracer::DEFAULT_HEAD_SHADOW_DEG,
+                sky_axis: Vec3::Y,
+            },
+            studio: None,
+            observer: Vec3::ZERO,
+            split_radiance: &mut split_radiance_t,
+            enabled: false,
+            compat: [u8::MAX; NUM_CHANNELS],
+            field_solve_failures: crate::optics::raytracer::FieldSolveFailures::NONE,
+            split_mis_weight: 1.0,
+            rounded_edges: false,
+            direction_match: crate::optics::raytracer::refraction::DirectionMatch::default(),
+            spectral_bases: lambdas.map(crate::renderer::env_map::SpectralBasis::at),
+        };
+        run(&mut exit_ctx)
+    }
+
+    /// The index of the incident medium of an internal event: the ordinary index, or the
+    /// extraordinary wave's index along the wave normal of `frame`.
+    fn incident_index(frame: &UniaxialFrame, n_o: f32, n_e: f32, is_extraordinary: bool) -> f32 {
+        if is_extraordinary {
+            let cos_kc = frame.gamma.mul_add(frame.cos_i, frame.alpha * frame.sin_i);
+            let sin2 = cos_kc.mul_add(-cos_kc, 1.0).max(0.0);
+            1.0 / (cos_kc * cos_kc / (n_o * n_o) + sin2 / (n_e * n_e)).sqrt()
+        } else {
+            n_o
+        }
+    }
+
+    /// One incident mode at one angle and axis: the inputs of `reflected_and_transmitted`.
+    struct BranchCase<'a> {
+        ctx: &'a RayMaterialContext<'a>,
+        frame: &'a UniaxialFrame,
+        lambdas: [f32; NUM_CHANNELS],
+        k_hat: Vec3,
+        normal: Vec3,
+        /// Ordinary and extraordinary index.
+        indices: (f32, f32),
+        is_extraordinary: bool,
+        r_branch: f32,
+    }
+
+    /// The reflected and transmitted intensity of a unit incident intensity, each branch's
+    /// importance-sampling division undone, as the CPU wiring deposits them.
+    fn reflected_and_transmitted(case: &BranchCase<'_>) -> (f32, f32) {
+        let BranchCase {
+            ctx,
+            frame,
+            lambdas,
+            k_hat,
+            normal,
+            indices: (n_o, n_e),
+            is_extraordinary,
+            r_branch,
+        } = *case;
+        let c_axis = ctx.c_axis;
+        let (cos_i, sin_i) = (frame.cos_i, frame.sin_i);
+        let n_inc = incident_index(frame, n_o, n_e, is_extraordinary);
+        let geo = BounceRefractionGeometry {
+            cos_i,
+            sin_i,
+            n1: n_inc,
+            n2: 1.0,
+            n1_ch: [n_inc; NUM_CHANNELS],
+            n2_ch: [1.0; NUM_CHANNELS],
+            n_o_ch: [n_o; NUM_CHANNELS],
+            n_e_ch: [n_e; NUM_CHANNELS],
+            ..BounceRefractionGeometry::default()
+        };
+
+        // Matches `apply_uniaxial_internal_bounce`'s own hero-channel
+        // solve (this test's `geo` is uniform across channels, so it is
+        // exactly what channel `ctx.hero_idx` would compute anyway).
+        let sol_hero =
+            uniaxial_fresnel::internal_solve(n_inc, n_o, n_e, c_axis, frame, !is_extraordinary);
+
+        let mut stokes_r = [StokesVector::unpolarized(1.0); NUM_CHANNELS];
+        let mut pdf_r = [1.0f32; NUM_CHANNELS];
+        let ubctx = UniaxialBounceContext {
+            ctx,
+            geo: &geo,
+            frame,
+        };
+        let hero_solve = HeroInternalSolve {
+            hero: ctx.hero_idx,
+            is_extraordinary,
+            sol_hero,
+            r_branch,
+        };
+        let mut state_r = BounceState {
+            stokes: &mut stokes_r,
+            path_pdf: &mut pdf_r,
+            hero_mode: &mut None,
+        };
+        apply_uniaxial_internal_reflect_channels(&ubctx, &hero_solve, &mut state_r);
+        let mut stokes_t = [StokesVector::unpolarized(1.0); NUM_CHANNELS];
+        let mut pdf_t = [1.0f32; NUM_CHANNELS];
+        let mut state_t = BounceState {
+            stokes: &mut stokes_t,
+            path_pdf: &mut pdf_t,
+            hero_mode: &mut None,
+        };
+        with_disabled_exit_ctx(lambdas, |exit_ctx| {
+            let mut exit_event_t = ExitEvent {
+                exit: exit_ctx,
+                hit_point: Vec3::ZERO,
+            };
+            apply_uniaxial_internal_transmit_channels(
+                &ubctx,
+                &hero_solve,
+                BounceRay { k_hat, normal },
+                &mut state_t,
+                &mut exit_event_t,
+            );
+        });
+
+        (stokes_r[0].i * r_branch, stokes_t[0].i * (1.0 - r_branch))
+    }
 
     /// For a UNIT incident intensity, undoing each branch's own `1/r_branch` /
     /// `1/(1-r_branch)` importance-sampling division (exactly what a real Monte Carlo
@@ -176,14 +320,6 @@ mod p2_uniaxial_internal_wiring_energy_conservation_tests {
     /// `1/r_branch` and `1/(1-r_branch)` divisions from a swapped pair. The worst error over
     /// the sweep is about `4e-7` in f32; the assertion allows `5e-6` for unrelated rounding.
     #[test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "the empty-arena/disabled `ExitSplitCtx` this test's \
-                  `apply_uniaxial_internal_transmit_channels` call requires \
-                  (splitting itself is irrelevant to this test's own energy-conservation \
-                  sweep, which only reads the hero channel -- see that setup's own \
-                  comment) adds to an already-long sweep body"
-    )]
     fn uniaxial_internal_bounce_wiring_conserves_energy_at_exit_interface() {
         let zircon = GemMaterial::by_name("Zircon").expect("Zircon must be a built-in material");
         let n_o = zircon.dispersion.evaluate(589.3);
@@ -192,6 +328,7 @@ mod p2_uniaxial_internal_wiring_energy_conservation_tests {
 
         let axes = [Vec3::X, Vec3::Y, Vec3::new(0.4, 0.5, 0.767_2).normalize()];
         let mut worst = 0.0f32;
+        let mut total_reflections = 0u32;
         for r_branch in [0.2f32, 0.5, 0.83] {
             for &c_axis in &axes {
                 let ctx = RayMaterialContext {
@@ -215,115 +352,32 @@ mod p2_uniaxial_internal_wiring_energy_conservation_tests {
                         // function's own doc comment.
                         continue;
                     }
-                    let frame = UniaxialFrame::build(k_hat, normal, c_axis, cos_i, sin_i);
+                    let frame = UniaxialFrame::build(k_hat, normal, c_axis, cos_i);
 
                     for is_extraordinary in [false, true] {
-                        let n_inc = if is_extraordinary {
-                            let cos_kc =
-                                frame.gamma.mul_add(frame.cos_i, frame.alpha * frame.sin_i);
-                            let sin2 = cos_kc.mul_add(-cos_kc, 1.0).max(0.0);
-                            1.0 / (cos_kc * cos_kc / (n_o * n_o) + sin2 / (n_e * n_e)).sqrt()
-                        } else {
-                            n_o
-                        };
-                        let geo = BounceRefractionGeometry {
-                            cos_i,
-                            sin_i,
-                            n1: n_inc,
-                            n2: 1.0,
-                            n1_ch: [n_inc; NUM_CHANNELS],
-                            n2_ch: [1.0; NUM_CHANNELS],
-                            n_o_ch: [n_o; NUM_CHANNELS],
-                            n_e_ch: [n_e; NUM_CHANNELS],
-                            ..BounceRefractionGeometry::default()
-                        };
-
-                        // Matches `apply_uniaxial_internal_bounce`'s own hero-channel
-                        // solve (this test's `geo` is uniform across channels, so it is
-                        // exactly what channel `ctx.hero_idx` would compute anyway).
-                        let sol_hero = uniaxial_fresnel::internal_solve(
-                            n_inc,
-                            n_o,
-                            n_e,
-                            c_axis,
-                            &frame,
-                            !is_extraordinary,
-                        );
-
-                        let mut stokes_r = [StokesVector::unpolarized(1.0); NUM_CHANNELS];
-                        let mut pdf_r = [1.0f32; NUM_CHANNELS];
-                        let ubctx = UniaxialBounceContext {
+                        let (reflected, transmitted) = reflected_and_transmitted(&BranchCase {
                             ctx: &ctx,
-                            geo: &geo,
                             frame: &frame,
-                        };
-                        let hero_solve = HeroInternalSolve {
-                            hero: ctx.hero_idx,
+                            lambdas,
+                            k_hat,
+                            normal,
+                            indices: (n_o, n_e),
                             is_extraordinary,
-                            sol_hero,
                             r_branch,
-                        };
-                        let mut state_r = BounceState {
-                            stokes: &mut stokes_r,
-                            path_pdf: &mut pdf_r,
-                        };
-                        apply_uniaxial_internal_reflect_channels(&ubctx, &hero_solve, &mut state_r);
-                        let mut stokes_t = [StokesVector::unpolarized(1.0); NUM_CHANNELS];
-                        let mut pdf_t = [1.0f32; NUM_CHANNELS];
-                        // This test reads only `stokes_t[0]` (the hero channel), whose
-                        // `direction_matches` is trivially true regardless of splitting
-                        // -- no real gem geometry/environment is needed, so an empty
-                        // arena and `enabled: false` (the split path is never reached)
-                        // keep this test unaffected by the split-transmission
-                        // machinery.
-                        let empty_soa =
-                            crate::simd::PlanesSoA32::from_normals_d(std::iter::empty(), 0);
-                        let mut split_radiance_t = [0.0f32; NUM_CHANNELS];
-                        let mut exit_ctx = ExitSplitCtx {
-                            plane_soa: &empty_soa,
-                            tools: &[],
-                            environment: EnvironmentSource::Studio {
-                                preset: crate::optics::LightingPreset::RingLights,
-                                exposure: 1.0,
-                                light_yaw: 0.0,
-                                light_pitch: 0.85,
-                                backdrop: 0.0,
-                                surface_glare: 1.0,
-                                tray_shadow: None,
-                                tray_mirror: None,
-                                head_shadow_deg: crate::optics::raytracer::DEFAULT_HEAD_SHADOW_DEG,
-                            },
-                            studio_rig: None,
-                            observer: Vec3::ZERO,
-                            split_radiance: &mut split_radiance_t,
-                            enabled: false,
-                            compat: [u8::MAX; NUM_CHANNELS],
-                            split_mis_weight: 1.0,
-                            direction_match:
-                                crate::optics::raytracer::refraction::DirectionMatch::default(),
-                            spectral_bases: lambdas
-                                .map(crate::renderer::env_map::SpectralBasis::at),
-                        };
-                        let mut state_t = BounceState {
-                            stokes: &mut stokes_t,
-                            path_pdf: &mut pdf_t,
-                        };
-                        let mut exit_event_t = ExitEvent {
-                            exit: &mut exit_ctx,
-                            hit_point: Vec3::ZERO,
-                        };
-                        apply_uniaxial_internal_transmit_channels(
-                            &ubctx,
-                            &hero_solve,
-                            BounceRay { k_hat, normal },
-                            &mut state_t,
-                            &mut exit_event_t,
-                        );
-
-                        let reflected = stokes_r[0].i * r_branch;
-                        let transmitted = stokes_t[0].i * (1.0 - r_branch);
+                        });
                         let err = (reflected + transmitted - 1.0).abs();
                         worst = worst.max(err);
+                        // Past the ordinary critical angle (about 31 degrees) the
+                        // ordinary mode is totally reflected: R = 1 and T = 0, as the doc line
+                        // above says (a sentence that once called every angle sub-critical).
+                        if !is_extraordinary && angle_deg >= 35.0 {
+                            assert!(
+                                (reflected - 1.0).abs() < 5e-6 && transmitted.abs() < 5e-6,
+                                "the ordinary mode at {angle_deg} degrees is totally reflected: \
+                                 R={reflected}, T={transmitted}"
+                            );
+                            total_reflections += 1;
+                        }
                     }
                 }
             }
@@ -336,76 +390,25 @@ mod p2_uniaxial_internal_wiring_energy_conservation_tests {
             "reflected + transmitted power should equal incident power (1.0) through \
              the actual CPU wiring across r_branch in [0.2, 0.5, 0.83], worst_err={worst}"
         );
-    }
-}
-
-/// [`entry_eigenmode_selection`]'s polarization-weighted probability and eigenmode
-/// azimuth.
-#[cfg(test)]
-mod entry_eigenmode_selection_tests {
-    use super::*;
-
-    /// Unpolarized (and negligibly-polarized) light must reduce EXACTLY to a
-    /// blanket 50/50 -- i.e. `entry_eigenmode_selection` returns `None`, telling
-    /// callers to skip both the weighted draw and the eigenmode projection.
-    #[test]
-    fn unpolarized_light_returns_none() {
-        let c_axis = Vec3::Y;
-        let current_plane_normal = Vec3::X;
-        let k_hat = Vec3::NEG_Z;
-        let stokes = StokesVector::unpolarized(1.0);
+        // The doc line says the sweep reaches past zircon's critical angle (about 31
+        // degrees), so its 35 to 65 degree angles are total internal reflection for the ordinary
+        // mode and the sum above holds there with R = 1, T = 0 as well as below it.
         assert!(
-            entry_eigenmode_selection(c_axis, current_plane_normal, k_hat, stokes).is_none(),
-            "unpolarized light must not be weighted -- it must fall back to flat 50/50"
+            total_reflections > 0,
+            "the sweep must reach the total-reflection angles"
+        );
+        let critical = (1.0 / n_o).asin().to_degrees();
+        // The sweep has 25 and 35 degrees, so a critical angle in 30..33 lies between them.
+        assert!(
+            (30.0..33.0).contains(&critical),
+            "zircon's ordinary critical angle is about 31 degrees, got {critical}"
         );
     }
-
-    /// A degenerate plane of incidence (near-normal incidence, `current_plane_normal`
-    /// near zero) must also fall back to `None` regardless of polarization -- there is
-    /// no well-defined frame to express `psi_o` in.
-    #[test]
-    fn degenerate_plane_of_incidence_returns_none() {
-        let c_axis = Vec3::Y;
-        let current_plane_normal = Vec3::ZERO;
-        let k_hat = Vec3::NEG_Z;
-        let stokes = StokesVector::new(1.0, 1.0, 0.0, 0.0);
-        assert!(entry_eigenmode_selection(c_axis, current_plane_normal, k_hat, stokes).is_none());
-    }
-
-    /// Light fully linearly polarized EXACTLY along the ordinary eigenaxis must select
-    /// the ordinary mode with probability 1 (`p_o == 1.0`), and its doubled azimuth
-    /// must be `(cos, sin) == (1, 0)` (`psi_o == 0` in this frame by construction).
-    #[test]
-    fn fully_polarized_along_ordinary_axis_gives_p_o_one() {
-        let c_axis = Vec3::Y;
-        let k_hat = Vec3::NEG_Z;
-        // Ordinary eigenaxis for this (k_hat, c_axis) pair is `k_hat x c_axis`,
-        // normalized -- here that's exactly +X (see `ordinary_eigen_polarization`'s
-        // doc comment). Using it directly as `current_plane_normal` (the Stokes
-        // frame's own s_axis) makes psi_o == 0 in this frame by construction.
-        let current_plane_normal = Vec3::X;
-        let stokes = StokesVector::new(1.0, 1.0, 0.0, 0.0); // fully linear along s_axis
-        let (p_o, cos_2psi_o, sin_2psi_o) =
-            entry_eigenmode_selection(c_axis, current_plane_normal, k_hat, stokes)
-                .expect("polarized light with a well-defined frame must select Some");
-        assert!((p_o - 1.0).abs() < 1e-4, "p_o should be ~1.0, got {p_o}");
-        assert!((cos_2psi_o - 1.0).abs() < 1e-4, "got {cos_2psi_o}");
-        assert!(sin_2psi_o.abs() < 1e-4, "got {sin_2psi_o}");
-    }
-
-    /// Light fully linearly polarized PERPENDICULAR to the ordinary eigenaxis (i.e.
-    /// along the extraordinary one) must select the ordinary mode with probability 0.
-    #[test]
-    fn fully_polarized_along_extraordinary_axis_gives_p_o_zero() {
-        let c_axis = Vec3::Y;
-        let k_hat = Vec3::NEG_Z;
-        let current_plane_normal = Vec3::X;
-        let stokes = StokesVector::new(1.0, -1.0, 0.0, 0.0); // fully linear along p_axis
-        let (p_o, ..) = entry_eigenmode_selection(c_axis, current_plane_normal, k_hat, stokes)
-            .expect("polarized light with a well-defined frame must select Some");
-        assert!(p_o.abs() < 1e-4, "p_o should be ~0.0, got {p_o}");
-    }
 }
+
+// The `entry_eigenmode_selection` tests live in `tests_eigenmode.rs`.
+#[cfg(test)]
+mod entry_eigenmode_selection_tests;
 
 /// The two properties `apply_refract_channel`'s entry-eigenmode projection relies on, checked
 /// by driving `apply_refract_channel` through `apply_refract_bounce` (the only entry point this
@@ -486,17 +489,18 @@ mod entry_mode_projection_tests {
         let mut state = BounceState {
             stokes: &mut stokes,
             path_pdf: &mut path_pdf,
+            hero_mode: &mut None,
         };
         // No real gem geometry/environment is needed to read the hero channel's own
         // projected/transmitted Stokes state, so an empty arena and `enabled: false`
         // (the split-exit path is never reached) keep this helper unaffected by the
         // split-transmission machinery -- same rationale as
-        // `p2_uniaxial_internal_wiring_energy_conservation_tests`'s own setup above.
+        // `uniaxial_internal_wiring_energy_conservation_tests`'s own setup above.
         let empty_soa = crate::simd::PlanesSoA32::from_normals_d(std::iter::empty(), 0);
         let mut split_radiance = [0.0f32; NUM_CHANNELS];
         let mut exit_ctx = ExitSplitCtx {
             plane_soa: &empty_soa,
-            tools: &[],
+            tools: crate::geometry::tool::PreparedTools::none(),
             environment: EnvironmentSource::Studio {
                 preset: crate::optics::LightingPreset::RingLights,
                 exposure: 1.0,
@@ -507,13 +511,16 @@ mod entry_mode_projection_tests {
                 tray_shadow: None,
                 tray_mirror: None,
                 head_shadow_deg: crate::optics::raytracer::DEFAULT_HEAD_SHADOW_DEG,
+                sky_axis: Vec3::Y,
             },
-            studio_rig: None,
+            studio: None,
             observer: Vec3::ZERO,
             split_radiance: &mut split_radiance,
             enabled: false,
             compat: [u8::MAX; NUM_CHANNELS],
+            field_solve_failures: crate::optics::raytracer::FieldSolveFailures::NONE,
             split_mis_weight: 1.0,
+            rounded_edges: false,
             direction_match: crate::optics::raytracer::refraction::DirectionMatch::default(),
             spectral_bases: lambdas.map(crate::renderer::env_map::SpectralBasis::at),
         };
@@ -636,9 +643,11 @@ mod entry_mode_projection_tests {
     }
 
     /// The mode-selection stream's draw, compared with the mixture `p_o * t_o + (1 - p_o) * t_e`
-    /// of the two real per-mode transmitted intensities. The estimate and the target use the same
-    /// mixture, so what can fail here is the stream's uniformity and the comparison sense of the
-    /// draw, not the weights `p_o` and `t_o` themselves.
+    /// of the two real per-mode transmitted intensities. The draw is the real
+    /// `resolve_entry_mode_selection`, so its stream, threshold and comparison sense are
+    /// under test, as is the fraction of extraordinary draws (`1 - p_o`) and the azimuth that
+    /// follows the drawn mode. The weights `p_o`, `t_o` and `t_e` come from the same
+    /// functions as the target's.
     #[test]
     fn mode_selection_draw_is_an_unbiased_estimator_of_the_real_transmitted_intensity() {
         const TRIALS: u32 = 20_000;
@@ -681,22 +690,52 @@ mod entry_mode_projection_tests {
             .i;
             let target = p_o.mul_add(t_o, (1.0 - p_o) * t_e);
 
+            // The draw is the real `resolve_entry_mode_selection` of
+            // `apply_partial_fresnel_bounce` (its own stream, hash, threshold and sense), not a
+            // copy of its formula, so a change to any of them moves this mean.
+            let lambdas = [589.3f32; NUM_CHANNELS];
+            let ctx = RayMaterialContext {
+                material: &zircon,
+                lambdas,
+                hero_idx: 0,
+                c_axis,
+                is_anisotropic: true,
+                enable_internal_mode_coupling: true,
+            };
+            let cache = build_ray_wavelength_cache(&ctx);
+            let geo = compute_bounce_refraction_geometry(&ctx, &cache, normal, k_hat, false, false);
             let mut sum = 0.0f64;
-            for bounce in 0..TRIALS {
-                // Exactly `apply_partial_fresnel_bounce`'s own draw: same stream, same
-                // comparison sense (`mode_split_rand < 1.0 - p_o` selects extraordinary).
-                let mode_split_rand = (hash_u32(hash_u32(bounce ^ BIREFRINGENT_SPLIT_STREAM))
-                    as f32)
-                    / 4_294_967_295.0;
-                let use_extraordinary = mode_split_rand < (1.0 - p_o);
+            let mut extraordinary = 0u32;
+            for trial in 0..TRIALS {
+                let (use_extraordinary, azimuth) =
+                    resolve_entry_mode_selection(&EntryModeSelectionInputs {
+                        ctx: &ctx,
+                        geo: &geo,
+                        entering_anisotropic: true,
+                        current_plane_normal,
+                        k_hat,
+                        hero_stokes: stokes_in,
+                        is_extraordinary: false,
+                        rng_seed: hash_u32(trial),
+                        bounce: 0,
+                    });
+                let sign = if use_extraordinary { -1.0 } else { 1.0 };
+                assert_eq!(
+                    azimuth,
+                    Some((sign * cos_2psi_o, sign * sin_2psi_o)),
+                    "the azimuth follows the drawn mode"
+                );
+                extraordinary += u32::from(use_extraordinary);
                 let estimate = if use_extraordinary { t_e } else { t_o };
                 sum += f64::from(estimate);
             }
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "a Monte Carlo mean in 0..~1 narrowed to f32 for the comparison with the f32 target"
-            )]
-            let mean = (sum / f64::from(TRIALS)) as f32;
+            let drawn = f64::from(extraordinary) / f64::from(TRIALS);
+            assert!(
+                (drawn - f64::from(1.0 - p_o)).abs() < 0.02,
+                "extraordinary is drawn with probability 1 - p_o = {} at dop={dop}, got {drawn}",
+                1.0 - p_o
+            );
+            let mean = crate::cast::f64_to_f32(sum / f64::from(TRIALS));
             assert!(
                 (mean - target).abs() < 0.01,
                 "mode-selection draw should be an unbiased estimator of the real \
@@ -707,94 +746,6 @@ mod entry_mode_projection_tests {
     }
 }
 
+// The direction-match tests live in `tests_directions.rs` (this file is at the line limit).
 #[cfg(test)]
-mod directions_match_tests {
-    use super::super::{DIRECTION_MATCH_COS_TOL, DIRECTION_MATCH_DISTANCE_SQ, directions_match};
-    use glam::Vec3;
-
-    /// A unit direction `mrad` milliradians off +Z.
-    fn off_axis(mrad: f32) -> Vec3 {
-        let angle = mrad * 1e-3;
-        Vec3::new(angle.sin(), 0.0, angle.cos())
-    }
-
-    #[test]
-    fn the_squared_distance_is_the_cosine_tolerance() {
-        // |a - b|^2 = 2 (1 - cos) for unit vectors. The f32 cosine constant is itself 1.3 % off
-        // 1 - 1e-6 (it is 17 steps of 2^-24 below 1).
-        let from_cosine = 2.0 * (1.0 - f64::from(DIRECTION_MATCH_COS_TOL));
-        let relative = (f64::from(DIRECTION_MATCH_DISTANCE_SQ) - from_cosine).abs() / from_cosine;
-        assert!(relative < 0.02, "relative difference {relative}");
-    }
-
-    #[test]
-    fn a_direction_matches_inside_the_tolerance_and_not_outside() {
-        // The tolerance is 1.414 mrad.
-        let hero = Vec3::Z;
-        assert!(directions_match(hero, hero));
-        for mrad in [0.1f32, 1.0, 1.40] {
-            assert!(directions_match(off_axis(mrad), hero), "{mrad} mrad");
-            assert!(
-                directions_match(hero, off_axis(mrad)),
-                "{mrad} mrad, swapped"
-            );
-        }
-        for mrad in [1.43f32, 2.0, 10.0] {
-            assert!(!directions_match(off_axis(mrad), hero), "{mrad} mrad");
-        }
-        // A channel without a direction and a non-finite one never match.
-        assert!(!directions_match(Vec3::ZERO, hero));
-        assert!(!directions_match(Vec3::splat(f32::NAN), hero));
-    }
-
-    /// The pairs without the hero are tested at the bound of the trace's own rule.
-    ///
-    /// Three channels 0.5 mrad apart with the middle one as hero: both neighbours match the hero.
-    /// The outer two are 1.0 mrad apart, inside the default bound (1.414 mrad) and outside a bound
-    /// of 0.7 mrad. Under the tighter rule each outer channel must leave the other's family.
-    #[test]
-    fn narrow_compat_tests_the_other_pairs_at_the_bound_of_the_rule() {
-        use super::super::{DirectionMatch, context::narrow_compat};
-        use crate::optics::raytracer::NUM_CHANNELS;
-
-        let mut dirs = [None; NUM_CHANNELS];
-        let mut hero_match = [false; NUM_CHANNELS];
-        for (channel, mrad) in [(0_usize, 0.0_f32), (1, 0.5), (2, 1.0)] {
-            dirs[channel] = Some(off_axis(mrad));
-            hero_match[channel] = true;
-        }
-        let tight = DirectionMatch::Tolerance(0.7e-3 * 0.7e-3);
-
-        let mut compat = [u8::MAX; NUM_CHANNELS];
-        narrow_compat(&mut compat, &dirs, 1, hero_match, tight);
-        assert_eq!(
-            compat[0] & 0b100,
-            0,
-            "channel 2 left the family of channel 0"
-        );
-        assert_eq!(
-            compat[2] & 0b001,
-            0,
-            "channel 0 left the family of channel 2"
-        );
-        assert_eq!(
-            compat[0] & 0b011,
-            0b011,
-            "channel 0 keeps itself and the hero"
-        );
-        assert_eq!(compat[1] & 0b111, 0b111, "the hero keeps both neighbours");
-
-        let mut compat = [u8::MAX; NUM_CHANNELS];
-        narrow_compat(&mut compat, &dirs, 1, hero_match, DirectionMatch::default());
-        assert_eq!(
-            compat[0] & 0b111,
-            0b111,
-            "all three share a family at the default bound"
-        );
-        assert_eq!(
-            compat[2] & 0b111,
-            0b111,
-            "all three share a family at the default bound"
-        );
-    }
-}
+mod directions_match_tests;

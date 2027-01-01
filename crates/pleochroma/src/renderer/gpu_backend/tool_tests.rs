@@ -29,6 +29,7 @@ const fn scene<'a>(
     material: &'a GemMaterial,
 ) -> GpuSceneRef<'a> {
     GpuSceneRef {
+        interior_extent: None,
         camera,
         width: SIZE,
         height: SIZE,
@@ -58,7 +59,7 @@ fn the_backend_traces_tools_and_declines_a_stone_beyond_the_limit() {
     else {
         return;
     };
-    let camera = Camera::new(0.35, 0.28, 5.0, 18.0);
+    let camera = Camera::new(0.35, 0.28, 5.0, 18.0).expect("a fixed pose is a valid camera");
     let planes = StandardGemCuts::standard_round_brilliant();
     let material = GemMaterial::by_name("Diamond").expect("Diamond is a built-in material");
     let scene = scene(&camera, &planes, &material);
@@ -91,7 +92,7 @@ fn a_concave_picture_in_a_batch_equals_the_same_picture_alone() {
     else {
         return;
     };
-    let camera = Camera::new(0.35, 0.28, 5.0, 18.0);
+    let camera = Camera::new(0.35, 0.28, 5.0, 18.0).expect("a fixed pose is a valid camera");
     let planes = StandardGemCuts::standard_round_brilliant();
     let material = GemMaterial::by_name("Diamond").expect("Diamond is a built-in material");
     let scene = scene(&camera, &planes, &material);
@@ -122,9 +123,13 @@ fn a_concave_picture_in_a_batch_equals_the_same_picture_alone() {
         },
     ];
     let mut outcomes = Vec::new();
-    backend.try_accumulate_batch_cancellable(&mut items, &AtomicBool::new(false), &mut |i, o| {
-        outcomes.push((i, o));
-    });
+    backend.try_accumulate_batch_cancellable(
+        &mut items,
+        &AtomicBool::new(false),
+        &mut |i, o, _| {
+            outcomes.push((i, o));
+        },
+    );
     assert_eq!(
         outcomes,
         vec![(0, GpuAccumulate::Done), (1, GpuAccumulate::Done)]

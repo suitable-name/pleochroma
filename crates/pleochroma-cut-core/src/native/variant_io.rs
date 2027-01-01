@@ -19,19 +19,6 @@ use pleochroma_formats::native::{
     COLOR_VARIANT_UNIT_PER_MM, ColorVariantBandTable, ColorVariantTable, MaterialTable,
     design::DesignFileError,
 };
-use std::{
-    collections::HashMap,
-    sync::{LazyLock, Mutex},
-};
-
-/// The most legacy triples kept; the cache is emptied when it is full.
-const FALLBACK_CACHE_LIMIT: usize = 64;
-
-/// The legacy triples already solved, by the variant and the host name they were solved for.
-/// The solve is a grid search plus a refinement and runs on every save and every identity key
-/// of a design with a variant, while its result depends on those two inputs only.
-static FALLBACK_TRIPLES: LazyLock<Mutex<HashMap<String, [f32; 3]>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// The legacy `body_color_override` triple an older build shows for `choice`: the nearest
 /// triple ([`nearest_legacy_rgb`]) to the variant's face-up D65 color.
@@ -42,40 +29,15 @@ static FALLBACK_TRIPLES: LazyLock<Mutex<HashMap<String, [f32; 3]>>> =
 /// that is not a built-in has no frame, so the unpolarised color is read. A non-positive or
 /// non-finite width reads at the default stone width.
 ///
-/// The result is kept for the next call with the same variant and host.
+/// Solved afresh on every call. A save asks through the document's
+/// [`CompatColorMemo`](super::CompatColorMemo), and an identity does not ask at all (see
+/// `LegacyColor::Omitted`).
 pub(super) fn legacy_triple_for_variant(
     choice: &VariantChoice,
     host_name: Option<&str>,
 ) -> [f32; 3] {
-    let key = format!("{choice:?}|{host_name:?}");
-    let known = FALLBACK_TRIPLES
-        .lock()
-        .ok()
-        .and_then(|cache| cache.get(&key).copied());
-    if let Some(triple) = known {
-        return triple;
-    }
-    let triple = solve_legacy_triple(choice, host_name);
-    if let Ok(mut cache) = FALLBACK_TRIPLES.lock() {
-        if cache.len() >= FALLBACK_CACHE_LIMIT {
-            cache.clear();
-        }
-        cache.insert(key, triple);
-    }
-    triple
-}
-
-fn solve_legacy_triple(choice: &VariantChoice, host_name: Option<&str>) -> [f32; 3] {
-    let width = if choice.reference_path_mm.is_finite() && choice.reference_path_mm > 0.0 {
-        choice.reference_path_mm
-    } else {
-        0.0
-    };
-    let host = host_name.and_then(|name| {
-        GemMaterial::built_in()
-            .iter()
-            .find(|m| m.name.eq_ignore_ascii_case(name))
-    });
+    let width = swatch_width(choice);
+    let host = built_in_host(host_name);
     let color = host.map_or_else(
         || {
             let path = face_up_swatch_path(choice.unit, width);
@@ -86,12 +48,30 @@ fn solve_legacy_triple(choice: &VariantChoice, host_name: Option<&str>) -> [f32;
     nearest_legacy_rgb(color.lab)
 }
 
+/// The stone width the swatch of `choice` is read at: its reference width, or `0.0` (the
+/// default stone width) when that is not a positive number.
+pub(super) fn swatch_width(choice: &VariantChoice) -> f32 {
+    if choice.reference_path_mm.is_finite() && choice.reference_path_mm > 0.0 {
+        choice.reference_path_mm
+    } else {
+        0.0
+    }
+}
+
+/// The built-in material called `host_name`, ignoring ASCII case.
+pub(super) fn built_in_host(host_name: Option<&str>) -> Option<&'static GemMaterial> {
+    let name = host_name?;
+    GemMaterial::built_in()
+        .iter()
+        .find(|m| m.name.eq_ignore_ascii_case(name))
+}
+
 /// `choice` as its on-disk `[material.color_variant]` table, with `fallback` (the legacy triple
 /// written next to it) recorded as its `fallback_rgb`. Every `f32` goes through its shortest
 /// round-trip decimal, so the file reads `peak = 0.35` and loads back bit for bit.
 pub(super) fn color_variant_to_table(
     choice: &VariantChoice,
-    fallback: [f32; 3],
+    fallback: Option<[f32; 3]>,
 ) -> ColorVariantTable {
     let rows = VariantTensorRows::from_tensor(&choice.absorption);
     let bands = |rows: &[VariantBandRow]| -> Vec<ColorVariantBandTable> {
@@ -106,7 +86,7 @@ pub(super) fn color_variant_to_table(
         }
         .to_owned(),
         reference_path_mm: stored_f64(choice.reference_path_mm),
-        fallback_rgb: Some(body_color_to_table(fallback)),
+        fallback_rgb: fallback.map(body_color_to_table),
         o_ray: bands(&rows.o_ray),
         e_ray: bands(&rows.e_ray),
         beta_ray: rows.beta_ray.as_deref().map(bands),
@@ -185,22 +165,48 @@ fn shape_from_name(name: &str) -> Option<VariantBandShape> {
     }
 }
 
+type NamedRay<'a> = (&'static str, &'a [ColorVariantBandTable]);
+
+struct NamedRays<'a> {
+    o: NamedRay<'a>,
+    e: NamedRay<'a>,
+    beta: Option<NamedRay<'a>>,
+}
+
+impl<'a> NamedRays<'a> {
+    fn in_display_order(self) -> impl Iterator<Item = NamedRay<'a>> {
+        [Some(self.o), self.beta, Some(self.e)].into_iter().flatten()
+    }
+}
+
+/// Each band set with the name it has in the Material Editor.
+fn named_rays(table: &ColorVariantTable) -> NamedRays<'_> {
+    let beta = table.beta_ray.as_deref().map(|bands| ("the beta ray", bands));
+    let (o, e) = if beta.is_some() {
+        ("the alpha ray", "the gamma ray")
+    } else if table.pleochroic {
+        ("the ordinary ray", "the extraordinary ray")
+    } else {
+        ("the color", "the color")
+    };
+    NamedRays {
+        o: (o, &table.o_ray),
+        e: (e, &table.e_ray),
+        beta,
+    }
+}
+
 /// The first thing in `table` that a newer build may have introduced and this build cannot read:
 /// a unit or a band shape whose name it does not know.
 pub(super) fn unknown_variant_name(table: &ColorVariantTable) -> Option<String> {
     if unit_from_name(&table.unit).is_none() {
         return Some(format!("the unit '{}'", table.unit));
     }
-    let rays = [
-        ("o_ray", Some(&table.o_ray)),
-        ("e_ray", Some(&table.e_ray)),
-        ("beta_ray", table.beta_ray.as_ref()),
-    ];
-    rays.into_iter().find_map(|(ray, bands)| {
-        bands?.iter().enumerate().find_map(|(index, band)| {
+    named_rays(table).in_display_order().find_map(|(ray, bands)| {
+        bands.iter().enumerate().find_map(|(index, band)| {
             shape_from_name(&band.shape)
                 .is_none()
-                .then(|| format!("{ray} band {}: the shape '{}'", index + 1, band.shape))
+                .then(|| format!("band {} of {ray}: the shape '{}'", index + 1, band.shape))
         })
     })
 }
@@ -235,14 +241,12 @@ pub(super) fn color_variant_from_table(
             table.reference_path_mm
         )));
     }
+    let rays = named_rays(table);
+    let read = |(name, bands)| variant_rays_from_table(name, bands);
     let rows = VariantTensorRows {
-        o_ray: variant_rays_from_table("o_ray", &table.o_ray)?,
-        e_ray: variant_rays_from_table("e_ray", &table.e_ray)?,
-        beta_ray: table
-            .beta_ray
-            .as_deref()
-            .map(|rows| variant_rays_from_table("beta_ray", rows))
-            .transpose()?,
+        o_ray: read(rays.o)?,
+        e_ray: read(rays.e)?,
+        beta_ray: rays.beta.map(read).transpose()?,
         pleochroic: table.pleochroic,
     };
     Ok(Some(VariantChoice {
@@ -254,7 +258,7 @@ pub(super) fn color_variant_from_table(
     }))
 }
 
-fn variant_rays_from_table(
+pub(super) fn variant_rays_from_table(
     ray: &str,
     bands: &[ColorVariantBandTable],
 ) -> Result<Vec<VariantBandRow>, DesignFileError> {
@@ -272,7 +276,7 @@ fn variant_rays_from_table(
         .map(|(index, band)| {
             let Some(shape) = shape_from_name(&band.shape) else {
                 return Err(color_variant_file_error(format!(
-                    "{ray} band {}: the shape '{}' is not \
+                    "band {} of {ray}: the shape '{}' is not \
                      '{COLOR_VARIANT_SHAPE_WAVELENGTH}' or '{COLOR_VARIANT_SHAPE_ENERGY}'",
                     index + 1,
                     band.shape
@@ -294,7 +298,7 @@ fn variant_rays_from_table(
                 Ok(row)
             } else {
                 Err(color_variant_file_error(format!(
-                    "{ray} band {}: the center, width and peak must be finite, the center and \
+                    "band {} of {ray}: the center, width and peak must be finite, the center and \
                      width positive and the peak not negative",
                     index + 1
                 )))
@@ -347,3 +351,6 @@ pub(super) fn parked_variant_still_applies(
     let bits = |rgb: [f32; 3]| rgb.map(f32::to_bits);
     body_color.is_some_and(|top| bits(top) == bits(recorded.map(narrow)))
 }
+
+#[cfg(test)]
+mod tests;

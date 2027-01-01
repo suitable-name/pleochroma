@@ -1,7 +1,11 @@
 //! The coordinator's state as one snapshot: devices, render computers, jobs, pending codes,
 //! the library and the render lane.
 
-use super::ids::{JobId, TokenId, UnixSeconds, WorkerId, fingerprint_short};
+use super::{
+    facts::{ClientCertificates, RouteKind, SettingField},
+    ids::{JobId, TokenId, UnixSeconds, WorkerId, fingerprint_short},
+    settings::SettingsPatch,
+};
 use crate::messages::PeerRole;
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
@@ -126,7 +130,8 @@ pub struct RenderComputerStatus {
     pub id: WorkerId,
     /// Display name ("garage-rig").
     pub name: String,
-    /// The certificate fingerprint (hex) of the joined computer; empty for the own lane.
+    /// The certificate fingerprint (hex) of the joined computer, to tie the row to the Devices
+    /// page; empty for the own lane.
     pub fingerprint: String,
     /// True for this computer's own render lane.
     pub own_lane: bool,
@@ -141,7 +146,7 @@ pub struct RenderComputerStatus {
     /// Slots working now (at most `slots`).
     pub busy: u32,
     /// Measured speed in samples per second, once it has rendered; `None` before.
-    pub rate: Option<f32>,
+    pub rate: Option<f64>,
     /// A platform line such as "Worker · Windows"; empty when unknown.
     pub platform: String,
     /// When it joined; `None` for the own lane.
@@ -218,12 +223,17 @@ pub struct JobStatus {
 /// The jobs footer: retention and usage.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JobsSummary {
-    /// Days a finished job's result is kept; `None` if kept until deleted.
+    /// Whole days a finished job's result is kept; `None` if kept until deleted.
     pub retention_days: Option<u32>,
+    /// Seconds a finished job's result is kept, as the job store in force has it; `None` if
+    /// kept until deleted.
+    pub retention_secs: Option<u64>,
     /// Jobs stored now.
     pub stored: u32,
     /// The most jobs the store keeps.
     pub max_jobs: u32,
+    /// The most unfinished jobs one owner may hold.
+    pub max_active_per_owner: u32,
     /// Bytes the stored jobs use on disk.
     pub used_bytes: u64,
     /// The disk budget in bytes, if one is set.
@@ -254,6 +264,9 @@ pub struct LibraryStatus {
     pub designs: Option<u64>,
     /// True: the coordinator never writes to it (always true today).
     pub read_only: bool,
+    /// Why the configured library did not open, in plain words; `None` when it opened or when
+    /// no library is configured ("rendering only").
+    pub problem: Option<String>,
 }
 
 impl LibraryStatus {
@@ -313,7 +326,9 @@ pub enum ShaderCacheState {
     Running,
     /// Every step finished.
     Ready,
-    /// Cancelled (the coordinator is stopping) before every step finished.
+    /// Cancelled (the coordinator is stopping) before every step finished, or finished with
+    /// steps the render device did not load (a helper device built them, the device that
+    /// renders declined them), so the warm-up is not ready for it.
     Stopped,
     /// This computer has no usable graphics card for it.
     Unavailable,
@@ -344,8 +359,6 @@ pub enum RenderKind {
     TiltCurves,
     /// One chunk of an adaptive live pass.
     LivePass,
-    /// Whole beam tiles.
-    BeamTiles,
     /// A batch of preview pictures.
     Batch,
 }
@@ -379,8 +392,10 @@ pub struct ActiveRender {
     /// Unix seconds when the request started.
     pub started_unix: UnixSeconds,
     /// Who traces it: "This computer", "2 render computers", "This computer + 1 render
-    /// computer".
+    /// computer". For display only; read [`Self::route_kind`] for the fact.
     pub route: String,
+    /// Who traces it, as a kind.
+    pub route_kind: RouteKind,
     /// Millions of samples times pixels per second over the last few seconds, when known.
     pub rate_mps: Option<f64>,
     /// While the graphics card builds its shaders: (done, total) of the warm-up.
@@ -436,6 +451,19 @@ pub struct CoordinatorStatus {
     pub shader_cache: ShaderCacheStatus,
     /// The renders viewers asked for that run now, newest first (not the stored jobs).
     pub renders: Vec<ActiveRender>,
+    /// The coordinator's clock when it made this snapshot, in unix seconds. A window that
+    /// manages another computer measures every age against this, not against its own clock.
+    pub now: UnixSeconds,
+    /// Which client certificates the coordinator accepts. The warning text for the
+    /// any-certificate mode is in `warnings`; this is the fact.
+    pub client_certificates: ClientCertificates,
+    /// The settings as saved in the settings file (every field set), or `None` when the
+    /// coordinator runs without a settings file.
+    pub saved_settings: Option<SettingsPatch>,
+    /// The settings whose saved value is not the one this running coordinator uses, so a
+    /// restart is due for them. The coordinator works it out at each status; empty without a
+    /// settings file.
+    pub settings_differ: Vec<SettingField>,
 }
 
 impl CoordinatorStatus {
@@ -473,6 +501,7 @@ impl CoordinatorStatus {
                 path: None,
                 designs: None,
                 read_only: true,
+                problem: None,
             },
             remote_admin_enabled: false,
             allow_pairing: true,
@@ -480,6 +509,10 @@ impl CoordinatorStatus {
             warnings: Vec::new(),
             shader_cache: ShaderCacheStatus::default(),
             renders: Vec::new(),
+            now: 0,
+            client_certificates: ClientCertificates::Allowlisted,
+            saved_settings: None,
+            settings_differ: Vec::new(),
         }
     }
 
@@ -585,6 +618,7 @@ mod tests {
             path: Some("D:/Gems/facet_diagrams.sqlite".to_string()),
             designs: Some(4812),
             read_only: true,
+            problem: None,
         };
         status
             .warnings
@@ -607,14 +641,15 @@ mod tests {
             samples_target: Some(512),
             started_unix: 1_700_000_300,
             route: "This computer + 1 render computer".to_string(),
+            route_kind: RouteKind::ThisComputerAndRenderComputers,
             rate_mps: Some(4.2),
             preparing: Some((12, 40)),
         });
         status
     }
 
-    /// The renders list and the shader-cache field are positional parts of the snapshot, like
-    /// every other field: a snapshot without them does not decode as one.
+    /// the renders list and the shader-cache field are positional parts of the snapshot,
+    /// like every other field: a snapshot without either of them does not decode as one.
     #[test]
     fn a_new_status_starts_with_no_renders_and_an_idle_shader_cache() {
         let minimal = CoordinatorStatus::minimal("A", "0.12.0", 45, CoordinatorState::Running);
@@ -623,12 +658,14 @@ mod tests {
         assert_eq!(minimal.shader_cache, ShaderCacheStatus::default());
         assert_eq!(minimal.shader_cache.state, ShaderCacheState::Idle);
 
-        let mut value = serde_json::to_value(sample_status()).unwrap();
-        value.as_object_mut().unwrap().remove("renders");
-        assert!(
-            serde_json::from_value::<CoordinatorStatus>(value).is_err(),
-            "a field without a default is required, so a missing one cannot slip through"
-        );
+        for field in ["renders", "shader_cache"] {
+            let mut value = serde_json::to_value(sample_status()).unwrap();
+            value.as_object_mut().unwrap().remove(field);
+            assert!(
+                serde_json::from_value::<CoordinatorStatus>(value).is_err(),
+                "{field} has no default, so a missing one cannot slip through"
+            );
+        }
     }
 
     #[test]
@@ -646,7 +683,6 @@ mod tests {
             RenderKind::FinalImage,
             RenderKind::TiltCurves,
             RenderKind::LivePass,
-            RenderKind::BeamTiles,
             RenderKind::Batch,
         ] {
             let bytes = postcard::to_allocvec(&kind).unwrap();

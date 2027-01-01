@@ -17,6 +17,8 @@
 //! Where every exposure is saturated the shortest one is used and the pixel is flagged
 //! [`flag::SATURATED`].
 
+use pleochroma::cast::f64_to_f32;
+
 use super::{
     linear::{LinearImage, PhotometryError},
     mask::{PixelMask, flag},
@@ -122,11 +124,8 @@ fn weighted_radiance(
     let (mut weight_sum, mut weighted) = (0.0_f64, 0.0_f64);
     for &i in used {
         let e = exposures[i];
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "the model variance is evaluated in f32, the precision the noise model is stored in"
-        )]
-        let var_x = f64::from(noise.variance(channel, (at * e) as f32));
+        // The model variance is evaluated in f32, the precision the noise model is stored in.
+        let var_x = f64::from(noise.variance(channel, f64_to_f32(at * e)));
         // A model without any noise weights the exposures by their length only.
         let weight = if var_x > 0.0 { e * e / var_x } else { e * e };
         weight_sum += weight;
@@ -175,10 +174,6 @@ pub fn merge_hdr_to(
     merge(inputs, noise, *options, Some(reference))
 }
 
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "f32 is the pixel/variance storage precision; the merged values are normal-range floats"
-)]
 fn merge(
     inputs: &[HdrInput<'_>],
     noise: &NoiseModel,
@@ -207,7 +202,7 @@ fn merge(
     let count = first.pixels.len();
     let mut pixels = Vec::with_capacity(count);
     let mut variance = Vec::with_capacity(count);
-    let mut mask = PixelMask::new(first.width, first.height);
+    let mut mask = first.clear_mask();
     let mut values = vec![0.0_f32; inputs.len()];
     let mut used: Vec<usize> = Vec::with_capacity(inputs.len());
     for index in 0..count {
@@ -238,14 +233,14 @@ fn merge(
                     weighted_radiance(noise, c, &used, &values, &exposures, start);
                 let (radiance, weight_sum) =
                     weighted_radiance(noise, c, &used, &values, &exposures, first_pass.max(0.0));
-                merged[c] = (radiance * reference) as f32;
-                var[c] = (reference * reference / weight_sum) as f32;
+                merged[c] = f64_to_f32(radiance * reference);
+                var[c] = f64_to_f32(reference * reference / weight_sum);
             } else {
                 clipped = true;
                 let x = inputs[shortest].image.pixels[index][c];
                 let e = exposures[shortest];
-                merged[c] = (f64::from(x) / e * reference) as f32;
-                var[c] = (f64::from(noise.variance(c, x)) * (reference / e).powi(2)) as f32;
+                merged[c] = f64_to_f32(f64::from(x) / e * reference);
+                var[c] = f64_to_f32(f64::from(noise.variance(c, x)) * (reference / e).powi(2));
             }
         }
         if clipped {
@@ -260,7 +255,7 @@ fn merge(
         height: base.height,
         pixels,
         variance: Some(variance),
-        full_scale: base.full_scale * (reference / exposures[shortest]) as f32,
+        full_scale: base.full_scale * f64_to_f32(reference / exposures[shortest]),
         source: base.source,
         non_linear_source: inputs.iter().any(|i| i.image.non_linear_source),
         meta: base.meta.clone(),

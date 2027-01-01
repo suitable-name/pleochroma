@@ -27,7 +27,7 @@ impl GemMaterial {
     /// Looks a material up by name, tolerating extra surrounding words in the query
     /// (e.g. a diagram title like "Fine Blue Sapphire").
     ///
-    /// Unlike `render_setup::resolve_material`, which matches exact (ASCII case-insensitive)
+    /// Unlike `render_setup::find_material`, which matches exact (ASCII case-insensitive)
     /// names only, this also accepts surrounding words and aliases.
     ///
     /// An exact match always wins outright. The substring fallback then prefers the
@@ -114,7 +114,7 @@ impl GemMaterial {
         Self::by_name("Emerald").expect("\"Emerald\" must be present in all_materials()")
     }
 
-    /// Convenience accessor for the built-in Ametrine material (bicolour quartz with colour
+    /// Convenience accessor for the built-in Ametrine material (bicolor quartz with color
     /// zones).
     ///
     /// # Panics

@@ -31,6 +31,13 @@ fn synthetic(high: Option<f64>) -> RiRange {
     }
 }
 
+fn text_threshold_version(text: &str) -> &str {
+    text.lines()
+        .find_map(|line| line.trim_start().strip_prefix("Threshold version:"))
+        .unwrap_or_else(|| panic!("no Threshold version line: {text}"))
+        .trim()
+}
+
 #[test]
 fn the_text_block_prints_both_bounds_and_marks_the_high_one_while_uncalibrated() {
     let range = synthetic(Some(2.31));
@@ -53,6 +60,11 @@ fn the_text_block_prints_both_bounds_and_marks_the_high_one_while_uncalibrated()
         "{text}"
     );
     assert!(line("Design's own index:").ends_with("1.7600"), "{text}");
+    assert_eq!(
+        text_threshold_version(&text),
+        range.threshold_version.to_string(),
+        "{text}"
+    );
     for header in [
         "Windowing table up %",
         "Windowing 10 deg %",
@@ -82,7 +94,8 @@ fn a_range_without_a_high_bound_reads_n_a() {
 
 #[test]
 fn the_json_object_carries_the_rows_the_bounds_and_the_calibration_state() {
-    let value = ri_report::json(&synthetic(Some(2.31)));
+    let range = synthetic(Some(2.31));
+    let value = ri_report::json(&range);
     assert_eq!(value["rows"].as_array().map(Vec::len), Some(3));
     assert_eq!(value["own"]["n"], 1.76);
     assert_eq!(value["low"], 1.63);
@@ -90,7 +103,7 @@ fn the_json_object_carries_the_rows_the_bounds_and_the_calibration_state() {
     assert_eq!(value["high_bound_calibrated"], HIGH_BOUND_CALIBRATED);
     assert_eq!(
         value["threshold_version"].as_u64(),
-        Some(u64::from(THRESHOLD_VERSION))
+        Some(u64::from(range.threshold_version))
     );
     for key in [
         "n",
@@ -103,6 +116,21 @@ fn the_json_object_carries_the_rows_the_bounds_and_the_calibration_state() {
         assert!(value["own"][key].is_number(), "{key}");
     }
     assert_eq!(ri_report::json(&synthetic(None))["high"], Value::Null);
+}
+
+#[test]
+fn the_text_and_json_reports_use_the_stored_threshold_version() {
+    let mut range = synthetic(Some(2.31));
+    range.threshold_version = 3;
+    assert_ne!(range.threshold_version, THRESHOLD_VERSION);
+
+    let text = ri_report::text(&range);
+    assert_eq!(text_threshold_version(&text), "3", "{text}");
+    let value = ri_report::json(&range);
+    assert_eq!(
+        value["threshold_version"].as_u64(),
+        Some(u64::from(range.threshold_version))
+    );
 }
 
 #[test]
@@ -135,6 +163,29 @@ fn the_csv_has_the_own_row_first_then_one_line_per_step_with_the_bounds_on_each(
     );
     assert_eq!(lines[2][8], "1.6000");
     assert_eq!(lines[1][9], "9.00");
+}
+
+/// Fails when a form of the range does not name the figure model, or the CSV column is
+/// not the last one, so that an older column moves.
+#[test]
+fn every_form_of_the_range_names_the_figure_model_it_was_traced_with() {
+    let range = synthetic(Some(2.31));
+    let text = ri_report::text(&range);
+    let line = text
+        .lines()
+        .find(|line| line.trim_start().starts_with("Figure model:"))
+        .expect("a model line");
+    assert!(line.ends_with(" 2"), "{line}");
+    assert_eq!(ri_report::json(&range)["figure_model"].as_u64(), Some(2));
+    let csv = ri_report::csv("Round", "ri", "grading", &range);
+    let mut lines = csv.lines().map(|line| line.split(',').collect::<Vec<_>>());
+    let header = lines.next().expect("a header");
+    assert_eq!(header[12], "extinction_tilt_pct");
+    assert_eq!(header.last(), Some(&"figure_model"));
+    for row in lines {
+        assert_eq!(row.len(), header.len());
+        assert_eq!(row.last(), Some(&"2"));
+    }
 }
 
 fn run_ri_range(extra: &str) -> crate::outcome::Outcome {

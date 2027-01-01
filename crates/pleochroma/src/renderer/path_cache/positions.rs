@@ -14,6 +14,8 @@ use std::sync::OnceLock;
 
 use glam::Vec3;
 
+use crate::color::{HighlightRule, highlight_rule};
+
 use super::{
     build::{DISPERSION_GATE_BG, TraceKit},
     record::ExitRecord,
@@ -23,7 +25,7 @@ use crate::{
     renderer::{
         adaptive::{
             AdaptiveSettings, NoiseMetric,
-            metric::{L_FLOOR, pixel_error},
+            metric::{L_FLOOR, pixel_error_under_rule},
         },
         frame_scene::FrameScene,
         whitted::CUTOFF,
@@ -116,10 +118,12 @@ pub struct PositionData {
 }
 
 impl PositionData {
-    /// `true` when the camera ray missed the stone (a single direct-view record).
+    /// `true` when the camera ray missed the stone: every record is a direct-view record (the
+    /// one record of a miss, or the eight per-bin direct records older builds stored for a miss
+    /// of a strongly dispersive stone). A position without records is not a miss.
     #[must_use]
     pub fn is_direct(&self) -> bool {
-        self.records.len() == 1 && self.records.iter().all(ExitRecord::is_direct)
+        !self.records.is_empty() && self.records.iter().all(ExitRecord::is_direct)
     }
 }
 
@@ -156,9 +160,14 @@ fn probe_of(kit: &TraceKit<'_, '_>, records: &[ExitRecord]) -> Vec3 {
 }
 
 /// `true` when two consecutive levels' means agree to within half the target noise.
-pub(super) fn levels_agree(previous: Vec3, current: Vec3, settings: &BuildSettings) -> bool {
+pub(super) fn levels_agree(
+    previous: Vec3,
+    current: Vec3,
+    settings: &BuildSettings,
+    rule: HighlightRule,
+) -> bool {
     let Some((half_delta_e, lightness)) =
-        pixel_error(previous + current, current, 2, 1, PROBE_SCALE)
+        pixel_error_under_rule(previous + current, current, (2, 1), PROBE_SCALE, rule)
     else {
         return false;
     };
@@ -180,6 +189,8 @@ struct PixelBuild<'x, 's, 'a> {
     xy: (u32, u32),
     positions: Vec<PositionData>,
     probes: Vec<Vec3>,
+    /// A field solve failed at some position: the records are then incomplete.
+    solve_failed: bool,
 }
 
 impl PixelBuild<'_, '_, '_> {
@@ -198,6 +209,7 @@ impl PixelBuild<'_, '_, '_> {
                 draws.jitter_y,
             );
             let output = self.kit.position(ray);
+            self.solve_failed |= !output.field_solve_failures.is_clean();
             self.probes.push(probe_of(self.kit, &output.records));
             self.positions.push(PositionData {
                 records: output.records,
@@ -223,14 +235,26 @@ pub(super) fn positions_disagree(positions: &[PositionData]) -> bool {
     positions.iter().any(|p| Some(p.signature) != first)
 }
 
-/// Builds the cached positions of the pixel `(x, y)`; empty when no camera ray of the first
-/// level hits the stone.
+/// Builds the cached positions of the pixel `(x, y)`.
+///
+/// They are empty when no camera ray of the first level hits the stone, and when a field solve
+/// failed: such a pixel is traced, and the frame that traces it reports the failure.
 #[must_use]
 pub fn build_pixel(
     kit: &TraceKit<'_, '_>,
     scene: &FrameScene<'_>,
+    xy: (u32, u32),
+    settings: &BuildSettings,
+) -> Vec<PositionData> {
+    build_pixel_with_rule(kit, scene, xy, settings, highlight_rule())
+}
+
+pub(super) fn build_pixel_with_rule(
+    kit: &TraceKit<'_, '_>,
+    scene: &FrameScene<'_>,
     (x, y): (u32, u32),
     settings: &BuildSettings,
+    rule: HighlightRule,
 ) -> Vec<PositionData> {
     let mut build = PixelBuild {
         kit,
@@ -240,6 +264,7 @@ pub fn build_pixel(
         xy: (x, y),
         positions: Vec::new(),
         probes: Vec::new(),
+        solve_failed: false,
     };
     build.extend_to(settings.k0);
     if build.positions.iter().all(PositionData::is_direct) {
@@ -250,9 +275,18 @@ pub fn build_pixel(
         let previous = build.mean_probe();
         count = count.saturating_mul(2).min(settings.k_max);
         build.extend_to(count);
-        if levels_agree(previous, build.mean_probe(), settings) {
+        if levels_agree(previous, build.mean_probe(), settings, rule) {
             break;
         }
+    }
+    if build.solve_failed {
+        // Records that lost a channel are not cached.
+        tracing::debug!(
+            x,
+            y,
+            "a field solve failed, the pixel is left to the tracer"
+        );
+        return Vec::new();
     }
     build.positions
 }

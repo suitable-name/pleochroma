@@ -5,7 +5,6 @@
 //! [`RigProfile`] with a message naming the field when one is wrong, and
 //! [`layout_views`] fills the eight views of the default layout from five numbers.
 
-use pleochroma::optics::materials::GemMaterial;
 use pleochroma_cut_core::rough_plan::locate::{CubeSpec, Projection, RigProfile, ViewPose};
 
 /// The labels of the fifteen fields of one view, in the order of [`ViewForm::fields`].
@@ -55,12 +54,9 @@ pub fn format_number(value: f64) -> String {
 /// when it is not one of them. For a birefringent material this is the ordinary index.
 #[must_use]
 pub fn default_stone_n(name: &str) -> f64 {
-    GemMaterial::all_materials()
-        .into_iter()
-        .find(|material| material.name.eq_ignore_ascii_case(name))
-        .map_or(FALLBACK_STONE_N, |material| {
-            f64::from(material.dispersion.n_d())
-        })
+    pleochroma::render_setup::find_material(&[], name).map_or(FALLBACK_STONE_N, |material| {
+        f64::from(material.dispersion.n_d())
+    })
 }
 
 /// One view as text.
@@ -93,6 +89,16 @@ impl ViewForm {
             fields,
             orthographic: matches!(pose.projection, Projection::Orthographic { .. }),
         }
+    }
+
+    /// The image size the two size fields hold; `None` while they hold no whole numbers.
+    #[must_use]
+    pub fn image_size(&self) -> Option<[u32; 2]> {
+        let side = |at: usize| {
+            let text = self.fields.get(at)?;
+            whole_pixels(parse_number(text, FIELD_LABELS[at]).ok()?)
+        };
+        Some([side(SIZE)?, side(SIZE + 1)?])
     }
 
     /// The pose this text describes. `index` is the 0-based view, for the messages.
@@ -223,17 +229,17 @@ impl RigForm {
     }
 }
 
-/// How far a number may differ from its stored value and still count as unedited: the text
-/// keeps four decimals.
-const TEXT_TOLERANCE: f64 = 1.0e-3;
+/// Whether two numbers show the same four-decimal text: the form shows four decimals, so an
+/// untouched field reads back as its stored value rounded to them, while a deliberate edit of
+/// the fourth decimal (0 to 0.0001) changes the text and so counts as an edit.
+fn same_text(a: f64, b: f64) -> bool {
+    (a * 1.0e4).round() == (b * 1.0e4).round()
+}
 
 /// Whether the views are the same poses, up to the rounding of their text.
 fn same_views(stored: &[ViewPose], edited: &[ViewPose]) -> bool {
-    let close = |left: &[f64], right: &[f64]| {
-        left.iter()
-            .zip(right)
-            .all(|(a, b)| (a - b).abs() <= TEXT_TOLERANCE)
-    };
+    let close =
+        |left: &[f64], right: &[f64]| left.iter().zip(right).all(|(a, b)| same_text(*a, *b));
     stored.len() == edited.len()
         && stored.iter().zip(edited).all(|(a, b)| {
             a.name == b.name
@@ -283,12 +289,7 @@ pub fn layout_views(
 
 /// `value` as a count of pixels: a whole number of at least 1.
 fn whole_pixels(value: f64) -> Option<u32> {
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "value is checked to be a whole number in 1..=u32::MAX"
-    )]
-    let pixels = value as u32;
+    let pixels = pleochroma::cast::f64_to_u32(value);
     (value >= 1.0 && value.fract() == 0.0 && value <= f64::from(u32::MAX)).then_some(pixels)
 }
 
@@ -470,6 +471,27 @@ mod tests {
         assert_eq!(again.views, precise.views);
         assert_eq!(again.calibration, precise.calibration);
 
+        // A deliberate edit in the fourth decimal (a forward component
+        // from 0 to 0.0009) is an edit, so the obsolete calibration is dropped.
+        let flat = stored.clone();
+        let mut untouched = RigForm::from_profile(&flat);
+        assert_eq!(
+            untouched.views[0].fields[LOOK],
+            format_number(flat.views[0].forward[0])
+        );
+        assert_eq!(
+            untouched
+                .to_profile(Some(&flat))
+                .expect("valid")
+                .calibration,
+            flat.calibration
+        );
+        let wanted = format_number(flat.views[0].forward[0] + 0.0009);
+        untouched.views[0].fields[LOOK].clone_from(&wanted);
+        let nudged = untouched.to_profile(Some(&flat)).expect("valid");
+        assert_eq!(nudged.calibration, None);
+        assert_eq!(format_number(nudged.views[0].forward[0]), wanted);
+
         // Renaming the rig or changing the stone does not touch the poses.
         let mut renamed = RigForm::from_profile(&stored);
         renamed.name = "Bench 2".to_owned();
@@ -491,6 +513,16 @@ mod tests {
         assert!(layout_views("150", "30", "4000", "0", "3000", false).is_err());
         let ortho = layout_views("150", "30", "20", "4000", "3000", true).expect("valid");
         assert!(ortho.iter().all(|view| view.orthographic));
+    }
+
+    #[test]
+    fn the_image_size_is_read_from_whole_numbers_only() {
+        let mut view = RigForm::blank("Bench", 1.76).views[0].clone();
+        assert_eq!(view.image_size(), Some([4000, 3000]));
+        for text in ["abc", "-1", "4000.5", ""] {
+            view.fields[SIZE] = text.to_owned();
+            assert_eq!(view.image_size(), None, "{text:?}");
+        }
     }
 
     #[test]
@@ -525,6 +557,8 @@ mod tests {
     fn a_known_material_gives_its_index_and_an_unknown_one_a_typical_value() {
         let diamond = default_stone_n("diamond");
         assert!((2.40..2.43).contains(&diamond), "{diamond}");
+        assert_eq!(default_stone_n("Diamond"), diamond);
         assert_eq!(default_stone_n("No Such Gem"), FALLBACK_STONE_N);
+        assert_eq!(default_stone_n(""), FALLBACK_STONE_N);
     }
 }

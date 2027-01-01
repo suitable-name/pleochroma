@@ -134,7 +134,13 @@ pub(in crate::native) fn apply_tier_ids_and_targets(
     design.tier_targets = raw_targets
         .into_iter()
         .zip(&ids)
-        .filter_map(|(maybe_target, &id)| maybe_target.map(|t| (id, tier_target_from_native(t))))
+        // A target kind this build does not know was refused by
+        // `tier_from_table_with_full_geometry` before the ids are applied.
+        .filter_map(|(maybe_target, &id)| {
+            maybe_target
+                .and_then(tier_target_from_native)
+                .map(|target| (id, target))
+        })
         .collect();
     design.tier_ids = ids;
 }
@@ -362,19 +368,73 @@ pub(in crate::native) fn restore_concave_tiers(
     Ok(())
 }
 
-/// The one-tier body of [`crate::native::design_from_file`]: `None` iff `saved` is
-/// missing `angle_deg`/`indices`, the two fields a design file's tier list is the SOLE
-/// source for.
+/// Why [`tier_from_table_with_full_geometry`] refused a tier table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::native) enum TierTableFault {
+    /// `angle_deg` or `indices` is missing, the two fields a design file's tier list is the
+    /// SOLE source for.
+    MissingGeometry,
+    /// The named field holds a kind a newer build wrote that this build does not know.
+    UnknownKind(&'static str),
+}
+
+/// `converted` (what a `*_from_native` converter returned), or the fault that names `field` when
+/// the converter knew no such kind (`None`). Pulled out of
+/// [`tier_from_table_with_full_geometry`] so the refusal can be tested without a kind this
+/// build does not know, which cannot be built outside the format crate.
+fn known_kind<T>(converted: Option<T>, field: &'static str) -> Result<T, TierTableFault> {
+    converted.ok_or(TierTableFault::UnknownKind(field))
+}
+
+/// The one-tier body of [`crate::native::design_from_file`]: the tier, or why `saved` cannot
+/// be turned into one (see [`TierTableFault`]). A constraint or target of a kind this build
+/// does not know is refused, not replaced: the file is the only copy of what the cutter
+/// authored.
 pub(in crate::native) fn tier_from_table_with_full_geometry(
     saved: TierTable,
-) -> Option<ConstraintTier> {
-    Some(ConstraintTier {
-        angle_deg: saved.angle_deg?,
+) -> Result<ConstraintTier, TierTableFault> {
+    let (Some(angle_deg), Some(indices)) = (saved.angle_deg, saved.indices) else {
+        return Err(TierTableFault::MissingGeometry);
+    };
+    if let Some(target) = saved.target {
+        known_kind(tier_target_from_native(target), "tiers.target")?;
+    }
+    let constraint = known_kind(
+        meet_constraint_from_native(saved.constraint),
+        "tiers.constraint",
+    )?;
+    let imported_meet = match saved.imported_meet {
+        None => None,
+        Some(imported) => Some(known_kind(
+            meet_constraint_from_native(imported),
+            "tiers.imported_meet",
+        )?),
+    };
+    Ok(ConstraintTier {
+        angle_deg,
         name: saved.name,
-        indices: saved.indices?,
-        constraint: meet_constraint_from_native(saved.constraint),
-        imported_meet: saved.imported_meet.map(meet_constraint_from_native),
+        indices,
+        constraint,
+        imported_meet,
         original_notes: saved.original_notes,
         detached: saved.detached,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{TierTableFault, known_kind};
+
+    /// A converter that knew no such kind (`None`) becomes the fault naming the field, for
+    /// each of the three fields a tier table can hold an unknown kind in.
+    #[test]
+    fn a_kind_the_converter_does_not_know_names_its_field() {
+        for field in ["tiers.constraint", "tiers.target", "tiers.imported_meet"] {
+            assert_eq!(
+                known_kind::<u8>(None, field),
+                Err(TierTableFault::UnknownKind(field))
+            );
+        }
+        assert_eq!(known_kind(Some(7u8), "tiers.target"), Ok(7));
+    }
 }

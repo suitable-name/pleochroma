@@ -1,7 +1,10 @@
 //! Tests of the Stone tab's Crystal Axis beyond the sliders: presets, "As Material", the Second
 //! Axis, the material's default orientation and the orientation line.
 
-use std::sync::Arc;
+use std::{
+    sync::{Arc, atomic::AtomicBool},
+    time::Duration,
+};
 
 use pleochroma::optics::materials::{GemMaterial, OpticalCharacter};
 use pleochroma_cut_core::templates::TEMPLATES;
@@ -9,7 +12,12 @@ use pleochroma_editor::EditorSession;
 use pleochroma_formats::native::CustomMaterialSnapshot;
 
 use super::*;
-use crate::{app_state::AppState, platform::Platform, platform_mock::MockPlatform};
+use crate::{
+    app_state::AppState,
+    design_state::{Installed, begin_solve, install, run_solve},
+    platform::Platform,
+    platform_mock::MockPlatform,
+};
 
 /// A state over the standard round brilliant template, with `material` as the design's material.
 fn state_with(material: &str) -> AppState {
@@ -93,6 +101,24 @@ fn a_color_named_preset_sets_both_axes() {
         "the Second Axis comes with the color"
     );
     assert!(stone_view(&state).axis_second_on);
+}
+
+/// The preset buttons and a tap on one share one calculation. Either one
+/// working the presets out for itself leaves the document's count at 0 where 1 is expected
+/// (today's code calculates twice).
+#[test]
+fn the_preset_buttons_and_a_tap_share_one_calculation() {
+    let mut shown_first = state_with("Tanzanite");
+    assert_eq!(labels(&shown_first).len(), 5);
+    assert_eq!(shown_first.document.color_presets.computes(), 1);
+    apply_axis_preset(&mut shown_first, 3).expect("applies");
+    assert_eq!(shown_first.document.color_presets.computes(), 1);
+
+    let mut tapped_first = state_with("Tanzanite");
+    apply_axis_preset(&mut tapped_first, 3).expect("applies");
+    assert_eq!(tapped_first.document.color_presets.computes(), 1);
+    assert_eq!(labels(&tapped_first).len(), 5);
+    assert_eq!(tapped_first.document.color_presets.computes(), 1);
 }
 
 #[test]
@@ -221,6 +247,84 @@ fn a_custom_materials_default_orientation_is_the_materials_own() {
             .expect("the material default")
             .contains("azimuth 33")
     );
+}
+
+/// The unit vector of the Stone tab's two angles: `(sin t cos p, cos t, sin t sin p)`.
+fn direction(tilt_deg: f64, azimuth_deg: f64) -> [f64; 3] {
+    let (tilt, azimuth) = (tilt_deg.to_radians(), azimuth_deg.to_radians());
+    [
+        tilt.sin() * azimuth.cos(),
+        tilt.cos(),
+        tilt.sin() * azimuth.sin(),
+    ]
+}
+
+/// How nearly two axis lines coincide: `1.0` for the same line.
+fn alignment(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0].mul_add(b[0], a[1].mul_add(b[1], a[2] * b[2])).abs()
+}
+
+/// Every Tanzanite
+/// preset of the phone lands on its direction, a geometry preset keeps a stored second turn, and
+/// the two refusals are the editor's sentences. Fails when the adapter sets its own angles,
+/// drops the second turn or words a refusal itself.
+#[test]
+fn every_tanzanite_preset_runs_the_editors_rules() {
+    let mut state = state_with("Tanzanite");
+    assert_eq!(set_second_axis(&mut state, true, 40.0), Ok(true));
+    for (index, expected) in [(0, direction(0.0, 0.0)), (1, direction(90.0, 0.0))] {
+        apply_axis_preset(&mut state, index).expect("applies");
+        let effects = state.session.design.render_effects;
+        let got = direction(effects.c_axis_tilt_deg, effects.c_axis_azimuth_deg);
+        assert!(alignment(got, expected) > 0.999_999, "{index}: {got:?}");
+        assert!(effects.c_axis_override_enabled);
+        assert_eq!(effects.c_axis_second_azimuth_deg, Some(40.0), "{index}");
+    }
+
+    let before = state.session.design.render_effects;
+    assert_eq!(
+        apply_axis_preset(&mut state, 2),
+        Err(concat!(
+            "Solve the design first: the width of the stone is not known yet",
+            "."
+        )
+        .to_owned())
+    );
+    assert_eq!(state.session.design.render_effects, before, "untouched");
+
+    // Best Blue Face-Up: the alpha direction looks through the table, so gamma lies in it.
+    apply_axis_preset(&mut state, 3).expect("applies");
+    let blue = state.session.design.render_effects;
+    let gamma = direction(blue.c_axis_tilt_deg, blue.c_axis_azimuth_deg);
+    assert!(alignment(gamma, [0.0, 1.0, 0.0]) < 1e-3, "{gamma:?}");
+    assert!(blue.c_axis_second_azimuth_deg.is_some());
+    // Violet Face-Up: the gamma direction looks through the table.
+    apply_axis_preset(&mut state, 4).expect("applies");
+    let violet = state.session.design.render_effects;
+    let gamma = direction(violet.c_axis_tilt_deg, violet.c_axis_azimuth_deg);
+    assert!(alignment(gamma, [0.0, 1.0, 0.0]) > 0.999, "{gamma:?}");
+
+    let mut diamond = state_with("Diamond");
+    assert_eq!(
+        apply_axis_preset(&mut diamond, 0),
+        Err(concat!("This material has no crystal axis to orient", ".").to_owned())
+    );
+    assert!(diamond.session.design.render_effects.is_default());
+}
+
+/// Along the Width works once the design is solved (the control of the refusal above).
+#[test]
+fn along_the_width_of_a_solved_design_lies_in_the_table_plane() {
+    let mut state = state_with("Sapphire");
+    let job = begin_solve(&mut state).expect("a job");
+    let response = run_solve(&job, &AtomicBool::new(false));
+    assert_eq!(
+        install(&mut state, job.generation, response, Duration::ZERO),
+        Installed::Applied
+    );
+    assert_eq!(apply_axis_preset(&mut state, 2), Ok(true));
+    let effects = state.session.design.render_effects;
+    assert_eq!(effects.c_axis_tilt_deg, 90.0);
 }
 
 /// A built-in or a custom material without a stored default brings no orientation.

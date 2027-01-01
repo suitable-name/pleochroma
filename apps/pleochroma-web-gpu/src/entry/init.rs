@@ -8,14 +8,17 @@ use std::{
     rc::Rc,
 };
 
-use pleochroma::renderer::gpu::{GpuContext, event_wavefront::EventWavefrontRenderer};
+use pleochroma::renderer::gpu::{
+    GpuContext, event_wavefront::EventWavefrontRenderer, whitted::acquire_whitted_context,
+};
 use pleochroma_web_core::protocol::{FromWorker, PROTOCOL_VERSION, WorkerRole};
 
 use super::{
-    COMPILE_BLOCKED, DEVICE_GENERATION, DEVICE_LOST, GpuWorkerState,
+    COMPILE_BLOCKED, DEVICE_GENERATION, DEVICE_LOST, GpuWorkerState, LocalFuture,
     adapter_info::{browser_adapter_info, non_empty_or},
     device_lost, post,
 };
+use crate::startup_acquire::{AcquireFailure, acquire};
 
 /// Whether `Init` may go on: the page's protocol version and the role are the Worker's own,
 /// and no live device is held. Posts the reason when not. A lost device's renderer and
@@ -65,7 +68,7 @@ fn init_allowed(
 /// `Cell`s and `post`, never the `RefCell` state, so it cannot re-enter a borrow held by a
 /// suspended handler; a stale device's callback (an older generation) is ignored.
 fn watch_for_device_loss(ctx: &GpuContext, generation: u32) {
-    ctx.device.set_device_lost_callback(move |reason, message| {
+    ctx.on_device_lost(move |reason, message| {
         if DEVICE_GENERATION.with(Cell::get) != generation {
             return;
         }
@@ -78,76 +81,81 @@ fn watch_for_device_loss(ctx: &GpuContext, generation: u32) {
 
 /// Handles `Init`: acquires the WebGPU device, checks its limits, reports the adapter and
 /// keeps the renderer. Any failure is posted to the page and ends the handling.
-#[expect(clippy::future_not_send, reason = "wasm is single-threaded")]
-pub(super) async fn handle_init(
+pub(super) fn handle_init(
     state_rc: &Rc<RefCell<GpuWorkerState>>,
     protocol_version: u32,
     role: WorkerRole,
-) {
-    if !init_allowed(state_rc, protocol_version, role) {
-        return;
-    }
-
-    let ctx = match GpuContext::acquire_async().await {
-        Ok(ctx) => ctx,
-        Err(spectral_error) => {
-            match pleochroma::renderer::gpu::whitted::acquire_whitted_context().await {
-                Ok(context) => context,
-                Err(ray_error) => {
-                    post(&FromWorker::GpuUnavailable {
-                        reason: format!(
-                            "could not acquire WebGPU context: {spectral_error}; small Ray-Traced device: {ray_error}"
-                        ),
-                    });
-                    return;
-                }
-            }
+) -> LocalFuture<'_, ()> {
+    Box::pin(async move {
+        if !init_allowed(state_rc, protocol_version, role) {
+            return;
         }
-    };
 
-    let generation = DEVICE_GENERATION.with(|g| {
-        let next = g.get().wrapping_add(1);
-        g.set(next);
-        next
-    });
-    DEVICE_LOST.with(|l| l.set(false));
-    COMPILE_BLOCKED.with(|c| c.set(false));
+        let context = acquire(
+            async { GpuContext::acquire_async().await.map_err(AcquireFailure::from) },
+            async { acquire_whitted_context().await.map_err(AcquireFailure::from) },
+        )
+        .await;
+        let ctx = match context {
+            Ok(ctx) => ctx,
+            Err(failure) => {
+                post(&FromWorker::GpuUnavailable {
+                    reason: failure.reason().to_owned(),
+                });
+                return;
+            }
+        };
 
-    // Register the device-lost callback before anything else.
-    watch_for_device_loss(&ctx, generation);
-
-    let limits = ctx.device.limits();
-    let info = ctx.adapter.get_info();
-
-    if limits.max_storage_buffers_per_shader_stage < 4 {
-        post(&FromWorker::GpuUnavailable {
-            reason: format!(
-                "adapter supports only {} storage buffers per stage, 4 required",
-                limits.max_storage_buffers_per_shader_stage
-            ),
+        let generation = DEVICE_GENERATION.with(|g| {
+            let next = g.get().wrapping_add(1);
+            g.set(next);
+            next
         });
-        return;
-    }
+        DEVICE_LOST.with(|l| l.set(false));
+        COMPILE_BLOCKED.with(|c| c.set(false));
 
-    // The browser's own GPUAdapterInfo; the wgpu values are the fallback. This
-    // must never fail Init, so every JS error keeps them.
-    let browser = browser_adapter_info().await.unwrap_or_default();
+        // Register the device-lost callback before anything else.
+        watch_for_device_loss(&ctx, generation);
+        if device_lost() {
+            return;
+        }
 
-    post(&FromWorker::GpuAdapter {
-        vendor: non_empty_or(browser.vendor, format!("{:04x}", info.vendor)),
-        architecture: browser.architecture,
-        device: non_empty_or(browser.device, format!("{:04x}", info.device)),
-        description: non_empty_or(browser.description, info.name),
-        backend: format!("{:?}", info.backend),
-        max_storage_buffers_per_stage: limits.max_storage_buffers_per_shader_stage,
-        max_storage_binding: limits.max_storage_buffer_binding_size,
-        max_buffer: limits.max_buffer_size,
-    });
+        let limits = ctx.device.limits();
+        let info = ctx.adapter.get_info();
 
-    let mut state = state_rc.borrow_mut();
-    state.role = Some(role);
-    state.context = Some(ctx.clone());
-    if limits.max_storage_buffers_per_shader_stage >= 8 {
-        state.renderer = Some(EventWavefrontRenderer::new(ctx));
-    }
+        if limits.max_storage_buffers_per_shader_stage < 4 {
+            post(&FromWorker::GpuUnavailable {
+                reason: format!(
+                    "adapter supports only {} storage buffers per stage, 4 required",
+                    limits.max_storage_buffers_per_shader_stage
+                ),
+            });
+            return;
+        }
+
+        // The browser's own GPUAdapterInfo; the wgpu values are the fallback. This
+        // must never fail Init, so every JS error keeps them.
+        let browser = browser_adapter_info().await.unwrap_or_default();
+        if DEVICE_GENERATION.with(Cell::get) != generation || device_lost() {
+            return;
+        }
+
+        post(&FromWorker::GpuAdapter {
+            vendor: non_empty_or(browser.vendor, format!("{:04x}", info.vendor)),
+            architecture: browser.architecture,
+            device: non_empty_or(browser.device, format!("{:04x}", info.device)),
+            description: non_empty_or(browser.description, info.name),
+            backend: format!("{:?}", info.backend),
+            max_storage_buffers_per_stage: limits.max_storage_buffers_per_shader_stage,
+            max_storage_binding: limits.max_storage_buffer_binding_size,
+            max_buffer: limits.max_buffer_size,
+        });
+
+        let mut state = state_rc.borrow_mut();
+        state.role = Some(role);
+        state.context = Some(ctx.clone());
+        if limits.max_storage_buffers_per_shader_stage >= 8 {
+            state.renderer = Some(EventWavefrontRenderer::new(ctx));
+        }
+    })
 }

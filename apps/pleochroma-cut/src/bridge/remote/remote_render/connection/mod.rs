@@ -1,8 +1,8 @@
 //! The two connection lifecycles, one-shot and persistent.
 //!
 //! [`one_shot::spawn_remote_render`] and [`persistent::spawn_remote_connection`] share
-//! [`handshake::connect_and_handshake`] and the timeout-tolerant frame readers in
-//! [`stream_io`]. The parent module's docs explain why one thread owns the stream.
+//! [`handshake::connect_and_handshake`] and the piece-by-piece reply reader in
+//! [`link`]. The parent module's docs explain why one thread owns the stream.
 //!
 //! The timeouts and the socket-free decisions built on them ([`liveness_deadline`],
 //! [`check_liveness`], [`route_event`]) live here because both lifecycles share them, and
@@ -11,6 +11,7 @@
 mod asset_upload;
 mod batch_client;
 mod handshake;
+mod link;
 mod one_shot;
 mod payload_setting;
 mod persistent;
@@ -19,36 +20,81 @@ mod stream_io;
 #[cfg(test)]
 mod tests;
 
-pub use batch_client::{
-    BatchClient, BatchEvent, BatchWatch, MAX_BATCH_REQUEST_BYTES, items_fitting,
+pub use batch_client::{BatchClient, BatchEvent, BatchWatch};
+pub use handshake::{
+    Answer, connect_and_handshake, connect_interruptible, test_connection, verify_announced,
 };
-pub use handshake::{connect_and_handshake, test_connection, verify_announced};
-pub use one_shot::{spawn_final_image_request, spawn_remote_render};
+pub use one_shot::spawn_remote_render;
+pub(in crate::bridge) use one_shot::{
+    ExportDispatch, spawn_export_render, spawn_final_image_request,
+};
 pub use payload_setting::set_payload_choice;
 pub use persistent::spawn_remote_connection;
 pub use pool::close_idle as close_idle_connections;
-// Only the live-pass client of the adaptive-sampling feature reads frames through this.
-#[cfg(feature = "adaptive-sampling")]
-pub use stream_io::poll_stream_frame;
 
-use super::types::{CurrentRequest, RemoteError, RemoteUpdate};
-use pleochroma_net::{client::ApplyOutcome, messages::StreamEvent};
+use super::types::{Down, FailureCause, RemoteError, RemoteUpdate};
+use asset_upload::AssetAsk;
+use pleochroma_net::{
+    SceneState,
+    client::{Accumulator, ApplyOutcome},
+    messages::{RenderCapability, StreamEvent, Welcome},
+};
 use std::{
-    sync::PoisonError,
+    sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant},
 };
-use stream_io::to_remote_update;
+use stream_io::{CoordinatorFrame, apply_render_event, to_remote_update};
 
-// Only `tests` (through `use super::*`) needs these; the code of this module does not.
-#[cfg(test)]
-use std::{
-    sync::{Arc, Mutex},
-    thread,
-};
+/// The request whose replies the persistent connection may still apply and report.
+struct CurrentRequest {
+    request_id: u32,
+    accumulator: Arc<Mutex<Accumulator>>,
+    on_update: Box<dyn FnMut(RemoteUpdate) + Send>,
+    coordinator_frame: Option<CoordinatorFrame>,
+    cancel_requested: bool,
+    /// The HDR map the coordinator may still ask for.
+    asset: AssetAsk,
+}
 
-/// How long a read waits for data before the loops check for a pending command. A trade-off
-/// between responsiveness and CPU use, not a protocol requirement.
+/// Whether the server behind `welcome` can render `scene`: it renders, takes the size, the HDR
+/// map and the color zones. Both loops ask before a render request is sent.
+fn check_capability<'a>(
+    welcome: &'a Welcome,
+    scene: &SceneState,
+) -> Result<&'a RenderCapability, RemoteError> {
+    let capability = welcome
+        .render
+        .as_ref()
+        .ok_or(RemoteError::NoRenderCapacity)?;
+    let (width, height) = (scene.width, scene.height);
+    if u64::from(width) * u64::from(height) > u64::from(capability.max_pixels) {
+        return Err(RemoteError::PictureTooLarge { width, height });
+    }
+    if scene.hdr().is_some() && !capability.hdr {
+        return Err(RemoteError::HdrUnsupported);
+    }
+    if crate::bridge::remote::zoned_scene_refusal(
+        scene.material.zoning.is_some(),
+        welcome.zoning,
+    )
+    .is_err()
+    {
+        return Err(RemoteError::ZoningUnsupported);
+    }
+    Ok(capability)
+}
+
+/// How long one read waits where no watcher runs (preview batches, a refused thread), before
+/// the loop looks at its commands again. A trade-off between responsiveness and CPU use, not
+/// a protocol requirement.
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+/// How often a dial asks whether it is still wanted, while a lookup, a connect or a
+/// handshake waits.
+const DIAL_CHECK: Duration = Duration::from_millis(100);
+
+/// How long the lookup of a coordinator's name may take.
+const LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// # Timeouts and liveness
 ///
@@ -58,24 +104,25 @@ const POLL_INTERVAL: Duration = Duration::from_millis(100);
 /// entry expired, laptop asleep) would leave the connection polling a dead socket forever,
 /// with the request still shown as running.
 ///
+/// - [`LOOKUP_TIMEOUT`] bounds the lookup of the coordinator's name.
 /// - [`CONNECT_TIMEOUT`] bounds the TCP connect in `handshake::open_tcp`.
-/// - [`HANDSHAKE_TIMEOUT`] bounds the TLS handshake and `HELLO`/`WELCOME` exchange in
-///   [`handshake::connect_and_handshake`].
+/// - [`HANDSHAKE_TIMEOUT`] is one limit for the whole of the TLS handshake and the
+///   `HELLO`/`WELCOME` exchange in [`handshake::connect_and_handshake`].
 /// - [`WRITE_TIMEOUT`] bounds every write for the connection's life, so a write cannot
 ///   block forever on a peer that stopped reading.
 /// - [`LIVENESS_TIMEOUT`] bounds the silence after a request's first event. It is applied
 ///   in [`one_shot::run`] and, via [`check_liveness`], in [`persistent::run_connection`].
 /// - [`FIRST_EVENT_TIMEOUT`] is the longer wait before a dispatched request's first event,
 ///   which covers a worker's warm-up at high resolution. See [`liveness_deadline`].
-/// - [`FRAME_REMAINDER_TIMEOUT`] bounds the read of the rest of a frame once its first byte
-///   has arrived, so a worker that dies mid-frame cannot block the thread in an unbounded
-///   read.
+/// - [`FRAME_REMAINDER_TIMEOUT`] is the longest silence inside a reply, so a worker that dies
+///   in the middle of one is noticed. The whole reply must also arrive within
+///   [`pleochroma_net::framing::payload_time_budget`] of its picture's size.
 ///
 /// [`KEEPALIVE_TIME`]/[`KEEPALIVE_INTERVAL`] add an OS-level check that notices a dead peer
 /// even while nothing is being read.
 ///
-/// Both loops read the socket on every iteration and do little else in between, so the
-/// deadlines measure the worker's silence, not local work.
+/// Both loops read the socket as soon as data has arrived and do little else in between, so
+/// the deadlines measure the worker's silence, not local work.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How long the TLS handshake and the following `HELLO`/`WELCOME` exchange may take. Generous
@@ -113,13 +160,9 @@ const LIVENESS_TIMEOUT: Duration = Duration::from_secs(8);
 /// heartbeat gap. A dead worker is still reported within 30 seconds.
 const FIRST_EVENT_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// How long [`stream_io`] waits for the rest of a frame (the remaining length-prefix bytes
-/// and the payload) once its first byte has arrived. Same bound as the worker's
-/// `FRAME_REMAINDER_TIMEOUT` (`apps/pleochroma-worker/src/stream_emit/mod.rs`).
-///
-/// Without it, a worker that died mid-frame would block this thread in `read_exact` until
-/// TCP keepalive fired, far past every other deadline, since those are only checked between
-/// reads.
+/// The longest time without a byte inside a reply (header or picture) before the connection
+/// is given up. Same bound as the worker's `FRAME_REMAINDER_TIMEOUT`
+/// (`apps/pleochroma-worker/src/stream_emit/mod.rs`). [`link::Link`] hands it to the reader.
 const FRAME_REMAINDER_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Which deadline currently applies to an idle wait for the next event: the generous
@@ -144,6 +187,24 @@ const fn liveness_deadline(seen_first_event: bool, liveness_timeout: Duration) -
 /// silence clock forever, so only a deadline that heartbeats cannot move ends the wait.
 const CANCEL_ACK_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How late the confirmation of an earlier cancel may be before a newer live request is
+/// sent on a new connection instead.
+const LATE_CANCEL: Duration = Duration::from_secs(2);
+
+/// The earliest moment one of the three clocks of a request can run out.
+fn next_look(
+    last_event: Instant,
+    silence: Duration,
+    cancel_sent_at: Option<Instant>,
+    reading: Option<Instant>,
+) -> Instant {
+    let cancel = cancel_sent_at.map(|sent| sent + CANCEL_ACK_TIMEOUT);
+    [cancel, reading]
+        .into_iter()
+        .flatten()
+        .fold(last_event + silence, Instant::min)
+}
+
 /// Whether a `CANCEL` written at `cancel_sent_at` has gone unanswered for longer than
 /// `timeout` as of `now`. `None` (no cancel sent) is never overdue. Pure, with both
 /// instants and the timeout passed in, so it is unit-testable without a socket or sleeping.
@@ -157,25 +218,21 @@ fn cancel_ack_overdue(cancel_sent_at: Option<Instant>, now: Instant, timeout: Du
 /// current or the deadline has not passed.
 ///
 /// Kept apart from the socket so it can be tested without one: [`super::types::RemoteStream`]
-/// cannot be replaced by a fake. The tests pin that a silent request is failed and cleared,
-/// and that a request whose clock keeps resetting never is.
+/// cannot be replaced by a fake. `now` is passed in, so the tests need no waiting.
 fn check_liveness(
     current: &mut Option<CurrentRequest>,
     last_event: Instant,
+    now: Instant,
     timeout: Duration,
 ) -> bool {
-    if current.is_none() {
+    let silent = now.saturating_duration_since(last_event);
+    let Some(mut cur) = current.take_if(|_| silent > timeout) else {
         return false;
-    }
-    let elapsed = last_event.elapsed();
-    if elapsed <= timeout {
-        return false;
-    }
-    let mut cur = current.take().expect("just checked Some above");
-    (cur.on_update)(RemoteUpdate::Failed {
-        request_id: cur.request_id,
-        message: RemoteError::WorkerSilent(elapsed).to_string(),
-    });
+    };
+    (cur.on_update)(RemoteUpdate::failed(
+        cur.request_id,
+        &RemoteError::WorkerSilent(silent),
+    ));
     true
 }
 
@@ -187,7 +244,14 @@ fn check_liveness(
 /// The request id is not compared here. `Accumulator::apply` checks the epoch, so a reply
 /// to a superseded request never reaches the new accumulator, even when its best-effort
 /// `CANCEL` arrived too late to stop it.
-fn route_event(current: &mut Option<CurrentRequest>, event: &StreamEvent, payload: Option<&[u8]>) {
+///
+/// The payload is the one the reader just read, taken by value so a picture event keeps it
+/// without a copy ([`pleochroma_net::client::Accumulator::apply_owned`]).
+fn route_event(
+    current: &mut Option<CurrentRequest>,
+    event: &StreamEvent,
+    payload: Option<Vec<u8>>,
+) {
     let Some(cur) = current.as_mut() else {
         return;
     };
@@ -197,7 +261,7 @@ fn route_event(current: &mut Option<CurrentRequest>, event: &StreamEvent, payloa
             .accumulator
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        acc.apply(event, payload)
+        apply_render_event(&mut acc, &mut cur.coordinator_frame, event, payload)
     };
     let request_id = cur.request_id;
     let outcome = match outcome {
@@ -205,7 +269,8 @@ fn route_event(current: &mut Option<CurrentRequest>, event: &StreamEvent, payloa
         Err(e) => {
             (cur.on_update)(RemoteUpdate::Failed {
                 request_id,
-                message: RemoteError::Client(e.into()).to_string(),
+                cause: FailureCause::Down(Down::Request),
+                message: e.to_string(),
             });
             *current = None;
             return;
@@ -216,8 +281,29 @@ fn route_event(current: &mut Option<CurrentRequest>, event: &StreamEvent, payloa
         outcome,
         ApplyOutcome::Done { .. } | ApplyOutcome::WorkerError
     );
-    if let Some(update) = to_remote_update(request_id, event, outcome) {
-        (cur.on_update)(update);
+    if matches!(outcome, ApplyOutcome::Done { cancelled: true }) && !cur.cancel_requested {
+        (cur.on_update)(RemoteUpdate::Failed {
+            request_id,
+            cause: FailureCause::Down(Down::Request),
+            message: "The coordinator cancelled the render without being asked.".to_string(),
+        });
+    } else {
+        if cur.coordinator_frame.is_some()
+            && matches!(outcome, ApplyOutcome::Done { cancelled: false })
+        {
+            let samples_done = cur
+                .accumulator
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .samples_done();
+            (cur.on_update)(RemoteUpdate::Frame {
+                request_id,
+                samples_done,
+            });
+        }
+        if let Some(update) = to_remote_update(request_id, event, outcome) {
+            (cur.on_update)(update);
+        }
     }
     if is_terminal {
         *current = None;

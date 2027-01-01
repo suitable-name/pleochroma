@@ -16,6 +16,7 @@ use super::{
     },
     anchored::anchored_options,
     fixtures::{imported_rbc, yield_only_weights},
+    stand_ins,
 };
 use crate::design::Design;
 use pleochroma::optics::materials::GemMaterial;
@@ -24,6 +25,8 @@ use std::{
     collections::BTreeMap,
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
+#[cfg(not(target_arch = "wasm32"))]
+use std::{collections::BTreeSet, sync::Mutex};
 
 // --- Halton points ---
 
@@ -51,6 +54,32 @@ fn halton_points_fill_the_unit_cube_without_repeats() {
     }
     // The first points do not depend on how many are asked for.
     assert_eq!(points[..8], halton_points(3, 4, 8)[..]);
+}
+
+/// A base above the draw count must not read every draw as `index / base`. Such a
+/// dimension would be one linear ramp (all consecutive steps equal modulo one), shared by
+/// every neighbour; the scrambled digits give it varied steps.
+#[test]
+fn halton_dimensions_with_a_base_above_the_draw_count_are_not_linear_ramps() {
+    let draws = 16;
+    let dims = 20;
+    let points = halton_points(9, dims, draws);
+    // The first six bases (2..13) are below the draw count; bases 17.. are not.
+    for dim in 6..dims {
+        let mut steps: Vec<u64> = points
+            .windows(2)
+            .map(|pair| {
+                let step = pair[1][dim] - pair[0][dim];
+                ((step - step.floor()) * 1e6).round().to_bits()
+            })
+            .collect();
+        steps.sort_unstable();
+        steps.dedup();
+        assert!(
+            steps.len() >= 4,
+            "dimension {dim} moves in lockstep with a linear ramp: {steps:?}"
+        );
+    }
 }
 
 #[test]
@@ -119,16 +148,12 @@ fn the_cost_rule_gives_every_start_four_sweeps() {
 struct TwoBasins;
 
 impl TwoBasins {
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "the optimizer scores in f32; the synthetic objective is small and well inside f32 range"
-    )]
     fn value(angles: &[f64]) -> f32 {
         let (trap_x, trap_y) = (angles[0] + 6.0, angles[1] + 6.0);
         let (bowl_x, bowl_y) = (angles[0] - 6.0, angles[1] - 6.0);
         let trap = trap_x.mul_add(trap_x, trap_y * trap_y);
         let bowl = bowl_x.mul_add(bowl_x, bowl_y * bowl_y);
-        50.0_f64.mul_add(trap, 5.0).min(0.5 * bowl) as f32
+        pleochroma::cast::f64_to_f32(50.0_f64.mul_add(trap, 5.0).min(0.5 * bowl))
     }
 }
 
@@ -162,15 +187,18 @@ impl StartEngine for TwoBasins {
                 step /= 2.0;
             }
         }
+        // The end point is the probe of the driver tests: it is the one state of the start's
+        // pool, so the merged pool's best entry is the best start's end point.
+        let mut pool = self.new_pool();
+        pool.offer(point, score);
         StartState {
             design: None,
-            angles: point,
             score,
             evaluations,
             polish_evaluations: 0,
             polish_improvement: 0.0,
             cancelled: false,
-            pool: self.new_pool(),
+            pool,
         }
     }
 
@@ -181,6 +209,18 @@ impl StartEngine for TwoBasins {
     fn new_pool(&self) -> CandidatePool {
         CandidatePool::new(3, 0.5)
     }
+}
+
+/// The free angles the best start of a [`TwoBasins`] run ended on: the best state of the merged
+/// pool, which holds each start's end point (see [`TwoBasins::descend`]).
+fn best_angles(outcome: &MultiOutcome) -> Vec<f64> {
+    outcome
+        .pool
+        .entries()
+        .first()
+        .expect("every descent offers its end point")
+        .angles
+        .clone()
 }
 
 fn two_basin_run(max_lanes: usize, starts: usize) -> (MultiOutcome, Vec<(usize, SearchStage)>) {
@@ -230,21 +270,21 @@ fn several_starts_find_the_deeper_basin_the_single_descent_misses() {
     assert_eq!(single.score, 5.0, "the trap holds a descent from inside it");
 
     let (outcome, _) = two_basin_run(1, 4);
-    let best_score = TwoBasins::value(&outcome.best_angles);
+    let best_score = TwoBasins::value(&best_angles(&outcome));
     assert!(
         best_score < 1.0,
         "a drawn start must reach the wide bowl, got {best_score}"
     );
     assert_ne!(outcome.best_start, 0);
     assert!(outcome.starts_run >= 2);
-    assert!((outcome.best_angles[0] - 6.0).abs() < 2.0);
+    assert!((best_angles(&outcome)[0] - 6.0).abs() < 2.0);
 }
 
 #[test]
 fn the_driver_gives_the_same_outcome_for_any_lane_count() {
     let (one, one_reports) = two_basin_run(1, 4);
     let (four, four_reports) = two_basin_run(4, 4);
-    assert_eq!(one.best_angles, four.best_angles);
+    assert_eq!(best_angles(&one), best_angles(&four));
     assert_eq!(one.evaluations, four.evaluations);
     assert_eq!(one.starts_run, four.starts_run);
     assert_eq!(one.best_start, four.best_start);
@@ -272,6 +312,79 @@ fn the_driver_gives_the_same_outcome_for_any_lane_count() {
     for reports in [&one_reports, &four_reports] {
         assert!(reports.windows(2).all(|pair| pair[0].0 <= pair[1].0));
     }
+}
+
+/// [`TwoBasins`] that records the threads its draws are scored on.
+#[cfg(not(target_arch = "wasm32"))]
+struct ThreadNotingBasins {
+    threads: Mutex<BTreeSet<String>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl StartEngine for ThreadNotingBasins {
+    fn score(&self, angles: &[f64]) -> Option<f32> {
+        self.threads
+            .lock()
+            .expect("the thread set is not poisoned")
+            .insert(format!("{:?}", std::thread::current().id()));
+        TwoBasins.score(angles)
+    }
+
+    fn descend(&self, run: &DescentRun<'_>, progress: &dyn Fn(usize, SearchStage)) -> StartState {
+        TwoBasins.descend(run, progress)
+    }
+
+    fn polish(&self, state: &StartState, progress: &dyn Fn(usize, SearchStage)) -> StartState {
+        TwoBasins.polish(state, progress)
+    }
+
+    fn new_pool(&self) -> CandidatePool {
+        TwoBasins.new_pool()
+    }
+}
+
+/// The screening draws are tasks over the lanes (draw `i` belongs to lane `i % lanes`),
+/// not a serial loop on the calling thread. With four lanes the draws are scored on four
+/// threads; with one lane on the calling thread alone. The outcome is the same either way
+/// (see the lane-count test above).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn the_screening_draws_run_on_the_lanes() {
+    let scored_on = |max_lanes: usize| {
+        let engine = ThreadNotingBasins {
+            threads: Mutex::new(BTreeSet::new()),
+        };
+        let spec = MultiSpec {
+            starts: 4,
+            max_lanes,
+            budget: 400,
+            polish_keep: 1,
+            seed: 11,
+            separation_deg: 0.5,
+            cancel: None,
+        };
+        let incumbent = StartPoint {
+            angles: vec![-6.0, -6.0],
+            score: TwoBasins::value(&[-6.0, -6.0]),
+        };
+        let _ = run_multistart(
+            &engine,
+            &spec,
+            &incumbent,
+            &[(-9.0, 9.0), (-9.0, 9.0)],
+            &DriverHooks {
+                report: None,
+                on_start: None,
+            },
+        );
+        engine.threads.into_inner().expect("not poisoned").len()
+    };
+    assert_eq!(scored_on(1), 1, "one lane scores on the calling thread");
+    assert_eq!(
+        scored_on(4),
+        4,
+        "four lanes score the draws on four threads"
+    );
 }
 
 /// [`TwoBasins`] that counts its polish calls.
@@ -373,15 +486,27 @@ struct Fixture {
     free: usize,
 }
 
-fn fixture() -> Option<Fixture> {
-    let design = imported_rbc()?;
-    let options = bounded_options(&design);
+/// The search over `design`, over `only` when given.
+fn fixture_of(design: Design, only: Option<[usize; 2]>) -> Fixture {
+    let mut options = bounded_options(&design);
+    if let Some(only) = only {
+        options.only_tiers = Some(only.into());
+    }
     let free = free_tier_indices_with(&design, &options).len();
-    Some(Fixture {
+    assert!(free > 0, "the fixture has tiers to search");
+    Fixture {
         design,
         options,
         free,
-    })
+    }
+}
+
+/// The stand-in's two mains (a small search), then the library design when there is one.
+fn fixtures() -> Vec<Fixture> {
+    let mut all = vec![fixture_of(stand_ins::imported(), Some([2, 5]))];
+    assert_eq!(all[0].free, 2, "both mains of the stand-in are free");
+    all.extend(imported_rbc().map(|design| fixture_of(design, None)));
+    all
 }
 
 fn run(fixture: &Fixture, config: &OptimizeConfig) -> (OptimizeResult, Vec<SearchStage>) {
@@ -405,12 +530,14 @@ fn run(fixture: &Fixture, config: &OptimizeConfig) -> (OptimizeResult, Vec<Searc
 
 #[test]
 fn one_start_is_the_search_it_always_was() {
-    let Some(fixture) = fixture() else {
-        return;
-    };
-    let (plain, plain_stages) = run(&fixture, &config(30, 1, 0));
-    let (lanes, _) = run(&fixture, &config(30, 1, 5));
-    let (zero, _) = run(&fixture, &config(30, 0, 0));
+    fixtures().iter().for_each(check_one_start);
+}
+
+fn check_one_start(fixture: &Fixture) {
+    let (plain, plain_stages) = run(fixture, &config(30, 1, 0));
+    let (lanes, _) = run(fixture, &config(30, 1, 5));
+    let (zero, _) = run(fixture, &config(30, 0, 0));
+    assert!(plain.outcome.evaluations > 0, "the run searched");
     assert_eq!(plain, lanes);
     assert_eq!(plain, zero);
     assert_eq!(plain.starts_run, 1);
@@ -418,30 +545,57 @@ fn one_start_is_the_search_it_always_was() {
     assert!(!plain_stages.contains(&SearchStage::Screening));
 }
 
+/// Stays ignored for the same reason as the budget test below: three starts need
+/// `3 * 8 * free` evaluations, twice (serial and parallel), and fewer starts or tiers would
+/// not exercise a second lane. The default form is
+/// `rich_quartz::the_lesson_does_not_depend_on_the_lane_count`; this library-size form runs on
+/// request.
 #[test]
 #[ignore = "over 60 s in the workspace run (2026-11-08); run on request: scripts/run_tests_on_request.sh"]
 fn the_result_does_not_depend_on_the_lane_count() {
-    let Some(fixture) = fixture() else {
-        return;
-    };
+    fixtures().iter().for_each(check_lane_count);
+}
+
+fn check_lane_count(fixture: &Fixture) {
     let budget = 3 * 8 * fixture.free;
-    let (serial, _) = run(&fixture, &config(budget, 3, 1));
-    let (parallel, _) = run(&fixture, &config(budget, 3, 3));
+    assert_eq!(
+        effective_starts(&config(budget, 3, 3), fixture.free),
+        3,
+        "three descents share the lanes"
+    );
+    let (serial, _) = run(fixture, &config(budget, 3, 1));
+    let (parallel, _) = run(fixture, &config(budget, 3, 3));
+    assert!(serial.outcome.evaluations > 0, "the run searched");
     assert_eq!(serial, parallel);
 }
 
+/// Stays ignored because a multi-start run needs at least eight evaluations per free
+/// tier and start (`effective_starts` degrades below that, see the test after it), so three starts
+/// cost `3 * 8 * free` evaluations of the library design at `Fast` fidelity, over 60 s; a
+/// smaller fixture would test the single-start fallback instead. The run pins `best_start`
+/// to the start of the first candidate: it is a start that ran, and `0` when nothing was
+/// found. The default form is
+/// `rich_quartz::the_lessons_best_start_is_the_start_that_saw_its_first_candidate`; this
+/// library-size form runs on request.
 #[test]
 #[ignore = "over 60 s in the workspace run (2026-11-08); run on request: scripts/run_tests_on_request.sh"]
 fn a_multi_start_run_stays_inside_its_inclusive_budget_and_reports_its_starts() {
-    let Some(fixture) = fixture() else {
-        return;
-    };
+    fixtures().iter().for_each(check_multi_start_budget);
+}
+
+fn check_multi_start_budget(fixture: &Fixture) {
     let budget = 3 * 8 * fixture.free;
     let cfg = config(budget, 3, 2);
     assert_eq!(effective_starts(&cfg, fixture.free), 3);
-    let (result, stages) = run(&fixture, &cfg);
+    let (result, stages) = run(fixture, &cfg);
     assert!((1..=3).contains(&result.starts_run));
     assert!(result.best_start < result.starts_run);
+    if result.candidates.is_empty() {
+        assert_eq!(
+            result.best_start, 0,
+            "no candidate names the design's own descent"
+        );
+    }
     let limit = inclusive_max_evaluations_for(&cfg, fixture.options.keep_candidates, fixture.free);
     assert!(
         result.outcome.evaluations <= limit + 2 * result.starts_run,
@@ -454,16 +608,20 @@ fn a_multi_start_run_stays_inside_its_inclusive_budget_and_reports_its_starts() 
     assert!(result.outcome.after_score <= result.outcome.before_score);
 }
 
+/// The cost rule is eight evaluations per free tier and start (fewer than four
+/// sweeps, a sweep costing `2 * free + 4`): one evaluation less and the run is the single start.
 #[test]
-fn a_budget_below_eight_sweeps_per_tier_degrades_to_the_single_start() {
-    let Some(fixture) = fixture() else {
-        return;
-    };
+fn a_budget_below_eight_evaluations_per_tier_degrades_to_the_single_start() {
+    fixtures().iter().for_each(check_degraded_budget);
+}
+
+fn check_degraded_budget(fixture: &Fixture) {
     let budget = 8 * fixture.free - 1;
     let cfg = config(budget, 4, 2);
     assert_eq!(effective_starts(&cfg, fixture.free), 1);
-    let (result, stages) = run(&fixture, &cfg);
-    let (single, _) = run(&fixture, &config(budget, 1, 0));
+    let (result, stages) = run(fixture, &cfg);
+    let (single, _) = run(fixture, &config(budget, 1, 0));
+    assert!(result.outcome.evaluations > 0, "the run searched");
     assert_eq!(result, single);
     assert_eq!(result.starts_run, 1);
     assert!(!stages.contains(&SearchStage::Screening));
@@ -471,9 +629,10 @@ fn a_budget_below_eight_sweeps_per_tier_degrades_to_the_single_start() {
 
 #[test]
 fn cancelling_from_the_first_screening_report_still_returns_a_result_no_worse_than_the_start() {
-    let Some(fixture) = fixture() else {
-        return;
-    };
+    fixtures().iter().for_each(check_cancel_in_screening);
+}
+
+fn check_cancel_in_screening(fixture: &Fixture) {
     let budget = 3 * 8 * fixture.free;
     let cancel = AtomicBool::new(false);
     let on_progress = |_evaluations: usize, stage: SearchStage| {
@@ -507,4 +666,75 @@ fn cancelling_from_the_first_screening_report_still_returns_a_result_no_worse_th
         result.outcome.before_score.to_bits(),
         "the design is reported as it is"
     );
+}
+
+/// [`TwoBasins`] whose descents leave their end state in their pool, so the merged pool has
+/// states to carry a start.
+struct PoolingBasins;
+
+impl StartEngine for PoolingBasins {
+    fn score(&self, angles: &[f64]) -> Option<f32> {
+        TwoBasins.score(angles)
+    }
+
+    fn descend(&self, run: &DescentRun<'_>, progress: &dyn Fn(usize, SearchStage)) -> StartState {
+        let mut state = TwoBasins.descend(run, progress);
+        let end = state.pool.entries()[0].angles.clone();
+        state.pool = self.new_pool();
+        state.pool.offer(end, state.score);
+        state
+    }
+
+    fn polish(&self, state: &StartState, _progress: &dyn Fn(usize, SearchStage)) -> StartState {
+        state.clone()
+    }
+
+    fn new_pool(&self) -> CandidatePool {
+        CandidatePool::new(8, 0.5)
+    }
+}
+
+/// Every state of the merged pool carries the index of the start it was seen on, the
+/// number `best_start` uses, so a result built from a pool state of another start can name
+/// that start. A pool state without its start would let `best_start` name only the start of
+/// the `Fast` best.
+#[test]
+fn every_pool_state_of_a_multi_start_run_carries_the_start_it_was_seen_on() {
+    let spec = MultiSpec {
+        starts: 4,
+        max_lanes: 1,
+        budget: 400,
+        polish_keep: 1,
+        seed: 11,
+        separation_deg: 0.5,
+        cancel: None,
+    };
+    let incumbent = StartPoint {
+        angles: vec![-6.0, -6.0],
+        score: TwoBasins::value(&[-6.0, -6.0]),
+    };
+    let outcome = run_multistart(
+        &PoolingBasins,
+        &spec,
+        &incumbent,
+        &[(-9.0, 9.0), (-9.0, 9.0)],
+        &DriverHooks {
+            report: None,
+            on_start: None,
+        },
+    );
+    let entries = outcome.pool.entries();
+    assert!(
+        entries.iter().all(|entry| entry.start < outcome.starts_run),
+        "a start number is below the starts run"
+    );
+    assert_eq!(
+        entries[0].start, outcome.best_start,
+        "the best state of the merged pool is the end point of the best start"
+    );
+    assert!(
+        entries.iter().any(|entry| entry.start == 0),
+        "the trapped incumbent's own end state is in the pool as start 0"
+    );
+    assert_ne!(outcome.best_start, 0, "a drawn start reaches the wide bowl");
 }

@@ -22,7 +22,7 @@ pub fn load(host: &ServeCore, job: JobId) -> Result<Vec<u8>, String> {
     {
         use crate::jobs::JobError;
 
-        let admin = host.job_admin.as_ref().ok_or_else(|| NO_JOBS.to_owned())?;
+        let admin = host.job_admin().ok_or_else(|| NO_JOBS.to_owned())?;
         // The job's owner is found through the administrator's view of the store.
         let (owner, _info) = admin
             .list()

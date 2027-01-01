@@ -56,6 +56,16 @@ impl Turnstile {
         self.next_ticket.load(std::sync::atomic::Ordering::Acquire) > ticket + 1
     }
 
+    /// Whether no turn is held and no ticket is waiting.
+    #[cfg(test)]
+    pub(super) fn is_idle(&self) -> bool {
+        let serving = *self
+            .now_serving
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.next_ticket.load(std::sync::atomic::Ordering::Acquire) == serving
+    }
+
     /// Blocks until `ticket` is being served, then returns a guard whose `Drop` advances
     /// `now_serving` and wakes every waiter -- so a turn is released exactly once, even
     /// if the caller returns early (a `?` on a GPU error, a cancellation), never leaked

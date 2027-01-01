@@ -19,6 +19,10 @@
 //! differ from the polished ones. Ground Fine and Ground Coarse are not finishes and are
 //! scored as polished.
 //!
+//! A view within half a degree of table-up ([`is_table_up`]) is rated at the pose of the
+//! ratings, yaw 0 and [`FACE_UP_PITCH`]. The HDR map's turn is the one of the real camera,
+//! taken before the pose snaps.
+//!
 //! Neither request carries a design: the caller sends the stone's planes and the settings
 //! it renders with (see [`MetricsParams::from_scene`]), and the message's `design_toml` is
 //! ignored (send an empty string).
@@ -36,21 +40,25 @@ use std::sync::atomic::Ordering;
 
 use pleochroma::{
     color::metrics::{
-        AsetAreaShares, AxisProfile, FinishedStone, GemOpticalMetrics, MetricsCache,
-        PROFILE_AZIMUTHS_DEG, SweepProgress, compute_or_reuse_pose_metrics_finished,
-        evaluate_all_axes_profiles_stepped_finished_threaded, total_evaluations,
+        AsetAreaShares, FinishedStone, MetricsCache, PROFILE_AZIMUTHS_DEG, SweepProgress,
+        compute_or_reuse_pose_metrics_finished,
+        evaluate_all_axes_profiles_stepped_finished_threaded, figure_head_deg, total_evaluations,
     },
     geometry::{
         plane::GpuFacetPlane,
         tool::{StoneGeometry, ToolPrimitive},
     },
-    optics::raytracer::{EnvironmentSource, LightingPreset},
+    optics::raytracer::{
+        EnvironmentSource, LightingPreset,
+        camera::{FACE_UP_PITCH, is_table_up},
+    },
     renderer::env_map::{EnvRotation, EnvironmentMap},
 };
 use pleochroma_cut_core::{
     CANONICAL_LIGHTING_PRESET,
-    optimize::{CANONICAL_LIGHT_PITCH, CANONICAL_LIGHT_YAW, canonical_environment},
+    optimize::{CANONICAL_LIGHT_PITCH, CANONICAL_LIGHT_YAW},
 };
+use pleochroma_editor::rating::caption_lighting;
 use serde::{Deserialize, Serialize};
 
 use super::{SolveHooks, SolveRequest, SolveResponse};
@@ -61,10 +69,18 @@ use crate::scene::{
 
 #[cfg(test)]
 mod concave_tests;
+mod groups;
 #[cfg(test)]
 mod hdr_turn_tests;
+mod result;
 #[cfg(test)]
 mod tests;
+
+pub use groups::{
+    ActiveEnergyData, AxisExtrasData, FaceAppearanceData, HeadLadderData, LightBudgetData,
+    MeasurementData, TiltToWindowStateData,
+};
+pub use result::{MetricsResultData, TiltAxisData, TiltResultData};
 
 /// What a current-view metrics job needs: the stone, the traced material and the pose.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -94,11 +110,14 @@ pub struct MetricsParams {
     /// yaw when the map follows the camera. `0.0` is the map as loaded; it is ignored when
     /// the metrics are scored under the preset.
     pub hdr_yaw: f32,
+    /// The scene's head-shadow angle in degrees (`0.0` off), which the preset's rig and
+    /// the figures under the Grading tray are scored with.
+    pub head_shadow_deg: f32,
 }
 
 impl MetricsParams {
     /// The metrics inputs of the frame `spec` renders: its planes, material, camera pose,
-    /// lighting preset, light direction, HDR map and facet finishes. Two scenes that differ
+    /// lighting preset, light direction, head shadow, HDR map and facet finishes. Two scenes that differ
     /// only in exposure, size or bounces give equal params, so those changes recompute
     /// nothing; another map (or none), a turn of the map, or a change of the facet finishes
     /// (the frosted-girdle setting, the design's frosted facets), gives different ones, which
@@ -117,6 +136,7 @@ impl MetricsParams {
             hdr_id: spec.hdr_id,
             finishes: spec.finishes.clone(),
             hdr_yaw: spec.lighting.hdr_yaw_for(spec.camera.yaw),
+            head_shadow_deg: spec.lighting.head_shadow_deg,
         }
     }
 }
@@ -132,76 +152,42 @@ pub enum ScoredUnder {
 }
 
 impl ScoredUnder {
-    /// The HUD's note on what the numbers were scored under; empty when there is nothing
-    /// to add. `asked_map` is whether the request named an HDR map.
-    ///
-    /// Nothing is said for a request that did not ask for a map: that is the preset the
-    /// viewport shows. A request that did and was scored under the map says so; one that
-    /// was scored under the preset instead (the Worker holds no such map) says which preset
-    /// and that the map is not loaded.
+    /// What a caption calls the lighting: [`caption_lighting`] of the preset, or
+    /// `map_name`, the file name of the map, which the caller holds.
     #[must_use]
-    pub fn hud_note(self, asked_map: bool) -> String {
-        if !asked_map {
-            return String::new();
-        }
+    pub fn label(self, map_name: Option<&str>) -> String {
         match self {
-            Self::HdrMap(_) => "Scored under the HDR map".to_string(),
-            Self::Preset(index) => format!(
-                "Scored under {}, map not loaded",
-                LightingPreset::from_index(index).label()
-            ),
+            Self::Preset(index) => caption_lighting(LightingPreset::from_index(index)).to_owned(),
+            Self::HdrMap(_) => map_name.unwrap_or("the HDR map").to_owned(),
         }
     }
 }
 
-/// What the Tilt dialog says the sweep was scored under: the tilt standard
-/// ([`canonical_environment`]), as on the desktop, whatever lighting or HDR map the viewport
-/// shows.
+/// What the Tilt dialog says the sweep was scored under: the tilt standard, as on the desktop,
+/// whatever lighting or HDR map the viewport shows.
 #[must_use]
 pub const fn tilt_lighting_note() -> &'static str {
-    "Scored under the Grading tray with a 16\u{b0} head shadow, as Optimize and the desktop \
-     are. Your lighting, light position and HDR map do not change these curves."
-}
-
-/// The pose metrics (`GemOpticalMetrics`) as plain data, and what they were scored
-/// under.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct MetricsResultData {
-    /// Percentage of incident rays visibly returned to the observer.
-    pub brilliance_pct: f32,
-    /// Display-scaled energy-weighted F-line/C-line angular separation.
-    pub fire_index: f32,
-    /// Combined spatial+temporal light-return contrast, 0-100.
-    pub scintillation_pct: f32,
-    /// Percentage of incident rays that leaked out through the pavilion.
-    pub windowing_pct: f32,
-    /// Percentage of incident rays trapped, absorbed, or not visibly returned.
-    pub extinction_pct: f32,
-    /// The environment these were scored under.
-    pub scored_under: ScoredUnder,
-    /// The Doubling figure: the mean angular separation, in arc-minutes, between the two
-    /// light modes of a birefringent stone (`0` for an isotropic one).
-    pub doubling_arcmin: f32,
-    /// The Zones (ASET-style) shares and Contrast of the pose; `None` when the pose had no
-    /// geometry to trace. Appended last so the older fields keep their wire positions.
-    pub aset: Option<AsetSharesData>,
+    "Scored under the Grading tray with a 16\u{b0} head shadow, the stone rocked under a light \
+     that stays with you, as Optimize and the desktop are. Your lighting, light position and \
+     HDR map do not change these curves."
 }
 
 /// The Zones (ASET-style) area shares and Contrast of one pose as plain data: the six
 /// fields of [`AsetAreaShares`].
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct AsetSharesData {
-    /// Red zone, percent of the rays that hit the stone (45 to 75 degrees above the girdle plane).
+    /// Red zone, percent of the spots of the face (45 to 75 degrees above the plane across the
+    /// line of sight).
     pub red_pct: f32,
     /// Green zone, percent (0 to 45 degrees).
     pub green_pct: f32,
     /// Blue zone, percent (75 to 90 degrees).
     pub blue_pct: f32,
-    /// Light that left through the pavilion, percent; equals the Windowing figure.
+    /// Spots whose strongest light leaves through the pavilion or below that plane, percent.
     pub leak_pct: f32,
-    /// Light with no exit within the bounce budget, or that left sideways, percent.
+    /// Spots whose strongest light is not followed to an exit, percent.
     pub lost_pct: f32,
-    /// The pattern Contrast, 0 to 100.
+    /// Contrast, 0 to 100.
     pub contrast: f32,
 }
 
@@ -245,28 +231,8 @@ impl From<AsetSharesData> for AsetAreaShares {
     }
 }
 
-impl MetricsResultData {
-    /// `metrics` as plain data, scored under `scored_under`.
-    #[must_use]
-    pub const fn new(metrics: GemOpticalMetrics, scored_under: ScoredUnder) -> Self {
-        Self {
-            brilliance_pct: metrics.brilliance_pct,
-            fire_index: metrics.fire_index,
-            scintillation_pct: metrics.scintillation_pct,
-            windowing_pct: metrics.windowing_pct,
-            extinction_pct: metrics.extinction_pct,
-            scored_under,
-            doubling_arcmin: metrics.doubling_arcmin,
-            aset: match metrics.aset {
-                Some(shares) => Some(AsetSharesData::from_shares(shares)),
-                None => None,
-            },
-        }
-    }
-}
-
 /// What a tilt-sweep job needs: the stone, its facet finishes and the material. The light is
-/// always the tilt standard ([`canonical_environment`]).
+/// always the tilt standard: the sweep takes no lighting.
 ///
 /// The camera is not an input (the sweep moves it itself) and the material's render-time
 /// overrides are ignored (see the module doc comment), except the stone size.
@@ -347,7 +313,7 @@ impl MetricsJob {
 /// tools. The Tilt dialog marks its curves stale when either changes.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TiltJob {
-    /// The stone's planes, material and light.
+    /// The stone's planes, finishes and material.
     pub params: TiltParams,
     /// The stone's resolved cutting tools in cutting order (empty for a flat stone).
     pub tools: Vec<ToolPrimitive>,
@@ -377,50 +343,11 @@ const fn job_environment(
     preset_index: i32,
     light_yaw: f32,
     light_pitch: f32,
+    head_shadow_deg: f32,
 ) -> EnvironmentSource<'static> {
-    LightingPreset::from_index(preset_index).studio(1.0, light_yaw, light_pitch)
-}
-
-/// One axis of a finished sweep: three curves of 181 points each.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct TiltAxisData {
-    /// The axis' azimuth in degrees (`PROFILE_AZIMUTHS_DEG`).
-    pub azimuth_deg: f32,
-    /// Brilliance %, 181 points.
-    pub brilliance: Vec<f32>,
-    /// Extinction %, 181 points.
-    pub extinction: Vec<f32>,
-    /// Windowing %, 181 points.
-    pub windowing: Vec<f32>,
-}
-
-impl TiltAxisData {
-    fn new(azimuth_deg: f32, profile: &AxisProfile) -> Self {
-        Self {
-            azimuth_deg,
-            brilliance: profile.brilliance.to_vec(),
-            extinction: profile.extinction.to_vec(),
-            windowing: profile.windowing.to_vec(),
-        }
-    }
-
-    /// The curves as fixed-size arrays; `None` unless each has exactly 181 points.
-    #[must_use]
-    pub fn to_profile(&self) -> Option<AxisProfile> {
-        Some(AxisProfile {
-            brilliance: self.brilliance.as_slice().try_into().ok()?,
-            extinction: self.extinction.as_slice().try_into().ok()?,
-            windowing: self.windowing.as_slice().try_into().ok()?,
-            measured: true,
-        })
-    }
-}
-
-/// A finished tilt sweep: one entry per `PROFILE_AZIMUTHS_DEG` axis, in that order.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct TiltResultData {
-    /// The four axes.
-    pub axes: Vec<TiltAxisData>,
+    LightingPreset::from_index(preset_index)
+        .studio(1.0, light_yaw, light_pitch)
+        .with_head_shadow(head_shadow_deg)
 }
 
 const fn failed(message: String) -> SolveResponse {
@@ -495,9 +422,20 @@ pub fn run_metrics_with_geometry(
             ScoredUnder::HdrMap(id),
         ),
         _ => (
-            job_environment(params.preset_index, params.light_yaw, params.light_pitch),
+            job_environment(
+                params.preset_index,
+                params.light_yaw,
+                params.light_pitch,
+                params.head_shadow_deg,
+            ),
             ScoredUnder::Preset(params.preset_index),
         ),
+    };
+    let table_up = is_table_up(params.pitch);
+    let (yaw, pitch) = if table_up {
+        (0.0, FACE_UP_PITCH)
+    } else {
+        (params.yaw, params.pitch)
     };
     let metrics = compute_or_reuse_pose_metrics_finished(
         cache,
@@ -509,11 +447,16 @@ pub fn run_metrics_with_geometry(
             &finishes,
         ),
         &material,
-        params.yaw,
-        params.pitch,
+        yaw,
+        pitch,
         environment,
     );
-    SolveResponse::Metrics(MetricsResultData::new(metrics, scored_under))
+    SolveResponse::Metrics(MetricsResultData::new(
+        metrics,
+        scored_under,
+        figure_head_deg(&environment),
+        table_up,
+    ))
 }
 
 /// The material the tilt sweep traces.
@@ -579,26 +522,26 @@ pub fn run_tilt_with_geometry(
             &finishes,
         ),
         &material,
-        // Every tilt curve is scored under the tilt standard, whatever the request carries.
-        canonical_environment(),
         threads,
         &mut |progress| {
             (hooks.on_sweep)(progress);
             !hooks.cancel.load(Ordering::Relaxed)
         },
     );
+    let swept = match swept {
+        Ok(swept) => swept,
+        Err(error) => return failed(error.to_string()),
+    };
     swept.map_or(SolveResponse::Cancelled, |axes| {
-        SolveResponse::TiltCurves(TiltResultData {
-            axes: PROFILE_AZIMUTHS_DEG
-                .iter()
-                .zip(&axes)
-                .map(|(&azimuth, profile)| TiltAxisData::new(azimuth, profile))
-                .collect(),
-        })
+        // The curves of an unmeasured sweep are placeholders: they are never sent.
+        if axes.iter().any(|profile| !profile.measured) {
+            return failed("the design has no measurable geometry: no tilt curves".to_owned());
+        }
+        SolveResponse::TiltCurves(TiltResultData::new(&axes))
     })
 }
 
-/// The stage line of a running sweep: `Tilt sweep: axis 2 of 4 (45°) -- 300 of 724 points`.
+/// The stage line of a running sweep: `Tilt sweep: axis 2 of 4 (45°) -- 300 of 721 points`.
 #[must_use]
 pub fn sweep_status(progress: SweepProgress) -> String {
     let azimuth = PROFILE_AZIMUTHS_DEG

@@ -1,73 +1,54 @@
 //! Off-UI-thread solving.
 //!
-//! One persistent worker thread owns a request queue with last-wins coalescing, real mid-solve
-//! cancellation, throttled progress, and generation-tagged results that a caller can drop when
-//! stale. It serves Deep Solve (`deep_solve::spawn_deep_solve`), the save and export solves
+//! [`SolveService`] runs solves on one worker thread, a [`LatestWorker`]: the last request
+//! wins. It serves Deep Solve (`deep_solve::spawn_deep_solve`), the save and export solves
 //! (`native_io::solve`) and the candidate-preview solves. `auto_solve::dispatch_background_solve`
 //! (see [`SolveKind::Full`]) and the Optimize search (`optimize_solve::spawn_optimize_run`) keep
 //! workers of their own. The UI thread never solves and never blocks.
 //!
-//! # Shape
+//! # Answers
 //!
-//! [`SolveService::new`] spawns ONE background thread for the service's lifetime. It loops:
-//! take the next request from the [`Mailbox`], run it, report the result.
-//! [`SolveService::submit`] never blocks. It overwrites the mailbox's single pending slot and
-//! wakes the worker, so a burst of submits that land before the worker picks one up collapses
-//! to a single solve of the LAST request. Requests that arrive mid-solve wait in the mailbox
-//! for the next iteration.
-//!
-//! # Two independent kinds of "stale"
-//!
-//! 1. **Superseded by a later `submit`.** Every `submit` bumps a shared `latest_seq` counter
-//!    and stamps its request with the new value. Before reporting, the worker compares its
-//!    stamp with `latest_seq`. A mismatch sets [`SolveResult::superseded`]. The result is still
-//!    delivered, so per-request bookkeeping keyed by [`SolveResult::generation`] (such as
-//!    `native_io::solve`'s pending solves) is cleaned up and its waiting caller is told. A
-//!    silent drop would strand a Save or Export with no file and no message.
-//! 2. **The design changed for a reason that is not a new solve request** (an edit that landed
-//!    while auto-solve is disabled, say). [`SolveResult::generation`] is the caller's own
-//!    generation counter, stamped at submit time. This service does not know what is current.
-//!    The caller compares it with its live counter at delivery and drops the result when they
-//!    differ.
+//! Every accepted request is answered exactly once while the window lives, with one of four
+//! ends: its result, cancelled, displaced ([`SolveOutcome::Displaced`], a later request took
+//! its place) or panicked. A request that [`SolveService::submit`] refuses (no thread) gets no
+//! answer: the error is the answer. [`SolveResult::generation`] is the caller's own number,
+//! echoed back; the service does not know what is current.
 //!
 //! # Cancellation
 //!
 //! [`SolveHandle::cancel`] sets the flag that `SolveControl::with_cancel` observes at every
-//! cancel point `pleochroma` exposes (per sweep and per pipeline run). See the
-//! `cancel_returns_quickly_on_the_largest_real_fixture` test. A request cancelled while still
-//! queued is safe: the flag is set before the worker starts it, so it returns
-//! [`SolveError::Cancelled`] almost at once.
+//! cancel point `pleochroma` exposes (per sweep and per pipeline run). A request that still
+//! waits is answered as cancelled at once. Dropping the service cancels its newest request, so
+//! a long solve stops; the answer still comes.
 //!
 //! # Progress
 //!
-//! `on_progress` is throttled to about [`PROGRESS_THROTTLE`] (10 Hz) by [`ProgressThrottle`].
-//! The solver can report many times per sweep, and forwarding each one across
-//! `Weak::upgrade_in_event_loop` would cost the UI thread. The first report of each new
-//! `(phase, sweep)` pair is always forwarded, so a progress bar never sits on a stale phase.
+//! The window hears of the newest state at most every 100 ms, and always of the last one before
+//! a pause.
 
 use super::auto_solve::solve_cancellably;
+use crate::gui::latest_worker::{LatestWorker, Turn};
 use pleochroma::geometry::{
     meet_solver::{
-        SolveControl, SolveProgress, SolvedTier, VerifiedSolveReport,
+        SolveControl, SolveError, SolveProgress, SolvedTier, VerifiedSolveReport,
         solve_meet_points_verified_with,
     },
     stone_metrics::ExternalProportions,
 };
 use pleochroma_cut_core::{Design, DesignSolveError};
-use slint::{ComponentHandle, Weak};
+use progress::ProgressFeed;
+use slint::ComponentHandle;
 use std::{
-    cell::Cell,
+    cell::RefCell,
+    io,
     sync::{
-        Arc, Condvar, Mutex, PoisonError,
+        Arc, Mutex, PoisonError, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    thread,
     time::{Duration, Instant},
 };
 
-/// How often a running solve's [`SolveProgress`] reports are actually forwarded to
-/// the UI thread -- see the module doc comment, "Progress".
-const PROGRESS_THROTTLE: Duration = Duration::from_millis(100);
+mod progress;
 
 /// What to solve, and how -- one worker request. See the module doc comment.
 pub enum SolveKind {
@@ -75,7 +56,7 @@ pub enum SolveKind {
     ///
     /// Submitted by `native_io`'s save and export paths when no cached solve matches the
     /// current design (`native_io::solve::submit_full_solve`), and by this module's
-    /// `cancel_returns_quickly_on_the_largest_real_fixture` test.
+    /// `cancel_during_a_large_real_solve_is_observed_after_the_solve_was_entered` test.
     ///
     /// `auto_solve::dispatch_background_solve` keeps its own worker instead. That worker also
     /// formats UI models (tier items, warnings, yield text), and `on_result` runs on the UI
@@ -91,7 +72,7 @@ pub enum SolveKind {
         /// Whether the worker should also compute this design's own plain solve (the
         /// "baseline" that the per-tier mast-delta table compares against) on this thread,
         /// before the verified search. `false` when the caller already holds a valid cached
-        /// plain solve. It cannot be a separate request, because the mailbox is last-wins.
+        /// plain solve. It cannot be a separate request, because the last request wins.
         compute_baseline: bool,
     },
     /// A candidate design solved for display in the viewport in place of the real
@@ -100,9 +81,14 @@ pub enum SolveKind {
     /// fallback instead of surfacing it as an error the way [`Self::Full`] does.
     /// The request's own `generation` is the ghost's sequence number.
     ///
-    /// Submit it on a service of its own: the mailbox is last-wins, so sharing one
-    /// with a save or export would supersede that request's solve.
+    /// Submit it on a service of its own: the last request wins, so sharing one
+    /// with a save or export would displace that request's solve.
     GhostPreview,
+    /// A request whose worker panics, for the UI harness and the unit tests only (a
+    /// subsequent save and export must still succeed). The fault travels
+    /// in the request itself; there is no flag, and normal builds do not have this variant.
+    #[cfg(any(test, feature = "ui-harness"))]
+    PanicForTest,
 }
 
 /// [`SolveOutcome::Verified`]'s `Ok` payload: the verified repair search's own
@@ -112,7 +98,7 @@ pub struct VerifiedSolve {
     /// The verified repair search's own solved masts.
     pub solved: Vec<SolvedTier>,
     /// The aggregate verdict to display.
-    pub report: VerifiedSolveReport,
+    pub report: Box<VerifiedSolveReport>,
     /// This design's own plain solve, computed on the SAME worker thread as
     /// `solved` above -- `None` when `compute_baseline` was `false` (the caller
     /// already had one), or when the plain solve itself failed (a design that
@@ -129,34 +115,35 @@ pub struct SolveRequest {
     pub design: Arc<Design>,
     /// The caller's own domain generation counter at submit time -- opaque to this
     /// module, carried through unchanged onto [`SolveResult::generation`] for the
-    /// caller's own staleness check. See the module doc comment, "Two independent
-    /// kinds of stale."
+    /// caller's own staleness check.
     pub generation: u64,
     pub kind: SolveKind,
 }
 
-/// What a finished (non-superseded) solve produced.
+/// How a request ended.
 pub enum SolveOutcome {
     /// [`SolveKind::Full`]/[`SolveKind::GhostPreview`]'s result.
-    /// Read by `native_io`'s save/export continuations
-    /// (`native_io::resolve_solved_then`) and by the ghost preview's landing handler.
+    /// Read by `native_io`'s save/export continuations (`native_io::resolve_solve_at`), by
+    /// Edit as Text (`native_io::resolve_solved_then`) and by the ghost preview's landing
+    /// handler.
     Solved(Result<Vec<SolvedTier>, DesignSolveError>),
     /// [`SolveKind::Verified`]'s result.
     Verified(Result<VerifiedSolve, DesignSolveError>),
+    /// The worker panicked while solving this request. The worker
+    /// survives, and every waiting caller is told with the panic's text instead of waiting
+    /// forever.
+    Panicked(String),
+    /// A later request took its place. It says nothing about the design.
+    Displaced,
 }
 
-/// A result from [`SolveService`]. Always delivered, even when a later submit superseded it.
+/// The answer to one accepted request of a [`SolveService`].
 pub struct SolveResult {
     /// Echoed from the [`SolveRequest`] this answers -- see
     /// [`SolveRequest::generation`]'s own doc comment.
     pub generation: u64,
     pub elapsed: Duration,
     pub outcome: SolveOutcome,
-    /// `true` when a later `submit` moved the sequence past this request before it reported.
-    /// `outcome` is the real computed result, but a caller must not apply or display it as
-    /// current. It is delivered so that per-request bookkeeping keyed by [`Self::generation`]
-    /// (`native_io::solve::PENDING_SOLVES`) is cleaned up and its waiting caller is told.
-    pub superseded: bool,
 }
 
 /// A delivered, throttled progress tick -- generation-tagged the same way
@@ -167,131 +154,101 @@ pub struct SolveProgressReport {
     pub progress: SolveProgress,
 }
 
+/// One request on its way through the worker.
+struct Queued {
+    request: SolveRequest,
+    seq: u64,
+    cancelled: Arc<AtomicBool>,
+}
+
+/// Runs a closure on the window thread: the event loop, or a list in a test.
+pub(super) type PostLater = Arc<dyn Fn(Box<dyn FnOnce() + Send>) + Send + Sync>;
+
+/// The progress of the request the worker runs, so that a panic can close it.
+type RunningFeed = Arc<Mutex<Option<Arc<ProgressFeed>>>>;
+
+/// What is done with an answer on the window thread, and the way there.
+#[derive(Clone)]
+struct Answers {
+    post: PostLater,
+    result: Arc<dyn Fn(SolveResult) + Send + Sync>,
+    progress: Arc<dyn Fn(SolveProgressReport) + Send + Sync>,
+    /// Test seam: runs on the worker before each solve.
+    #[cfg(test)]
+    before_solve: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+impl Answers {
+    /// Posts `result` to the window.
+    fn send(&self, result: SolveResult) {
+        let show = Arc::clone(&self.result);
+        (self.post)(Box::new(move || show(result)));
+    }
+}
+
 /// Returned by [`SolveService::submit`]. Cancelling stops EXACTLY this request --
 /// see the module doc comment, "Cancellation".
+#[derive(Clone)]
 pub struct SolveHandle {
     pub generation: u64,
-    cancel: Arc<AtomicBool>,
+    seq: u64,
+    cancelled: Arc<AtomicBool>,
+    worker: Weak<LatestWorker<Queued>>,
+    newest: Arc<AtomicU64>,
+    answers: Answers,
 }
 
 impl SolveHandle {
     /// Requests cancellation -- see the module doc comment.
+    ///
+    /// An older request only gets its flag raised: its solve was stopped when the newer one
+    /// came, and it ends as cancelled instead of displaced.
     pub fn cancel(&self) {
-        self.cancel.store(true, Ordering::Relaxed);
+        self.cancelled.store(true, Ordering::SeqCst);
+        if self.newest.load(Ordering::SeqCst) != self.seq {
+            return;
+        }
+        let Some(worker) = self.worker.upgrade() else {
+            return;
+        };
+        if let Some(waiting) = worker.cancel() {
+            debug_assert_eq!(waiting.seq, self.seq, "only the newest request can wait");
+            self.answers.send(SolveResult {
+                generation: waiting.request.generation,
+                elapsed: Duration::ZERO,
+                outcome: cancelled_outcome(&waiting.request.kind),
+            });
+        }
     }
 }
 
-/// One queued request plus the bookkeeping the worker needs to decide whether its
-/// eventual result still matters.
-struct Queued {
-    request: SolveRequest,
-    seq: u64,
-    cancel: Arc<AtomicBool>,
-}
-
-/// A single-slot, overwrite-on-put, block-until-present queue: the last-wins mailbox of the
-/// module docs. It is not a channel, because a channel would need extra logic to drop all but
-/// the newest entry, which `put` does directly.
-///
-/// It also carries the shutdown signal. [`Self::request_shutdown`] sets `shutdown` and wakes
-/// the worker through the same `Condvar` as [`Self::put`].
-struct Mailbox {
-    slot: Mutex<Option<Queued>>,
-    ready: Condvar,
-    shutdown: AtomicBool,
-}
-
-impl Mailbox {
-    const fn new() -> Self {
-        Self {
-            slot: Mutex::new(None),
-            ready: Condvar::new(),
-            shutdown: AtomicBool::new(false),
-        }
-    }
-
-    /// Overwrites whatever was queued (if anything) and wakes one waiter.
-    fn put(&self, item: Queued) {
-        {
-            let mut slot = self.slot.lock().unwrap_or_else(PoisonError::into_inner);
-            *slot = Some(item);
-        }
-        self.ready.notify_one();
-    }
-
-    /// Requests the worker's own exit -- see [`SolveService`]'s `Drop`
-    /// impl, the one caller. Idempotent: a second call is a harmless repeat of
-    /// the same store/wake.
-    fn request_shutdown(&self) {
-        self.shutdown.store(true, Ordering::Relaxed);
-        self.ready.notify_one();
-    }
-
-    /// Blocks until a request is available or shutdown was requested. `None` means shutdown,
-    /// and the worker returns from [`worker_loop`]. A request already queued at shutdown is
-    /// still returned first, so a racing `submit` is not dropped.
-    fn take_blocking(&self) -> Option<Queued> {
-        let mut slot = self.slot.lock().unwrap_or_else(PoisonError::into_inner);
-        loop {
-            if let Some(item) = slot.take() {
-                return Some(item);
-            }
-            if self.shutdown.load(Ordering::Relaxed) {
-                return None;
-            }
-            slot = self
-                .ready
-                .wait(slot)
-                .unwrap_or_else(PoisonError::into_inner);
-        }
-    }
-
-    /// Non-blocking variant for tests: `None` if nothing is queued right now.
-    #[cfg(test)]
-    fn try_take(&self) -> Option<Queued> {
-        let mut slot = self.slot.lock().unwrap_or_else(PoisonError::into_inner);
-        slot.take()
+/// The solver's `Cancelled` error, as the outcome of a request of `kind`.
+const fn cancelled_outcome(kind: &SolveKind) -> SolveOutcome {
+    if matches!(kind, SolveKind::Verified { .. }) {
+        SolveOutcome::Verified(Err(DesignSolveError::Solve(SolveError::Cancelled)))
+    } else {
+        SolveOutcome::Solved(Err(DesignSolveError::Solve(SolveError::Cancelled)))
     }
 }
 
-/// Per-request progress throttle (see the module docs, "Progress"). Built fresh for each
-/// request, so a new solve always forwards its first report. It lives on the worker thread
-/// only, so `Cell` suffices although [`SolveControl::reporting`] takes a `Fn`.
-struct ProgressThrottle {
-    last_forwarded: Cell<Option<Instant>>,
-    last_phase_sweep: Cell<Option<(pleochroma::geometry::meet_solver::SolvePhase, u32)>>,
-}
-
-impl ProgressThrottle {
-    const fn new() -> Self {
-        Self {
-            last_forwarded: Cell::new(None),
-            last_phase_sweep: Cell::new(None),
-        }
-    }
-
-    /// `true` the first time a given `(phase, sweep)` is seen, or once
-    /// [`PROGRESS_THROTTLE`] has elapsed since the last forwarded report --
-    /// otherwise `false` (this report is dropped, not delayed: the next one that
-    /// clears the interval carries fresher numbers anyway).
-    fn should_forward(&self, progress: SolveProgress) -> bool {
-        let key = (progress.phase, progress.sweep);
-        let new_phase_sweep = self.last_phase_sweep.get() != Some(key);
-        let interval_elapsed = self
-            .last_forwarded
-            .get()
-            .is_none_or(|t| t.elapsed() >= PROGRESS_THROTTLE);
-        if !new_phase_sweep && !interval_elapsed {
-            return false;
-        }
-        self.last_phase_sweep.set(Some(key));
-        self.last_forwarded.set(Some(Instant::now()));
-        true
+/// How a request that ran ends: cancelled first, then displaced, then what was solved.
+fn end_of(
+    kind: &SolveKind,
+    cancelled: bool,
+    superseded: bool,
+    outcome: SolveOutcome,
+) -> SolveOutcome {
+    if cancelled {
+        cancelled_outcome(kind)
+    } else if superseded {
+        SolveOutcome::Displaced
+    } else {
+        outcome
     }
 }
 
 /// Runs one request to completion or cancellation, calling `on_progress` for each
-/// [`SolveProgress`] (not throttled here; [`worker_loop`] applies [`ProgressThrottle`]). It
+/// [`SolveProgress`] (not throttled here; the [`ProgressFeed`] limits the deliveries). It
 /// has no `Weak` or event-loop dependency, so a test can run it on a plain thread.
 fn run_solve(
     request: &SolveRequest,
@@ -302,6 +259,8 @@ fn run_solve(
     match &request.kind {
         SolveKind::Full => SolveOutcome::Solved(request.design.solve_with(&control)),
         SolveKind::GhostPreview => SolveOutcome::Solved(solve_cancellably(&request.design, cancel)),
+        #[cfg(any(test, feature = "ui-harness"))]
+        SolveKind::PanicForTest => panic!("injected solver panic"),
         SolveKind::Verified {
             targets,
             compute_baseline,
@@ -324,7 +283,7 @@ fn run_solve(
                 solve_meet_points_verified_with(gear_teeth_abs, &tiers, targets, &[], &control)
                     .map(|(solved, report)| VerifiedSolve {
                         solved,
-                        report,
+                        report: Box::new(report),
                         baseline,
                     })
                     .map_err(DesignSolveError::from),
@@ -333,133 +292,194 @@ fn run_solve(
     }
 }
 
-/// Owns the one persistent worker thread -- see the module doc comment.
+/// The worker behind the solves of one caller -- see the module doc comment.
 pub struct SolveService {
-    mailbox: Arc<Mailbox>,
-    latest_seq: Arc<AtomicU64>,
+    worker: Arc<LatestWorker<Queued>>,
+    /// The sequence number of the newest accepted request.
+    newest: Arc<AtomicU64>,
+    /// The handle of the newest accepted request, for `Drop`.
+    last: RefCell<Option<SolveHandle>>,
+    answers: Answers,
 }
 
 impl SolveService {
-    /// Spawns the worker thread. `on_progress`/`on_result` are invoked on the
-    /// UI/event-loop thread via `Weak::upgrade_in_event_loop` -- both silently do
-    /// nothing once `ui_weak` no longer upgrades (window closed while a solve was
-    /// in flight), the same convention `deep_solve::spawn_deep_solve`/
-    /// `optimize_solve::spawn_optimize_run` already follow.
-    pub fn new<T, P, D>(ui_weak: Weak<T>, on_progress: P, on_result: D) -> Self
+    /// `on_progress`/`on_result` are invoked on the UI/event-loop thread -- both silently do
+    /// nothing once `ui_weak` no longer upgrades (window closed while a solve was in flight).
+    /// No thread starts here; the first [`Self::submit`] starts it.
+    #[must_use]
+    pub fn new<T, P, D>(ui_weak: slint::Weak<T>, on_progress: P, on_result: D) -> Self
     where
         T: ComponentHandle + 'static,
-        P: Fn(&T, SolveProgressReport) + Send + Clone + 'static,
-        D: Fn(&T, SolveResult) + Send + Clone + 'static,
+        P: Fn(&T, SolveProgressReport) + Send + Sync + 'static,
+        D: Fn(&T, SolveResult) + Send + Sync + 'static,
     {
-        let mailbox = Arc::new(Mailbox::new());
-        let latest_seq = Arc::new(AtomicU64::new(0));
-        let worker_mailbox = Arc::clone(&mailbox);
-        let worker_seq = Arc::clone(&latest_seq);
-        thread::spawn(move || {
-            worker_loop(
-                &ui_weak,
-                &worker_mailbox,
-                &worker_seq,
-                on_progress,
-                on_result,
-            );
-        });
+        let progress_window = ui_weak.clone();
+        Self::with_answers(Answers {
+            post: Arc::new(|run: Box<dyn FnOnce() + Send>| {
+                // Refused only when the event loop has ended: nothing is left to tell.
+                let _ = slint::invoke_from_event_loop(run);
+            }),
+            result: Arc::new(move |result: SolveResult| {
+                if let Some(ui) = ui_weak.upgrade() {
+                    on_result(&ui, result);
+                }
+            }),
+            progress: Arc::new(move |report: SolveProgressReport| {
+                if let Some(ui) = progress_window.upgrade() {
+                    on_progress(&ui, report);
+                }
+            }),
+            #[cfg(test)]
+            before_solve: None,
+        })
+    }
+
+    fn with_answers(answers: Answers) -> Self {
+        let running = RunningFeed::default();
+        let handle = {
+            let answers = answers.clone();
+            let running = Arc::clone(&running);
+            move |queued: Queued, turn: &Turn| run_queued(&answers, &running, &queued, turn)
+        };
+        let failed = {
+            let answers = answers.clone();
+            move |generation: u64, text: &str| report_panic(&answers, &running, generation, text)
+        };
         Self {
-            mailbox,
-            latest_seq,
+            worker: Arc::new(LatestWorker::new(
+                "editor-solve",
+                |queued: &Queued| queued.request.generation,
+                handle,
+                failed,
+            )),
+            newest: Arc::new(AtomicU64::new(0)),
+            last: RefCell::new(None),
+            answers,
         }
     }
 
-    /// Queues `request`, coalescing with (overwriting) anything not yet picked up
-    /// by the worker -- see the module doc comment. Returns a handle that cancels
-    /// EXACTLY this request.
-    pub fn submit(&self, request: SolveRequest) -> SolveHandle {
-        let seq = self.latest_seq.fetch_add(1, Ordering::Relaxed) + 1;
-        let cancel = Arc::new(AtomicBool::new(false));
+    /// Queues `request` and returns a handle that cancels EXACTLY this request. A request
+    /// that was still waiting is answered as displaced, after this call has returned.
+    ///
+    /// # Errors
+    ///
+    /// The system refused the worker thread. Nothing changed, and the next call tries again.
+    pub fn submit(&self, request: SolveRequest) -> io::Result<SolveHandle> {
         let generation = request.generation;
-        self.mailbox.put(Queued {
-            request,
+        let seq = self.newest.load(Ordering::SeqCst) + 1;
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let replaced = self
+            .worker
+            .submit(Queued {
+                request,
+                seq,
+                cancelled: Arc::clone(&cancelled),
+            })
+            .map_err(|refused| refused.error)?;
+        self.newest.store(seq, Ordering::SeqCst);
+        if let Some(old) = replaced {
+            self.answers.send(SolveResult {
+                generation: old.request.generation,
+                elapsed: Duration::ZERO,
+                outcome: SolveOutcome::Displaced,
+            });
+        }
+        let handle = SolveHandle {
+            generation,
             seq,
-            cancel: Arc::clone(&cancel),
-        });
-        SolveHandle { generation, cancel }
+            cancelled,
+            worker: Arc::downgrade(&self.worker),
+            newest: Arc::clone(&self.newest),
+            answers: self.answers.clone(),
+        };
+        *self.last.borrow_mut() = Some(handle.clone());
+        Ok(handle)
     }
 }
 
 impl Drop for SolveService {
-    /// Signals the worker thread to exit. Without this the worker would stay parked in
-    /// [`Mailbox::take_blocking`] forever, because its own `Arc<Mailbox>` clone keeps the
-    /// mailbox alive. The thread is not joined: `Drop` runs on the UI thread, and blocking
-    /// there would defeat running solves off it.
+    /// Cancels the newest request, running or waiting; its answer still comes. The thread is
+    /// not joined: `Drop` runs on the UI thread.
     fn drop(&mut self) {
-        self.mailbox.request_shutdown();
+        if let Some(handle) = self.last.get_mut().take() {
+            handle.cancel();
+        }
     }
 }
 
-/// The worker thread's whole life -- see the module doc comment for the two
-/// staleness checks this performs (the `seq` one, inline below; the `generation`
-/// one is the caller's own job once [`SolveResult`] is delivered).
-fn worker_loop<T, P, D>(
-    ui_weak: &Weak<T>,
-    mailbox: &Mailbox,
-    latest_seq: &AtomicU64,
-    on_progress: P,
-    on_result: D,
-) where
-    T: ComponentHandle + 'static,
-    P: Fn(&T, SolveProgressReport) + Send + Clone + 'static,
-    D: Fn(&T, SolveResult) + Send + Clone + 'static,
-{
-    loop {
-        let Some(Queued {
-            request,
-            seq,
-            cancel,
-        }) = mailbox.take_blocking()
-        else {
-            // Shutdown requested by `SolveService::drop`. Nothing is reported: no caller
-            // can still be waiting on `on_result`.
-            return;
-        };
-        let generation = request.generation;
-        let start = Instant::now();
-        let throttle = ProgressThrottle::new();
+/// Runs one request on the worker and posts its answer.
+fn run_queued(answers: &Answers, running: &RunningFeed, queued: &Queued, turn: &Turn) {
+    let request = &queued.request;
+    let generation = request.generation;
+    let start = Instant::now();
+    let feed = Arc::new(ProgressFeed::new(generation, Arc::clone(&answers.progress)));
+    *running.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&feed));
 
-        let outcome = run_solve(&request, &cancel, &|progress| {
-            if latest_seq.load(Ordering::Relaxed) != seq || !throttle.should_forward(progress) {
-                return;
-            }
-            let ui = ui_weak.clone();
-            let on_progress = on_progress.clone();
-            let _ = ui.upgrade_in_event_loop(move |ui| {
-                on_progress(
-                    &ui,
-                    SolveProgressReport {
-                        generation,
-                        progress,
-                    },
-                );
-            });
-        });
-
-        // Superseded by a later `submit` while this one was running -- still
-        // delivered (see `SolveResult::superseded`'s own doc comment),
-        // just tagged so the caller knows not to trust/apply `outcome`. The
-        // pending request that superseded it is already sitting in `mailbox`,
-        // ready for the next loop iteration either way.
-        let superseded = latest_seq.load(Ordering::Relaxed) != seq;
-        let result = SolveResult {
-            generation,
-            elapsed: start.elapsed(),
-            outcome,
-            superseded,
-        };
-        let ui = ui_weak.clone();
-        let on_result = on_result.clone();
-        let _ = ui.upgrade_in_event_loop(move |ui| {
-            on_result(&ui, result);
+    let forward = |progress: SolveProgress| {
+        if !turn.superseded() {
+            feed.report(progress, &answers.post);
+        }
+    };
+    // Harness seam: a Deep Solve waits here while its gate is blocked, and reports one tick
+    // when it goes on, as a worker that was slow to start would.
+    #[cfg(feature = "ui-harness")]
+    if matches!(request.kind, SolveKind::Verified { .. })
+        && crate::harness_support::DEEP_SOLVE_WORKERS.wait()
+    {
+        forward(SolveProgress {
+            phase: pleochroma::geometry::meet_solver::SolvePhase::Refine,
+            sweep: 0,
+            max_sweeps: 1,
+            blocks_done: 0,
+            blocks_total: 1,
         });
     }
+
+    // Harness seam: a full solve (a save, an export, a comparison) waits here while its
+    // gate is blocked.
+    #[cfg(feature = "ui-harness")]
+    if matches!(request.kind, SolveKind::Full) {
+        crate::harness_support::WRITE_SOLVE_WORKERS.wait();
+    }
+
+    #[cfg(test)]
+    if let Some(gate) = &answers.before_solve {
+        gate();
+    }
+
+    let outcome = run_solve(request, turn.flag(), &forward);
+    let superseded = turn.superseded();
+    let cancelled = queued.cancelled.load(Ordering::SeqCst);
+    let result = SolveResult {
+        generation,
+        elapsed: start.elapsed(),
+        outcome: end_of(&request.kind, cancelled, superseded, outcome),
+    };
+    let show = Arc::clone(&answers.result);
+    (answers.post)(Box::new(move || {
+        feed.end();
+        show(result);
+    }));
+}
+
+/// Answers the request whose solve panicked; no progress of it follows the answer.
+fn report_panic(answers: &Answers, running: &RunningFeed, generation: u64, text: &str) {
+    let feed = running
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take();
+    let result = SolveResult {
+        generation,
+        elapsed: Duration::ZERO,
+        outcome: SolveOutcome::Panicked(text.to_owned()),
+    };
+    let show = Arc::clone(&answers.result);
+    (answers.post)(Box::new(move || {
+        if let Some(feed) = feed {
+            feed.end();
+        }
+        show(result);
+    }));
 }
 
 #[cfg(test)]

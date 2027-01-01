@@ -26,23 +26,26 @@
 //! direction and evaluate an arbitrary direction's density for a Veach-style balance-heuristic
 //! MIS weight.
 
-use std::f32::consts::PI;
+use std::{
+    f32::consts::PI,
+    sync::{Arc, OnceLock},
+};
 
 use glam::Vec3;
 
 // Live alongside `env_map.rs` in `renderer/`, not in an `env_map/` subdirectory, so the
 // path is spelled out explicitly.
-#[path = "env_map_distribution.rs"]
 mod env_map_distribution;
+// The blurred copy the optical figures read, built at first use; see that module's doc comment.
+mod env_map_acceptance;
 // The one `.hdr`-bytes-to-map builder every node shares (viewer and render workers);
 // see that module's doc comment for why bit-identity across machines depends on it.
 #[cfg(feature = "hdr")]
-#[path = "env_map_hdr.rs"]
 mod env_map_hdr;
+// The luminance of a texel and the light above the horizon; see that module's doc comment.
+mod env_map_levels;
 // The map's yaw about the vertical axis; see that module's doc comment.
-#[path = "env_map_rotation.rs"]
 mod env_map_rotation;
-#[path = "env_map_spectrum.rs"]
 mod env_map_spectrum;
 
 #[cfg(feature = "hdr")]
@@ -55,10 +58,14 @@ pub use env_map_hdr::{
 // have one module path. `Distribution1D` is named only by the banks (`feature = "gpu"` with
 // `cfg(test)` or `feature = "gpu-self-test"`); `Distribution2D` is the type of the
 // `distribution` field, so it is always needed.
+pub(crate) use env_map_acceptance::{AcceptanceLuminance, acceptance_weight};
 #[cfg(all(feature = "gpu", any(test, feature = "gpu-self-test")))]
 pub(crate) use env_map_distribution::Distribution1D;
 pub(crate) use env_map_distribution::Distribution2D;
+use env_map_levels::LUMINANCE_WEIGHTS;
 pub use env_map_rotation::{EnvRotation, HdrOrientation};
+#[cfg(test)]
+pub(crate) use env_map_spectrum::basis_builds_on_this_thread;
 pub use env_map_spectrum::{SpectralBasis, rgb_to_spectral_radiance};
 
 /// Errors constructing an [`EnvironmentMap`].
@@ -136,8 +143,31 @@ pub struct EnvironmentMap {
     /// Row-major linear RGB radiance, one texel per `[r, g, b]`.
     pixels: Vec<[f32; 3]>,
     distribution: Distribution2D,
+    /// Whether any texel above the horizon gives light, taken at construction.
+    upper_light: bool,
+    /// The blurred copy of [`Self::acceptance_luminance`], empty until it is first asked for. The
+    /// texels never change, so it cannot go stale; a clone shares it.
+    acceptance: OnceLock<Arc<AcceptanceLuminance>>,
     /// Process-unique id assigned at construction; a clone keeps it (the map is immutable).
     id: u64,
+    /// What the map was made from, for the program that loaded it. The crate never looks at it; it
+    /// lives exactly as long as the map and its clones.
+    origin: Option<Arc<dyn std::any::Any + Send + Sync>>,
+}
+
+/// The widest [`EnvironmentMap::uniform`] map, as wide as a decoded `.hdr` may be.
+pub const MAX_UNIFORM_WIDTH: usize = 16_384;
+
+/// The tallest [`EnvironmentMap::uniform`] map, as tall as a decoded `.hdr` may be.
+pub const MAX_UNIFORM_HEIGHT: usize = 8_192;
+
+/// The size an [`EnvironmentMap::uniform`] map is built at: each side clamped into its limit,
+/// so `width * height` cannot overflow and the buffer stays bounded.
+pub(crate) fn uniform_dimensions(width: usize, height: usize) -> (usize, usize) {
+    (
+        width.clamp(1, MAX_UNIFORM_WIDTH),
+        height.clamp(1, MAX_UNIFORM_HEIGHT),
+    )
 }
 
 /// Source of [`EnvironmentMap::id`] values.
@@ -180,12 +210,16 @@ impl EnvironmentMap {
         }
 
         let distribution = build_distribution(&pixels, width, height);
+        let upper_light = env_map_levels::has_upper_light(width, height, &pixels);
         Ok(Self {
             width,
             height,
             pixels,
             distribution,
+            upper_light,
+            acceptance: OnceLock::new(),
             id: NEXT_ENV_MAP_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            origin: None,
         })
     }
 
@@ -198,19 +232,33 @@ impl EnvironmentMap {
         self.id
     }
 
+    /// The map with `origin` attached; dropped with the last owner of the map.
+    #[must_use]
+    pub fn with_origin(mut self, origin: Arc<dyn std::any::Any + Send + Sync>) -> Self {
+        self.origin = Some(origin);
+        self
+    }
+
+    /// What [`Self::with_origin`] attached.
+    #[must_use]
+    pub const fn origin(&self) -> Option<&Arc<dyn std::any::Any + Send + Sync>> {
+        self.origin.as_ref()
+    }
+
     /// Builds a constant environment map (every direction returns `radiance`). Useful as
     /// a deliberately simple fallback and, principally, as the white-furnace test's
     /// fixture -- see `tests/env_map_tests.rs`.
     ///
     /// # Panics
     ///
-    /// Never in practice: `width`/`height` are clamped to at least `1` before building
-    /// the (always dimensionally-consistent) pixel buffer, so the internal
-    /// `from_rgb` call cannot actually return `Err`.
+    /// Never in practice: `width`/`height` are clamped to `1..=` [`MAX_UNIFORM_WIDTH`] and
+    /// `1..=` [`MAX_UNIFORM_HEIGHT`] (the limits of a decoded `.hdr`) before building the
+    /// (always dimensionally-consistent) pixel buffer, so the product cannot overflow, the
+    /// allocation stays bounded and the internal `from_rgb` call cannot actually return `Err`.
+    /// A constant map looks the same at any size, so the clamp changes no radiance.
     #[must_use]
     pub fn uniform(width: usize, height: usize, radiance: [f32; 3]) -> Self {
-        let width = width.max(1);
-        let height = height.max(1);
+        let (width, height) = uniform_dimensions(width, height);
         Self::from_rgb(width, height, vec![radiance; width * height])
             .expect("uniform() constructs a self-consistent buffer")
     }
@@ -256,6 +304,26 @@ impl EnvironmentMap {
                 .zip(&other.pixels)
                 .all(|(a, b)| env_map_distribution::bits_equal(a, b))
             && self.distribution.same_bits(&other.distribution)
+    }
+
+    /// Whether any texel above the horizon gives light; the middle row of an odd-height map
+    /// counts. The same at every [`EnvRotation`].
+    #[must_use]
+    pub(crate) const fn has_upper_light(&self) -> bool {
+        self.upper_light
+    }
+
+    /// The map as the eye reads it through its acceptance cone: 360 x 180 texels of luminance
+    /// in the map's own frame (no turn, no exposure), built at the first call and kept with the
+    /// map.
+    pub(crate) fn acceptance_luminance(&self) -> &Arc<AcceptanceLuminance> {
+        self.acceptance.get_or_init(|| {
+            Arc::new(env_map_acceptance::build(
+                self.width,
+                self.height,
+                &self.pixels,
+            ))
+        })
     }
 
     /// Width in texels.
@@ -327,12 +395,22 @@ impl EnvironmentMap {
 
     /// The inverse of [`Self::uv_to_direction`]: maps a (not-necessarily-normalized,
     /// non-zero) direction to equirectangular `(u, v) in [0,1)^2`. Degenerate at exactly
-    /// the poles, where `u` is mathematically undefined (every `u` maps to the same
-    /// point) -- this returns `u = 0.0` there, matching `atan2(0, 0) == 0`.
+    /// the poles, where every `u` maps to the same point. The signed-zero convention
+    /// of `atan2(x, z)` selects 0 for positive-zero `z` and 0.5 for negative-zero `z`.
     #[must_use]
     pub fn direction_to_uv(dir: Vec3) -> (f32, f32) {
-        let d = dir.normalize_or_zero();
-        let theta = d.y.clamp(-1.0, 1.0).acos();
+        Self::scaled_map_direction(dir).map_or((0.0, 0.5), Self::scaled_direction_to_uv)
+    }
+
+    /// Divide by the largest component to keep angles even for directions that cannot
+    /// be normalized by their original Euclidean norm in f32.
+    fn scaled_map_direction(dir: Vec3) -> Option<Vec3> {
+        let scale = dir.abs().max_element();
+        (dir.is_finite() && scale > 0.0).then(|| dir / scale)
+    }
+
+    fn scaled_direction_to_uv(d: Vec3) -> (f32, f32) {
+        let theta = d.x.hypot(d.z).atan2(d.y);
         let phi = d.x.atan2(d.z);
         let v = theta / PI;
         let u = (phi / (2.0 * PI)).rem_euclid(1.0);
@@ -374,14 +452,12 @@ impl EnvironmentMap {
     /// at every sampled direction, including ones the other technique produced).
     #[must_use]
     pub fn pdf(&self, dir: Vec3) -> f32 {
-        let (u, v) = Self::direction_to_uv(dir);
+        let Some(d) = Self::scaled_map_direction(dir) else {
+            return 0.0;
+        };
+        let (u, v) = Self::scaled_direction_to_uv(d);
         let pdf_uv = self.distribution.pdf(u, v);
-        // `sin(theta)` is the norm of `(x, z)` rather than `sin(acos(y))`: `acos` is
-        // ill-conditioned at the poles, and the GPU's `acos` is only accurate to about `1e-6`
-        // there. `hypot` (clippy's `imprecise_flops` forbids `sqrt(x*x + z*z)`) matches the
-        // `length(vec2(x, z))` of the WGSL twin.
-        let d = dir.normalize_or_zero();
-        let sin_theta = d.x.hypot(d.z);
+        let sin_theta = d.x.hypot(d.z) / d.length();
         pdf_uv_to_solid_angle_from_sin(pdf_uv, sin_theta)
     }
 
@@ -414,6 +490,38 @@ impl EnvironmentMap {
         if self.width == 1 && self.height == 1 {
             return self.pixels[0];
         }
+        let (x0i, x1i, y0i, y1i, tx, ty) = self.cell(u, v);
+
+        let p00 = self.texel(x0i, y0i);
+        let p10 = self.texel(x1i, y0i);
+        let p01 = self.texel(x0i, y1i);
+        let p11 = self.texel(x1i, y1i);
+
+        let mut out = [0.0f32; 3];
+        for c in 0..3 {
+            let top = p10[c].mul_add(tx, p00[c] * (1.0 - tx));
+            let bottom = p11[c].mul_add(tx, p01[c] * (1.0 - tx));
+            out[c] = bottom.mul_add(ty, top * (1.0 - ty));
+        }
+        out
+    }
+
+    /// The texel of the grid whose cell holds `dir`: the radiance the importance-sampling
+    /// distribution weighs (it is piecewise constant over the cells), where
+    /// [`Self::radiance_rgb`] interpolates between texel centers.
+    #[must_use]
+    pub fn radiance_rgb_nearest(&self, dir: Vec3) -> [f32; 3] {
+        let (u, v) = Self::direction_to_uv(dir);
+        let (x0i, x1i, y0i, y1i, tx, ty) = self.cell(u, v);
+        self.texel(
+            if tx < 0.5 { x0i } else { x1i },
+            if ty < 0.5 { y0i } else { y1i },
+        )
+    }
+
+    /// The four texels around `(u, v)` as `(x0, x1, y0, y1)` (wrapping in `u`, clamping in `v`)
+    /// and the fractions `(tx, ty)` toward `x1` and `y1`.
+    fn cell(&self, u: f32, v: f32) -> (usize, usize, usize, usize, f32, f32) {
         let fx = u.rem_euclid(1.0).mul_add(self.width as f32, -0.5);
         let fy = v.clamp(0.0, 1.0).mul_add(self.height as f32, -0.5);
 
@@ -431,28 +539,14 @@ impl EnvironmentMap {
             usize::try_from(y.clamp(0, height_i - 1)).expect("the row is clamped to 0..height")
         };
 
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "x0 and y0 are floors of finite texel coordinates within about +-width/height"
-        )]
-        let (x0_cell, y0_cell) = (x0 as i64, y0 as i64);
+        // `x0` and `y0` are floors of finite texel coordinates within about +-width/height.
+        let x0_cell = glam::Vec2::splat(x0).as_i64vec2().x;
+        let y0_cell = glam::Vec2::splat(y0).as_i64vec2().x;
         let x0i = wrap_x(x0_cell);
         let x1i = wrap_x(x0_cell + 1);
         let y0i = clamp_y(y0_cell);
         let y1i = clamp_y(y0_cell + 1);
-
-        let p00 = self.texel(x0i, y0i);
-        let p10 = self.texel(x1i, y0i);
-        let p01 = self.texel(x0i, y1i);
-        let p11 = self.texel(x1i, y1i);
-
-        let mut out = [0.0f32; 3];
-        for c in 0..3 {
-            let top = p10[c].mul_add(tx, p00[c] * (1.0 - tx));
-            let bottom = p11[c].mul_add(tx, p01[c] * (1.0 - tx));
-            out[c] = bottom.mul_add(ty, top * (1.0 - ty));
-        }
-        out
+        (x0i, x1i, y0i, y1i, tx, ty)
     }
 
     fn texel(&self, x: usize, y: usize) -> [f32; 3] {
@@ -519,7 +613,10 @@ fn bounded_radiance(value: f32) -> f32 {
 /// Rec.709 relative luminance -- used only to weight texels for the importance-sampling
 /// distribution, not for any colorimetric output.
 fn luminance(rgb: [f32; 3]) -> f32 {
-    rgb[2].mul_add(0.0722, rgb[1].mul_add(0.7152, 0.2126 * rgb[0]))
+    rgb[2].mul_add(
+        LUMINANCE_WEIGHTS[2],
+        rgb[1].mul_add(LUMINANCE_WEIGHTS[1], LUMINANCE_WEIGHTS[0] * rgb[0]),
+    )
 }
 
 /// Builds the [`Distribution2D`] for an equirectangular image, weighting each row by
@@ -542,374 +639,8 @@ fn build_distribution(pixels: &[[f32; 3]], width: usize, height: usize) -> Distr
     Distribution2D::new(&weighted, width, height)
 }
 
-/// [`EnvironmentMap::sample`]/[`EnvironmentMap::pdf`] consistency at the
-/// SOLID-ANGLE-measure level (as opposed to [`env_map_distribution`]'s own
-/// `distribution_2d_pdf_matches_sample_pdf`, which checks the same property one layer
-/// down in raw `(u, v)`-measure) -- the property `optics::raytracer::scattering`'s NEE
-/// balance heuristic actually depends on: the pdf `sample` reports for its own draw must
-/// equal what `pdf` independently computes for that same direction, in the measure the
-/// rendering-equation integral is actually taken over.
 #[cfg(test)]
-mod nee_sample_pdf_tests {
-    use super::*;
+mod tests;
 
-    /// A non-uniform synthetic map (so the importance distribution is genuinely
-    /// non-constant, not a degenerate case every direction would trivially agree on).
-    fn synthetic_map() -> EnvironmentMap {
-        let width = 12;
-        let height = 6;
-        let pixels: Vec<[f32; 3]> = (0..height)
-            .flat_map(|y| {
-                (0..width).map(move |x| {
-                    let u = x as f32 / width as f32;
-                    let v = y as f32 / height as f32;
-                    [0.1 + u, 0.2 + v, u.mul_add(v, 0.05)]
-                })
-            })
-            .collect();
-        EnvironmentMap::from_rgb(width, height, pixels).expect("self-consistent by construction")
-    }
-
-    /// `sample(u0, u1)`'s own returned pdf must equal `pdf(dir)` evaluated independently
-    /// at the direction it drew, for many `(u0, u1)` pairs -- exactly the invariant a
-    /// balance-heuristic MIS weight assumes when it calls `pdf()` on a direction `sample()`
-    /// produced (see `optics::raytracer::scattering::nee_contribution_hg_scatter`'s own
-    /// use of the companion technique's pdf at the light-sampled direction).
-    #[test]
-    fn sample_pdf_matches_independently_evaluated_pdf_in_solid_angle_measure() {
-        let map = synthetic_map();
-        let mut checked = 0u32;
-        for i in 0..37u32 {
-            for j in 0..29u32 {
-                let u0 = (i as f32 + 0.5) / 37.0;
-                let u1 = (j as f32 + 0.5) / 29.0;
-                let (dir, _rgb, pdf_sampled) = map.sample(u0, u1);
-                let pdf_looked_up = map.pdf(dir);
-                assert!(
-                    (pdf_sampled - pdf_looked_up).abs() < 1e-3 * pdf_sampled.max(1.0),
-                    "sample()'s own pdf ({pdf_sampled}) must match pdf() evaluated \
-                     independently at the sampled direction ({pdf_looked_up}) for \
-                     u0={u0}, u1={u1}, dir={dir:?}"
-                );
-                checked += 1;
-            }
-        }
-        assert!(
-            checked > 900,
-            "sanity: should have checked ~1000 (u0,u1) pairs"
-        );
-    }
-}
-
-/// The bilinear lookup at the wrap seam, the poles and a texel centre.
 #[cfg(test)]
-mod bilinear_edge_tests {
-    use super::*;
-
-    /// A 4x2 map whose texel `(x, y)` is `[x, y, 0]`.
-    fn ramp_map() -> EnvironmentMap {
-        let pixels: Vec<[f32; 3]> = (0..2u8)
-            .flat_map(|y| (0..4u8).map(move |x| [f32::from(x), f32::from(y), 0.0]))
-            .collect();
-        EnvironmentMap::from_rgb(4, 2, pixels).expect("self-consistent by construction")
-    }
-
-    #[test]
-    fn a_texel_centre_returns_that_texel() {
-        assert_eq!(ramp_map().sample_bilinear(0.125, 0.25), [0.0, 0.0, 0.0]);
-    }
-
-    #[test]
-    fn the_u_seam_blends_the_last_and_the_first_column() {
-        // u = 0 sits between column 3 and column 0: half of each.
-        assert_eq!(ramp_map().sample_bilinear(0.0, 0.25)[0], 1.5);
-    }
-
-    #[test]
-    fn the_poles_clamp_to_the_first_and_the_last_row() {
-        let map = ramp_map();
-        assert_eq!(map.sample_bilinear(0.3, 0.0)[1], 0.0);
-        assert_eq!(map.sample_bilinear(0.3, 1.0)[1], 1.0);
-    }
-}
-
-/// The process-unique id the GPU upload caches key on.
-#[cfg(test)]
-mod identity_tests {
-    use super::*;
-
-    #[test]
-    fn every_constructed_map_has_its_own_id_and_a_clone_keeps_it() {
-        let first = EnvironmentMap::uniform(4, 2, [1.0, 1.0, 1.0]);
-        let second = EnvironmentMap::uniform(4, 2, [1.0, 1.0, 1.0]);
-        assert_ne!(first.id(), second.id());
-        assert!(first.bitwise_eq(&second), "equal texels, still two maps");
-        assert_eq!(first.clone().id(), first.id());
-    }
-}
-
-/// Non-finite texels and an overflowing size product at construction.
-#[cfg(test)]
-mod construction_guard_tests {
-    use super::*;
-
-    /// One texel of `inf`, NaN and `-inf` in an otherwise ordinary map must leave a map whose
-    /// texels are finite and whose importance sampling still reports a finite, positive pdf.
-    #[test]
-    fn a_non_finite_texel_is_bounded_and_sampling_stays_finite() {
-        let (width, height) = (8usize, 4usize);
-        let mut pixels = vec![[1.0f32, 0.5, 0.25]; width * height];
-        pixels[11] = [f32::INFINITY, f32::NAN, f32::NEG_INFINITY];
-        let map = EnvironmentMap::from_rgb(width, height, pixels).expect("sizes match");
-        assert_eq!(
-            map.texels()[11],
-            [MAX_TEXEL_RADIANCE, 0.0, -MAX_TEXEL_RADIANCE]
-        );
-        assert!(map.texels().iter().flatten().all(|c| c.is_finite()));
-        assert_eq!(map.texels()[0], [1.0, 0.5, 0.25]);
-        for i in 0..16u16 {
-            for j in 0..16u16 {
-                let (u0, u1) = ((f32::from(i) + 0.5) / 16.0, (f32::from(j) + 0.5) / 16.0);
-                let (dir, _rgb, pdf) = map.sample(u0, u1);
-                assert!(pdf.is_finite() && pdf > 0.0, "pdf {pdf} at ({u0}, {u1})");
-                let evaluated = map.pdf(dir);
-                assert!(
-                    evaluated.is_finite(),
-                    "pdf(dir) {evaluated} at ({u0}, {u1})"
-                );
-            }
-        }
-    }
-
-    /// A `width * height` that overflows `usize` is a dimension error, not a wrapped size.
-    #[test]
-    fn an_overflowing_size_product_is_a_dimension_error() {
-        let err = EnvironmentMap::from_rgb(usize::MAX, 2, Vec::new()).unwrap_err();
-        assert!(
-            matches!(err, EnvMapError::DimensionMismatch { .. }),
-            "{err:?}"
-        );
-        assert!(err.to_string().contains("expected"));
-    }
-}
-
-/// Pole numerics of `pdf_uv_to_solid_angle`, `uv_to_direction` and `EnvironmentMap::pdf` (the
-/// `sin(min(v, 1 - v) * PI)` and `hypot` forms), checked against an independent `f64` reference.
-///
-/// The reference is a closed-form re-derivation of [`Distribution2D`]'s density in `f64`. For
-/// row-major weights `w` (the same `luminance(texel) * sin(theta_row_center)` that
-/// [`build_distribution`] feeds in), the two-stage construction reduces to
-/// `pdf_uv(row, col) = w[row][col] * width * height / sum(w)`. That form needs no iteration and
-/// no `f32`, so it is an exact ground truth for the bucket lookup. See `pdf_uv_f64`.
-#[cfg(test)]
-mod pole_numerics_tests {
-    use super::*;
-
-    const PI64: f64 = std::f64::consts::PI;
-
-    /// A non-uniform synthetic map (distinct pixel data from
-    /// `nee_sample_pdf_tests::synthetic_map`, since that helper is private to its own
-    /// module) with a texel resolution fine enough to give the poles' bucket rows
-    /// (`row == 0` and `row == height - 1`) genuinely different weights from their
-    /// neighbours, so this module's pole-focused checks aren't accidentally trivial.
-    fn synthetic_map() -> EnvironmentMap {
-        let width = 16;
-        let height = 8;
-        let pixels: Vec<[f32; 3]> = (0..height)
-            .flat_map(|y| {
-                (0..width).map(move |x| {
-                    let u = x as f32 / width as f32;
-                    let v = y as f32 / height as f32;
-                    [
-                        0.9f32.mul_add(u, 0.05),
-                        0.6f32.mul_add(v, 0.3),
-                        (u * 3.0).sin().mul_add(0.2, 0.4f32.mul_add(v, 0.15)),
-                    ]
-                })
-            })
-            .collect();
-        EnvironmentMap::from_rgb(width, height, pixels).expect("self-consistent by construction")
-    }
-
-    /// `f64` replica of [`luminance`] (Rec.709 relative luminance).
-    fn luminance64(rgb: [f32; 3]) -> f64 {
-        0.0722f64.mul_add(
-            f64::from(rgb[2]),
-            0.7152f64.mul_add(f64::from(rgb[1]), 0.2126 * f64::from(rgb[0])),
-        )
-    }
-
-    /// The `f64` row-major weighted texels (`luminance64(texel) * sin(theta_row_center)`, as
-    /// [`build_distribution`] weights them in `f32`) and their total. Reads `map`'s private
-    /// fields directly, since this module lives in the same module as [`EnvironmentMap`].
-    fn weighted_texels_f64(map: &EnvironmentMap) -> (Vec<f64>, f64) {
-        let mut weighted = vec![0.0f64; map.width * map.height];
-        for y in 0..map.height {
-            let theta = (y as f64 + 0.5) / map.height as f64 * PI64;
-            let sin_theta = theta.sin().max(0.0);
-            for x in 0..map.width {
-                weighted[y * map.width + x] =
-                    luminance64(map.pixels[y * map.width + x]) * sin_theta;
-            }
-        }
-        let total: f64 = weighted.iter().sum();
-        (weighted, total)
-    }
-
-    /// The `f64`-exact `pdf_uv` (unit-square measure) [`Distribution2D::pdf`] computes,
-    /// at arbitrary continuous `(u, v)`.
-    ///
-    /// Derivation of the closed form: `Distribution1D::bucket_pdf(i) = func[i] /
-    /// mean(func)`. The marginal's own `func` is each row's mean weight
-    /// (`mean(row_y) = sum(row_y) / width`), so `marginal.pdf(v) = mean(row_row) /
-    /// mean_y(mean(row_y)) = sum(row_row) * height / sum_all`. The conditional row's
-    /// `pdf(u) = w[row][col] / mean(row_row) = w[row][col] * width / sum(row_row)`.
-    /// `Distribution2D::pdf` multiplies the two, and `sum(row_row)` cancels exactly:
-    /// `pdf_uv(row, col) = w[row][col] * width * height / sum_all`. The bucket indices
-    /// themselves (`row`/`col`) use the same `floor(x.clamp(0, 0.999_999_94) * n)` rule
-    /// [`Distribution1D::pdf`]/[`Distribution2D::pdf`] use, just evaluated in `f64`.
-    fn pdf_uv_f64(map: &EnvironmentMap, weighted: &[f64], total: f64, u: f64, v: f64) -> f64 {
-        let width = map.width;
-        let height = map.height;
-        #[expect(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "the clamped fraction times the height is non-negative and below the height"
-        )]
-        let row = (v.clamp(0.0, 0.999_999_94) * height as f64) as usize;
-        let row = row.min(height - 1);
-        #[expect(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "the clamped fraction times the width is non-negative and below the width"
-        )]
-        let col = (u.clamp(0.0, 0.999_999_94) * width as f64) as usize;
-        let col = col.min(width - 1);
-        weighted[row * width + col] * width as f64 * height as f64 / total
-    }
-
-    /// The `f64`-exact solid-angle-measure pdf at continuous `(u, v)`, mirroring
-    /// [`pdf_uv_to_solid_angle`]'s Jacobian division (`pdf_uv / (2 * PI^2 *
-    /// sin(theta))`) but with `theta = v * PI` and `sin(theta)` both computed directly
-    /// in `f64` -- exactly the computation the `f32` production code's `sin(min(v, 1 -
-    /// v) * PI)` reflection trick approximates near the poles (see that function's own
-    /// doc comment for why the naive `sin(v * PI)` loses precision in `f32` there;
-    /// `f64` has ~9 extra decimal digits of headroom, so the naive form needs no
-    /// reflection to stay accurate at the `v` values this module's checks use).
-    fn pdf_solid_angle_f64(
-        map: &EnvironmentMap,
-        weighted: &[f64],
-        total: f64,
-        u: f64,
-        v: f64,
-    ) -> f64 {
-        let theta = v * PI64;
-        let sin_theta = theta.sin();
-        pdf_uv_f64(map, weighted, total, u, v) / (2.0 * PI64 * PI64 * sin_theta)
-    }
-
-    /// (a) [`EnvironmentMap::sample`]'s own returned pdf against the `f64` reference,
-    /// for `u1` pushing the marginal (row/`v`) draw from the north pole (`u1` near
-    /// `0.0`) to the south pole (`u1` near `1.0`) and through the middle.
-    #[test]
-    fn sample_pdf_matches_f64_reference_across_the_v_range() {
-        let map = synthetic_map();
-        let (weighted, total) = weighted_texels_f64(&map);
-        for u1 in [0.999_999f32, 0.9999, 0.999, 0.5, 0.001, 1e-6] {
-            for u0 in [0.13f32, 0.68] {
-                let (u, v, pdf_uv) = map.distribution.sample(u0, u1);
-                let (_dir, _rgb, pdf_sampled) = map.sample(u0, u1);
-                // Sanity: `map.sample`'s internal `distribution.sample` call is a pure
-                // function of `(u0, u1)`, so calling it again here must reproduce the
-                // exact same `(u, v)` this assertion's reference is built from.
-                let pdf_uv_recomputed = map.distribution.pdf(u, v);
-                assert!(
-                    (pdf_uv - pdf_uv_recomputed).abs() < 1e-4 * pdf_uv.max(1.0),
-                    "test premise: distribution.sample/pdf must agree at (u={u}, v={v})"
-                );
-
-                let reference =
-                    pdf_solid_angle_f64(&map, &weighted, total, f64::from(u), f64::from(v));
-                let rel_err = (f64::from(pdf_sampled) - reference).abs() / reference;
-                assert!(
-                    rel_err < 1e-5,
-                    "u0={u0}, u1={u1}: sample()'s pdf ({pdf_sampled}) must match the f64 \
-                     reference ({reference}) to within 1e-5 relative (got {rel_err:e}), \
-                     u={u}, v={v}"
-                );
-            }
-        }
-    }
-
-    /// (b) [`EnvironmentMap::pdf`] at directions built directly from an exact `(theta,
-    /// phi)` a known angular distance off each pole -- `phi` deliberately not a
-    /// multiple of `PI/8` so these directions never land exactly on a texel-column
-    /// edge, which would make the reference's bucket lookup degenerate/ambiguous.
-    #[test]
-    fn pdf_at_direction_matches_f64_reference_near_both_poles() {
-        let map = synthetic_map();
-        let (weighted, total) = weighted_texels_f64(&map);
-        let phis_deg = [10.0f64, 61.0, 137.0];
-        let angles_deg = [0.05f64, 0.5, 5.0];
-        for &angle_deg in &angles_deg {
-            for &phi_deg in &phis_deg {
-                for north_pole in [true, false] {
-                    let angle_rad = angle_deg.to_radians();
-                    let theta = if north_pole {
-                        angle_rad
-                    } else {
-                        PI64 - angle_rad
-                    };
-                    let phi = phi_deg.to_radians();
-                    let (sin_theta, cos_theta) = theta.sin_cos();
-                    let (sin_phi, cos_phi) = phi.sin_cos();
-                    let dir_f64 = (sin_theta * sin_phi, cos_theta, sin_theta * cos_phi);
-                    #[expect(
-                        clippy::cast_possible_truncation,
-                        reason = "the production pdf takes an f32 direction; components are within -1..=1"
-                    )]
-                    let dir_f32 = Vec3::new(dir_f64.0 as f32, dir_f64.1 as f32, dir_f64.2 as f32);
-
-                    let u_exact = (phi / (2.0 * PI64)).rem_euclid(1.0);
-                    let v_exact = theta / PI64;
-                    let reference = pdf_solid_angle_f64(&map, &weighted, total, u_exact, v_exact);
-
-                    let actual = map.pdf(dir_f32);
-                    let rel_err = (f64::from(actual) - reference).abs() / reference;
-                    assert!(
-                        rel_err < 1e-5,
-                        "angle_deg={angle_deg} off the {} pole, phi_deg={phi_deg}: \
-                         pdf() ({actual}) must match the f64 reference ({reference}) to \
-                         within 1e-5 relative (got {rel_err:e}), dir={dir_f32:?}",
-                        if north_pole { "north" } else { "south" }
-                    );
-                }
-            }
-        }
-    }
-
-    /// (c) [`EnvironmentMap::sample`]/[`EnvironmentMap::pdf`] self-consistency
-    /// (production-vs-production, no `f64` reference needed) specifically for `(u0,
-    /// u1)` pairs that push the sampled direction to within a texel or so of either
-    /// pole -- the general `nee_sample_pdf_tests` check sweeps `u1 in [0, 1)` on a
-    /// coarse 29-point grid, which does not specifically probe `u1` within `1e-6` of
-    /// either end.
-    #[test]
-    fn sample_and_pdf_agree_at_sampled_direction_within_texel_of_either_pole() {
-        let map = synthetic_map();
-        for u1 in [1e-7f32, 1e-6, 1e-5, 1.0 - 1e-6, 1.0 - 1e-7] {
-            for u0 in [0.21f32, 0.77] {
-                let (dir, _rgb, pdf_sampled) = map.sample(u0, u1);
-                let pdf_looked_up = map.pdf(dir);
-                let rel_err =
-                    (pdf_sampled - pdf_looked_up).abs() / pdf_sampled.max(pdf_looked_up).max(1e-8);
-                assert!(
-                    rel_err < 1e-4,
-                    "u0={u0}, u1={u1}: sample()'s pdf ({pdf_sampled}) and pdf() at the \
-                     sampled direction ({pdf_looked_up}) must agree to within 1e-4 \
-                     relative near the poles (got {rel_err:e}), dir={dir:?}"
-                );
-            }
-        }
-    }
-}
+mod pole_tests;

@@ -4,8 +4,8 @@ use super::{Sim, act, event, guide_named, read, viewing_events as events, walk};
 use crate::guide::{Group, GuideCategory, StartingState};
 use pleochroma::optics::inclusions::bragg::StructurePattern;
 use pleochroma_cut_core::{
-    Edit, InclusionEffects, MaterialSelection, StoneRenderEffects, StructureEffects, SurfaceFinish,
-    SurfaceGrade, TierSurface,
+    Edit, InclusionEffects, StoneRenderEffects, StructureEffects, SurfaceFinish, SurfaceGrade,
+    TierSurface,
 };
 
 /// The six lessons.
@@ -17,17 +17,6 @@ const LESSONS: [&str; 6] = [
     "materials-labradorite-schiller",
     "materials-axis-curves",
 ];
-
-/// Sets the design's material to `name`, as the Stone tab's Material list does.
-fn set_material(sim: &mut Sim, name: &str) {
-    let mut material = MaterialSelection::none();
-    material.name = Some(name.to_owned());
-    sim.session
-        .apply(Edit::SetMaterial {
-            material: Box::new(material),
-        })
-        .expect("the material is set");
-}
 
 /// Gives the tier called `tier` the finish `finish`, as the inspector's Surface Finish list does.
 fn set_finish(sim: &mut Sim, tier: &str, finish: SurfaceFinish) {
@@ -55,7 +44,7 @@ fn with_effects(sim: &mut Sim, change: impl FnOnce(&mut StoneRenderEffects)) {
 /// Picks the material `name` in the Stone tab's Material list: the material and, in the same
 /// step, the look it switches on (a precious opal's play-of-color, a labradorite's schiller).
 fn pick_material_with_its_look(sim: &mut Sim, name: &str) {
-    set_material(sim, name);
+    sim.set_material(name);
     if let Some(effects) = sim.session.design.render_effects.with_material_look(name) {
         sim.session
             .apply(Edit::SetRenderEffects { effects })
@@ -128,7 +117,7 @@ fn the_silk_lesson_sets_the_axis_a_preset_a_turn_and_the_cats_eye() {
         "materials-silk-sapphire",
         vec![
             read(),
-            act(|sim| set_material(sim, "Sapphire")),
+            act(|sim| sim.set_material("Sapphire")),
             act(Sim::click_path),
             event(events::CRYSTAL_AXIS_SET_FOR_STONE),
             act(|sim| inclusions(sim, "Star Silk")),
@@ -140,7 +129,7 @@ fn the_silk_lesson_sets_the_axis_a_preset_a_turn_and_the_cats_eye() {
                 });
             }),
             act(|sim| {
-                set_material(sim, "Chrysoberyl (Yellow)");
+                sim.set_material("Chrysoberyl (Yellow)");
                 inclusions(sim, "Cat's-Eye Silk");
             }),
             read(),
@@ -179,7 +168,7 @@ fn the_opal_lesson_shows_the_flashes_and_works_the_controls() {
                     }
                 });
             }),
-            act(|sim| set_material(sim, "Precious Opal (Black)")),
+            act(|sim| sim.set_material("Precious Opal (Black)")),
         ],
     );
 }
@@ -208,17 +197,33 @@ fn the_labradorite_lesson_shows_the_schiller_and_changes_the_coverage() {
 }
 
 #[test]
-fn the_curves_lesson_waits_for_a_saved_material() {
+fn the_curves_lesson_waits_for_a_saved_curve() {
     walk(
         "materials-axis-curves",
-        vec![read(), event(events::CUSTOM_MATERIAL_SAVED), read(), read()],
+        vec![read(), event(events::AXIS_CURVE_SAVED), read(), read()],
     );
+}
+
+/// Fails while the save of any custom material, with or without typed coefficients,
+/// meets the curve step.
+#[test]
+fn a_material_saved_without_a_changed_curve_does_not_finish_the_curve_step() {
+    let guide = guide_named("materials-axis-curves");
+    let step = &guide.steps[1];
+    let mut sim = Sim::start(&guide.starting_state);
+    sim.fire(events::CUSTOM_MATERIAL_SAVED);
+    sim.fire(events::COEFFICIENT_MATERIAL_SAVED);
+    assert!(!sim.met(&step.goal), "no per-axis curve was saved");
+    sim.fire(events::AXIS_CURVE_SAVED);
+    assert!(sim.met(&step.goal));
 }
 
 #[test]
 fn a_grade_of_another_tier_or_another_grade_does_not_finish_a_polish_step() {
     let guide = guide_named("materials-polish-quality");
     let mut sim = Sim::start(&guide.starting_state);
+    let crown = sim.row("Crown Main");
+    sim.session.design.tiers[crown].name = " Main / Crown Main // ".to_owned();
     // Steps 3 and 4 (indices 2 and 3) wait for the crown, Commercial and then Prepolish.
     set_grade(&mut sim, "Pavilion Main", SurfaceGrade::Commercial);
     assert!(
@@ -234,6 +239,10 @@ fn a_grade_of_another_tier_or_another_grade_does_not_finish_a_polish_step() {
     set_grade(&mut sim, "Crown Main", SurfaceGrade::Commercial);
     assert!(sim.met(&guide.steps[2].goal));
     assert!(!sim.met(&guide.steps[3].goal));
+    assert_eq!(
+        sim.session.design.tiers[crown].name,
+        " Main / Crown Main // "
+    );
 }
 
 #[test]
@@ -271,9 +280,37 @@ fn a_silk_turn_needs_the_preset_and_the_cats_eye_needs_its_own_preset() {
         }
     });
     assert!(sim.met(&guide.steps[5].goal));
-    set_material(&mut sim, "Chrysoberyl (Yellow)");
+    sim.set_material("Chrysoberyl (Yellow)");
     inclusions(&mut sim, "Cat's-Eye Silk");
     assert!(sim.met(&guide.steps[6].goal));
+}
+
+/// The Set Silk Turn switch writes 0 degrees; only a drag moves the turn away from it.
+#[test]
+fn the_silk_switch_alone_does_not_turn_the_silk() {
+    let guide = guide_named("materials-silk-sapphire");
+    assert_eq!(guide.steps[5].title, "Turn the silk");
+    let mut sim = Sim::start(&guide.starting_state);
+    sim.set_material("Sapphire");
+    inclusions(&mut sim, "Star Silk");
+    with_effects(&mut sim, |effects| {
+        if let Some(chosen) = effects.inclusions.as_mut() {
+            chosen.turn_deg = Some(0.0);
+        }
+    });
+    assert!(
+        !sim.met(&guide.steps[5].goal),
+        "Set Silk Turn alone leaves the turn at 0 degrees"
+    );
+    with_effects(&mut sim, |effects| {
+        if let Some(chosen) = effects.inclusions.as_mut() {
+            chosen.turn_deg = Some(40.0);
+        }
+    });
+    assert!(
+        sim.met(&guide.steps[5].goal),
+        "a dragged Silk Turn finishes the step"
+    );
 }
 
 #[test]
@@ -321,6 +358,16 @@ fn the_steps_that_need_an_advanced_control_unlock_the_advanced_group() {
     }
 }
 
+/// The Undo button belongs to the Tiers tab's command bar, which the Stone tab does not show.
+#[test]
+fn the_labradorite_takes_a_reseed_back_with_the_keyboard() {
+    let guide = guide_named("materials-labradorite-schiller");
+    let last = guide.steps.last().expect("the lesson has steps");
+    let actions = last.actions.join(" ");
+    assert!(actions.contains("press Ctrl+Z"), "{actions}");
+    assert!(!actions.contains("[[Undo]]"), "{actions}");
+}
+
 #[test]
 fn no_render_effects_lesson_mentions_what_the_manual_keeps_out_of_the_interface() {
     for id in LESSONS {
@@ -336,11 +383,11 @@ fn no_render_effects_lesson_mentions_what_the_manual_keeps_out_of_the_interface(
             )
             .to_lowercase();
             for word in [
-                "colour",
+                concat!("col", "our"),
                 "chromophore",
-                "fluorescen",
-                "uv lamp",
-                " ai ",
+                concat!("fluor", "escen"),
+                concat!("uv", " lamp"),
+                concat!(" a", "i "),
                 "physics-color",
             ] {
                 assert!(

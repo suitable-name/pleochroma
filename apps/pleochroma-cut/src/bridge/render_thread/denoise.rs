@@ -1,25 +1,22 @@
 //! Denoise + tone-map: turning a raw accumulation-buffer running sum into a displayable
 //! RGBA byte buffer, with or without the À-Trous denoiser applied.
 //!
-//! The denoiser ([`denoise_and_tonemap_frame`], [`FirstHitSnapshot`], [`DenoiseScratch`])
+//! The denoiser (`denoise_and_tonemap_frame`, [`FirstHitSnapshot`], [`DenoiseScratch`])
 //! lives in `pleochroma::renderer::frame_denoise`, so a coordinator can stream the same
-//! denoised picture. It is re-exported here for the GUI call sites.
+//! denoised picture. Its input types are re-exported here for the GUI call sites.
 //! `tests::gui_path_matches_the_pinned_pleochroma_hash` checks the GUI's own route against
 //! the same pinned hash.
 
 use glam::Vec3;
 use pleochroma::renderer::tonemap::tonemap_to_rgba;
 
-pub use pleochroma::renderer::frame_denoise::{
-    DenoiseScratch, FirstHitSnapshot, denoise_and_tonemap_frame,
-};
+pub use pleochroma::renderer::frame_denoise::{DenoiseScratch, FirstHitSnapshot};
 
 /// Tone-maps `accum_buffer`'s running average with no denoising.
 ///
-/// The render loop uses it instead of [`denoise_and_tonemap_frame`] when
-/// `RenderContext::denoise_enabled` is off, and
-/// `gui::remote::orchestrator::compositing::render_merged_frame` uses it for remote images. Mirrors
-/// the export path's tone-map, which is private to `export_thread`.
+/// Used for the pictures of a remote render (`gui::remote::orchestrator`) when the denoiser is
+/// off or the picture has no guides. The display thread computes the same average itself,
+/// straight into its frame buffer (`DisplayWork::render_rgba`).
 #[must_use]
 pub fn tonemap_running_average(
     width: u32,
@@ -39,10 +36,12 @@ pub fn tonemap_running_average(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pleochroma::optics::raytracer::xyz_to_srgb_gamma;
+    use pleochroma::{
+        optics::raytracer::xyz_to_srgb_gamma, renderer::frame_denoise::denoise_and_tonemap_frame,
+    };
 
-    /// The GUI's own denoise route -- `GuideCache::ensure` for the guides, then the
-    /// re-exported `denoise_and_tonemap_frame` -- on the fixture of
+    /// The GUI's own denoise route -- `GuideCache::ensure` for the guides, then
+    /// `denoise_and_tonemap_frame` -- on the fixture of
     /// `pleochroma::renderer::frame_denoise`'s pin test (24x16 round brilliant at pose
     /// `(0.60, 0.45, 2.4)`, 3 samples, the same formula-built sum) must produce that
     /// test's pinned bytes.

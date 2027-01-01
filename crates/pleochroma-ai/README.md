@@ -22,6 +22,24 @@ Both environments accept `ObjectiveFidelity::{Fast, Full}`, lighting, an optiona
 
 Observations carry the three-point absorption summaries, material path scale combined with measured stone width, scattering and target lighting as before, plus the full per-axis spectra and frame of layout 7. Zoning, inclusions, scattering transport, edge rounding and polish grades are not evaluated by the analytical objective (`material_scope_notes` lists them for a corpus). The legacy scalar scattering feature is retained, but does not make the teacher simulate scattering.
 
+### Ordered steps and parallel teachers
+
+Both tasks use `GemstoneRlEnv::step_scaled` and `oracle_outcome` for direct, ordered
+first-improvement scale searches. Invalid scales are skipped. A policy step with no usable
+scale falls back to one unit scale. The slope oracle returns its empty outcome in that case.
+Parallelism is available across independent slots, teacher probe sides and independent
+candidates in teacher-label phases. A single first-improvement search processes its scales
+serially for every pool width. Compatibility `*_with` and `*_adaptive` methods are marked
+deprecated from 0.13, with removal proposed for 0.14. Their flags are ignored and callbacks
+are never invoked. The staged compatibility methods use the same serial ordering.
+
+`StepInfo::attempted_scales` counts usable scales actually visited. `evaluations` counts
+candidates sent to the scorer, including scorer failures. An unchanged candidate or a
+pre-scoring refusal can visit a scale without a call. `speculative_evaluations` is zero.
+An attempted first-scale win uses one attempt and one score. Three scored refusals use
+three attempts and three scores. Neither count changes when other workers become idle.
+Historical records can lack attempts or have saturated the older evaluation count.
+
 The PPO score already includes the explicit shape target. Its default reward gives no additional penalty for moving away from the starting silhouette. A custom reward can opt into that additional regularizer through `env::reward::RewardConfig::shape_drift_weight`.
 
 ## Models and training
@@ -30,7 +48,15 @@ The network predicts per-tier component slopes and adds a learned action residua
 
 The teacher keeps derivative labels separate from behavior labels. It compares verified coordinate winners with canonicalized gradient line-search candidates; if none improves, it tries at most eight additional coordinate and paired candidates on two deterministically ranked tiers. A selected action stores the finite raw command verified at the first usable configured rollout scale. A custom line search starting at a non-unit scale rechecks coordinate winners under that scale, including the step and angle bounds. An unsuccessful search has no action label; it does not teach that zero movement is optimal. All candidates retain meet-preservation and scoring gates.
 
-Imitation trains component Huber loss plus masked Huber and bounded-direction losses on the verified squashed action, and gain regression. Verified zero action coordinates are supervised. When a fresh bounded teacher search finds no winner, a separately observed rollout proposal can provide a positive action or a directional rejection. Unobserved actions remain masked. Measured-flat component slopes (`|slope| <= 1e-4` points per degree) and bounded-search-miss gains are masked, not supervised as zeros (imitation objective revision 5): a flat finite difference carries no direction information and only dilutes the gradient of the informative entries. Each loss term is averaged over its supported samples, so a design with many tiers does not contribute more gradient weight than a small one; the raw per-entry MSE and cosine remain diagnostics. Every term also reports its zero-prediction baseline (`zero_loss`, `zero_sens`, `zero_action`, `zero_gain` in `ImitationMetrics`), so a collapsed run is visible in the telemetry. The shared Adam optimizer accepts an optional L2 `weight_decay` and an `lr_floor` (`training::PpoConfig`/`ImitationConfig`, CLI `--weight-decay` / `--lr-floor`), both recorded in the trainer's recovery identity. Layout 7 supplies the bounded constraint programs and spectra described above. It still uses f32 inputs, has explicit capacity limits, and represents the analytical scoring model, not arbitrary spectral path-tracing physics. Input coverage does not establish learned accuracy; that requires held-out evaluation.
+Imitation fits component Huber, masked action Huber, bounded direction discrepancy and
+teacher gain. Verified stationary coordinates can contribute to the action term. Measured-flat
+slopes and bounded-search misses carry no derivative or gain supervision, respectively.
+When the teacher finds no winner, a separately observed rollout proposal can supply a positive
+action or a directional rejection. Only a logical mini-batch with support for an enabled loss
+term can advance Adam. The statistics record support and zero-prediction baselines.
+See [imitation objective and replay](../../apps/pleochroma-trainer/IMITATION.md) for term masks,
+denominators, revisions, logical batch slicing and recovery. The analytical model and bounded
+input representation require held-out endpoints to assess learned accuracy.
 
 Training is driven by the separate `pleochroma-trainer` package. This crate contains no catalogue database integration or desktop UI hookup. The trainer configures objective, fidelity, lighting, shape target and material conditions before constructing environments.
 
@@ -38,8 +64,14 @@ Training is driven by the separate `pleochroma-trainer` package. This crate cont
 
 `RlOptimizerModel::optimize` returns cut-core's optimizer result after endpoint scoring. `RlRetargetModel::retarget_certified` returns a `CertifiedRetargetResult` containing the proposal, materialized design, exact angles and masts, and original-relative preservation facts. The compatibility `retarget` method also carries the solved angles and masts in its proposal. `score_design_at_fidelity` measures a materialized design without rebuilding or recapturing an environment.
 
-Rollout fidelity and endpoint/report fidelity are separate settings. The package guarantees shared scoring semantics and preservation certification; it makes no empirical claim about training speed or model quality.
-
+Rollout fidelity and endpoint/report fidelity are separate settings. Endpoint scoring
+applies shared objective semantics and checks original preservation. The default
+`InferenceConfig::stall_steps` is eight consecutive rejections. An accepted step resets
+the streak, and zero disables the cutoff. The policy recomputes from each new observation.
+Episode progress can change the next proposal while the accepted geometry remains fixed,
+so changing the cutoff can change the reachable result. Per-step candidate cost is bounded
+by the count of usable scales, using one when none is usable. The implementation uses
+overflow-safe arithmetic for this bound. Endpoint scoring is separate from step counts.
 
 ## Native environment acceleration
 
@@ -65,7 +97,10 @@ limits use counted CPU fallbacks. CUDA failures never silently retry on CPU. Cou
 actual execution and fallback work instead of treating the CUDA neural-backend label as proof
 that all work ran on GPU.
 
-CUDA float arithmetic is not claimed bit-identical to the CPU reference. Recovery artifacts
-record environment arithmetic provenance, and ignored device regressions cover reference
-optics, batched tone and end-to-end preserved projections. These must be run on the target GPU;
-no empirical correctness, throughput or utilization claim follows from source inspection alone.
+Recovery artifacts record environment arithmetic and contract provenance. The
+[active revision table](../../apps/pleochroma-trainer/THROUGHPUT_DIAGNOSTICS.md#active-built-in-revisions)
+lists the built-in contracts. The [projection guide](../../apps/pleochroma-trainer/PROJECTION.md)
+covers the proof-only screens, deferred search budget and independently certified fallback
+cache. Use the ignored target-device regressions for reference optics, batched tone and
+end-to-end preserved projection comparisons. Hardware throughput and CPU/CUDA agreement
+depend on the measured workload and backend.

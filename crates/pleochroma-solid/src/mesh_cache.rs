@@ -1,6 +1,6 @@
 //! Caches one [`SolidMesh`] build against the plane arrangement it was built from.
 //!
-//! It also keeps a one-time [`raster::simplify_ring`] pass over every facet, so redraws
+//! It also keeps a one-time [`crate::raster::simplify_ring`] pass over every facet, so redraws
 //! with the same planes (an orbit drag, say) never re-solve or re-simplify the mesh.
 //!
 //! Independent of every editor type: [`MeshCache::get_or_build`] takes a plain
@@ -10,51 +10,111 @@
 //!
 //! # Cache key
 //!
-//! One entry only: a redraw always wants the current design. The key is FNV-1a over every
-//! plane's `f32` bit pattern in slice order. `Vec3`/`f32` do not implement `Hash`, so
-//! [`hash_planes`] hashes `to_bits()` directly. FNV-1a is fixed, so keys reproduce across
-//! runs.
+//! One entry only: a redraw always wants the current design. The entry is identified by
+//! the stone's byte stream ([`stone_bytes`]): the plane and tool counts, every plane's
+//! `f32` bit pattern in slice order, then the tools' fields. `Vec3`/`f32` do not implement
+//! `Hash`, so the bits are streamed directly. The key is the FNV-1a hash of that stream
+//! ([`fnv1a_64`]); FNV-1a is fixed, so keys reproduce across runs.
+//!
+//! The key only finds the entry. A hit also compares the stream the entry was stored with,
+//! so two different stones whose keys collide never share a mesh. The stream starts with
+//! the counts, so a plane list can never read as the planes plus tools of another stone.
 //!
 //! A concave stone ([`StoneGeometryBuf`] with tools) keys on
-//! [`StoneGeometryBuf::cache_key`], which continues the same FNV stream over the tool
-//! bytes. With no tools it equals the planar key, so a tool-free stone shares the slot.
+//! [`StoneGeometryBuf::cache_key`], the same stream with its tool bytes. With no tools it
+//! equals the planar key, so a tool-free stone shares the slot.
 
-use super::{preview::StoneGeometryBuf, raster};
+#[cfg(test)]
+use super::raster;
+use crate::stone::{StoneGeometryBuf, planar_words, stone_bytes};
+use extent::MarkerMemo;
 use glam::{DVec3, Vec3};
 use pleochroma::geometry::{
     ToolPrimitive,
-    stone_metrics::{SolidMesh, SolidStatus, build_solid_mesh_geom},
+    stone_metrics::{SolidIncompleteReason, SolidMesh, SolidStatus, build_solid_mesh_geom_owned},
 };
-use std::sync::Arc;
+use std::{
+    cell::Cell,
+    sync::{Arc, Mutex},
+};
 
-/// The 64-bit FNV-1a hash of `bytes` (offset basis `0xcbf29ce484222325`, prime
-/// `0x100000001b3`).
+thread_local! {
+    /// How many [`CachedMesh`] entries this thread has built, see [`cached_meshes_built`].
+    static BUILT: Cell<u64> = const { Cell::new(0) };
+}
+
+/// How many [`CachedMesh`] entries the calling thread has built so far.
 ///
-/// A fixed, fully-specified algorithm, so a hash is reproducible across runs and
-/// machines. It consumes the bytes as a stream, so a caller hashing several fields
-/// builds no intermediate buffer; a slice is passed as `bytes.iter().copied()`.
+/// A test takes the
+/// difference around a call to show how many meshes the call prepared (a copy of the mesh and
+/// its rings each time): the count of one thread, so concurrent tests do not disturb it.
 #[must_use]
-pub fn fnv1a_64(bytes: impl IntoIterator<Item = u8>) -> u64 {
-    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-    const FNV_PRIME: u64 = 0x0100_0000_01b3;
-    bytes.into_iter().fold(FNV_OFFSET, |hash, byte| {
-        (hash ^ u64::from(byte)).wrapping_mul(FNV_PRIME)
+pub fn cached_meshes_built() -> u64 {
+    BUILT.with(Cell::get)
+}
+
+mod extent;
+mod parts;
+mod status;
+
+pub use crate::stone::fnv1a_64;
+pub(crate) use extent::MeshExtent;
+#[cfg(test)]
+pub(crate) use extent::{EXTENT_MEASURES, MARKER_RESOLVES};
+pub(crate) use parts::{MeshParts, PreparedView};
+pub use status::{degenerate_sentence, too_many_facets_sentence, unbounded_sentence};
+
+/// The shared message when solid reconstruction cannot classify the geometry.
+#[must_use]
+pub fn incomplete_sentence(reason: SolidIncompleteReason) -> String {
+    format!("Solid reconstruction did not finish ({reason}).")
+}
+
+/// The key of a tool-free arrangement given as `n . x <= m` tuples; equal to
+/// [`StoneGeometryBuf::cache_key`] of the same planes.
+fn hash_planes(planes: &[(Vec3, f32)], preform_planes: usize) -> u64 {
+    fnv1a_64(stone_bytes(planar_words(planes), &[], preform_planes))
+}
+
+/// One facet's ring after [`crate::raster::simplify_ring`] has collapsed it to its true
+/// corners -- built once per cache miss, consumed every frame by `render_prepared`.
+///
+/// The facet id is a `u32` here, converted once when the cache entry is built
+/// ([`CachedMesh::build`] refuses a mesh whose ids do not fit): every pick id, mark lookup and
+/// label spot downstream reads it as is.
+type PreparedRing = (u32, Vec<DVec3>);
+
+/// A mesh with more facets than a facet id (a `u32`, shifted by one in the pick buffers) can
+/// number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FacetCountError {
+    /// The number of facets the mesh would need ids for.
+    pub facets: usize,
+}
+
+impl std::fmt::Display for FacetCountError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "a mesh of {} facets has more facets than a facet id can number",
+            self.facets
+        )
+    }
+}
+
+impl std::error::Error for FacetCountError {}
+
+/// The facet ids `0..facet_count` as `u32`s, with room for the `+ 1` of a pick buffer entry:
+/// the count itself must fit a `u32`.
+///
+/// # Errors
+///
+/// [`FacetCountError`] when `facet_count` does not fit a `u32`.
+pub fn check_facet_count(facet_count: usize) -> Result<u32, FacetCountError> {
+    u32::try_from(facet_count).map_err(|_| FacetCountError {
+        facets: facet_count,
     })
 }
-
-/// FNV-1a over every plane's `f32` bit pattern, in slice order -- see this module's
-/// doc comment for why a bitwise hash rather than `std::hash::Hash`.
-fn hash_planes(planes: &[(Vec3, f32)]) -> u64 {
-    fnv1a_64(planes.iter().flat_map(|&(normal, offset)| {
-        [normal.x, normal.y, normal.z, offset]
-            .into_iter()
-            .flat_map(|component| component.to_bits().to_le_bytes())
-    }))
-}
-
-/// One facet's ring after [`raster::simplify_ring`] has collapsed it to its true
-/// corners -- built once per cache miss, consumed every frame by `render_prepared`.
-type PreparedRing = (usize, Vec<DVec3>);
 
 /// Two simplified-ring corners closer than this (world units) are one corner in
 /// [`CachedMesh::corner_points`].
@@ -64,28 +124,40 @@ const CORNER_MERGE_EPS: f64 = 1e-6;
 /// [`CORNER_MERGE_EPS`]. Deterministic: the points are sorted by `(x, y, z)` and
 /// each is compared only against the already-accepted corners whose `x` lies within
 /// the merge distance (no hashing, so no iteration-order dependence).
-fn distinct_corners(rings: &[PreparedRing]) -> Vec<Vec3> {
-    let mut points: Vec<DVec3> = rings
+/// Each ring vertex contributes its facet id only to the corner it merges into.
+fn distinct_corners(rings: &[PreparedRing]) -> (Vec<Vec3>, Vec<Vec<u32>>) {
+    let mut points: Vec<_> = rings
         .iter()
-        .flat_map(|(_, ring)| ring.iter().copied())
+        .flat_map(|(id, ring)| ring.iter().map(move |&point| (point, *id)))
         .collect();
-    points.sort_by(|a, b| {
+    points.sort_by(|(a, _), (b, _)| {
         a.x.total_cmp(&b.x)
             .then(a.y.total_cmp(&b.y))
             .then(a.z.total_cmp(&b.z))
     });
-    let mut corners: Vec<DVec3> = Vec::new();
-    for point in points {
+    let merge_distance_squared = CORNER_MERGE_EPS * CORNER_MERGE_EPS;
+    let mut corners: Vec<(DVec3, Vec<u32>)> = Vec::new();
+    for (point, id) in points {
         let duplicate = corners
-            .iter()
+            .iter_mut()
             .rev()
-            .take_while(|corner| point.x - corner.x <= CORNER_MERGE_EPS)
-            .any(|corner| corner.distance_squared(point) <= CORNER_MERGE_EPS * CORNER_MERGE_EPS);
-        if !duplicate {
-            corners.push(point);
+            .take_while(|(corner, _)| point.x - corner.x <= CORNER_MERGE_EPS)
+            .find(|(corner, _)| corner.distance_squared(point) <= merge_distance_squared);
+        if let Some((_, facets)) = duplicate {
+            facets.push(id);
+        } else {
+            corners.push((point, vec![id]));
         }
     }
-    corners.into_iter().map(DVec3::as_vec3).collect()
+    corners
+        .into_iter()
+        .map(|(point, mut facets)| {
+            // Several pieces of one facet can meet here.
+            facets.sort_unstable();
+            facets.dedup();
+            (point.as_vec3(), facets)
+        })
+        .unzip()
 }
 
 /// `facet_centroids[facet_id]` for every one of `plane_count` planes: the arithmetic
@@ -94,7 +166,7 @@ fn distinct_corners(rings: &[PreparedRing]) -> Vec<Vec3> {
 fn facet_centroids_of(rings: &[PreparedRing], plane_count: usize) -> Vec<Option<Vec3>> {
     let mut centroids = vec![None; plane_count];
     for (facet_id, ring) in rings {
-        if let Some(slot) = centroids.get_mut(*facet_id) {
+        if let Some(slot) = centroids.get_mut(*facet_id as usize) {
             let sum: DVec3 = ring.iter().copied().sum();
             *slot = Some((sum / ring.len() as f64).as_vec3());
         }
@@ -111,7 +183,7 @@ fn facet_centroids_of(rings: &[PreparedRing], plane_count: usize) -> Vec<Option<
 fn largest_piece_centroids(rings: &[PreparedRing], facet_count: usize) -> Vec<Option<Vec3>> {
     let mut best: Vec<Option<(f64, Vec3)>> = vec![None; facet_count];
     for (facet_id, ring) in rings {
-        let Some(slot) = best.get_mut(*facet_id) else {
+        let Some(slot) = best.get_mut(*facet_id as usize) else {
             continue;
         };
         let origin = ring[0];
@@ -150,49 +222,70 @@ pub struct CachedMesh {
     /// units), built once with the mesh and shared by `Arc` with every frame drawn
     /// from it.
     pub corner_points: Arc<Vec<Vec3>>,
+    /// For each entry in [`Self::corner_points`], the sorted, unique facet ids of
+    /// the simplified rings with a vertex there, in the rasterizer's numbering.
+    pub corner_facets: Arc<Vec<Vec<u32>>>,
     /// Facet id -> mean of that facet's simplified ring (`None` for a facet with no
     /// ring), one entry per facet (plane or tool) the mesh was built from; built
     /// once, `Arc`-shared. On a concave stone the ring is the facet's largest piece.
     pub facet_centroids: Arc<Vec<Option<Vec3>>>,
+    /// The flat normal of every facet, indexed by facet id (the planar path's normal source),
+    /// built once with the mesh.
+    pub(super) facet_normals: Vec<Option<DVec3>>,
+    /// How far the mesh reaches, measured once with the mesh.
+    pub(super) extent: MeshExtent,
+    /// The meet-point markers last asked for, with the facet pairs they were resolved from.
+    marker_memo: Mutex<MarkerMemo>,
 }
 
 impl CachedMesh {
-    pub(crate) fn build(mesh: SolidMesh, facet_count: usize) -> Self {
-        let mut dedup_scratch = Vec::new();
-        let mut rings = Vec::with_capacity(mesh.rings.len());
-        let mut ring_source = Vec::with_capacity(mesh.rings.len());
-        let mut edge_visible = mesh
-            .edge_visible
-            .as_ref()
-            .map(|_| Vec::with_capacity(mesh.rings.len()));
-        for (source, (facet_id, ring)) in mesh.rings.iter().enumerate() {
-            let mut simplified = Vec::new();
-            raster::simplify_ring(ring, &mut dedup_scratch, &mut simplified);
-            if simplified.len() >= 3 {
-                if let (Some(flags), Some(visible)) = (&mut edge_visible, &mesh.edge_visible) {
-                    flags.push(raster::simplified_edge_flags(
-                        ring,
-                        &simplified,
-                        visible.get(source).map_or(&[], Vec::as_slice),
-                    ));
-                }
-                ring_source.push(source);
-                rings.push((*facet_id, simplified));
-            }
-        }
-        let corner_points = Arc::new(distinct_corners(&rings));
-        let facet_centroids = Arc::new(if mesh.piece_normals.is_some() {
-            largest_piece_centroids(&rings, facet_count)
-        } else {
-            facet_centroids_of(&rings, facet_count)
-        });
-        Self {
+    /// The cache entry of a bare `mesh`, for a caller that keeps one mesh and draws it
+    /// repeatedly through the `*_prepared` entry points (the facet count is read off the
+    /// mesh's rings).
+    ///
+    /// # Errors
+    ///
+    /// [`FacetCountError`] when the mesh has more facets than a `u32` id can number.
+    pub fn from_mesh(mesh: SolidMesh) -> Result<Self, FacetCountError> {
+        let facet_count = mesh.rings.iter().map(|(id, _)| id + 1).max().unwrap_or(0);
+        Self::build(mesh, facet_count)
+    }
+
+    /// Prepares `mesh`, built from `facet_count` facets (planes plus tools): simplifies every
+    /// ring once and converts the facet ids to `u32` once.
+    ///
+    /// # Errors
+    ///
+    /// [`FacetCountError`] when the mesh has more facets than a `u32` id can number: the
+    /// largest id its rings or `facet_count` name does not fit.
+    pub(crate) fn build(mesh: SolidMesh, facet_count: usize) -> Result<Self, FacetCountError> {
+        let parts = MeshParts::of(&mesh, facet_count)?;
+        BUILT.with(|built| built.set(built.get() + 1));
+        let (corner_points, corner_facets) = distinct_corners(&parts.rings);
+        Ok(Self {
             mesh,
-            rings,
-            ring_source,
-            edge_visible,
-            corner_points,
-            facet_centroids,
+            rings: parts.rings,
+            ring_source: parts.ring_source,
+            edge_visible: parts.edge_visible,
+            corner_points: Arc::new(corner_points),
+            corner_facets: Arc::new(corner_facets),
+            facet_centroids: Arc::new(parts.facet_centroids),
+            facet_normals: parts.facet_normals,
+            extent: parts.extent,
+            marker_memo: Mutex::new(None),
+        })
+    }
+
+    /// What the rasterizer's fill pass reads of this entry.
+    pub(crate) fn view(&self) -> PreparedView<'_> {
+        PreparedView {
+            mesh: &self.mesh,
+            rings: &self.rings,
+            ring_source: &self.ring_source,
+            edge_visible: self.edge_visible.as_deref(),
+            facet_normals: &self.facet_normals,
+            facet_centroids: &self.facet_centroids,
+            extent: self.extent,
         }
     }
 
@@ -201,60 +294,102 @@ impl CachedMesh {
     ///
     /// The solver's origin is the centre every facet plane's offset is expressed
     /// against, so no separate centroid pass is needed. Sizes the orbit camera's
-    /// distance clamp (`camera_lighting::orbit_distance_bounds`) to the loaded design.
-    /// `0.0` for an empty mesh.
+    /// distance clamp ([`crate::preview::camera::orbit_distance_bounds`]) to the loaded design.
+    /// `0.0` for an empty mesh. Measured once, when the mesh is built.
     #[must_use]
-    pub fn bounding_radius(&self) -> f64 {
-        self.mesh
-            .positions
-            .iter()
-            .map(|position| position.length())
-            .fold(0.0_f64, f64::max)
+    pub const fn bounding_radius(&self) -> f64 {
+        self.extent.bounding_radius
     }
 }
 
-/// A finished cache slot: either the last successfully built [`CachedMesh`], or the
-/// [`SolidStatus`] explaining why the last attempt failed, so a caller can show a
-/// real reason instead of an empty viewport.
+/// What one build of a stone came to: a [`CachedMesh`], or the [`SolidStatus`] explaining
+/// why the arrangement does not close, so a caller can show a real reason instead of an
+/// empty viewport.
 #[derive(Debug)]
-enum CacheEntry {
-    Closed(CachedMesh),
+enum Outcome {
+    Closed(Box<CachedMesh>),
     Other(SolidStatus),
+    /// The stone closed, but with more facets than a facet id can number.
+    TooManyFacets,
 }
 
-/// Single-slot mesh cache keyed by [`hash_planes`] -- see this module's doc comment.
+/// The cache slot: an [`Outcome`] together with the stone it was built from.
 ///
-/// `last_closed` remembers the most recent [`SolidStatus::Closed`] build
-/// independently of `entry`, so a later arrangement that fails to close (a
-/// mid-keystroke [`SolidStatus::Unbounded`]/[`SolidStatus::Degenerate`] edit) can
-/// still hand back a real solid instead of blanking the viewport and discarding
-/// the last mesh this cache already built.
+/// `key` finds the entry; `identity` ([`stone_bytes`]) is what a hit must equal.
+#[derive(Debug)]
+struct CacheEntry {
+    key: u64,
+    identity: Vec<u8>,
+    outcome: Outcome,
+}
+
+/// Builds the [`Outcome`] of `widened` planes minus `tools`; `facet_count` is the plane
+/// count plus the tool count.
+fn build_outcome(
+    widened: &[(DVec3, f64)],
+    tools: &[ToolPrimitive],
+    facet_count: usize,
+    preform_planes: usize,
+) -> Outcome {
+    match build_solid_mesh_geom_owned(widened, tools, preform_planes) {
+        SolidStatus::Closed(mesh) => match CachedMesh::build(mesh, facet_count) {
+            Ok(cached) => Outcome::Closed(Box::new(cached)),
+            Err(FacetCountError { .. }) => Outcome::TooManyFacets,
+        },
+        other => Outcome::Other(other),
+    }
+}
+
+/// Single-slot mesh cache keyed by [`StoneGeometryBuf::cache_key`] -- see this module's doc
+/// comment.
+///
+/// [`Self::last_closed`] is the last mesh that closed, the current one included, or, while the CURRENT stone does not close, the closed one before it, so a
+/// later arrangement that fails to close (a mid-keystroke
+/// [`SolidStatus::Unbounded`]/[`SolidStatus::Degenerate`] edit) can still show the last
+/// closed solid. An incomplete reconstruction suppresses this fallback. It is
+/// `None` before the very first closed build and after [`Self::clear`].
 #[derive(Debug, Default)]
 pub struct MeshCache {
-    key: Option<u64>,
     entry: Option<CacheEntry>,
-    last_closed: Option<CachedMesh>,
+    previous_closed: Option<Box<CachedMesh>>,
+    builds: u64,
 }
 
 impl MeshCache {
-    /// Rebuilds only when `planes` hashes differently from the last call; otherwise
-    /// returns the cached mesh. Returns `None` when the arrangement is not
+    /// Rebuilds only when `planes` is a different arrangement from the last call;
+    /// otherwise returns the cached mesh. Returns `None` when the arrangement is not
     /// [`SolidStatus::Closed`], remembering the status for [`Self::status_message`]/
-    /// [`Self::status`], and stashing the outgoing `Closed` entry (if any) into
-    /// [`Self::last_closed`] first so it survives the failed rebuild.
+    /// [`Self::status`]. [`Self::last_closed`] can serve the previous mesh during ordinary edits.
     pub fn get_or_build(&mut self, planes: &[(Vec3, f32)]) -> Option<&CachedMesh> {
-        let key = hash_planes(planes);
-        self.get_or_build_keyed(key, planes.len(), &[], || {
-            planes
-                .iter()
-                .map(|&(n, m)| {
-                    (
-                        DVec3::new(f64::from(n.x), f64::from(n.y), f64::from(n.z)),
-                        f64::from(m),
-                    )
-                })
-                .collect()
-        })
+        self.get_or_build_with_preform(planes, 0)
+    }
+
+    /// [`Self::get_or_build`] for a stone whose leading `preform_planes` planes are the
+    /// rough's own: a cut plane lying in one of those walls owns the face (see
+    /// [`pleochroma::geometry::stone_metrics::build_solid_mesh_owned`]). The count is part of
+    /// the cache identity, and `0` is the plain rule with the same key as
+    /// [`Self::get_or_build`].
+    pub fn get_or_build_with_preform(
+        &mut self,
+        planes: &[(Vec3, f32)],
+        preform_planes: usize,
+    ) -> Option<&CachedMesh> {
+        self.lookup_or_build(
+            hash_planes(planes, preform_planes),
+            stone_bytes(planar_words(planes), &[], preform_planes),
+            || {
+                let widened: Vec<(DVec3, f64)> = planes
+                    .iter()
+                    .map(|&(n, m)| {
+                        (
+                            DVec3::new(f64::from(n.x), f64::from(n.y), f64::from(n.z)),
+                            f64::from(m),
+                        )
+                    })
+                    .collect();
+                build_outcome(&widened, &[], planes.len(), preform_planes)
+            },
+        )
     }
 
     /// [`Self::get_or_build`] for a stone that may carry concave tools.
@@ -267,65 +402,106 @@ impl MeshCache {
         self.get_or_build_geometry_keyed(geometry.cache_key(), geometry)
     }
 
-    /// [`Self::get_or_build_geometry`] with the caller's own `key`, which MUST be
+    /// [`Self::get_or_build_geometry`] with the caller's own `key`, which should be
     /// `geometry.cache_key()` of this very `geometry`.
     ///
     /// Lets a caller that already hashed the stone skip hashing the plane list again.
     /// A redraw looks the same stone up twice, to name an unbounded tier and to render it.
-    pub fn get_or_build_geometry_keyed(
+    /// A hit also compares the stone itself, so a wrong `key` costs a rebuild and never
+    /// returns another stone's mesh.
+    fn get_or_build_geometry_keyed(
         &mut self,
         key: u64,
         geometry: &StoneGeometryBuf,
     ) -> Option<&CachedMesh> {
-        self.get_or_build_keyed(
-            key,
-            geometry.as_geometry().facet_count(),
-            &geometry.tools,
-            || {
-                geometry
-                    .planes
-                    .iter()
-                    .map(|plane| plane.to_halfspace_f64())
-                    .collect()
-            },
-        )
+        self.lookup_or_build(key, geometry.identity_bytes(), || {
+            let widened: Vec<(DVec3, f64)> = geometry
+                .planes
+                .iter()
+                .map(|plane| plane.to_halfspace_f64())
+                .collect();
+            build_outcome(
+                &widened,
+                &geometry.tools,
+                geometry.as_geometry().facet_count(),
+                geometry.preform_plane_count,
+            )
+        })
     }
 
-    /// The shared body of both `get_or_build*` entry points: rebuild only when
-    /// `key` changed, keeping the outgoing `Closed` entry as `last_closed`.
-    fn get_or_build_keyed(
+    /// The shared body of every `get_or_build*` entry point: a hit needs the same `key`
+    /// and the same `identity` stream as the stored entry; otherwise `build` runs and
+    /// only then replaces the entry, so a panic inside it leaves the cache as it was.
+    fn lookup_or_build(
         &mut self,
         key: u64,
-        facet_count: usize,
-        tools: &[ToolPrimitive],
-        widened_planes: impl FnOnce() -> Vec<(DVec3, f64)>,
+        identity: impl Iterator<Item = u8> + Clone,
+        build: impl FnOnce() -> Outcome,
     ) -> Option<&CachedMesh> {
-        if self.key != Some(key) {
-            self.key = Some(key);
-            let new_entry = match build_solid_mesh_geom(&widened_planes(), tools) {
-                SolidStatus::Closed(mesh) => {
-                    CacheEntry::Closed(CachedMesh::build(mesh, facet_count))
-                }
-                other => CacheEntry::Other(other),
-            };
-            if let Some(CacheEntry::Closed(outgoing)) = self.entry.take() {
-                self.last_closed = Some(outgoing);
-            }
-            self.entry = Some(new_entry);
+        let hit = self.entry.as_ref().is_some_and(|entry| {
+            entry.key == key && entry.identity.iter().copied().eq(identity.clone())
+        });
+        if !hit {
+            self.builds = self.builds.saturating_add(1);
+            let outcome = build();
+            self.install(CacheEntry {
+                key,
+                identity: identity.collect(),
+                outcome,
+            });
         }
-        match self.entry.as_ref() {
-            Some(CacheEntry::Closed(cached)) => Some(cached),
+        match self.entry.as_ref().map(|entry| &entry.outcome) {
+            Some(Outcome::Closed(cached)) => Some(cached.as_ref()),
             _ => None,
         }
     }
 
-    /// The most recent [`Self::get_or_build`] call that actually closed, kept even
-    /// while the CURRENT `planes` do not -- a caller whose own `get_or_build` just
-    /// returned `None` can render this instead of blanking the viewport. `None`
-    /// only before the very first successful build.
+    /// Makes `entry` the current one. The outgoing mesh is kept as `previous_closed` when
+    /// it was closed and `entry` is not; a closed `entry` is the last closed mesh itself.
+    fn install(&mut self, entry: CacheEntry) {
+        let closed_now = matches!(entry.outcome, Outcome::Closed(_));
+        let outgoing = self.entry.replace(entry);
+        if closed_now {
+            self.previous_closed = None;
+        } else if let Some(CacheEntry {
+            outcome: Outcome::Closed(mesh),
+            ..
+        }) = outgoing
+        {
+            self.previous_closed = Some(mesh);
+        }
+    }
+
+    /// How many meshes this cache has built so far (a hit builds nothing). What a test
+    /// counts to show that a redraw reused the mesh instead of rebuilding it.
     #[must_use]
-    pub const fn last_closed(&self) -> Option<&CachedMesh> {
-        self.last_closed.as_ref()
+    pub const fn build_count(&self) -> u64 {
+        self.builds
+    }
+
+    /// Forgets the entry, its status and the last closed mesh: the next call builds, and
+    /// [`Self::last_closed`] is `None` until it closes. For a caller that moves to another
+    /// design, whose old stone must not be drawn as a stand-in for the new one.
+    pub fn clear(&mut self) {
+        self.entry = None;
+        self.previous_closed = None;
+    }
+
+    /// The latest closed mesh, including a held-over mesh during an ordinary invalid edit.
+    /// An incomplete rebuild suppresses the held-over mesh while that result is current.
+    #[must_use]
+    pub fn last_closed(&self) -> Option<&CachedMesh> {
+        match &self.entry {
+            Some(CacheEntry {
+                outcome: Outcome::Closed(mesh),
+                ..
+            }) => Some(mesh.as_ref()),
+            Some(CacheEntry {
+                outcome: Outcome::Other(SolidStatus::Incomplete { .. }),
+                ..
+            }) => None,
+            _ => self.previous_closed.as_deref(),
+        }
     }
 
     /// The raw [`SolidStatus`] behind the last [`Self::get_or_build`] failure, or
@@ -337,8 +513,11 @@ impl MeshCache {
     /// taking on that dependency itself (see the module doc comment).
     #[must_use]
     pub const fn status(&self) -> Option<&SolidStatus> {
-        match self.entry.as_ref() {
-            Some(CacheEntry::Other(status)) => Some(status),
+        match &self.entry {
+            Some(CacheEntry {
+                outcome: Outcome::Other(status),
+                ..
+            }) => Some(status),
             _ => None,
         }
     }
@@ -349,30 +528,22 @@ impl MeshCache {
     /// with a `Design` should prefer [`Self::status`], which can name the owning tiers.
     #[must_use]
     pub fn status_message(&self) -> String {
-        let Some(CacheEntry::Other(status)) = self.entry.as_ref() else {
-            return String::new();
-        };
-        match status {
-            // The builder can report an open arrangement without naming a plane: say so
-            // instead of printing an empty list.
-            SolidStatus::Unbounded { escaping } if escaping.is_empty() => {
-                "Unbounded: the planes do not close the solid.".to_string()
+        match self.entry.as_ref().map(|entry| &entry.outcome) {
+            // No design here to name an escaping plane's tier: the sentence names none (the
+            // preview's own status does, through the facet provenance).
+            Some(Outcome::Other(SolidStatus::Unbounded { .. })) => status::unbounded_sentence(&[]),
+            Some(Outcome::Other(SolidStatus::Incomplete { reason })) => {
+                incomplete_sentence(*reason)
             }
-            SolidStatus::Unbounded { escaping } => {
-                format!("Unbounded: plane(s) {escaping:?} never close the solid.")
+            Some(Outcome::Other(SolidStatus::Degenerate { vertex_count, .. })) => {
+                status::degenerate_sentence(*vertex_count)
             }
-            SolidStatus::Degenerate {
-                vertex_count,
-                volume,
-            } => {
-                let volume_text =
-                    volume.map_or_else(|| "non-finite".to_string(), |v| format!("{v:.4}"));
-                format!(
-                    "Degenerate: only {vertex_count} distinct vertex(es), volume {volume_text}."
-                )
+            Some(Outcome::TooManyFacets) => status::too_many_facets_sentence(),
+            // A closed stone has nothing to explain, and a `Closed` status is never stored as
+            // `Other`.
+            Some(Outcome::Closed(_) | Outcome::Other(SolidStatus::Closed(_))) | None => {
+                String::new()
             }
-            // Unreachable in practice; kept total rather than `unreachable!()`.
-            SolidStatus::Closed(_) => String::new(),
         }
     }
 }
@@ -418,7 +589,7 @@ mod tests {
     fn cache_key_equals_the_planar_key_when_tools_are_empty() {
         let planes = box_planes(0.6);
         let planar = StoneGeometryBuf::from_halfspaces(&planes);
-        assert_eq!(planar.cache_key(), hash_planes(&planes));
+        assert_eq!(planar.cache_key(), hash_planes(&planes, 0));
         assert_eq!(planar.halfspaces(), planes, "the plane conversion is exact");
 
         let grooved = grooved_box();
@@ -439,16 +610,22 @@ mod tests {
     fn a_tool_free_geometry_shares_the_planar_cache_slot() {
         let mut cache = MeshCache::default();
         let planes = box_planes(0.6);
-        let planar = cache.get_or_build(&planes).unwrap().mesh.positions.clone();
+        let planar = cache.get_or_build(&planes).unwrap();
+        let planar_address = std::ptr::from_ref(planar);
+        let planar_positions = planar.mesh.positions.clone();
         let geometry = StoneGeometryBuf::from_halfspaces(&planes);
         let via_geometry = cache.get_or_build_geometry(&geometry).unwrap();
-        assert_eq!(via_geometry.mesh.positions, planar);
+        assert_eq!(via_geometry.mesh.positions, planar_positions);
         assert!(via_geometry.mesh.piece_normals.is_none());
         assert!(
-            cache.last_closed().is_none(),
-            "the same key is a hit, not a rebuild"
+            std::ptr::eq(via_geometry, planar_address),
+            "the same stone is a hit: the very mesh the first call built"
         );
     }
+
+    mod facet_count_tests;
+    mod identity_tests;
+    mod timing;
 
     #[test]
     fn a_grooved_box_builds_a_concave_mesh_with_one_centroid_per_facet() {
@@ -470,16 +647,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn identical_planes_reuse_the_cached_mesh() {
-        let mut cache = MeshCache::default();
-        let planes = box_planes(0.6);
-        let first_vertex_count = cache.get_or_build(&planes).unwrap().mesh.positions.len();
-        // A second call with bit-identical planes must be a cache hit.
-        let second_vertex_count = cache.get_or_build(&planes).unwrap().mesh.positions.len();
-        assert_eq!(first_vertex_count, second_vertex_count);
-        assert!(first_vertex_count > 0);
-    }
+    // The reuse of the cached mesh for identical planes is asserted by build count and by
+    // identity in `identity_tests::identical_planes_are_a_hit_by_identity`.
 
     #[test]
     fn changed_planes_rebuild_a_different_mesh() {
@@ -502,228 +671,5 @@ mod tests {
         );
     }
 
-    #[test]
-    fn non_closed_status_yields_none_and_is_remembered() {
-        let mut cache = MeshCache::default();
-        assert!(cache.get_or_build(&unbounded_planes()).is_none());
-        assert!(
-            cache.status_message().contains("Unbounded"),
-            "got: {}",
-            cache.status_message()
-        );
-
-        assert!(cache.get_or_build(&box_planes(0.6)).is_some());
-        assert_eq!(cache.status_message(), "");
-    }
-
-    /// A build that stops closing must not lose the last real solid this cache
-    /// already had -- `last_closed` should keep handing it back across any number
-    /// of consecutive failing rebuilds, until a NEW closed build replaces it.
-    #[test]
-    fn last_closed_survives_a_failing_rebuild() {
-        let mut cache = MeshCache::default();
-        assert!(cache.last_closed().is_none());
-
-        let closed_vertex_count = cache
-            .get_or_build(&box_planes(0.6))
-            .unwrap()
-            .mesh
-            .positions
-            .len();
-        assert!(cache.get_or_build(&unbounded_planes()).is_none());
-        assert!(cache.status().is_some(), "the failure must be remembered");
-        let last_closed = cache
-            .last_closed()
-            .expect("the earlier closed build must still be available");
-        assert_eq!(last_closed.mesh.positions.len(), closed_vertex_count);
-
-        // A second, DIFFERENT failing arrangement must not clear `last_closed` --
-        // only a fresh Closed build should ever replace it.
-        let other_unbounded_planes = vec![(Vec3::Y, 1.0), (Vec3::NEG_Y, 1.0)];
-        assert!(cache.get_or_build(&other_unbounded_planes).is_none());
-        assert_eq!(
-            cache
-                .last_closed()
-                .expect("still available after a second failure")
-                .mesh
-                .positions
-                .len(),
-            closed_vertex_count
-        );
-    }
-
-    /// A unit cube's own farthest vertex is at `(1,1,1)`, radius `sqrt(3)` --
-    /// confirms `bounding_radius` measures from the origin against every vertex,
-    /// not just one axis's own half-extent.
-    #[test]
-    fn bounding_radius_is_the_farthest_vertex_from_the_origin() {
-        let mut cache = MeshCache::default();
-        let cached = cache.get_or_build(&box_planes(1.0)).unwrap();
-        assert!((cached.bounding_radius() - 3.0_f64.sqrt()).abs() < 1e-9);
-    }
-
-    /// A unit cube's eight corners are each shared by three facets, so the merged
-    /// corner list must hold exactly eight points; every face centre sits on its axis.
-    #[test]
-    fn a_cube_has_eight_corner_points_and_six_face_centroids() {
-        let mut cache = MeshCache::default();
-        let planes = box_planes(1.0);
-        let cached = cache.get_or_build(&planes).unwrap();
-        assert_eq!(cached.corner_points.len(), 8);
-        for corner in cached.corner_points.iter() {
-            assert!(
-                (corner.abs() - Vec3::ONE).abs().max_element() < 1e-5,
-                "every cube corner is (+-1, +-1, +-1), got {corner:?}"
-            );
-        }
-        assert_eq!(cached.facet_centroids.iter().flatten().count(), 6);
-        for (facet_id, &(normal, offset)) in planes.iter().enumerate() {
-            let centroid = cached.facet_centroids[facet_id].expect("every cube face has a ring");
-            assert!(
-                (centroid - normal * offset).length() < 1e-5,
-                "facet {facet_id} centroid {centroid:?}"
-            );
-        }
-    }
-
-    /// `facet_centroids` is indexed by plane, so its length is the plane count; a
-    /// plane that never touches the solid has no ring and no centroid.
-    #[test]
-    fn a_plane_cut_away_entirely_has_no_centroid() {
-        let mut cache = MeshCache::default();
-        let mut planes = box_planes(1.0);
-        planes.push((Vec3::X, 5.0));
-        let cached = cache.get_or_build(&planes).unwrap();
-        assert_eq!(cached.facet_centroids.len(), planes.len());
-        assert_eq!(cached.facet_centroids.len(), 7);
-        assert!(cached.facet_centroids[6].is_none());
-        assert!(cached.facet_centroids[..6].iter().all(Option::is_some));
-        assert_eq!(cached.corner_points.len(), 8);
-    }
-
-    fn rbc_planes_f64() -> Vec<(DVec3, f64)> {
-        use pleochroma::geometry::{cuts::StandardGemCuts, plane::GpuFacetPlane};
-        StandardGemCuts::standard_round_brilliant()
-            .into_iter()
-            .map(GpuFacetPlane::to_halfspace_f64)
-            .collect()
-    }
-
-    #[test]
-    fn render_prepared_is_pixel_identical_to_render_on_rbc_445() {
-        let planes = rbc_planes_f64();
-        let mesh = match build_solid_mesh(&planes) {
-            SolidStatus::Closed(mesh) => mesh,
-            other => panic!("RBC-445 must close: {other:?}"),
-        };
-        let prepared = CachedMesh::build(mesh.clone(), planes.len());
-        let camera = Camera::new(0.6, 0.35, 3.0, 42.0);
-        let style = SolidStyle::default();
-
-        let mut rasterizer_render = SolidRasterizer::new(200, 150);
-        rasterizer_render.render(&mesh, &camera, &style);
-
-        let mut rasterizer_prepared = SolidRasterizer::new(200, 150);
-        rasterizer_prepared.render_prepared(&prepared, &camera, &style);
-
-        assert_eq!(
-            rasterizer_render.color, rasterizer_prepared.color,
-            "render_prepared must produce the exact same pixels as render"
-        );
-        assert_eq!(rasterizer_render.pick, rasterizer_prepared.pick);
-    }
-
-    /// The CrackOtto-Step design, read from the design library (`pleochroma_vault::test_designs`;
-    /// `None` when it is missing, and the test skips); mirrors `raster/tests.rs`'s
-    /// `crackotto_step_planes` helper (one `ScaleReference` bootstrap per block, since every
-    /// tier in this design is meet-derived).
-    ///
-    /// `#[cfg(not(target_arch = "wasm32"))]`: its only caller
-    /// (`timing_cache_build_and_render_prepared_103_tier`) is gated the same way.
-    #[cfg(not(target_arch = "wasm32"))]
-    fn crackotto_step_planes() -> Option<Vec<(DVec3, f64)>> {
-        use pleochroma::geometry::meet_solver;
-        let text = pleochroma_vault::test_designs::asc(
-            pleochroma_vault::test_designs::TestDesign::CrackOttoStep,
-        )?;
-        let schedule = pleochroma_formats::asc::parse_asc(&text).expect("fixture must parse");
-        let mut inputs = meet_solver::meet_tier_inputs_from_asc(&schedule);
-        let blocks = meet_solver::classify_blocks(&inputs);
-        for block in [
-            meet_solver::Block::Crown,
-            meet_solver::Block::Pavilion,
-            meet_solver::Block::Girdle,
-        ] {
-            let anchored = inputs.iter().zip(&blocks).any(|(t, &b)| {
-                b == block && matches!(t.constraint, meet_solver::MeetConstraint::ScaleReference(_))
-            });
-            if anchored {
-                continue;
-            }
-            if let Some(i) = (0..inputs.len()).find(|&i| blocks[i] == block) {
-                inputs[i].constraint =
-                    meet_solver::MeetConstraint::ScaleReference(schedule.tiers[i].mast);
-            }
-        }
-        let normals = meet_solver::tier_instance_normals(schedule.gear_teeth_abs(), &inputs);
-        let solved = meet_solver::solve_meet_points(schedule.gear_teeth_abs(), &inputs);
-        Some(
-            normals
-                .iter()
-                .zip(solved.iter().map(|s| s.mast))
-                .flat_map(|(ns, m)| ns.iter().map(move |&n| (n, m)))
-                .collect(),
-        )
-    }
-
-    /// Timing measurement, not a correctness check. Gated off `wasm32` (on top of
-    /// `#[ignore]`) because `Instant::now` panics on `wasm32-unknown-unknown` (see the
-    /// crate README).
-    #[cfg(not(target_arch = "wasm32"))]
-    #[test]
-    #[ignore = "timing measurement, not a correctness check -- run with \
-                --release --ignored --nocapture"]
-    fn timing_cache_build_and_render_prepared_103_tier() {
-        let Some(planes) = crackotto_step_planes() else {
-            return;
-        };
-        let mesh = match build_solid_mesh(&planes) {
-            SolidStatus::Closed(mesh) => mesh,
-            other => panic!("CrackOtto-Step must close: {other:?}"),
-        };
-
-        let build_start = std::time::Instant::now();
-        let prepared = CachedMesh::build(mesh.clone(), planes.len());
-        let build_elapsed = build_start.elapsed();
-        println!(
-            "CrackOtto-Step (103 tiers) cache build (simplify {} facets): {build_elapsed:?} \
-             (target < 10 ms, else move to the worker thread -- which it already runs on)",
-            prepared.rings.len()
-        );
-
-        let camera = Camera::new(0.6, 0.35, 3.0, 42.0);
-        let style = SolidStyle::default();
-
-        let mut plain = SolidRasterizer::new(800, 600);
-        plain.render(&mesh, &camera, &style); // warm-up
-        let iters = 100u32;
-        let start = std::time::Instant::now();
-        for _ in 0..iters {
-            plain.render(&mesh, &camera, &style);
-        }
-        let render_per_frame = start.elapsed() / iters;
-
-        let mut fast = SolidRasterizer::new(800, 600);
-        fast.render_prepared(&prepared, &camera, &style); // warm-up
-        let start = std::time::Instant::now();
-        for _ in 0..iters {
-            fast.render_prepared(&prepared, &camera, &style);
-        }
-        let prepared_per_frame = start.elapsed() / iters;
-
-        println!(
-            "CrackOtto-Step (103 tiers) 800x600: render {render_per_frame:?}/frame, \
-             render_prepared {prepared_per_frame:?}/frame (must not be slower)"
-        );
-    }
+    mod state_tests;
 }

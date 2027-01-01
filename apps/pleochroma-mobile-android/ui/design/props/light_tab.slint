@@ -159,7 +159,7 @@ component HdrCard inherits Card {
                     alignment: center;
 
                     TonalButton {
-                        text: PropsModel.hdr-busy ? "Reading..." : "Choose\u{2026}";
+                        text: PropsModel.hdr-busy ? "Reading..." : "Choose...";
                         accessible-label: PropsModel.hdr-busy ? "Reading..." : (PropsModel.hdr-available ? "Replace Map" : "Import Map");
                         enabled: !PropsModel.hdr-busy;
                         clicked => {
@@ -203,7 +203,7 @@ component LightSettings inherits PageScroll {
 
         SettingBlock {
             title: "Backdrop";
-            info-body: "Backdrop: the surface the stone lies on, lit by the lighting and seen both around the stone and through its windows. As Lit: the lighting's own ground (for the Grading Tray, nothing below the girdle, so windows look black). Black: velvet, 2% reflectance. Gray: an 18% gray card. White: paper, 90% reflectance. Under a ring light a white tray is very bright; lower the exposure or pick Black.";
+            info-body: "Backdrop: the surface the stone lies on, lit by the lighting and seen both around the stone and through its windows. Under the Grading Tray and the Contrast View it stays behind the stone in every view. As Lit: the lighting's own ground; with As Lit, the Grading Tray has no light from behind the stone, so windows look black. Black: velvet, 2% reflectance. Gray: an 18% gray card. White: paper, 90% reflectance, the default.";
 
             // Shown as As Lit, Black, Grey, White. Stored backdrop values: 0 as lit, 1 grey,
             // 2 white, 3 black.
@@ -293,7 +293,7 @@ component LightSettings inherits PageScroll {
     }
 
     SectionHeader {
-        text: "Observer";
+        text: "Viewer";
     }
 
     Card {
@@ -315,7 +315,7 @@ component LightSettings inherits PageScroll {
         SliderBlock {
             title: "Head Shadow";
             value-text: PropsModel.head-shadow < 0.5 ? "Off" : Math.round(PropsModel.head-shadow) + "°";
-            info-body: "How much of the sky the viewer's head hides: the dark table reflections a face-up stone shows. 16 degrees is a head at arm's length; 0 turns it off. Product-photography rigs (D65 Daylight, Incandescent, Ring Lights, Dramatic Dark Spotlight) ignore it.";
+            info-body: "How much of the sky the viewer's head hides: the dark table reflections a face-up stone shows. 16 degrees is a head about 30 cm away; 0 turns it off. Product-photography rigs (D65 Daylight, Incandescent, Ring Lights, Dramatic Dark Spotlight) ignore it.";
             enabled: PropsModel.uses-head-shadow;
             value <=> PropsModel.head-shadow;
             minimum: 0;

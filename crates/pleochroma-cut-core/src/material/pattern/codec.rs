@@ -17,6 +17,38 @@ use std::fmt;
 /// only a guard against garbage).
 pub const MAX_PATTERN_TEXT_BYTES: usize = 1024 * 1024;
 
+/// Serialized objects can add known defaults. A stored key with no representation in the
+/// re-encoded document is newer data an editor must not overwrite.
+fn covers_keys(stored: &serde_json::Value, documented: &serde_json::Value) -> bool {
+    use serde_json::Value;
+    match (stored, documented) {
+        (Value::Object(stored), Value::Object(documented)) => stored.iter().all(|(key, value)| {
+            documented
+                .get(key)
+                .is_some_and(|known| covers_keys(value, known))
+        }),
+        (Value::Array(stored), Value::Array(documented)) => {
+            stored.len() == documented.len()
+                && stored
+                    .iter()
+                    .zip(documented)
+                    .all(|(value, known)| covers_keys(value, known))
+        }
+        (Value::Object(_) | Value::Array(_), _) => false,
+        _ => true,
+    }
+}
+
+/// Whether every key of the JSON text `stored` is in `documented`, the same value written again
+/// by this build. `false` when either is no JSON.
+#[must_use]
+pub fn known_keys(stored: &str, documented: &str) -> bool {
+    serde_json::from_str(stored)
+        .ok()
+        .zip(serde_json::from_str(documented).ok())
+        .is_some_and(|(stored, documented)| covers_keys(&stored, &documented))
+}
+
 /// Why a pattern that parsed cannot be used.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PatternInvalid {

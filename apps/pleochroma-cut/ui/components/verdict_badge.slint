@@ -2,9 +2,10 @@ import { Theme } from "../theme.slint";
 import { VerdictModel } from "../models/verdict.slint";
 import { GuideModel } from "../models/guide.slint";
 import { VerdictPopover } from "verdict_popover.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
 
 // The status strip's verdict badge: a small chip with an icon and ONE word (Good, Check or
-// Problem) in the level's colour. Hovering it shows the verdict as a sentence; a click, or
+// Problem) in the level's color. Hovering it shows the verdict as a sentence; a click, or
 // Enter / Space once it has keyboard focus (Tab), opens the popover with the reasons and
 // their Show and Fix buttons. The caller mounts it only while `VerdictModel.level >= 0`.
 //
@@ -16,9 +17,6 @@ export component VerdictBadge inherits Rectangle {
     // cap itself against the real window height.
     in property <length> window_height: 900px;
 
-    // Bumped on every open so the popover takes keyboard focus each time (a property of the
-    // popover cannot be written from here, only bound; see `EditorStatusStrip.log_open_pulse`).
-    property <int> open_pulse: 0;
     property <color> tone: VerdictModel.level_color(VerdictModel.level);
     // What the tooltip and a screen reader say after the label: the verdict as a sentence, that
     // it is out of date when the design changed since, and how to see the reasons.
@@ -29,7 +27,6 @@ export component VerdictBadge inherits Rectangle {
     // Opens the popover. The guide's verdict lesson waits for this.
     function open_popover() {
         popover.show();
-        root.open_pulse += 1;
         GuideModel.event("verdict_opened");
     }
 
@@ -43,7 +40,7 @@ export component VerdictBadge inherits Rectangle {
     border-radius: Theme.radius-sm;
     background: badge_touch.has-hover ? Theme.surface-control-hover : Theme.surface-control;
     border-width: badge_focus.has-focus ? 2px : 1px;
-    border-color: badge_focus.has-focus ? Theme.border-accent : root.tone;
+    border-color: badge_focus.has-focus ? Theme.accent-cyan-hover : root.tone;
     opacity: VerdictModel.stale ? 0.6 : 1.0;
 
     accessible-role: AccessibleRole.button;
@@ -71,7 +68,7 @@ export component VerdictBadge inherits Rectangle {
         spacing: 5px;
 
         // Icons, not glyphs: the UI font has no tick or warning-sign symbol. Check and
-        // Problem share the warning sign; the colour and the word tell them apart.
+        // Problem share the warning sign; the color and the word tell them apart.
         VerticalLayout {
             alignment: center;
             Image {
@@ -105,14 +102,13 @@ export component VerdictBadge inherits Rectangle {
         border-radius: Theme.radius-sm;
     }
 
-    Tooltip { text: @markdown("\{root.tip_text}"); }
+    Tooltip { TooltipText { text: @markdown("\{root.tip_text}"); } }
 
     // Opens above the strip, like the Details popup beside it, and extends to the LEFT of
     // the badge when there is room so it never covers a docked guide to its right.
     popover := VerdictPopover {
         x: root.absolute-position.x >= self.width - root.width ? root.width - self.width : 0px;
         y: -self.height - 6px;
-        open_pulse: root.open_pulse;
         window_height: root.window_height;
     }
 }

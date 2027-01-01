@@ -11,11 +11,11 @@ use glam::{DQuat, DVec2, DVec3};
 
 use super::{
     AlignOptions, CalibrationError, CalibrationOptions, CubeSpec, DiagonalLine, EdgeLine,
-    LocateError, LocateOptions, OutlineView, ViewObservations,
+    OutlineView, ViewObservations,
     align::convex_hull,
     align_mesh_to_rig,
     calibrate::{CUBE_EDGES, cube_corner, seen_through, visible_edges},
-    calibrate_rig, check_diagonal, locate_point, reproject,
+    calibrate_rig, check_diagonal, reproject,
     rig::{RigError, RigProfile, Rigid, ViewPose},
     shapes::{box_mesh, box_points},
     test_support::{
@@ -143,6 +143,25 @@ fn unusable_outlines_are_refused_before_any_fitting() {
     assert!(align_mesh_to_rig(&mesh, &rig, &missing_view, Rigid::IDENTITY, &options).is_err());
 }
 
+/// The projected hull is of a sample (an inner approximation for a larger scan): the
+/// sample is the stride picks plus the extreme vertices, only mesh vertices, and holds every
+/// corner when the limit is not reached (then the hull is exact).
+#[test]
+fn the_outline_hull_is_built_from_a_sample_of_mesh_vertices() {
+    let half = DVec3::new(12.0, 7.5, 4.5);
+    let mesh = box_mesh(half).expect("a box");
+    let corners = box_points(half);
+    let all = super::align::sample_vertices(&mesh, 1000);
+    assert_eq!(all.len(), corners.len());
+    let few = super::align::sample_vertices(&mesh, 1);
+    assert!(few.len() <= 1 + 26, "{}", few.len());
+    assert!(few.iter().all(|vertex| corners.contains(vertex)));
+}
+
+/// An alignment is accepted only when two outlined views look along lines apart; the
+/// note then names the missing direction.
+///
+/// One outlined view alone is not accepted either (the one-outline alignment).
 #[test]
 fn outlines_from_one_line_of_sight_do_not_fix_the_position_along_it() {
     let half = DVec3::new(12.0, 7.5, 4.5);
@@ -159,7 +178,14 @@ fn outlines_from_one_line_of_sight_do_not_fix_the_position_along_it() {
     let opposite = align(&[all[0].clone(), all[7].clone()]);
     assert!(opposite.worst_rms_px < 1.0, "{}", opposite.worst_rms_px);
     assert!(!opposite.accepted, "the translation along the line is free");
-    assert!(opposite.note.is_some());
+    assert!(
+        opposite
+            .note
+            .as_deref()
+            .is_some_and(|text| text.contains("line of sight")),
+        "{:?}",
+        opposite.note
+    );
     let single = align(&[all[0].clone()]);
     assert!(!single.accepted);
     // Two views 70 degrees apart fix it.
@@ -167,6 +193,8 @@ fn outlines_from_one_line_of_sight_do_not_fix_the_position_along_it() {
     assert!(crossed.accepted, "{:?}", crossed.note);
 }
 
+/// A camera whose up vector is its viewing direction (the up-parallel rig) is refused by
+/// `validate`, by the scene and by the alignment, so no entry point works with NaN rays.
 #[test]
 fn a_rig_that_cannot_make_rays_is_refused_everywhere() {
     // A camera whose up vector is its viewing direction has no image roll.
@@ -181,10 +209,9 @@ fn a_rig_that_cannot_make_rays_is_refused_everywhere() {
         Err(RigError::BadView(2))
     );
     let mesh = cube_mesh(10.0);
-    let scene = Scene::new(&mesh, &rig, Rigid::IDENTITY);
     assert_eq!(
-        locate_point(&scene, &[], &LocateOptions::default()).expect_err("an unusable rig"),
-        LocateError::Rig(RigError::BadView(0))
+        Scene::try_new(&mesh, &rig, Rigid::IDENTITY).expect_err("an unusable rig"),
+        RigError::BadView(0)
     );
     let outline = OutlineView {
         view: 1,
@@ -200,6 +227,64 @@ fn a_rig_that_cannot_make_rays_is_refused_everywhere() {
         )
         .is_err()
     );
+}
+
+/// A scene holds a validated rig. A non-finite `up`, a top-down camera and an infinite
+/// principal point are all refused by `Scene::try_new` (so `reproject` and `predict_ghosts`
+/// never see NaN rays), a non-finite alignment is refused too, while the sound rig builds a
+/// scene in which `reproject` finds the center.
+#[test]
+fn a_scene_cannot_be_built_from_an_unusable_rig() {
+    let mesh = cube_mesh(10.0);
+    let target = DVec3::ZERO;
+    let sound = rig_of(octant_views(pinhole()), N_BK7, 1.0);
+    assert_eq!(sound.validate(), Ok(()));
+    let scene = Scene::try_new(&mesh, &sound, Rigid::IDENTITY).expect("a sound rig");
+    assert!(
+        reproject(&scene, 0, target, None).is_some(),
+        "the control: the sound rig reprojects the center"
+    );
+    let mut bent = Rigid::IDENTITY;
+    bent.translation[1] = f64::NAN;
+    assert_eq!(
+        Scene::try_new(&mesh, &sound, bent).expect_err("a NaN alignment"),
+        RigError::BadAlignment
+    );
+    let mut bad_rigs = Vec::new();
+    let mut views = octant_views(pinhole());
+    views[0].up = [f64::NAN, 0.0, 1.0];
+    bad_rigs.push(rig_of(views, N_BK7, 1.0));
+    let mut views = octant_views(pinhole());
+    views[0].up = views[0].forward;
+    bad_rigs.push(rig_of(views, N_BK7, 1.0));
+    let mut views = octant_views(pinhole());
+    views[0].principal_point = [f64::INFINITY, 768.0];
+    bad_rigs.push(rig_of(views, N_BK7, 1.0));
+    for rig in &bad_rigs {
+        assert_eq!(rig.validate(), Err(RigError::BadView(0)));
+        assert_eq!(
+            Scene::try_new(&mesh, rig, Rigid::IDENTITY).expect_err("an unusable rig"),
+            RigError::BadView(0)
+        );
+    }
+}
+
+/// The ray functions never see an unvalidated rig, because `Scene` has no public
+/// constructor but `try_new` and no public field (a rules pin on the source of `trace.rs`).
+#[test]
+fn trace_ray_never_sees_an_unvalidated_rig() {
+    let source = include_str!("trace.rs");
+    assert!(source.contains("pub fn try_new("));
+    assert!(
+        !source.contains("fn new("),
+        "Scene has a constructor that skips validate"
+    );
+    for field in ["pub rig:", "pub mesh:", "pub alignment:"] {
+        assert!(
+            !source.contains(field),
+            "Scene has the public field {field}"
+        );
+    }
 }
 
 /// Eight cameras around the cube, 40 to 50 degrees of azimuth apart, alternately above and below
@@ -271,7 +356,7 @@ fn diagonal_lines(
             corners[usize::from(edge)],
             corners[(usize::from(edge) + 1) % 4],
         );
-        for view in 0..scene.rig.views.len() {
+        for view in 0..scene.rig().views.len() {
             if !seen_through(scene, view, end_a.midpoint(end_b)) {
                 continue;
             }
@@ -373,12 +458,15 @@ fn assert_fit_beats_start(fit: &RigProfile, start: &RigProfile, truth_rig: &RigP
     );
 }
 
+/// The calibration recovers poses and focal lengths. The bounds on the pose and focal
+/// length alone hold at the perturbed start already, so the test also requires the fit to beat
+/// its start (`assert_fit_beats_start`).
 #[test]
 fn calibration_recovers_poses_and_focal_lengths_and_the_diagonal_lands_within_the_noise() {
     let cube = CubeSpec::default();
     let truth_rig = rig_of(calibration_views(), N_BK7, 1.0);
     let mesh = CubeSpec::mesh(cube.edge_mm).expect("the cube");
-    let truth_scene = Scene::new(&mesh, &truth_rig, Rigid::IDENTITY);
+    let truth_scene = Scene::try_new(&mesh, &truth_rig, Rigid::IDENTITY).expect("a sound rig");
     let mut rng = Lcg::new(2026);
     let observations: Vec<ViewObservations> = truth_rig
         .views
@@ -483,7 +571,7 @@ fn a_perfect_rig_stays_put_and_the_diagonal_through_the_glass_lands_on_the_true_
     let cube = CubeSpec::default();
     let truth_rig = rig_of(calibration_views(), N_BK7, 1.0);
     let mesh = CubeSpec::mesh(cube.edge_mm).expect("the cube");
-    let truth_scene = Scene::new(&mesh, &truth_rig, Rigid::IDENTITY);
+    let truth_scene = Scene::try_new(&mesh, &truth_rig, Rigid::IDENTITY).expect("a sound rig");
     let mut rng = Lcg::new(77);
 
     // Without noise and from the true poses nothing moves.
@@ -557,6 +645,7 @@ fn exact_observations(rig: &RigProfile, edge_mm: f64) -> Vec<ViewObservations> {
         .collect()
 }
 
+/// A sigma or gate of zero, NaN or below zero is refused (`BadOptions`), not divided by.
 #[test]
 fn calibration_options_that_are_divided_by_must_be_positive() {
     let cube = CubeSpec::default();
@@ -576,6 +665,10 @@ fn calibration_options_that_are_divided_by_must_be_positive() {
                 focal_sigma: bad,
                 ..CalibrationOptions::default()
             },
+            CalibrationOptions {
+                rotation_sigma_rad: bad,
+                ..CalibrationOptions::default()
+            },
         ] {
             let result = calibrate_rig(&rig, &cube, &observations, &[], &options);
             assert_eq!(result.err(), Some(CalibrationError::BadOptions));
@@ -583,6 +676,8 @@ fn calibration_options_that_are_divided_by_must_be_positive() {
     }
 }
 
+/// A view with fewer than three matched lines is reported and its rotation stays near the
+/// profile's (the weak rotation prior), not wherever the damping left it.
 #[test]
 fn a_view_with_too_few_lines_is_reported_and_keeps_its_orientation() {
     let cube = CubeSpec::default();
@@ -608,6 +703,48 @@ fn a_view_with_too_few_lines_is_reported_and_keeps_its_orientation() {
         .angle_between(DVec3::from_array(rig.views[3].forward))
         .to_degrees();
     assert!(turned < 1.0, "{turned} degrees");
+}
+
+/// A calibration whose fit hit the iteration limit says so in its warnings; one that
+/// settled does not. Also the matched lines of the fit are the ones counted (`lines_used`).
+#[test]
+fn a_calibration_that_did_not_settle_warns() {
+    let cube = CubeSpec::default();
+    let truth = rig_of(calibration_views(), N_BK7, 1.0);
+    let observations = exact_observations(&truth, cube.edge_mm);
+    let given: usize = observations.iter().map(|view| view.lines.len()).sum();
+    let one_step = CalibrationOptions {
+        rounds: 1,
+        max_iterations: 1,
+        ..CalibrationOptions::default()
+    };
+    let settled = calibrate_rig(
+        &truth,
+        &cube,
+        &observations,
+        &[],
+        &CalibrationOptions::default(),
+    )
+    .expect("pass 1");
+    assert!(
+        !settled
+            .warnings
+            .iter()
+            .any(|w| w.contains("did not settle")),
+        "{:?}",
+        settled.warnings
+    );
+    assert_eq!(settled.result.lines_used, given);
+    // A start 20 px off in one view cannot be absorbed in one step.
+    let mut views = calibration_views();
+    views[0].principal_point[0] += 20.0;
+    let start = rig_of(views, N_BK7, 1.0);
+    let cut = calibrate_rig(&start, &cube, &observations, &[], &one_step).expect("pass 1");
+    assert!(
+        cut.warnings.iter().any(|w| w.contains("did not settle")),
+        "{:?}",
+        cut.warnings
+    );
 }
 
 #[test]

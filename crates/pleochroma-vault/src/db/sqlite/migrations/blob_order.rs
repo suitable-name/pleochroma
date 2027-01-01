@@ -3,7 +3,10 @@
 
 use super::{
     super::{Database, base_schema::DIAGRAM_DETAILS_REORDERED_TABLE_SQL},
-    schema::diagram_tilt_curves_reordered_table_sql,
+    schema::{
+        TILT_FIGURE_MODEL_TRIGGER, TILT_FIGURE_MODEL_TRIGGER_SQL,
+        diagram_tilt_curves_reordered_table_sql,
+    },
     sql_identifier,
 };
 use crate::model::performance::{all_global_extreme_columns, global_extreme_column_name};
@@ -55,8 +58,14 @@ impl Database {
     ///
     /// Idempotent per table, detected from the column order (`PRAGMA table_info`) rather than a
     /// version flag: a table needs the rebuild when a BLOB column sits before any other column.
+    /// `diagram_tilt_curves` is rebuilt too when it has no `figure_model` column (an `ALTER
+    /// TABLE` could only append it behind the BLOBs); a stamp that is there is copied as it is
+    /// and a row without one gets `NULL`. The indexes and triggers on that table are put back,
+    /// and the trigger of [`TILT_FIGURE_MODEL_TRIGGER_SQL`] is installed here, on every library,
+    /// in the same transaction as a rebuild.
+    ///
     /// A fresh database already gets both tables in the final shape from
-    /// `create_tables_if_not_exist`, so this only has work to do on an older database.
+    /// `create_tables_if_not_exist`, so only the trigger is installed there.
     /// `diagram_previews` has no rebuild of its own here: every `diagram_previews` that could
     /// sit in the old order lacks `params_fingerprint` or the material provenance pair, and the
     /// migrations that add those (`migrate_diagram_previews_table`,
@@ -75,15 +84,17 @@ impl Database {
             "diagram_details",
             &["diagram_image_data"],
         )? && Self::has_only_known_details_columns(&self.conn)?;
-        let tilt_curves_needs_rebuild = Self::blobs_precede_other_columns(
-            &self.conn,
-            "diagram_tilt_curves",
-            &["curves", "curve_image"],
-        )?;
+        let tilt_curves_needs_rebuild =
+            !Self::column_exists(&self.conn, "diagram_tilt_curves", "figure_model")?
+                || Self::blobs_precede_other_columns(
+                    &self.conn,
+                    "diagram_tilt_curves",
+                    &["curves", "curve_image"],
+                )?;
 
         if !details_needs_rebuild && !tilt_curves_needs_rebuild {
             debug!("Blob-columns-last migration already applied to every table; skipping.");
-            return Ok(());
+            return self.add_missing_tilt_figure_model_trigger();
         }
 
         info!("Rebuilding blob-heavy tables with blob columns last...");
@@ -109,16 +120,10 @@ impl Database {
             if tilt_curves_needs_rebuild {
                 Self::rebuild_diagram_tilt_curves_blob_last(&tx)?;
             }
+            Self::install_tilt_figure_model_trigger(&tx)?;
 
             Self::check_no_new_foreign_key_violations(&tx, &violations_before)?;
-            let children_after = Self::child_row_counts(&tx)?;
-            if children_after != children_before {
-                anyhow::bail!(
-                    "the blob-columns-last rebuild changed the child row counts \
-                     (angle_settings, attached_files) from {children_before:?} to \
-                     {children_after:?} -- refusing to commit"
-                );
-            }
+            Self::require_same_child_row_counts(children_before, Self::child_row_counts(&tx)?)?;
             tx.commit()
                 .context("Failed to commit the blob-columns-last rebuild transaction")?;
             Ok(())
@@ -134,6 +139,73 @@ impl Database {
         result?;
         info!("Blob-columns-last rebuild complete.");
         Ok(())
+    }
+
+    /// Whether the trigger of [`TILT_FIGURE_MODEL_TRIGGER_SQL`] is in the database.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the query fails.
+    fn has_tilt_figure_model_trigger(conn: &Connection) -> Result<bool> {
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = ?1)",
+            [TILT_FIGURE_MODEL_TRIGGER],
+            |row| row.get(0),
+        )
+        .context("Failed to look for the tilt-curve figure-model trigger")
+    }
+
+    /// Creates the trigger of [`TILT_FIGURE_MODEL_TRIGGER_SQL`] in the transaction of `conn`
+    /// unless it is there.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if looking for it or creating it fails.
+    fn install_tilt_figure_model_trigger(conn: &Connection) -> Result<()> {
+        if !Self::has_tilt_figure_model_trigger(conn)? {
+            conn.execute_batch(TILT_FIGURE_MODEL_TRIGGER_SQL)
+                .context("Failed to create the tilt-curve figure-model trigger")?;
+        }
+        Ok(())
+    }
+
+    /// The trigger install of a library with no table to rebuild: a library that has the
+    /// trigger is not written to.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if looking for it, creating it or committing fails.
+    fn add_missing_tilt_figure_model_trigger(&self) -> Result<()> {
+        if Self::has_tilt_figure_model_trigger(&self.conn)? {
+            return Ok(());
+        }
+        // Looked for again inside the write transaction: another opener may have added it.
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .context("Failed to start the figure-model trigger transaction")?;
+        Self::install_tilt_figure_model_trigger(&tx)?;
+        tx.commit()
+            .context("Failed to commit the figure-model trigger")
+    }
+
+    /// The `CREATE` texts of the indexes and triggers on `table`, which a `DROP TABLE` removes
+    /// with it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the query fails.
+    fn indexes_and_triggers_of(conn: &Connection, table: &str) -> Result<Vec<String>> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT sql FROM sqlite_master
+                 WHERE tbl_name = ?1 AND type IN ('index', 'trigger') AND sql IS NOT NULL",
+            )
+            .context("Failed to prepare the index and trigger query")?;
+        stmt.query_map([table], |row| row.get(0))
+            .with_context(|| format!("Failed to read the indexes and triggers of {table}"))?
+            .collect::<rusqlite::Result<Vec<String>>>()
+            .with_context(|| format!("Failed to read an index or trigger of {table}"))
     }
 
     /// Whether some column of `table` that is not one of `blob_columns` sits AFTER the first of
@@ -259,6 +331,25 @@ impl Database {
         Ok((count("angle_settings")?, count("attached_files")?))
     }
 
+    /// Fails unless the child row counts (see [`Self::child_row_counts`]) taken after the rebuild
+    /// equal those taken before it. A closing `foreign_key_check` reports orphans, not rows
+    /// that vanished, so this is the check that refuses to commit a rebuild that lost children.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error naming both counts when they differ.
+    pub(in crate::db::sqlite) fn require_same_child_row_counts(
+        before: (i64, i64),
+        after: (i64, i64),
+    ) -> Result<()> {
+        anyhow::ensure!(
+            after == before,
+            "the blob-columns-last rebuild changed the child row counts \
+             (angle_settings, attached_files) from {before:?} to {after:?} -- refusing to commit"
+        );
+        Ok(())
+    }
+
     /// Rebuilds `diagram_details` with `diagram_image_data` moved to the last column --
     /// see [`Self::migrate_blob_columns_last`]'s doc comment for the rebuild procedure
     /// and why `foreign_keys` must already be `OFF` by the time this runs.
@@ -325,8 +416,9 @@ impl Database {
         Ok(())
     }
 
-    /// Rebuilds `diagram_tilt_curves` with `generated_at`, `params_fingerprint` and the 6
-    /// derived `perf_*` columns before the `curves`/`curve_image` blobs -- see
+    /// Rebuilds `diagram_tilt_curves` with `generated_at`, `params_fingerprint`, `figure_model`
+    /// and the 6 derived `perf_*` columns before the `curves`/`curve_image` blobs, and puts its
+    /// indexes and triggers back -- see
     /// [`Self::migrate_blob_columns_last`]'s doc comment for the rebuild procedure. The
     /// column list is built from [`all_global_extreme_columns`]/
     /// [`global_extreme_column_name`], the same single source of truth
@@ -337,6 +429,14 @@ impl Database {
     ///
     /// Returns an error if any `CREATE`/`INSERT`/`DROP`/`RENAME` statement fails.
     fn rebuild_diagram_tilt_curves_blob_last(tx: &Transaction<'_>) -> Result<()> {
+        let dependents = Self::indexes_and_triggers_of(tx, "diagram_tilt_curves")?;
+        // Read inside the transaction. A stamp that is there is copied as it is; a row without
+        // one is of an older model, and nothing is inferred from its values or its time.
+        let stamp = if Self::column_exists(tx, "diagram_tilt_curves", "figure_model")? {
+            "figure_model"
+        } else {
+            "NULL"
+        };
         tx.execute_batch("DROP TABLE IF EXISTS diagram_tilt_curves__reordered;")
             .context("Failed to clear a stale diagram_tilt_curves__reordered")?;
         tx.execute_batch(&diagram_tilt_curves_reordered_table_sql())
@@ -355,12 +455,16 @@ impl Database {
         let column_list = columns.join(", ");
 
         tx.execute_batch(&format!(
-            "INSERT INTO diagram_tilt_curves__reordered ({column_list})
-             SELECT {column_list} FROM diagram_tilt_curves;
+            "INSERT INTO diagram_tilt_curves__reordered ({column_list}, figure_model)
+             SELECT {column_list}, {stamp} FROM diagram_tilt_curves;
              DROP TABLE diagram_tilt_curves;
              ALTER TABLE diagram_tilt_curves__reordered RENAME TO diagram_tilt_curves;"
         ))
         .context("Failed to rebuild diagram_tilt_curves with blob columns last")?;
+        for sql in dependents {
+            tx.execute_batch(&sql)
+                .context("Failed to put back an index or trigger of diagram_tilt_curves")?;
+        }
         Ok(())
     }
 

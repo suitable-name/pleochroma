@@ -1,0 +1,9 @@
+import { RawTextDialog } from "../../../ui/components/raw_text_dialog.slint";
+
+// The "Edit as Text" dialog alone.
+export component RawTextDialogUnit inherits Window {
+    width: 1000px;
+    height: 800px;
+    default-font-family: "FixedTestFont";
+    dialog := RawTextDialog { width: 100%; height: 100%; }
+}

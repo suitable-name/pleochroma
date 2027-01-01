@@ -155,31 +155,38 @@ fn a_missing_anchor_under_a_target_is_still_a_missing_anchor() {
     );
 }
 
-/// A target that is not a length is refused before any trial is solved.
+/// A target that is not a length is refused before any trial is solved: a depth of
+/// `-2.8` is not solved as `+2.8`, a depth of `0` is not a plane through the origin, and a NaN
+/// girdle thickness does not return twice or half the authored mast.
 #[test]
 fn a_target_that_is_not_a_length_is_refused() {
     use crate::design::TargetResolveError;
 
     for value in [0.0, -2.8, f64::NAN, f64::INFINITY] {
-        let mut design = Design::new(
-            PreformSpec::block(2.0, 1.0, 2.0),
-            crate::design::ScheduleMeta::standard_round_brilliant(),
-            ConstraintTier::standard_round_brilliant(),
-        );
-        design.girdle_diameter_mm = Some(6.5);
-        let id = design.tier_id_at(5).expect("tier must exist");
-        design.tier_targets.insert(id, TierTarget::DepthMm(value));
-        assert_eq!(
-            design.resolved_meet_tier_inputs().err(),
-            Some(TargetResolveError::InvalidTarget { tier_index: 5 }),
-            "target {value}"
-        );
-        assert_eq!(
-            design
-                .solve()
-                .expect_err("an unusable target does not solve"),
-            DesignSolveError::Target(TargetResolveError::InvalidTarget { tier_index: 5 }),
-            "target {value}"
-        );
+        for (tier_index, target) in [
+            (5, TierTarget::DepthMm(value)),
+            (4, TierTarget::GirdleThicknessMm(value)),
+        ] {
+            let mut design = Design::new(
+                PreformSpec::block(2.0, 1.0, 2.0),
+                crate::design::ScheduleMeta::standard_round_brilliant(),
+                ConstraintTier::standard_round_brilliant(),
+            );
+            design.girdle_diameter_mm = Some(6.5);
+            let id = design.tier_id_at(tier_index).expect("tier must exist");
+            design.tier_targets.insert(id, target);
+            assert_eq!(
+                design.resolved_meet_tier_inputs().err(),
+                Some(TargetResolveError::InvalidTarget { tier_index }),
+                "target {target:?}"
+            );
+            assert_eq!(
+                design
+                    .solve()
+                    .expect_err("an unusable target does not solve"),
+                DesignSolveError::Target(TargetResolveError::InvalidTarget { tier_index }),
+                "target {target:?}"
+            );
+        }
     }
 }

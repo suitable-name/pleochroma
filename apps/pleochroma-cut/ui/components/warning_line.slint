@@ -4,11 +4,11 @@ import { Theme } from "../theme.slint";
 //
 // The UI font (Segoe UI, no bundled font) has no warning-sign glyph, so a warning
 // symbol typed into a `Text` shows as a box. This draws `icons/warning.svg`
-// instead and tints icon and text with the same colour. The icon is sized from
+// instead and tints icon and text with the same color. The icon is sized from
 // the text, so one component serves a 9px note and a 12px banner.
 export component WarningLine inherits HorizontalLayout {
     in property <string> text;
-    // Colour of both the icon and the text.
+    // Color of both the icon and the text.
     in property <color> tint: Theme.accent-amber;
     in property <length> font_size: 10px;
     in property <int> font_weight: 700;

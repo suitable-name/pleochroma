@@ -12,7 +12,7 @@ use std::time::Duration;
 use pleochroma_editor::{
     solve_policy::{auto_solve_off_note, should_schedule_auto_solve},
     view_model::{
-        TierRow, TierRowKind,
+        TierRow, TierRowKind, TierSolveState,
         row_format::index_chip_items,
         rows::{tier_items, tier_items_from_solved, tier_items_stale_with_last_solved},
     },
@@ -168,7 +168,7 @@ pub fn tier_rows(state: &AppState) -> Vec<MobileTierRow> {
                     tier_items_stale_with_last_solved(
                         design,
                         n_d,
-                        state.solve.last_tiers(),
+                        state.solve.last_solve(),
                         &dirty,
                     ),
                     Source::Stale,
@@ -216,8 +216,8 @@ fn mobile_row(state: &AppState, row: &TierRow, source: Source) -> MobileTierRow 
         light_note: light_note(row, state.session.design.effective_refractive_index()),
         warning_text: row.warning_text.clone(),
         orbit_text: row.orbit_status.clone(),
-        orbit_incomplete: row.orbit_incomplete,
-        is_detached: row.is_detached,
+        orbit_incomplete: row.orbit.incomplete,
+        is_detached: row.orbit.detached,
         relation_text: row.relation_text.clone(),
         imported_meet_text: row.imported_meet_text.clone(),
         needs_anchor: row.needs_anchor,
@@ -264,7 +264,7 @@ fn badges(row: &TierRow, source: Source) -> TierBadges {
         match source {
             Source::Failed => Some(Badge::new(row.strategy.clone(), BadgeLevel::Problem)),
             Source::Solved if row.strategy_is_uncertain => {
-                let level = if row.strategy.starts_with("FAILED") {
+                let level = if row.solve_state == TierSolveState::Failed {
                     BadgeLevel::Problem
                 } else {
                     BadgeLevel::Check
@@ -448,7 +448,7 @@ fn stale_text(state: &AppState) -> String {
         && !should_schedule_auto_solve(state.solve.last_took(), budget)
         && let Some(last) = state.solve.last_took()
     {
-        return auto_solve_off_note(last);
+        return auto_solve_off_note(last, budget);
     }
     "Not solved since the last edit.".to_owned()
 }
@@ -614,6 +614,26 @@ mod light_tests {
         assert!(note.contains("(34.4\u{b0})"), "{note}");
         let estimate = light_note(&row("+22.6\u{b0} (est.)", 0), 1.77);
         assert!(estimate.starts_with("Light (estimate):"), "{estimate}");
+    }
+
+    #[test]
+    fn the_phone_marks_a_failed_tier_by_its_state() {
+        let uncertain = |solve_state| TierRow {
+            solve_state,
+            strategy: "anything".to_owned(),
+            strategy_is_uncertain: true,
+            ..TierRow::default()
+        };
+        for (state, level) in [
+            (TierSolveState::Failed, BadgeLevel::Problem),
+            (TierSolveState::Estimated, BadgeLevel::Check),
+        ] {
+            let badge = badges(&uncertain(state), Source::Solved)
+                .solve
+                .expect("a solve badge");
+            assert_eq!(badge.level, level, "{state:?}");
+            assert_eq!(badge.text, "anything", "{state:?}");
+        }
     }
 
     #[test]

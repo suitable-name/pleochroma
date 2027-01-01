@@ -5,7 +5,7 @@ import { WrappedNote } from "../export_dialog/wrapped_note.slint";
 
 // The Load Job View banner: top centre of the viewport while `RenderJobsModel.job_view_id >= 0`,
 // mounted from `components/solid_viewport/banners.slint`. It says whose view the picture shows
-// ("Showing the view of job 3", then the design and the material), holds the two actions (Back to my view,
+// ("Showing the view of job 3", then the design and the material), holds the two actions (Back to My View,
 // Update Job from This View), and lists what Rust noted about the view: a missing HDR map, a value
 // the controls could only show clamped, and while Update is off the reason it is off.
 //
@@ -17,7 +17,7 @@ export component JobViewBanner inherits KitGlass {
 
     // `avail` is the viewport's width less its 24 px of margins.
     property <bool> compact: root.avail < 776px;
-    // On a window so narrow that the title and Back to my view cannot share a line, Back moves down
+    // On a window so narrow that the title and Back to My View cannot share a line, Back moves down
     // beside Update, stacked above it.
     property <bool> narrow: root.avail < 420px;
     property <int> note_count: RenderJobsModel.job_view_notes.length;
@@ -70,7 +70,7 @@ export component JobViewBanner inherits KitGlass {
             if !root.narrow: VerticalLayout {
                 alignment: center;
                 KitButton {
-                    text: "Back to my view";
+                    text: "Back to My View";
                     h: 28px;
                     hint: "Show your own stone and look again.";
                     clicked => { RenderJobsModel.back_to_my_view(); }
@@ -97,7 +97,7 @@ export component JobViewBanner inherits KitGlass {
                 alignment: end;
                 height: 28px;
                 KitButton {
-                    text: "Back to my view";
+                    text: "Back to My View";
                     h: 28px;
                     hint: "Show your own stone and look again.";
                     clicked => { RenderJobsModel.back_to_my_view(); }

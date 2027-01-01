@@ -8,7 +8,7 @@
 //! `InspectorModel`); what a draft is, whether it is stale and what a save does to the design
 //! are these plain functions over an `EditorSession`.
 //!
-//! A save is `parse_concave_tier_form` -> `concave_name_clash_message` ->
+//! A save is `parse_concave_tier_form` -> `concave_name_clash` ->
 //! `concave_tier_save_edit` -> `EditorSession::apply`.
 
 use pleochroma_cut_core::design::{ConcaveTool, Design};
@@ -18,7 +18,7 @@ use pleochroma_editor::{
         tier_form_error_field,
     },
     session::EditorSession,
-    tier_save::{concave_name_clash_message, concave_tier_save_edit},
+    tier_save::{concave_name_clash, concave_tier_save_edit},
 };
 
 /// The combo index of tool `code` (the desktop's order: CYL, CON, CIR, DSC, SPH); the one
@@ -121,6 +121,8 @@ pub struct Saved {
     pub added: bool,
     /// The tier's name, for the toast.
     pub name: String,
+    /// Whether the save made an edit (`false`: the draft describes the tier as it is).
+    pub changed: bool,
 }
 
 /// A failed save: the message and the field it concerns.
@@ -141,6 +143,9 @@ impl SaveError {
 
 /// Parses `fields` and applies them as `AddConcaveTier` (`index` `None`) or
 /// `ModifyConcaveTier`, with the desktop's checks plus the stale guard.
+///
+/// A draft that
+/// describes the tier as it is makes no edit ([`Saved::changed`]).
 ///
 /// # Errors
 ///
@@ -169,14 +174,24 @@ pub fn apply_save(
             field: "",
         });
     }
-    let tier = parse_concave_tier_form(fields, design.meta.gear_teeth).map_err(SaveError::new)?;
-    if let Some(message) = concave_name_clash_message(design, index, &tier.name) {
-        return Err(SaveError::new(message));
+    let tier =
+        parse_concave_tier_form(fields, design.meta.gear_teeth).map_err(|error| SaveError {
+            field: error.field.as_str(),
+            message: error.message,
+        })?;
+    if let Some(clash) = concave_name_clash(design, index, &tier.name) {
+        return Err(SaveError {
+            field: clash.field.as_str(),
+            message: clash.message,
+        });
     }
     let edit = concave_tier_save_edit(design, index, tier);
-    session
-        .apply(edit)
-        .map_err(|error| SaveError::new(error.to_string()))?;
+    let changed = edit.is_some();
+    if let Some(edit) = edit {
+        session
+            .apply(edit)
+            .map_err(|error| SaveError::new(error.to_string()))?;
+    }
     let saved_index = index.unwrap_or_else(|| session.design.concave_tiers.len().saturating_sub(1));
     let name = session
         .design
@@ -187,6 +202,7 @@ pub fn apply_save(
         index: saved_index,
         added: index.is_none(),
         name,
+        changed,
     })
 }
 
@@ -259,7 +275,7 @@ mod tests {
         assert!(fields.reciprocating);
         assert_eq!(fields.angle_deg, "");
         let error = parse_concave_tier_form(&fields, 96).unwrap_err();
-        assert_eq!(tier_form_error_field(&error), "angle", "{error}");
+        assert_eq!(error.field.as_str(), "angle", "{error}");
     }
 
     #[test]
@@ -317,16 +333,36 @@ mod tests {
     #[test]
     fn a_save_with_nothing_retyped_round_trips_the_tier() {
         let mut session = session();
-        apply_save(&mut session, &draft("A"), None, None)
+        let added = apply_save(&mut session, &draft("A"), None, None)
             .ok()
             .unwrap();
+        assert!(added.changed && added.added);
         let before = session.design.concave_tiers[0].clone();
-        let fields = concave_tier_form_fields(&before);
-        let seed = seed_of(&session, Some(0));
-        apply_save(&mut session, &fields, Some(0), Some(&seed))
+        let generation = session.current_generation();
+        let steps = session.history().len_undo();
+
+        let mut retyped = draft("A");
+        retyped.indices = "0, 12".to_owned();
+        retyped.diameter_ratio = "0.20".to_owned();
+        for fields in [concave_tier_form_fields(&before), retyped] {
+            let seed = seed_of(&session, Some(0));
+            let saved = apply_save(&mut session, &fields, Some(0), Some(&seed))
+                .ok()
+                .unwrap();
+            assert!(!saved.changed && !saved.added);
+            assert_eq!((saved.index, saved.name.as_str()), (0, "A"));
+            assert_eq!(session.current_generation(), generation);
+            assert_eq!(session.history().len_undo(), steps);
+            assert_eq!(session.design.concave_tiers[0], before);
+        }
+
+        let mut wider = draft("A");
+        wider.diameter_ratio = "0.3".to_owned();
+        let saved = apply_save(&mut session, &wider, Some(0), None)
             .ok()
             .unwrap();
-        assert_eq!(session.design.concave_tiers[0], before);
+        assert!(saved.changed);
+        assert_eq!(session.history().len_undo(), steps + 1);
     }
 
     #[test]
@@ -346,17 +382,22 @@ mod tests {
     #[test]
     fn a_name_another_concave_tier_holds_is_refused_on_the_name_field() {
         let mut session = session();
-        apply_save(&mut session, &draft("A"), None, None)
+        apply_save(&mut session, &draft("Groove"), None, None)
             .ok()
             .unwrap();
-        let error = apply_save(&mut session, &draft("a"), None, None)
+        let error = apply_save(&mut session, &draft("groove"), None, None)
             .err()
             .unwrap();
         assert_eq!(error.field, "name", "{}", error.message);
+        assert_eq!(
+            error.message,
+            "Name: Another tier is already named 'Groove' -- facet names must be unique so the \
+             cutting sheet and cutting mode can tell the tiers apart."
+        );
         assert_eq!(session.design.concave_tiers.len(), 1);
         // Saving the tier under its own name is not a clash.
         let seed = seed_of(&session, Some(0));
-        apply_save(&mut session, &draft("A"), Some(0), Some(&seed))
+        apply_save(&mut session, &draft("Groove"), Some(0), Some(&seed))
             .ok()
             .unwrap();
     }

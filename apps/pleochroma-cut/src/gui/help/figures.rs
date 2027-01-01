@@ -38,7 +38,7 @@ thread_local! {
 }
 
 /// The table name a manual path refers to: the file name without its folders and `.png`.
-fn table_name(path: &str) -> &str {
+pub(super) fn table_name(path: &str) -> &str {
     let file = path.rsplit(['/', '\\']).next().unwrap_or(path);
     file.strip_suffix(".png").unwrap_or(file)
 }
@@ -49,8 +49,12 @@ fn entry(path: &str) -> Option<&'static (&'static str, &'static [u8])> {
     FIGURES.iter().find(|(known, _)| *known == name)
 }
 
-/// The picture in `bytes` as a Slint image, scaled down to [`MAX_WIDTH`] when it is wider.
-fn decode(bytes: &[u8]) -> Option<Image> {
+/// A decoded picture as plain pixels: unlike a Slint [`Image`] it can be made on a worker
+/// thread and handed to the UI thread.
+pub(super) type Pixels = SharedPixelBuffer<Rgba8Pixel>;
+
+/// The picture in `bytes` as pixels, scaled down to [`MAX_WIDTH`] when it is wider.
+fn decode_pixels(bytes: &[u8]) -> Option<Pixels> {
     let mut rgba = image::load_from_memory_with_format(bytes, image::ImageFormat::Png)
         .ok()?
         .into_rgba8();
@@ -63,25 +67,56 @@ fn decode(bytes: &[u8]) -> Option<Image> {
             image::imageops::FilterType::Lanczos3,
         );
     }
-    let buffer = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(
+    Some(Pixels::clone_from_slice(
         rgba.as_raw(),
         rgba.width(),
         rgba.height(),
-    );
-    Some(Image::from_rgba8(buffer))
+    ))
 }
 
-/// The picture a manual path (`../../../../assets/tier_form.png`) names, decoded on first
-/// use. `None` when the program has no such picture; the viewer then shows the caption.
-pub(super) fn image_for(path: &str) -> Option<Image> {
-    let (name, bytes) = entry(path)?;
+/// The picture a manual path names when it is already decoded; never decodes (the window
+/// builds a chapter's page from this, so opening it does not wait on any picture).
+pub(super) fn cached(path: &str) -> Option<Image> {
+    let (name, _) = entry(path)?;
+    DECODED.with(|cache| cache.borrow().get(name).cloned().flatten())
+}
+
+/// The table names of the pictures among `paths` that are embedded and not decoded yet, each
+/// once, in order.
+pub(super) fn pending<'a>(paths: impl IntoIterator<Item = &'a str>) -> Vec<&'static str> {
+    let mut names: Vec<&'static str> = Vec::new();
     DECODED.with(|cache| {
-        cache
-            .borrow_mut()
-            .entry(name)
-            .or_insert_with(|| decode(bytes))
-            .clone()
-    })
+        let cache = cache.borrow();
+        for path in paths {
+            if let Some((name, _)) = entry(path)
+                && !cache.contains_key(name)
+                && !names.contains(name)
+            {
+                names.push(*name);
+            }
+        }
+    });
+    names
+}
+
+/// The names of the first few embedded pictures. Tests only.
+#[cfg(test)]
+pub(super) fn embedded_names() -> Vec<&'static str> {
+    FIGURES.iter().take(3).map(|(name, _)| *name).collect()
+}
+
+/// Decodes the embedded picture `name`. Touches no UI state, so a worker thread runs it.
+pub(super) fn decode_named(name: &str) -> Option<Pixels> {
+    let (_, bytes) = FIGURES.iter().find(|(known, _)| *known == name)?;
+    decode_pixels(bytes)
+}
+
+/// Keeps the outcome of decoding `name` (`None`: it did not decode, so it is not tried again)
+/// and returns the picture. UI thread only.
+pub(super) fn store(name: &'static str, pixels: Option<Pixels>) -> Option<Image> {
+    let image = pixels.map(Image::from_rgba8);
+    DECODED.with(|cache| cache.borrow_mut().insert(name, image.clone()));
+    image
 }
 
 /// Forgets every decoded picture except the ones in `paths` (manual image paths): called when
@@ -98,7 +133,8 @@ pub(super) fn keep_only<'a>(paths: impl IntoIterator<Item = &'a str>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gui::help::{manual, markdown::BlockKind};
+    use crate::gui::help::manual;
+    use pleochroma_editor::help::markdown::BlockKind;
     use std::collections::BTreeSet;
 
     fn manual_figure_paths() -> BTreeSet<String> {
@@ -143,6 +179,32 @@ mod tests {
     }
 
     #[test]
+    fn the_color_pattern_section_shows_its_picture() {
+        let chapter = manual::chapters()
+            .iter()
+            .find(|chapter| chapter.stem == "29-custom-materials-and-color-patterns")
+            .expect("chapter 29");
+        let parsed = &chapter.parsed;
+        let section = parsed
+            .section_by_slug("the-color-pattern-section")
+            .expect("the section");
+        let figures: Vec<_> = parsed
+            .section_body(section)
+            .iter()
+            .filter(|block| block.kind == BlockKind::Figure)
+            .collect();
+        assert_eq!(figures.len(), 1);
+        let figure = figures[0];
+        assert_eq!(table_name(&figure.marker), "material_zones");
+        // A source package without the pictures has an empty table.
+        assert!(FIGURES.is_empty() || entry(&figure.marker).is_some());
+        assert_eq!(
+            figure.text,
+            "The Color Pattern section of the Material Editor with the two halves of Ametrine."
+        );
+    }
+
+    #[test]
     fn the_table_names_are_unique() {
         let names: BTreeSet<&str> = FIGURES.iter().map(|(name, _)| *name).collect();
         assert_eq!(names.len(), FIGURES.len());
@@ -158,9 +220,8 @@ mod tests {
     #[test]
     fn every_embedded_picture_decodes_to_a_real_size() {
         for (name, bytes) in FIGURES {
-            let image = decode(bytes).unwrap_or_else(|| panic!("{name} does not decode"));
-            let size = image.size();
-            assert!(size.width > 0 && size.height > 0, "{name} is empty");
+            let pixels = decode_pixels(bytes).unwrap_or_else(|| panic!("{name} does not decode"));
+            assert!(pixels.width() > 0 && pixels.height() > 0, "{name} is empty");
         }
     }
 
@@ -183,7 +244,9 @@ mod tests {
             return;
         }
         let first = FIGURES[0].0;
-        image_for(first).expect("the first picture is embedded");
+        keep_only(["none.png"]);
+        let pixels = decode_named(first).expect("the first picture is embedded");
+        store(first, Some(pixels)).expect("it decoded");
         assert_eq!(DECODED.with(|cache| cache.borrow().len()), 1);
         keep_only([format!("../../../../assets/{first}.png").as_str()]);
         assert_eq!(DECODED.with(|cache| cache.borrow().len()), 1, "still shown");
@@ -191,14 +254,50 @@ mod tests {
         assert_eq!(DECODED.with(|cache| cache.borrow().len()), 0, "dropped");
     }
 
+    /// Building a chapter's page never decodes. A picture is absent
+    /// from the cache until the worker's pixels are stored, then the page row can show it.
+    #[test]
+    fn the_page_reads_only_decoded_pictures_and_the_worker_fills_the_cache() {
+        if FIGURES.is_empty() {
+            return;
+        }
+        keep_only(["none.png"]);
+        let (name, _) = FIGURES[0];
+        let path = format!("../../../../assets/{name}.png");
+        assert!(
+            cached(&path).is_none(),
+            "not decoded yet: the page shows the caption"
+        );
+        assert_eq!(
+            pending([path.as_str(), path.as_str()]),
+            [name],
+            "asked once"
+        );
+        let pixels = decode_named(name).expect("embedded pictures decode");
+        assert!(pixels.width() > 0);
+        assert!(store(FIGURES[0].0, Some(pixels)).is_some());
+        assert!(cached(&path).is_some());
+        assert_eq!(pending([path.as_str()]).len(), 0);
+        keep_only(["none.png"]);
+    }
+
+    /// A stored picture is asked for once (no longer pending, read
+    /// back from the cache), a failed decode is remembered so it is not retried, and a name
+    /// the program does not embed neither decodes nor is pending.
     #[test]
     fn a_picture_is_decoded_once_and_an_unknown_one_is_missing() {
         if FIGURES.is_empty() {
             return;
         }
-        let first = image_for("../../../../assets/cad.png").expect("cad is embedded");
-        let second = image_for("cad.png").expect("cad is embedded");
-        assert_eq!(first, second);
-        assert!(image_for("../../../../assets/no_such_picture.png").is_none());
+        keep_only(["none.png"]);
+        let (name, _) = FIGURES[0];
+        let path = format!("../../../../assets/{name}.png");
+        let image = store(name, decode_named(name)).expect("embedded");
+        assert_eq!(cached(&path), Some(image));
+        assert!(pending([path.as_str()]).is_empty(), "decoded once");
+        assert!(decode_named("no_such_picture").is_none());
+        assert_eq!(pending(["../../../../assets/no_such_picture.png"]).len(), 0);
+        assert!(cached("no_such_picture.png").is_none());
+        keep_only(["none.png"]);
     }
 }

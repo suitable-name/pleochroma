@@ -1,32 +1,40 @@
-//! Slint-free tests for the compare window: session construction, pose
-//! arithmetic, the split clamp, stale-frame rejection, the difference overlay and the pure
-//! render paths.
+//! Tests for the desktop's compare window: its Escape key, the desktop session over the shared
+//! rules and the pure render paths. The shared rules themselves (pose, split, frame order,
+//! status line, difference overlay, image sizes, reference picker) are tested in the editor
+//! crate.
 
 use super::{
-    overlay::{
-        ADDED_TINT, AFTER_OUTLINE, BEFORE_OUTLINE, FACET_EDGE, REMOVED_TINT, difference_overlay,
-    },
-    render::{
-        TRACED_MAX_EDGE, TRACED_SPP, pixel_size, placeholder_rgba, render_solid_pick,
-        render_solid_rgba, render_traced_rgba, traced_size,
-    },
+    entries::Refusal,
+    render::{render_solid_pick, render_solid_rgba, render_traced_rgba},
     session::{
-        CompareOrigin, CompareSession, FrameBook, FrameKind, MAX_SETTLE_POLLS, Renderer,
-        SLOW_TRACED_SIDE_SECS, SideInput, TracedProgress, clamp_split_fraction, default_pose,
-        fitted_pose, orbit, reduced_spp_note, resolve_metrics_material, resolve_side_material,
-        sized_for_design, status_text, traced_may_start, traced_spp_for, traced_waits_for_layout,
-        zoom,
+        CompareSession, CompareSide, SideInput, build_session, build_session_until, status_text,
     },
 };
 use crate::gui::{
-    render::camera_lighting::{fit_distance_for_radius, orbit_distance_bounds},
-    solid_preview::preview_state::CameraPose,
+    render::camera_lighting::orbit_distance_bounds, solid_preview::preview_state::CameraPose,
 };
-use pleochroma::geometry::meet_solver::MeetConstraint;
+use crate::{CompareModel, CompareWindow};
+use pleochroma::{geometry::meet_solver::MeetConstraint, optics::raytracer::camera::FACE_UP_PITCH};
 use pleochroma_cut_core::{ConstraintTier, Design, MaterialSelection, PreformSpec, ScheduleMeta};
-use pleochroma_editor::solve_policy::design_to_gpu_planes_from_solved;
+use pleochroma_cut_ui_units::{Calls, keys, on_ui_thread, pump};
+use pleochroma_editor::compare_view::{
+    overlay::{ADDED_TINT, AFTER_OUTLINE, REMOVED_TINT, difference_overlay},
+    session::{
+        CompareOrigin, Renderer, TracedProgress, default_pose, fitted_pose, orbit,
+        resolve_side_material, zoom,
+    },
+    strip::SessionMetrics,
+};
 use pleochroma_solid::preview::StoneGeometryBuf;
-use std::f32::consts::FRAC_PI_2;
+use slint::ComponentHandle as _;
+
+/// Both sides of a session that has two.
+fn both(session: &CompareSession) -> (&CompareSide, &CompareSide) {
+    (
+        session.before.as_ref().expect("built"),
+        session.after.as_ref().expect("built"),
+    )
+}
 
 /// The standard round brilliant, named Diamond so the traced material resolves.
 fn round_brilliant() -> Design {
@@ -55,6 +63,168 @@ fn round_brilliant_steeper_crown() -> Design {
     design
 }
 
+#[test]
+fn an_open_comparison_says_what_it_still_waits_for() {
+    use super::settled::{Pictures, Shown, unsettled_text};
+
+    let pictures = |current: bool, traced: bool, progress: TracedProgress| Shown {
+        failure: None,
+        pictures: Some(Pictures {
+            current,
+            traced,
+            progress,
+        }),
+    };
+    let failed = Shown {
+        failure: Some("The design does not solve."),
+        pictures: None,
+    };
+    let solving = Shown {
+        failure: None,
+        pictures: None,
+    };
+    let older = pictures(false, true, TracedProgress::Done);
+    let waiting = pictures(true, true, TracedProgress::Waiting);
+    let rendering = pictures(true, true, TracedProgress::Rendering { side: 1 });
+    let done = pictures(true, true, TracedProgress::Done);
+    let solid = pictures(true, false, TracedProgress::Waiting);
+    let cases = [
+        (None, Some("no comparison is open")),
+        (Some(&failed), Some("The design does not solve.")),
+        (Some(&solving), Some("the sides are still being solved")),
+        (Some(&older), Some("the pictures are of an older view")),
+        (Some(&waiting), Some("the pictures are still being traced")),
+        (Some(&rendering), Some("the pictures are still being traced")),
+        (Some(&done), None),
+        (Some(&solid), None),
+    ];
+    for (at, (live, expected)) in cases.into_iter().enumerate() {
+        assert_eq!(unsettled_text(live).as_deref(), expected, "case {at}");
+    }
+}
+
+#[test]
+fn comparing_pictures_gives_the_open_design_no_material() {
+    use super::origins::{SideMaterial, VariantSide, variants_request};
+    use crate::{bridge::render_thread::RenderContext, gui::editor::state::EditorState};
+    use pleochroma::optics::materials::GemMaterial;
+    use std::sync::{Arc, Mutex};
+
+    const OWN: &str = "Shared Material (from design file)";
+    let ctx = Arc::new(Mutex::new(RenderContext::default()));
+    let catalog = RenderContext::custom_catalog(&ctx);
+    let st = EditorState::fresh();
+    let mut design = round_brilliant();
+    design.material.name = Some(OWN.to_owned());
+    let mut gem = GemMaterial::sapphire();
+    gem.name = OWN.to_owned();
+    let pair = |own: Option<SideMaterial>| {
+        [
+            VariantSide::fixed_with(design.clone(), "Variant \"A\"".into(), own),
+            VariantSide::fixed(round_brilliant(), "Current Design".into()),
+        ]
+    };
+
+    let with = variants_request(
+        &st,
+        &ctx,
+        &pair(Some(SideMaterial {
+            gem,
+            physics_color: None,
+        })),
+    );
+    let material = |side: super::origins::RequestSide| side.into_input().expect("a side").material;
+    assert_eq!(material(with.before).expect("the side brings it").name(), OWN);
+    assert_eq!(material(with.after).expect("built in").name(), "Diamond");
+
+    let without = variants_request(&st, &ctx, &pair(None));
+    assert!(material(without.before).is_err());
+    assert_eq!(material(without.after).expect("built in").name(), "Diamond");
+    assert!(Arc::ptr_eq(&catalog, &RenderContext::custom_catalog(&ctx)));
+}
+
+#[test]
+fn the_open_side_of_a_pair_is_the_design_of_the_moment() {
+    use super::origins::{KeepGuard, SideDesign, VariantSide, variants_request};
+    use crate::{bridge::render_thread::RenderContext, gui::editor::state::EditorState};
+    use pleochroma_cut_core::{Edit, History};
+    use pleochroma_editor::{EditorSession, compare_view::origins::CURRENT_DESIGN_LABEL};
+    use std::sync::{Arc, Mutex};
+
+    let session = EditorSession::with_history(round_brilliant(), History::new());
+    let mut state = EditorState::fresh_from_session(session);
+    let copy = state.design.clone();
+    let fixed = || VariantSide::fixed(copy.clone(), "Trial 3".to_owned());
+    let pairs = [
+        [fixed(), VariantSide::open_design()],
+        [VariantSide::open_design(), fixed()],
+        [fixed(), fixed()],
+    ];
+    state
+        .apply(Edit::SetPreformYOffset { y_offset: 0.1 })
+        .expect("the offset applies");
+    assert_ne!(state.design, copy);
+
+    let ctx = Arc::new(Mutex::new(RenderContext::default()));
+    for pair in pairs {
+        let request = variants_request(&state, &ctx, &pair);
+        assert_eq!(request.origin, CompareOrigin::Variants);
+        assert_eq!(request.guard, KeepGuard::ViewOnly);
+        for (side, input) in pair.iter().zip([request.before, request.after]) {
+            let input = input.into_input().expect("a side");
+            let (design, label) = match side.design {
+                SideDesign::Open => (&state.design, CURRENT_DESIGN_LABEL),
+                SideDesign::Fixed(_) => (&copy, "Trial 3"),
+            };
+            assert_eq!(&input.design, design);
+            assert_eq!(input.label, label);
+        }
+    }
+}
+
+#[test]
+fn an_optimize_result_is_kept_only_while_it_is_the_pending_one() {
+    use super::origins::{KeepGuard, guard_still_matches};
+    use crate::gui::editor::{
+        optimize_panel::tests::{fixture, outcome_of},
+        state::EditorState,
+    };
+    use pleochroma_cut_core::{Edit, History};
+    use pleochroma_editor::{EditorSession, ResultBasis};
+    use std::sync::PoisonError;
+
+    let session = EditorSession::with_history(round_brilliant(), History::new());
+    let mut state = EditorState::fresh_from_session(session);
+    let outcome = outcome_of(&fixture().2);
+    let basis = ResultBasis::of(&state.session);
+    let guard = KeepGuard::Optimize {
+        outcome: Box::new(outcome.clone()),
+        basis: basis.clone(),
+    };
+    let pending = state.pending_optimize.clone();
+    let hold = |result| {
+        *pending.lock().unwrap_or_else(PoisonError::into_inner) = result;
+    };
+
+    hold(Some((outcome.clone(), basis.clone())));
+    assert!(guard_still_matches(&guard, &state), "nothing changed");
+    let mut other = outcome.clone();
+    other.after_score = 8.0;
+    hold(Some((other, basis.clone())));
+    assert!(!guard_still_matches(&guard, &state), "another outcome");
+    hold(None);
+    assert!(!guard_still_matches(&guard, &state), "nothing pending");
+
+    hold(Some((outcome, basis)));
+    state
+        .apply(Edit::SetPreformYOffset { y_offset: 0.1 })
+        .expect("the offset applies");
+    assert!(!guard_still_matches(&guard, &state), "the design moved");
+    assert!(state.undo().expect("the edit undoes").is_some());
+    assert!(guard_still_matches(&guard, &state), "back where it was");
+    assert!(!guard_still_matches(&KeepGuard::ViewOnly, &state));
+}
+
 /// A design with no scale-reference anchor at all: it cannot solve.
 fn unsolvable_design() -> Design {
     let mut design = Design::fresh(PreformSpec::block(2.0, 1.0, 2.0), 96, 4, 1.62);
@@ -72,13 +242,12 @@ fn unsolvable_design() -> Design {
 
 fn input(design: Design, label: &str) -> SideInput {
     let material = resolve_side_material(&design, &[]);
-    let metrics_material = resolve_metrics_material(&design, &[]);
     SideInput {
-        ray_fluorescent: false,
+        physics_color: None,
+        machine: pleochroma::optics::raytracer::surface::FacetingMachine::DEFAULT,
         design,
         label: label.to_string(),
         material,
-        metrics_material,
     }
 }
 
@@ -90,208 +259,60 @@ const START_POSE: CameraPose = CameraPose {
     pan: [0.0, 0.0],
 };
 
+/// The desktop's session takes the shared rules for every origin, with a symmetric and a
+/// sized (asymmetric) pair: a bounded start pose, the front view on reset, bounded pitch and
+/// zoom, and Keep only for a pending change with both sides solved.
 #[test]
-fn a_session_of_two_solving_designs_keeps_labels_and_can_keep() {
-    let session = CompareSession::build(
-        input(round_brilliant(), "Current design"),
-        input(round_brilliant_steeper_crown(), "Optimize candidate"),
-        CompareOrigin::Optimize,
-        START_POSE,
-    );
-    assert_eq!(session.before.label, "Current design");
-    assert_eq!(session.after.label, "Optimize candidate");
-    assert!(session.before.is_solved() && session.after.is_solved());
-    assert!(!session.before.stone.planes.is_empty() && !session.after.stone.planes.is_empty());
-    assert_eq!(
-        session.before.preform_planes,
-        round_brilliant().preform.planes().len()
-    );
-    assert!(session.before.material.is_ok() && session.after.material.is_ok());
-    assert!(session.can_keep());
-    assert_eq!(
-        status_text(Some(&session), Renderer::Solid, TracedProgress::Done, 48),
-        "Solid View"
-    );
-}
-
-#[test]
-fn a_snapshot_session_never_offers_keep() {
-    let session = CompareSession::build(
-        input(round_brilliant(), "Snapshot"),
-        input(round_brilliant(), "Current design"),
-        CompareOrigin::Snapshot,
-        START_POSE,
-    );
-    assert!(session.before.is_solved() && session.after.is_solved());
-    assert!(!session.can_keep());
-    assert!(!CompareOrigin::Snapshot.offers_keep());
-    assert!(CompareOrigin::Retarget.offers_keep());
-}
-
-#[test]
-fn a_variants_session_never_offers_keep() {
-    let session = CompareSession::build(
-        input(round_brilliant(), "Variant \"Steeper\""),
-        input(round_brilliant_steeper_crown(), "Current design"),
-        CompareOrigin::Variants,
-        START_POSE,
-    );
-    assert_eq!(session.before.label, "Variant \"Steeper\"");
-    assert_eq!(session.after.label, "Current design");
-    assert!(session.before.is_solved() && session.after.is_solved());
-    assert!(!session.can_keep());
-    assert!(!CompareOrigin::Variants.offers_keep());
-    assert!(CompareOrigin::Optimize.offers_keep());
-}
-
-#[test]
-fn a_side_that_does_not_solve_blocks_keep_and_says_so() {
-    let session = CompareSession::build(
-        input(round_brilliant(), "Current design"),
-        input(unsolvable_design(), "Retarget to Ruby (Shift)"),
-        CompareOrigin::Retarget,
-        START_POSE,
-    );
-    assert!(session.before.is_solved());
-    assert!(!session.after.is_solved());
-    assert_eq!(session.after.stone, StoneGeometryBuf::default());
-    assert!(!session.can_keep());
-    let status = status_text(Some(&session), Renderer::Solid, TracedProgress::Done, 48);
-    assert!(status.contains("After does not solve"), "{status}");
-    assert!(!status.contains("Before does not solve"), "{status}");
-}
-
-#[test]
-fn status_reports_solving_and_traced_progress() {
-    assert_eq!(
-        status_text(None, Renderer::Traced, TracedProgress::Waiting, 48),
-        "Solving both sides…"
-    );
-    let session = CompareSession::build(
-        input(round_brilliant(), "a"),
-        input(round_brilliant(), "b"),
-        CompareOrigin::Retarget,
-        START_POSE,
-    );
-    let rendering = TracedProgress::Rendering { side: 2 };
-    assert_eq!(
-        status_text(Some(&session), Renderer::Traced, rendering, 48),
-        "Tracing… 2 of 2"
-    );
-    assert_eq!(
-        status_text(Some(&session), Renderer::Traced, TracedProgress::Done, 48),
-        "Traced (48 spp)"
-    );
-}
-
-#[test]
-fn an_unresolvable_material_is_refused_not_substituted() {
-    let mut design = round_brilliant();
-    design.material = MaterialSelection {
-        name: Some("Unobtainium".to_string()),
-        ..MaterialSelection::default()
+fn every_origin_gets_the_shared_pose_and_keep_rules() {
+    let mut sized = round_brilliant();
+    sized.girdle_diameter_mm = Some(10.87);
+    let wild = CameraPose {
+        pitch: 9.0,
+        distance: 1.0e6,
+        ..START_POSE
     };
-    assert!(resolve_side_material(&design, &[]).is_err());
-    assert!(resolve_side_material(&round_brilliant(), &[]).is_ok());
-}
-
-#[test]
-fn orbit_turns_both_axes_and_clamps_pitch_at_the_poles() {
-    let turned = orbit(START_POSE, 10.0, 10.0);
-    assert!((turned.yaw - (START_POSE.yaw - 0.08)).abs() < 1e-6);
-    assert!((turned.pitch - (START_POSE.pitch + 0.08)).abs() < 1e-6);
-    assert!((turned.distance - START_POSE.distance).abs() < f32::EPSILON);
-    assert!((orbit(START_POSE, 0.0, 10_000.0).pitch - FRAC_PI_2).abs() < f32::EPSILON);
-    assert!((orbit(START_POSE, 0.0, -10_000.0).pitch + FRAC_PI_2).abs() < f32::EPSILON);
-}
-
-#[test]
-fn zoom_clamps_distance_to_the_sessions_own_bounds() {
-    let radius = 1.5;
-    let (min, max) = orbit_distance_bounds(radius);
-    assert!((zoom(START_POSE, 1.0e6, radius).distance - min).abs() < f32::EPSILON);
-    assert!((zoom(START_POSE, -1.0e6, radius).distance - max).abs() < f32::EPSILON);
-    let small = zoom(START_POSE, 100.0, radius);
-    assert!((small.distance - (START_POSE.distance - 0.2)).abs() < 1e-5);
-    assert!((small.yaw - START_POSE.yaw).abs() < f32::EPSILON);
-}
-
-#[test]
-fn the_reset_pose_is_the_front_view_inside_the_zoom_bounds() {
-    let radius = 1.5;
-    let (min, max) = orbit_distance_bounds(radius);
-    let pose = default_pose(radius);
-    assert!(pose.yaw.abs() < f32::EPSILON && pose.pitch.abs() < f32::EPSILON);
-    assert!(pose.distance >= min && pose.distance <= max);
-}
-
-#[test]
-fn split_fraction_clamps_and_nan_falls_back_to_the_centre() {
-    assert!((clamp_split_fraction(-0.3)).abs() < f32::EPSILON);
-    assert!((clamp_split_fraction(1.7) - 1.0).abs() < f32::EPSILON);
-    assert!((clamp_split_fraction(0.25) - 0.25).abs() < f32::EPSILON);
-    assert!((clamp_split_fraction(f32::NAN) - 0.5).abs() < f32::EPSILON);
-}
-
-#[test]
-fn a_stale_frame_is_dropped_and_solid_never_paints_over_traced() {
-    let mut book = FrameBook::default();
-    let first = book.bump();
-    let second = book.bump();
-    let third = book.bump();
-    assert_ne!(first, second);
-    // An orbit drag moved on while a solid pair was rendering: the pair still lands,
-    // because it is newer than anything on screen, so the picture follows the drag...
-    assert!(book.accept(FrameKind::Solid, second, Renderer::Solid));
-    assert!(book.overlay_fits(second));
-    // ...but a pair older than the one shown never does, nor does its layer.
-    assert!(!book.accept(FrameKind::Solid, first, Renderer::Solid));
-    assert!(!book.overlay_fits(first));
-    // A traced frame issued for an older view is dropped.
-    assert!(!book.accept(FrameKind::Traced, second, Renderer::Traced));
-    // A traced frame is dropped once the cutter switched back to Solid.
-    assert!(!book.accept(FrameKind::Traced, third, Renderer::Solid));
-    // The current solid pair lands, then the traced pair replaces it...
-    assert!(book.accept(FrameKind::Solid, third, Renderer::Traced));
-    assert!(book.accept(FrameKind::Traced, third, Renderer::Traced));
-    // ...and a late solid pair for the same view no longer paints over it, though its
-    // difference layer still describes the view on screen.
-    assert!(!book.accept(FrameKind::Solid, third, Renderer::Traced));
-    assert!(book.overlay_fits(third));
-    assert!(!book.overlay_fits(second));
-    // A new view starts clean.
-    let fourth = book.bump();
-    assert_eq!(book.generation(), fourth);
-    assert!(book.accept(FrameKind::Solid, fourth, Renderer::Traced));
-}
-
-/// The freeze this guards against: during a drag every pointer move starts a new view
-/// before the previous pair is rendered, so every pair arrives one view late. Each one
-/// must still land, or the picture stands still until the button is released.
-#[test]
-fn a_drag_that_outruns_the_solid_worker_still_moves_the_picture() {
-    let mut book = FrameBook::default();
-    let mut issued = book.bump();
-    for _ in 0..5 {
-        let next = book.bump();
-        assert!(book.accept(FrameKind::Solid, issued, Renderer::Solid));
-        assert!(book.overlay_fits(issued));
-        issued = next;
+    for (origin, keeps) in [
+        (CompareOrigin::Retarget, true),
+        (CompareOrigin::Optimize, true),
+        (CompareOrigin::Snapshot, false),
+        (CompareOrigin::Variants, false),
+    ] {
+        for after in [round_brilliant(), sized.clone()] {
+            let session = build_session(
+                input(round_brilliant(), "before"),
+                input(after, "after"),
+                origin,
+                wild,
+            );
+            let (min, max) = orbit_distance_bounds(session.radius);
+            assert!((session.pose.pitch - FACE_UP_PITCH).abs() < f32::EPSILON);
+            assert!((session.pose.distance - max).abs() < 1e-3);
+            assert_eq!(session.can_keep(), keeps, "{origin:?}");
+            let front = default_pose(session.radius);
+            assert!(front.yaw.abs() < f32::EPSILON && front.pitch.abs() < f32::EPSILON);
+            assert!(front.distance >= min && front.distance <= max);
+            assert!((zoom(front, 1.0e6, session.radius).distance - min).abs() < f32::EPSILON);
+            assert!((orbit(front, 0.0, -1.0e4).pitch + FACE_UP_PITCH).abs() < f32::EPSILON);
+        }
+        let broken = build_session(
+            input(round_brilliant(), "before"),
+            input(unsolvable_design(), "after"),
+            origin,
+            START_POSE,
+        );
+        assert!(!broken.can_keep(), "nothing to keep blind: {origin:?}");
     }
-    // The release: the last pair is current and lands too.
-    assert!(book.accept(FrameKind::Solid, issued, Renderer::Solid));
-    assert_eq!(issued, book.generation());
 }
 
 #[test]
 fn solid_renders_are_identical_for_identical_inputs_and_see_one_changed_tier() {
-    let session = CompareSession::build(
+    let session = build_session(
         input(round_brilliant(), "before"),
         input(round_brilliant(), "same"),
         CompareOrigin::Retarget,
         START_POSE,
     );
-    let changed = CompareSession::build(
+    let changed = build_session(
         input(round_brilliant(), "before"),
         input(round_brilliant_steeper_crown(), "after"),
         CompareOrigin::Retarget,
@@ -301,204 +322,28 @@ fn solid_renders_are_identical_for_identical_inputs_and_see_one_changed_tier() {
     let render = |side: &super::session::CompareSide| {
         render_solid_rgba(&side.stone, side.preform_planes, START_POSE, size)
     };
-    let before = render(&session.before);
+    let before = render(both(&session).0);
     assert_eq!(before.len(), 64 * 64 * 4);
     assert_eq!(
         before,
-        render(&session.after),
+        render(both(&session).1),
         "identical inputs, identical pixels"
     );
     assert_eq!(
         before,
-        render(&changed.before),
+        render(both(&changed).0),
         "rendering is deterministic"
     );
     assert_ne!(
         before,
-        render(&changed.after),
+        render(both(&changed).1),
         "one steeper crown tier must show up in the solid render"
     );
 }
 
 #[test]
-fn traced_size_caps_the_long_edge_and_keeps_the_aspect() {
-    assert_eq!(traced_size((200, 100)), (200, 100));
-    assert_eq!(traced_size((0, 0)), (1, 1));
-    let (width, height) = traced_size((1000, 500));
-    assert_eq!(width, TRACED_MAX_EDGE);
-    assert_eq!(height, TRACED_MAX_EDGE / 2);
-}
-
-#[test]
-fn pixel_size_scales_rounds_and_rejects_nonsense() {
-    assert_eq!(pixel_size(100.0, 50.0, 1.5), (150, 75));
-    assert_eq!(pixel_size(-5.0, f32::NAN, 1.0), (0, 0));
-    assert_eq!(pixel_size(1.0e6, 10.0, 1.0), (4096, 10));
-}
-
-#[test]
-fn the_placeholder_fills_the_whole_frame() {
-    assert_eq!(placeholder_rgba((12, 7)).len(), 12 * 7 * 4);
-}
-
-/// A `size` pick buffer with `id` inside the inclusive pixel box `x0..=x1, y0..=y1`.
-fn filled_box(
-    size: (u32, u32),
-    (x0, x1): (usize, usize),
-    (y0, y1): (usize, usize),
-    id: u32,
-) -> Vec<u32> {
-    let width = size.0 as usize;
-    let mut pick = vec![0u32; width * size.1 as usize];
-    for y in y0..=y1 {
-        for x in x0..=x1 {
-            pick[y * width + x] = id;
-        }
-    }
-    pick
-}
-
-/// The RGBA of pixel `(x, y)` in an overlay of width `width`.
-fn overlay_px(overlay: &[u8], width: usize, x: usize, y: usize) -> [u8; 4] {
-    let o = (y * width + x) * 4;
-    [overlay[o], overlay[o + 1], overlay[o + 2], overlay[o + 3]]
-}
-
-const CLEAR: [u8; 4] = [0, 0, 0, 0];
-const GRID: (u32, u32) = (12, 12);
-
-#[test]
-fn overlay_classifies_removed_added_shared_and_neither() {
-    // Before covers x 2..=7, after covers x 5..=10, both y 2..=9.
-    let before = filled_box(GRID, (2, 7), (2, 9), 1);
-    let after = filled_box(GRID, (5, 10), (2, 9), 1);
-    let overlay = difference_overlay(&before, &after, None, GRID);
-    let px = |x, y| overlay_px(&overlay, 12, x, y);
-    assert_eq!(px(3, 5), REMOVED_TINT, "before only -> removed");
-    assert_eq!(px(9, 5), ADDED_TINT, "after only -> added");
-    assert_eq!(px(6, 5), CLEAR, "covered by both -> transparent");
-    assert_eq!(px(0, 0), CLEAR, "covered by neither -> transparent");
-    assert_eq!(px(11, 11), CLEAR, "covered by neither -> transparent");
-}
-
-#[test]
-fn overlay_draws_the_after_outline_two_pixels_wide_and_the_before_outline_one() {
-    let before = filled_box(GRID, (2, 7), (2, 9), 1);
-    let after = filled_box(GRID, (5, 10), (2, 9), 1);
-    let overlay = difference_overlay(&before, &after, None, GRID);
-    let px = |x, y| overlay_px(&overlay, 12, x, y);
-    // After's top boundary: the covered row and the uncovered row above it.
-    assert_eq!(px(8, 2), AFTER_OUTLINE);
-    assert_eq!(px(8, 1), AFTER_OUTLINE);
-    assert_eq!(px(8, 3), ADDED_TINT, "a third row in is back to the tint");
-    assert_eq!(px(8, 0), CLEAR, "a second row out is clear");
-    // After's left boundary runs through before's area.
-    assert_eq!(px(5, 5), AFTER_OUTLINE);
-    assert_eq!(px(4, 5), AFTER_OUTLINE);
-    // Before's outline is one pixel wide, on its inside.
-    assert_eq!(px(2, 5), BEFORE_OUTLINE);
-    assert_eq!(px(3, 5), REMOVED_TINT, "one pixel in, the tint again");
-    assert_eq!(px(1, 5), CLEAR, "no outline outside before's silhouette");
-    // Before's right boundary lies inside after's area: still drawn there.
-    assert_eq!(px(7, 5), BEFORE_OUTLINE);
-    // Where both silhouettes run through the same pixel, after's line wins.
-    assert_eq!(px(6, 9), AFTER_OUTLINE);
-}
-
-#[test]
-fn overlay_draws_facet_edges_only_inside_the_shared_area() {
-    let mut after = filled_box(GRID, (2, 9), (2, 9), 1);
-    for y in 2..=9 {
-        for x in 6..=9 {
-            after[y * 12 + x] = 2;
-        }
-    }
-    let before = filled_box(GRID, (2, 9), (2, 9), 1);
-    let derived = difference_overlay(&before, &after, None, GRID);
-    assert_eq!(overlay_px(&derived, 12, 5, 5), FACET_EDGE, "facet 1 | 2");
-    assert_eq!(overlay_px(&derived, 12, 4, 5), CLEAR, "not on the seam");
-    assert_eq!(
-        overlay_px(&derived, 12, 6, 5),
-        CLEAR,
-        "the seam is one pixel"
-    );
-    // An explicit edge mask replaces the derived edges.
-    let mut mask = vec![0u8; 144];
-    mask[5 * 12 + 3] = 255;
-    let explicit = difference_overlay(&before, &after, Some(&mask), GRID);
-    assert_eq!(overlay_px(&explicit, 12, 3, 5), FACET_EDGE);
-    assert_eq!(overlay_px(&explicit, 12, 5, 5), CLEAR);
-    // Outside after's coverage a mask bit draws nothing.
-    mask[0] = 255;
-    let outside = difference_overlay(&before, &after, Some(&mask), GRID);
-    assert_eq!(overlay_px(&outside, 12, 0, 0), CLEAR);
-}
-
-#[test]
-fn overlay_has_the_frame_size_and_only_the_defined_alphas() {
-    let before = filled_box(GRID, (1, 6), (3, 8), 1);
-    let after = filled_box(GRID, (4, 10), (1, 9), 3);
-    for edges in [None, Some(vec![255u8; 144])] {
-        let overlay = difference_overlay(&before, &after, edges.as_deref(), GRID);
-        assert_eq!(overlay.len(), 12 * 12 * 4);
-        for pixel in overlay.as_chunks::<4>().0.iter().map(<[u8; 4]>::as_slice) {
-            match pixel[3] {
-                0 => assert_eq!(pixel, CLEAR, "a transparent pixel carries no color"),
-                a => assert!(
-                    [
-                        REMOVED_TINT,
-                        ADDED_TINT,
-                        AFTER_OUTLINE,
-                        BEFORE_OUTLINE,
-                        FACET_EDGE
-                    ]
-                    .iter()
-                    .any(|c| c[3] == a && c[..3] == pixel[..3]),
-                    "unexpected pixel {pixel:?}"
-                ),
-            }
-        }
-    }
-}
-
-#[test]
-fn identical_masks_leave_no_tint_and_empty_masks_stay_transparent() {
-    let mask = filled_box(GRID, (2, 9), (2, 9), 1);
-    let overlay = difference_overlay(&mask, &mask, None, GRID);
-    assert!(
-        overlay
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(<[u8; 4]>::as_slice)
-            .all(|p| p != REMOVED_TINT && p != ADDED_TINT),
-        "no removed or added pixel when nothing changed"
-    );
-    let empty = vec![0u32; 144];
-    let overlay = difference_overlay(&empty, &empty, None, GRID);
-    assert_eq!(overlay, vec![0u8; 144 * 4]);
-}
-
-#[test]
-fn a_mismatched_buffer_gives_a_transparent_layer_not_a_panic() {
-    let overlay = difference_overlay(&[1, 1], &[1; 144], None, GRID);
-    assert_eq!(overlay, vec![0u8; 144 * 4]);
-    let overlay = difference_overlay(&[1; 144], &[1; 144], Some(&[1, 2]), GRID);
-    assert_eq!(overlay, vec![0u8; 144 * 4]);
-    assert_eq!(difference_overlay(&[], &[], None, (0, 0)), Vec::<u8>::new());
-}
-
-#[test]
-fn a_stone_clipped_by_the_frame_still_gets_a_closed_outline() {
-    let full = filled_box(GRID, (0, 11), (0, 11), 1);
-    let overlay = difference_overlay(&full, &full, None, GRID);
-    assert_eq!(overlay_px(&overlay, 12, 0, 6), AFTER_OUTLINE);
-    assert_eq!(overlay_px(&overlay, 12, 6, 11), AFTER_OUTLINE);
-}
-
-#[test]
 fn real_solid_renders_give_an_overlay_that_sees_the_change() {
-    let same = CompareSession::build(
+    let same = build_session(
         input(round_brilliant(), "a"),
         input(round_brilliant(), "b"),
         CompareOrigin::Retarget,
@@ -508,7 +353,7 @@ fn real_solid_renders_give_an_overlay_that_sees_the_change() {
     let pick = |side: &super::session::CompareSide| {
         render_solid_pick(&side.stone, side.preform_planes, START_POSE, size)
     };
-    let (before, after) = (pick(&same.before), pick(&same.after));
+    let (before, after) = (pick(both(&same).0), pick(both(&same).1));
     assert!(before.iter().any(|&p| p != 0), "the stone covers pixels");
     let overlay = difference_overlay(&before, &after, None, size);
     assert_eq!(overlay.len(), 96 * 96 * 4);
@@ -551,150 +396,36 @@ fn real_solid_renders_give_an_overlay_that_sees_the_change() {
     );
 }
 
+/// The picture and the figures of a side share one material decision. A design that names
+/// nothing is rated as the built-in its schedule index matches; one that matches nothing is
+/// refused for both, with no figures measured in a substituted material (figures that never
+/// refuse would measure such a stone as a guessed species).
 #[test]
-fn the_session_radius_is_the_larger_of_the_two_and_symmetric() {
-    let ab = CompareSession::build(
-        input(round_brilliant(), "a"),
-        input(round_brilliant_steeper_crown(), "b"),
-        CompareOrigin::Retarget,
-        START_POSE,
-    );
-    let ba = CompareSession::build(
-        input(round_brilliant_steeper_crown(), "b"),
-        input(round_brilliant(), "a"),
-        CompareOrigin::Retarget,
-        START_POSE,
-    );
-    let (r_before, r_after) = (
-        ab.before.bounding_radius.expect("closes"),
-        ab.after.bounding_radius.expect("closes"),
-    );
-    assert!((ab.radius - r_before.max(r_after)).abs() < f64::EPSILON);
-    assert!((ab.radius - ba.radius).abs() < f64::EPSILON);
-    // A side that does not close falls back to the other's radius.
-    let one = CompareSession::build(
-        input(round_brilliant(), "a"),
-        input(unsolvable_design(), "b"),
-        CompareOrigin::Retarget,
-        START_POSE,
-    );
-    assert!((one.radius - r_before).abs() < f64::EPSILON);
-}
-
-#[test]
-fn the_start_pose_fits_the_larger_radius_and_keeps_a_wider_view() {
-    let radius = 3.0;
-    let (min, max) = orbit_distance_bounds(radius);
-    let fit = fit_distance_for_radius(radius);
-    let near = fitted_pose(START_POSE, radius);
-    assert!(
-        near.distance >= fit.clamp(min, max) - 1e-4,
-        "pulled out to fit"
-    );
-    assert!((near.yaw - START_POSE.yaw).abs() < f32::EPSILON);
-    let far = CameraPose {
-        distance: fit * 1.3,
-        ..START_POSE
-    };
-    assert!((fitted_pose(far, radius).distance - far.distance).abs() < 1e-4);
-    let huge = CameraPose {
-        distance: 1.0e6,
-        pitch: 9.0,
-        ..START_POSE
-    };
-    let clamped = fitted_pose(huge, radius);
-    assert!((clamped.distance - max).abs() < 1e-3);
-    assert!((clamped.pitch - FRAC_PI_2).abs() < f32::EPSILON);
-    let larger = fitted_pose(START_POSE, 5.0).distance;
-    assert!(
-        larger > near.distance,
-        "a wider stone fits from further out"
-    );
-}
-
-#[test]
-fn traced_never_starts_while_the_button_is_held() {
-    assert!(!traced_may_start(true));
-    assert!(traced_may_start(false));
-}
-
-#[test]
-fn a_layout_switch_makes_the_trace_wait_for_the_new_slot_size_but_only_briefly() {
-    // No switch pending: trace right away.
-    assert!(!traced_waits_for_layout(false, 0));
-    // A switch whose size push has not arrived: wait, up to the cap.
-    assert!(traced_waits_for_layout(true, 0));
-    assert!(traced_waits_for_layout(true, MAX_SETTLE_POLLS - 1));
-    // A layout that kept its size never pushes one: trace anyway after the cap.
-    assert!(!traced_waits_for_layout(true, MAX_SETTLE_POLLS));
-}
-
-#[test]
-fn the_selected_renderer_index_maps_to_the_renderer_that_renders() {
-    // Both layout directions re-read this index, so Path traced stays traced.
-    assert_eq!(Renderer::from_index(1), Renderer::Traced);
-    assert_eq!(Renderer::from_index(0), Renderer::Solid);
-    assert_eq!(Renderer::from_index(2), Renderer::Ray);
-    assert_eq!(Renderer::from_index(-1), Renderer::Solid);
-    assert_eq!(Renderer::from_index(3), Renderer::Solid);
-}
-
-#[test]
-fn the_metrics_material_is_the_named_one_and_otherwise_follows_the_refractive_index() {
-    // A named material is the very material the tracer would use.
+fn a_side_with_no_usable_material_is_refused_for_the_picture_and_the_figures() {
     let named = round_brilliant();
     assert_eq!(
-        resolve_metrics_material(&named, &[]),
-        resolve_side_material(&named, &[]).expect("Diamond resolves")
+        resolve_side_material(&named, &[])
+            .expect("Diamond resolves")
+            .name(),
+        "Diamond"
     );
-    // A design that names no material and sits between two built-ins: the tracer refuses to
-    // pick a species, the figures are still measured -- at the design's own index.
+    // Between two built-ins: refused, and the side carries the editor's sentence.
     let mut nameless = round_brilliant();
     nameless.material = MaterialSelection::none();
     nameless.meta.refractive_index = 2.05;
-    assert!(resolve_side_material(&nameless, &[]).is_err());
-    let at_205 = resolve_metrics_material(&nameless, &[]);
-    nameless.meta.refractive_index = 1.50;
-    let at_150 = resolve_metrics_material(&nameless, &[]);
-    assert_ne!(at_205, at_150, "the refractive index decides the material");
-    assert_ne!(
-        at_205,
-        resolve_metrics_material(&named, &[]),
-        "and it is not silently Diamond"
-    );
-}
-
-/// A compare side traces and measures the material the render builds for the design's girdle
-/// diameter (`material_for_stone_oriented`); an unsized design gets only the face-up
-/// calibration scale.
-#[test]
-fn a_compare_side_traces_and_measures_the_sized_material() {
-    let mut design = round_brilliant();
-    design.girdle_diameter_mm = Some(10.87);
-    let session = CompareSession::build(
-        input(design.clone(), "Sized"),
-        input(round_brilliant(), "Unsized"),
+    let reason = resolve_side_material(&nameless, &[]).expect_err("no species matches 2.05");
+    let session = build_session(
+        input(nameless.clone(), "Nameless"),
+        input(round_brilliant(), "Named"),
         CompareOrigin::Optimize,
         START_POSE,
     );
-    let side = &session.before;
-    let bare = resolve_metrics_material(&design, &[]);
-    let sized = sized_for_design(&bare, &design, &side.stone.planes);
-    assert_eq!(side.metrics_material, sized);
-    assert_eq!(
-        side.material.as_ref().expect("Diamond resolves"),
-        &sized,
-        "the traced material is sized like the measured one"
-    );
-    let face_up = pleochroma::render_setup::MODEL_UNIT_FACE_UP_PATH;
-    assert!((sized.absorption_path_scale - 10.87 / 7.0 / face_up).abs() < 1e-6);
-    // No girdle diameter: only the face-up calibration scale (the 7 mm look).
-    let unsized_expected = bare.with_absorption_path_scale(1.0 / face_up);
-    assert_eq!(session.after.metrics_material, unsized_expected);
-    assert_eq!(
-        session.after.material.as_ref().expect("Diamond resolves"),
-        &unsized_expected
-    );
+    assert_eq!(both(&session).0.material.as_ref().err(), Some(&reason));
+    assert_eq!(SessionMetrics::measure(&session).strip(10).note, reason);
+    // Near sapphire: rated as the sapphire the index matches, not as Diamond.
+    nameless.meta.refractive_index = 1.76;
+    let guessed = resolve_side_material(&nameless, &[]).expect("the index matches Sapphire");
+    assert_eq!(guessed.name(), "Sapphire");
 }
 
 // ---- concave stones: Compare draws, traces and measures them with their tools ----
@@ -720,41 +451,17 @@ fn below(session: &CompareSession) -> CameraPose {
 }
 
 #[test]
-fn a_concave_side_keeps_its_tools_and_a_planar_side_keeps_exactly_its_planes() {
-    let session = CompareSession::build(
-        input(concave_design(), "concave"),
-        input(round_brilliant(), "planar"),
-        CompareOrigin::Snapshot,
-        START_POSE,
-    );
-    assert!(session.before.is_solved());
-    assert!(
-        !session.before.stone.tools.is_empty(),
-        "the groove and the dimple are placed"
-    );
-    assert!(!session.before.tools_dropped);
-    // A planar side: no tools, and the planes are bit for bit the planar conversion's.
-    let planar = &session.after;
-    assert!(planar.stone.tools.is_empty() && planar.stone.placements.is_empty());
-    assert!(!planar.tools_dropped);
-    let solved = planar.solved.as_deref().expect("solves");
-    assert_eq!(
-        planar.stone.planes,
-        design_to_gpu_planes_from_solved(&round_brilliant(), solved)
-    );
-}
-
-#[test]
 fn the_concave_stones_solid_render_differs_from_the_same_design_without_its_tiers() {
-    let session = CompareSession::build(
+    let session = build_session(
         input(concave_design(), "concave"),
         input(concave_design_cleared(), "flat"),
         CompareOrigin::Snapshot,
         START_POSE,
     );
     // The flat planes are the same on both sides; only the tools differ.
-    assert_eq!(session.before.stone.planes, session.after.stone.planes);
-    assert_eq!(session.after.stone.tools.len(), 0);
+    let (before, after) = both(&session);
+    assert_eq!(before.stone.planes, after.stone.planes);
+    assert_eq!(after.stone.tools.len(), 0);
     let size = (96, 96);
     let differs = [-0.9_f32, -0.5, 0.0].iter().any(|&pitch| {
         let pose = CameraPose {
@@ -764,7 +471,7 @@ fn the_concave_stones_solid_render_differs_from_the_same_design_without_its_tier
         let render = |side: &super::session::CompareSide| {
             render_solid_rgba(&side.stone, side.preform_planes, pose, size)
         };
-        render(&session.before) != render(&session.after)
+        render(before) != render(after)
     });
     assert!(
         differs,
@@ -772,32 +479,51 @@ fn the_concave_stones_solid_render_differs_from_the_same_design_without_its_tier
     );
     // The session radius is still the stone's own: finite, positive, and no larger than the
     // flat stone's (tools only remove material).
-    let carved = session.before.bounding_radius.expect("closes");
-    let flat = session.after.bounding_radius.expect("closes");
+    let carved = before.bounding_radius.expect("closes");
+    let flat = after.bounding_radius.expect("closes");
     assert!(carved > 0.0 && carved <= flat + 1e-9, "{carved} vs {flat}");
 }
 
+// The traced-render, concave-figure and Ray-Traced tests live in a child module that shares
+// the fixtures above.
+mod build_cancel;
+mod combined_scene;
+mod traced_sides;
+
+/// The header of the window file says that Escape is the Close button.
 #[test]
-fn the_traced_render_carries_the_tools() {
-    let session = CompareSession::build(
-        input(concave_design(), "concave"),
-        input(concave_design_cleared(), "flat"),
-        CompareOrigin::Snapshot,
-        START_POSE,
-    );
-    let material = session.before.material.as_ref().expect("Diamond resolves");
-    let pose = below(&session);
-    let size = (32, 32);
-    let with_tools = render_traced_rgba(&session.before.stone, material, pose, size, 4);
-    let without = render_traced_rgba(&session.after.stone, material, pose, size, 4);
-    assert_eq!(with_tools.len(), 32 * 32 * 4);
-    assert_ne!(with_tools, without, "the tracer subtracts the tools");
-    // Same stone, same samples: deterministic.
-    assert_eq!(
-        with_tools,
-        render_traced_rgba(&session.before.stone, material, pose, size, 4)
-    );
+fn escape_closes_the_compare_window_and_other_keys_do_not() {
+    on_ui_thread(|| {
+        let window = CompareWindow::new().expect("the compare window");
+        let model = window.global::<CompareModel>();
+        let closed = Calls::<()>::default();
+        let sink = closed.sink();
+        model.on_close(move || sink(()));
+        let answered = Calls::<()>::default();
+        let sink = answered.sink();
+        model.on_keep(move || sink(()));
+        let sink = answered.sink();
+        model.on_discard(move || sink(()));
+        model.set_keep_problem("".into());
+        model.set_reference_available(true);
+        pump(0);
+        for (key, closes) in [("A", 0), ("Return", 0), ("Escape", 1)] {
+            keys(&window, key);
+            assert_eq!(closed.take().len(), closes, "{key}");
+        }
+        assert_eq!(answered.take(), [] as [(); 0]);
+    });
 }
 
-// tests_more.rs continues this module and shares its fixtures.
-include!("tests_more.rs");
+#[test]
+fn a_refusal_names_its_reason_or_none() {
+    assert_eq!(Refusal::Told.reason(), None);
+    assert_eq!(
+        Refusal::Because("No reason.".to_owned()).reason(),
+        Some("No reason.")
+    );
+    assert_eq!(
+        Refusal::Failed("No window.".to_owned()).reason(),
+        Some("No window.")
+    );
+}

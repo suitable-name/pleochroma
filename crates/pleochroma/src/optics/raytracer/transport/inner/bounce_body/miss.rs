@@ -2,11 +2,15 @@
 //! floor. A child module of `bounce_body`, so it sees [`PathState`]'s private fields.
 
 use super::{Flow, PathState, depolarize_and_scale, record_termination};
-use crate::optics::raytracer::{
-    camera::{HitRecord, Ray},
-    environment::{FloorHit, environment_nee_pdf},
-    scattering::balance_heuristic,
-    transport::{PathTermination, bounce::accumulate_miss_radiance},
+use crate::{
+    geometry::plane::GpuFacetPlane,
+    optics::raytracer::{
+        camera::{HitRecord, Ray},
+        environment::{FloorHit, environment_nee_pdf},
+        intersect_stone::{LostExit, lost_interior_exit},
+        scattering::balance_heuristic,
+        transport::{PathTermination, bounce::accumulate_miss_radiance},
+    },
 };
 use glam::Vec3;
 
@@ -14,63 +18,84 @@ use glam::Vec3;
 /// which `intersect_polyhedron_soa` reports no hit.
 const RESTART_OFFSET: f32 = 1e-4;
 
+/// The exit of an interior ray of a convex stone the polyhedron intersection lost: the nearest
+/// plane the ray faces, at the smallest distance `t >= 0` along it or at most the restart offset
+/// outside it (taken as `t = 0`). `None` when no plane lies ahead. The WGSL twin is
+/// `interior_exit_hit` in `transport_bounce/05_intersect_and_edge_rounding.wgsl`.
+pub fn nearest_facing_plane_exit(planes: &[GpuFacetPlane], ray: Ray) -> Option<HitRecord> {
+    let mut nearest: Option<HitRecord> = None;
+    for (facet_idx, plane) in planes.iter().enumerate() {
+        let normal = Vec3::from_array(plane.normal);
+        let denom = normal.dot(ray.dir);
+        if denom <= 1e-7 {
+            continue;
+        }
+        let t = -(plane.d + normal.dot(ray.origin)) / denom;
+        // A restart point that already sits just outside a facet it faces leaves through it
+        // at once.
+        if t < -RESTART_OFFSET {
+            continue;
+        }
+        let t = t.max(0.0);
+        if nearest.is_none_or(|best| t < best.t) {
+            nearest = Some(HitRecord {
+                t,
+                normal,
+                facet_idx,
+            });
+        }
+    }
+    nearest
+}
+
 impl PathState<'_> {
     /// The exit facet of an interior ray the polyhedron intersection reported as a miss.
     ///
     /// `intersect_polyhedron_soa` finds nothing for a ray inside the stone whose next facet lies
     /// within its `1e-4` restart offset. The nearest plane the ray faces (smallest distance
     /// `t >= 0` along it, or a point at most the restart offset outside it, taken as `t = 0`) is
-    /// that facet, and the ray leaves through it. `None` outside the stone,
-    /// for a stone with tools (the side flag of a concave stone comes from its own intersection),
-    /// and when no plane lies ahead.
-    pub(super) fn interior_exit_hit(&self) -> Option<HitRecord> {
-        if !self.inside_gem || !self.scene.tools.is_empty() {
+    /// that facet, and the ray leaves through it. `None` outside the stone and when no plane
+    /// lies ahead.
+    ///
+    /// A stone with tools resolves the lost exit from the intersection's own
+    /// boundaries ([`lost_interior_exit`]), because the boundary can be a tool surface. A ray
+    /// that is not in the material at all (the `inside_gem` flag of a concave stone can be
+    /// stale) clears the flag and gets `None`, so the miss takes the environment lookup.
+    pub(super) fn interior_exit_hit(&mut self) -> Option<HitRecord> {
+        if !self.inside_gem {
             return None;
         }
-        let ray = self.current_ray;
-        let mut nearest: Option<HitRecord> = None;
-        for (facet_idx, plane) in self.scene.planes.iter().enumerate() {
-            let normal = Vec3::from_array(plane.normal);
-            let denom = normal.dot(ray.dir);
-            if denom <= 1e-7 {
-                continue;
-            }
-            let t = -(plane.d + normal.dot(ray.origin)) / denom;
-            // A restart point that already sits just outside a facet it faces leaves through it
-            // at once.
-            if t < -RESTART_OFFSET {
-                continue;
-            }
-            let t = t.max(0.0);
-            if nearest.is_none_or(|best| t < best.t) {
-                nearest = Some(HitRecord {
-                    t,
-                    normal,
-                    facet_idx,
-                });
-            }
+        if !self.scene.tools.is_empty() {
+            return match lost_interior_exit(
+                self.current_ray,
+                self.scene.plane_soa,
+                self.scene.planes.len(),
+                self.scene.tools,
+            ) {
+                LostExit::Exit(hit) => Some(hit),
+                LostExit::Outside => {
+                    self.inside_gem = false;
+                    None
+                }
+            };
         }
-        nearest
+        nearest_facing_plane_exit(self.scene.planes, self.current_ray)
     }
 
     /// The ray exited or missed the gemstone: the environment source is sampled and the path
     /// ends as `Escaped` (unless it meets a glossy tray, below). A ray that is still inside the
     /// stone (`inside_gem`) has no exterior direction to look up: the path ends here with no
-    /// radiance. A camera ray that misses the
+    /// radiance. (`run_bounce` resolves a stone with tools first: a ray that is not in the
+    /// material has `inside_gem` cleared and takes the lookup.) A camera ray that misses the
     /// stone (bounce 0) takes exactly the same lookup as an exit at any later bounce -- the lit
     /// backdrop tray below the horizon is part of the environment function, so a window and the
     /// surround show the same world.
     /// At bounce 0 the Stokes intensity is 1 and the MIS weight 1, so the value is the
     /// environment in that direction bit for bit.
     ///
-    /// A pending NEE-eligible carry (a scatter whose continuation escapes directly, or after a
-    /// polished transmit out, see `dispatch_polished_bounce`) makes this escape the competing
-    /// phase-sampled continuation of the same light-sampling technique. It is weighted by the
-    /// balance heuristic so the two contributions sum to the true value. The light density is
-    /// evaluated at the carried INTERIOR direction, the measure `nee_contribution_hg_scatter`
-    /// sampled in, not at `current_ray.dir`, which after a transmit out is exterior.
-    /// `map_or(1.0, ..)` gives full weight when no carry is live, including every trace with NEE
-    /// disabled.
+    /// When a carry reaches escape, the balance heuristic evaluates the light density in
+    /// that event's original measure. A volume scatter uses its initial interior direction
+    /// through the complete transmission chain. A ground event uses its exterior direction.
     ///
     /// **Tray Reflection.** With a glossy tray (`environment::TrayMirror`)
     /// and a downward escape that meets its plane, the escape is not the end of the path.
@@ -103,22 +128,26 @@ impl PathState<'_> {
     pub(super) fn handle_miss(
         &mut self,
         bounce: u32,
-        phase_pdf_for_mis_this_check: Option<(f32, Vec3)>,
+        phase_pdf_for_mis_this_check: Option<super::LightMis>,
         termination_out: &mut Option<&mut (u32, PathTermination)>,
     ) -> Flow {
         // A ray inside the stone that finds no exit facet has no environment direction: it ends
-        // without radiance. (`run_bounce` resolves the near-facet case before it gets here.)
+        // without radiance and without escaping, recorded as `NoExit`. (`run_bounce` resolves
+        // the near-facet case, and a concave stone's lost exit, before it gets here.)
         if self.inside_gem {
-            record_termination(termination_out, bounce, PathTermination::Escaped);
+            record_termination(termination_out, bounce, PathTermination::NoExit);
             return Flow::Stop;
         }
         let environment = self.scene.environment;
+        let sun_key_dir = self.nee_ctx.sun_key_dir;
         // A carry of density 0 is no carry: the GPU encodes "no carry" as 0, so both engines
-        // give such an escape full weight.
+        // give such an escape full weight. This is the light technique's balance weight; the
+        // lookup applies it to the light-sampled radiance only (`effective_light_mis`).
         let mis_weight = phase_pdf_for_mis_this_check
+            .map(super::LightMis::density_and_direction)
             .filter(|&(phase_pdf, _)| phase_pdf > 0.0)
             .map_or(1.0, |(phase_pdf, interior_dir)| {
-                let light_pdf = environment_nee_pdf(environment, interior_dir);
+                let light_pdf = environment_nee_pdf(environment, sun_key_dir, interior_dir);
                 balance_heuristic(phase_pdf, light_pdf)
             });
         let floor = environment
@@ -127,11 +156,11 @@ impl PathState<'_> {
         let Some(floor) = floor else {
             accumulate_miss_radiance(
                 &self.exit_split_ctx,
-                self.current_ray.origin,
-                self.current_ray.dir,
+                self.current_ray,
                 &self.lambdas,
                 &self.stokes,
                 mis_weight,
+                1.0,
                 &mut self.radiance,
             );
             self.path_escaped = true;
@@ -140,11 +169,11 @@ impl PathState<'_> {
         };
         accumulate_miss_radiance(
             &self.exit_split_ctx,
-            self.current_ray.origin,
-            self.current_ray.dir,
+            self.current_ray,
             &self.lambdas,
             &self.stokes,
-            mis_weight * (1.0 - floor.fresnel),
+            mis_weight,
+            1.0 - floor.fresnel,
             &mut self.radiance,
         );
         // The reference tracer and the attribution recorder belong to the path cache, which

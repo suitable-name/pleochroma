@@ -23,7 +23,7 @@
 //! calls `hdr_env_radiance_at` unconditionally in the compiled kernel (the `env_mode`
 //! branch is a RUNTIME check, not an `override`-resolved one, so naga's per-entry-point
 //! reachability analysis cannot prune it) -- so every dispatch of `transport_main`, HDR
-//! or not, must bind something valid here. [`HdrEnvGpuData::dummy`] is the
+//! or not, must bind something valid here. [`HdrEnvGpuData::try_dummy`] is the
 //! always-present fallback for every non-HDR scene (and every self-test that never
 //! exercises HDR at all): a single black texel plus its (degenerate, but well-formed)
 //! `Distribution2D`, bound the same way a real map would be, so `transport_main`'s bind
@@ -64,7 +64,7 @@ use super::env_map::EnvironmentMap;
 use crate::renderer::gpu::compute;
 
 /// `spectral_transport.wgsl`'s `HdrEnvDims` uniform struct, binding 11. Four `u32`s, 16 bytes;
-/// the two pad words are explicit. [`HdrEnvGpuData::upload`] and [`HdrEnvGpuData::dummy`] are
+/// the two pad words are explicit. [`HdrEnvGpuData::try_upload`] and [`HdrEnvGpuData::try_dummy`] are
 /// the production constructors. `pub(crate)` only so `layout_check::run_hdr_env_dims` can echo
 /// a sample instance through `phase2_layout_echo.wgsl`.
 #[repr(C)]
@@ -105,19 +105,21 @@ pub(crate) struct HdrEnvGpuData {
     pub(crate) dist_cdf: wgpu::Buffer,
     /// Binding 14 (`dist_dims`) -- see this module's doc comment.
     pub(crate) dist_dims: wgpu::Buffer,
+    /// The bytes of the texel, `dist_func` and `dist_cdf` storage buffers (`hdr_env_storage_bytes`).
+    storage_bytes: u64,
 }
 
 /// Flattens `dist`'s marginal + per-row-conditional [`Distribution1D`]s into the
 /// `(dist_func, dist_cdf, dist_dims)` triple bindings 12/13/14 read -- see this module's
 /// doc comment ("Bindings 12/13/14's layout") for the exact layout this builds.
-/// Shared by [`HdrEnvGpuData::upload`] and [`HdrEnvGpuData::dummy`] (the latter via a
+/// Shared by [`HdrEnvGpuData::try_upload`] and [`HdrEnvGpuData::try_dummy`] (the latter via a
 /// degenerate `1x1` [`EnvironmentMap::uniform`]) so there is exactly one place that
 /// encodes this layout, rather than a hand-derived dummy risking drifting from it.
 fn flatten_distribution(
     device: &wgpu::Device,
     dist: &super::env_map::Distribution2D,
     label_prefix: &str,
-) -> (wgpu::Buffer, wgpu::Buffer, wgpu::Buffer) {
+) -> Result<(wgpu::Buffer, wgpu::Buffer, wgpu::Buffer), compute::UploadError> {
     let width = dist.width();
     let height = dist.height();
     let marginal = dist.marginal();
@@ -139,31 +141,32 @@ fn flatten_distribution(
     // The ground facet's energy-compensation table (see the module documentation).
     func.extend_from_slice(crate::optics::raytracer::surface::compensation::table_values());
 
-    let func_buf = compute::upload(
+    let func_buf = compute::try_upload(
         device,
         &format!("{label_prefix} dist func"),
         &func,
         wgpu::BufferUsages::STORAGE,
-    );
-    let cdf_buf = compute::upload(
+    )?;
+    let cdf_buf = compute::try_upload(
         device,
         &format!("{label_prefix} dist cdf"),
         &cdf,
         wgpu::BufferUsages::STORAGE,
-    );
+    )?;
+    let dist_label = format!("{label_prefix} dist dims");
     let dims = GpuDistDims {
-        width: u32::try_from(width).expect("the distribution width fits the u32 GPU dims"),
-        height: u32::try_from(height).expect("the distribution height fits the u32 GPU dims"),
+        width: compute::gpu_size(width, &dist_label, "the distribution width")?,
+        height: compute::gpu_size(height, &dist_label, "the distribution height")?,
         marginal_func_int: marginal.func_int(),
         _pad0: 0.0,
     };
-    let dims_buf = compute::upload(
+    let dims_buf = compute::try_upload(
         device,
         &format!("{label_prefix} dist dims"),
         std::slice::from_ref(&dims),
         wgpu::BufferUsages::UNIFORM,
-    );
-    (func_buf, cdf_buf, dims_buf)
+    )?;
+    Ok((func_buf, cdf_buf, dims_buf))
 }
 
 /// Byte counts of the texel, `dist_func` and `dist_cdf` storage buffers of a `width x height` map.
@@ -188,6 +191,30 @@ pub(crate) const fn hdr_env_storage_bytes(width: u64, height: u64) -> [u64; 3] {
 }
 
 impl HdrEnvGpuData {
+    /// One-shot upload for the shader self-checks.
+    ///
+    /// # Errors
+    ///
+    /// [`compute::UploadError`] when the device cannot map a buffer for its initial contents; a
+    /// self-check reports it as a failed check, a frame declines the pass.
+    #[cfg(any(test, feature = "gpu-self-test"))]
+    pub(crate) fn upload(
+        device: &wgpu::Device,
+        map: &EnvironmentMap,
+    ) -> Result<Self, compute::UploadError> {
+        Self::try_upload(device, map)
+    }
+
+    /// One-shot placeholder for the shader self-checks.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::upload`].
+    #[cfg(any(test, feature = "gpu-self-test"))]
+    pub(crate) fn dummy(device: &wgpu::Device) -> Result<Self, compute::UploadError> {
+        Self::try_dummy(device)
+    }
+
     /// Uploads `map`'s texels (row-major RGB, see [`EnvironmentMap::pixels`]) as a
     /// `vec4<f32>`-padded storage buffer (alpha channel `0.0`, unread by
     /// `hdr_env_sample_bilinear`) plus its `(width, height)` uniform, and
@@ -198,52 +225,71 @@ impl HdrEnvGpuData {
     /// when the map's identity has actually changed (a whole new panorama, not a
     /// per-frame refresh of the same one).
     ///
-    /// Does not refuse an oversized map: it stays infallible for the self-tests. Callers check
-    /// [`Self::fits_storage_binding`] first (`renderer::gpu::frame::build_hdr_env` and wasm32's
-    /// `GpuFrameRenderer::accumulate_async`), so an oversized map never reaches `compute::upload`.
-    pub(crate) fn upload(device: &wgpu::Device, map: &EnvironmentMap) -> Self {
+    /// Reports a failed initial mapping. Callers check
+    /// [`Self::fits_storage_binding`] first (the device cache, `HdrEnvCache::map`, does so for
+    /// every production path), so an oversized map never reaches `compute::upload`.
+    pub(crate) fn try_upload(
+        device: &wgpu::Device,
+        map: &EnvironmentMap,
+    ) -> Result<Self, compute::UploadError> {
+        // Checked before anything is allocated: an oversized map is a typed error, not a panic.
+        let width = compute::gpu_size(map.width(), "hdr env dims", "the env-map width")?;
+        let height = compute::gpu_size(map.height(), "hdr env dims", "the env-map height")?;
         let texels: Vec<[f32; 4]> = map
             .pixels()
             .iter()
             .map(|&[r, g, b]| [r, g, b, 0.0])
             .collect();
-        let texels_buf = compute::upload(
+        let texels_buf = compute::try_upload(
             device,
             "hdr env texels",
             &texels,
             wgpu::BufferUsages::STORAGE,
-        );
+        )?;
         let dims = GpuHdrEnvDims {
-            width: u32::try_from(map.width()).expect("the env-map width fits the u32 GPU dims"),
-            height: u32::try_from(map.height()).expect("the env-map height fits the u32 GPU dims"),
+            width,
+            height,
             _pad0: 0,
             _pad1: 0,
         };
-        let dims_buf = compute::upload(
+        let dims_buf = compute::try_upload(
             device,
             "hdr env dims",
             std::slice::from_ref(&dims),
             wgpu::BufferUsages::UNIFORM,
-        );
+        )?;
         let (dist_func, dist_cdf, dist_dims) =
-            flatten_distribution(device, map.distribution(), "hdr env");
-        Self {
+            flatten_distribution(device, map.distribution(), "hdr env")?;
+        let storage_bytes = hdr_env_storage_bytes(
+            u64::try_from(map.width()).unwrap_or(u64::MAX),
+            u64::try_from(map.height()).unwrap_or(u64::MAX),
+        )
+        .iter()
+        .fold(0_u64, |sum, bytes| sum.saturating_add(*bytes));
+        Ok(Self {
             texels: texels_buf,
             dims: dims_buf,
             dist_func,
             dist_cdf,
             dist_dims,
-        }
+            storage_bytes,
+        })
+    }
+
+    /// The bytes of this upload's texel, `dist_func` and `dist_cdf` storage buffers.
+    #[must_use]
+    pub(crate) const fn storage_bytes(&self) -> u64 {
+        self.storage_bytes
     }
 
     /// `true` if `map`'s texel buffer (`width * height * 16` bytes, one `vec4<f32>` per texel)
     /// fits within `device`'s `max_storage_buffer_binding_size`.
     ///
-    /// Nothing upstream of [`Self::upload`] bounds the map's size. An oversized buffer would
+    /// Nothing upstream of [`Self::try_upload`] bounds the map's size. An oversized buffer would
     /// fail wgpu validation in `compute::upload`, an uncaptured error that can panic the render
     /// thread. The limit is the adapter's own: the WebGPU baseline is 128 MiB, and a real
-    /// adapter may offer more. `renderer::gpu::frame::build_hdr_env` and wasm32's
-    /// `GpuFrameRenderer::accumulate_async` act on this check; see `build_hdr_env`'s docs.
+    /// adapter may offer more. The device cache (`HdrEnvCache::map`) makes this check for every
+    /// production path.
     #[must_use]
     pub(crate) fn fits_storage_binding(device: &wgpu::Device, map: &EnvironmentMap) -> bool {
         let width = u64::try_from(map.width()).unwrap_or(u64::MAX);
@@ -264,39 +310,43 @@ impl HdrEnvGpuData {
     /// 12/13/14 get the degenerate-but-well-formed `Distribution2D` a `1x1`
     /// [`EnvironmentMap::uniform`] builds (via [`flatten_distribution`]), for the same
     /// "never actually read, but must still be a valid bind group entry" reason.
-    pub(crate) fn dummy(device: &wgpu::Device) -> Self {
+    pub(crate) fn try_dummy(device: &wgpu::Device) -> Result<Self, compute::UploadError> {
         let texels: [[f32; 4]; 1] = [[0.0, 0.0, 0.0, 0.0]];
-        let texels_buf = compute::upload(
+        let texels_buf = compute::try_upload(
             device,
             "hdr env texels (dummy, non-HDR scene)",
             &texels,
             wgpu::BufferUsages::STORAGE,
-        );
+        )?;
         let dims = GpuHdrEnvDims {
             width: 1,
             height: 1,
             _pad0: 0,
             _pad1: 0,
         };
-        let dims_buf = compute::upload(
+        let dims_buf = compute::try_upload(
             device,
             "hdr env dims (dummy, non-HDR scene)",
             std::slice::from_ref(&dims),
             wgpu::BufferUsages::UNIFORM,
-        );
+        )?;
         let dummy_map = EnvironmentMap::uniform(1, 1, [0.0, 0.0, 0.0]);
         let (dist_func, dist_cdf, dist_dims) = flatten_distribution(
             device,
             dummy_map.distribution(),
             "hdr env (dummy, non-HDR scene)",
-        );
-        Self {
+        )?;
+        let storage_bytes = hdr_env_storage_bytes(1, 1)
+            .iter()
+            .fold(0_u64, |sum, bytes| sum.saturating_add(*bytes));
+        Ok(Self {
             texels: texels_buf,
             dims: dims_buf,
             dist_func,
             dist_cdf,
             dist_dims,
-        }
+            storage_bytes,
+        })
     }
 }
 

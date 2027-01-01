@@ -2,14 +2,17 @@
 //! click and double click, keyboard selection, and the view options. Every one
 //! changes state and asks for a coalesced [`super::refresh`]; none draws itself.
 
-use super::{VIEWS, cut_slider, request_refresh, state::view_mode_for_tab};
+use super::{
+    VIEWS, cut_slider, request_refresh,
+    state::{ViewsState, view_mode_for_tab},
+};
 use crate::{AppModel, AppWindow, SolidModel, app::Ctx, editor::guide::raise};
 use pleochroma_editor::guide::viewing_events as events;
 use pleochroma_solid::{
     cut_position::{MODEL_FINISHED, MODEL_ROUGH},
     preview::{
-        CameraPose, camera,
-        view::{contain_pixel, step_selection, toggle_enlarged_panel},
+        CameraPose, ViewMode, camera, panel_kind_from_index,
+        view::{contain_pixel, panel_index_or_none, step_selection, toggle_enlarged_panel},
     },
 };
 use pleochroma_web_core::cut_slider::tier_cutoff_for_handle;
@@ -62,16 +65,32 @@ fn radius() -> f64 {
 fn wire_camera(ui: &AppWindow, ctx: &Ctx) {
     let model = ui.global::<SolidModel>();
     let c = ctx.clone();
-    model.on_orbit(move |dx, dy| set_pose(&c, camera::orbit_step(current_pose(&c), dx, dy)));
+    model.on_orbit(move |dx, dy| {
+        let pose = current_pose(&c);
+        // Which way up the picture is, is taken once, at the first step of the drag; the
+        // drag ends at the next hover (the pointer moves with no button down).
+        let drag = VIEWS.with(|cell| {
+            *cell
+                .borrow_mut()
+                .orbit_drag
+                .get_or_insert_with(|| camera::OrbitDrag::begin(pose))
+        });
+        set_pose(&c, drag.step(pose, dx, dy));
+    });
     let c = ctx.clone();
     model.on_zoom(move |delta| {
         let pose = current_pose(&c);
-        let distance = camera::zoom_step(pose.distance, delta, radius());
+        let distance = camera::zoom_step(pose.distance, delta, radius(), camera::FreeBand::FULL);
         set_pose(&c, CameraPose { distance, ..pose });
     });
     let c = ctx.clone();
     model.on_set_view(move |kind| {
-        set_pose(&c, camera::standard_view(kind, current_pose(&c), radius()));
+        // An unknown pill leaves the camera as it is.
+        if let Some(view) = camera::StandardView::from_index(kind) {
+            let band = camera::FreeBand::FULL;
+            let result = camera::standard_view(view, current_pose(&c), radius(), band);
+            set_pose(&c, result.pose);
+        }
     });
     let c = ctx.clone();
     model.on_reset_camera(move || set_pose(&c, camera::RESET_POSE));
@@ -122,7 +141,7 @@ fn report_cut_slider(ctx: &Ctx) {
 
 /// Which view the pointer is over: `Some(true)` Diagram, `Some(false)` Solid.
 fn on_diagram(ui: &AppWindow) -> Option<bool> {
-    view_mode_for_tab(ui.global::<AppModel>().get_view_tab()).map(|mode| mode == 3)
+    view_mode_for_tab(ui.global::<AppModel>().get_view_tab()).map(ViewMode::is_diagram)
 }
 
 /// What is under the pointer at logical `(x, y)` in the current view: the facet
@@ -136,44 +155,67 @@ struct Hit {
 /// Resolves `(x, y)` against the last frame's pick buffers through the view's
 /// `image-fit: contain` mapping.
 fn hit_at(diagram: bool, x: f32, y: f32) -> Hit {
-    VIEWS.with(|cell| {
-        let views = cell.borrow();
-        let (view_w, view_h) = views.view_size;
-        if diagram {
-            let Some(frame) = &views.diagram else {
-                return Hit {
-                    facet: None,
-                    tooth: None,
-                    panel: None,
-                };
-            };
-            let pixel = contain_pixel(x, y, view_w, view_h, frame.width, frame.height);
-            Hit {
-                facet: pixel.and_then(|(px, py)| frame.pick_at(px, py)),
-                tooth: pixel.and_then(|(px, py)| frame.tooth_at(px, py)),
-                panel: pixel.and_then(|(px, py)| frame.panel_at(px, py)),
-            }
-        } else {
-            let facet = views.pick.as_ref().and_then(|pick| {
-                contain_pixel(x, y, view_w, view_h, pick.width, pick.height)
-                    .and_then(|(px, py)| pick.facet_at(px, py))
-            });
-            Hit {
-                facet,
-                tooth: None,
-                panel: None,
-            }
-        }
-    })
+    VIEWS.with(|cell| hit_in(&cell.borrow(), diagram, x, y))
 }
 
-/// Sets the tooltip of the current view.
-fn set_hover_text(ui: &AppWindow, diagram: bool, text: String) {
+fn hit_in(views: &ViewsState, diagram: bool, x: f32, y: f32) -> Hit {
+    let (view_w, view_h) = views.view_size;
+    if diagram {
+        let Some(frame) = &views.diagram else {
+            return Hit {
+                facet: None,
+                tooth: None,
+                panel: None,
+            };
+        };
+        let pixel = contain_pixel(x, y, view_w, view_h, frame.width(), frame.height());
+        Hit {
+            facet: pixel.and_then(|(px, py)| frame.pick_at(px, py)),
+            tooth: pixel.and_then(|(px, py)| frame.tooth_at(px, py)),
+            panel: pixel.and_then(|(px, py)| frame.panel_at(px, py)),
+        }
+    } else {
+        let facet = views.pick.as_ref().and_then(|pick| {
+            contain_pixel(x, y, view_w, view_h, pick.width(), pick.height())
+                .and_then(|(px, py)| pick.facet_at(px, py))
+        });
+        Hit {
+            facet,
+            tooth: None,
+            panel: None,
+        }
+    }
+}
+
+/// Sets the tooltip of the Diagram (`diagram`) or of the Solid view.
+pub(super) fn set_hover_text(ui: &AppWindow, diagram: bool, text: String) {
     let model = ui.global::<SolidModel>();
     if diagram {
         model.set_diagram_hover_text(text.into());
     } else {
         model.set_hover_text(text.into());
+    }
+}
+
+/// The actual hit takes precedence over the last click in the same view.
+fn readout(views: &ViewsState, diagram: bool, hit: Option<Hit>) -> String {
+    let (facet, tooth) = hit.map_or((None, None), |hit| (hit.facet, hit.tooth));
+    match (facet, tooth) {
+        (Some(id), _) => views.facet_text(Some(id)),
+        (None, Some(index)) => format!("Index {index}"),
+        (None, None) => views.facet_text(if diagram { views.diagram_pick } else { views.solid_pick }),
+    }
+}
+
+/// A new frame may change the text or the facet under a pointer that has not moved.
+pub(super) fn refresh_readouts(ui: &AppWindow, views: &ViewsState) {
+    let active = on_diagram(ui);
+    for diagram in [false, true] {
+        let hit = views
+            .pointer
+            .filter(|(on_diagram, _)| *on_diagram == diagram && active == Some(diagram))
+            .map(|(_, (x, y))| hit_in(views, diagram, x, y));
+        set_hover_text(ui, diagram, readout(views, diagram, hit));
     }
 }
 
@@ -187,20 +229,14 @@ fn hover(ctx: &Ctx, ui: &AppWindow, x: f32, y: f32) {
     let hit = hit_at(diagram, x, y);
     let text = VIEWS.with(|cell| {
         let mut views = cell.borrow_mut();
+        // The pointer moves with no button down: an orbit drag is over.
+        views.orbit_drag = None;
+        views.pointer = Some((diagram, (x, y)));
         if views.overlay.hovered != hit.facet {
             views.overlay.hovered = hit.facet;
             views.overlay_dirty = true;
         }
-        match (hit.facet, hit.tooth) {
-            (Some(facet), _) => views
-                .hover_text
-                .get(facet as usize)
-                .cloned()
-                .unwrap_or_default(),
-            (None, Some(tooth)) => format!("Index {tooth}"),
-            (None, None) if diagram => views.diagram_selected_label.clone(),
-            (None, None) => views.selected_label.clone(),
-        }
+        readout(&views, diagram, Some(hit))
     });
     set_hover_text(ui, diagram, text);
     request_refresh(ctx);
@@ -218,8 +254,13 @@ fn wire_pointer(ui: &AppWindow, ctx: &Ctx) {
     model.on_pointer_left(move || {
         let changed = VIEWS.with(|cell| {
             let mut views = cell.borrow_mut();
+            views.orbit_drag = None;
+            views.pointer = None;
             let changed = views.overlay.hovered.take().is_some();
             views.overlay_dirty |= changed;
+            if let Some(ui) = c.ui.upgrade() {
+                refresh_readouts(&ui, &views);
+            }
             changed
         });
         if changed {
@@ -241,7 +282,10 @@ fn wire_pointer(ui: &AppWindow, ctx: &Ctx) {
             return;
         }
         let model = ui.global::<SolidModel>();
-        let next = toggle_enlarged_panel(model.get_enlarged_panel(), hit_at(true, x, y).panel);
+        let next = panel_index_or_none(toggle_enlarged_panel(
+            panel_kind_from_index(model.get_enlarged_panel()),
+            hit_at(true, x, y).panel,
+        ));
         model.set_enlarged_panel(next);
         // A lesson step may wait for a panel to be enlarged (not for it to go back to all
         // three). The pills report it from Slint (`diagram_toolbar.slint`).
@@ -285,19 +329,20 @@ fn click(ctx: &Ctx, ui: &AppWindow, x: f32, y: f32) {
             views.manip.remember_facet(hit.facet);
         }
         views.overlay_dirty = true;
-        let tier = hit
-            .facet
-            .and_then(|facet| views.facet_tier.get(facet as usize).copied().flatten());
-        let label = hit
-            .facet
-            .and_then(|facet| views.hover_text.get(facet as usize).cloned())
-            .unwrap_or_default();
+        let tier = hit.facet.and_then(|facet| {
+            views
+                .tables
+                .facet_tier
+                .get(facet as usize)
+                .copied()
+                .flatten()
+        });
         if diagram {
-            views.diagram_selected_label.clone_from(&label);
+            views.diagram_pick = hit.facet;
         } else {
-            views.selected_label.clone_from(&label);
+            views.solid_pick = hit.facet;
         }
-        (tier, label)
+        (tier, views.facet_text(hit.facet))
     });
     set_hover_text(ui, diagram, label);
     match (hit.facet, tier) {

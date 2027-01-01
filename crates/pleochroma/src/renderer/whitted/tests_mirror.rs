@@ -5,7 +5,7 @@ use glam::Vec3;
 
 use super::{
     WhittedEnv, WhittedPrep,
-    chain::{trace_chain, trace_chain_with_cutoff},
+    chain::{ChainCutoff, ChainStart, trace_chain, trace_chain_counting_pruned},
     fresnel::fresnel_unpolarised_f32,
     tests_shadow::{EXPOSURE, PITCH, RATIOS, TRAY, YAW, bits, lit, map},
 };
@@ -49,9 +49,8 @@ fn cube() -> Vec<GpuFacetPlane> {
 fn schlick(r0: f32, cos: f32) -> f32 {
     let m = 1.0 - f64::from(cos);
     let r0 = f64::from(r0);
-    #[expect(clippy::cast_possible_truncation, reason = "a reflectance in [0, 1]")]
-    let f = (1.0 - r0).mul_add(m.powi(5), r0) as f32;
-    f
+    // A reflectance in [0, 1].
+    crate::cast::f64_to_f32((1.0 - r0).mul_add(m.powi(5), r0))
 }
 
 /// The chain's radiance for `ray` over `planes`, with `max_bounces` bounding the depth.
@@ -61,7 +60,7 @@ fn trace(
     max_bounces: u32,
     ray: Ray,
 ) -> Vec3 {
-    let camera = Camera::new(0.6, 0.45, 3.0, 42.0);
+    let camera = Camera::new(0.6, 0.45, 3.0, 42.0).expect("a fixed pose is a valid camera");
     let material = GemMaterial::diamond();
     let soa = build_plane_soa(planes);
     let scene = FrameScene {
@@ -83,7 +82,14 @@ fn trace(
         },
     )
     .expect("prep");
-    trace_chain(&scene, &[], &soa, &prep, ray, N, OBSERVER, None)
+    trace_chain(
+        &scene,
+        crate::geometry::tool::PreparedTools::none(),
+        &soa,
+        &prep,
+        ChainStart::new(ray, N, OBSERVER),
+        None,
+    )
 }
 
 #[test]
@@ -179,12 +185,14 @@ fn a_shadowed_tray_and_a_mirror_work_together() {
     assert!(distance(actual, unshadowed) > 1e-4);
 }
 
+/// With a unit environment, no absorption and no cutoff, the light a chain returns plus
+/// the weight cut at the depth cap is exactly the light sent in.
 #[test]
 fn a_mirror_over_a_clear_stone_conserves_energy() {
     // A constant environment of radiance 1 and no absorption: every split sums to one.
     let planes = cube();
     let soa = build_plane_soa(&planes);
-    let camera = Camera::new(0.6, 0.45, 3.0, 42.0);
+    let camera = Camera::new(0.6, 0.45, 3.0, 42.0).expect("a fixed pose is a valid camera");
     let material = GemMaterial::diamond();
     let scene = FrameScene {
         camera: &camera,
@@ -197,28 +205,92 @@ fn a_mirror_over_a_clear_stone_conserves_energy() {
         environment: lit(TRAY),
     };
     let mirror = TrayMirror::new(-0.501, 0.5).expect("mirror");
-    let prep = WhittedPrep::for_tests(1.5, Vec3::ZERO, Vec3::ONE, 64, 1);
-    let prep = WhittedPrep {
-        env: prep.env.with_mirror(Some(mirror)),
-        ..prep
-    };
     let origin = Vec3::new(2.0, 0.0, 0.0);
     let dir = (Vec3::new(0.8, -0.501, 0.0) - origin).normalize();
-    let sum = trace_chain_with_cutoff(
-        &scene,
-        &[],
-        &soa,
-        &prep,
-        Ray { origin, dir },
-        1.5,
-        OBSERVER,
-        None,
-        0.0,
-        None,
+    let mut capped_at = Vec::new();
+    for max_depth in [64, 8, 2] {
+        let prep = WhittedPrep::for_tests(1.5, Vec3::ZERO, Vec3::ONE, max_depth, 1);
+        let prep = WhittedPrep {
+            env: prep.env.with_mirror(Some(mirror)),
+            ..prep
+        };
+        let tally = trace_chain_counting_pruned(
+            &scene,
+            crate::geometry::tool::PreparedTools::none(),
+            &soa,
+            &prep,
+            ChainStart::new(Ray { origin, dir }, 1.5, OBSERVER),
+            None,
+            ChainCutoff {
+                cutoff: 0.0,
+                primary: None,
+            },
+        );
+        assert_eq!(tally.pruned, 0, "cutoff 0 prunes nothing");
+        let missing = (tally.sum + tally.capped - Vec3::ONE).abs().max_element();
+        assert!(
+            missing <= 1.0e-4,
+            "depth {max_depth}: {tally:?} is {missing} off the light sent in"
+        );
+        capped_at.push(tally.capped.max_element());
+    }
+    // Each split keeps a Fresnel fraction of a few percent, so the weight left at depth 64 is
+    // below what f32 holds: the production cap loses no light here. The shallow caps cut
+    // something, which is what makes the tally a check.
+    assert!(
+        capped_at[0] < 1.0e-6,
+        "the depth-64 cap cuts no measurable light: {capped_at:?}"
     );
     assert!(
-        sum.min_element() >= 0.95 && sum.max_element() <= 1.0 + 1e-4,
-        "{sum:?}"
+        capped_at[1] > 0.0,
+        "the depth-8 cap cuts something: {capped_at:?}"
+    );
+    assert!(
+        capped_at[2] > capped_at[1],
+        "a lower cap cuts more: {capped_at:?}"
+    );
+}
+
+/// Under a light that stays with the viewer the Ray-Traced sampler reads neither an
+/// attached shadow map nor an attached mirror, and the paper stays lit. Fails if the sampler
+/// takes either one past the scope; the control is the lit studio of the other tests here.
+#[test]
+fn a_viewer_lighting_reads_no_attached_map_or_mirror() {
+    let shadow = map([0.05; 3]);
+    let mirror = TrayMirror::new(-1.0, 0.5).expect("mirror");
+    let ray = Ray {
+        origin: Vec3::new(0.0, 1.0, 0.0),
+        dir: Vec3::new(0.3, -0.9, 0.1).normalize(),
+    };
+    for preset in [LightingPreset::IsoHemisphere, LightingPreset::Aset] {
+        let plain = preset.studio(EXPOSURE, YAW, PITCH).with_backdrop(TRAY);
+        let attached = plain
+            .with_tray_shadow(Some(&shadow))
+            .with_tray_mirror(Some(mirror));
+        let env = WhittedEnv::new(attached);
+        assert!(env.mirror().is_none(), "{preset:?}");
+        assert_eq!(
+            bits(env.leaf_at(ray.origin, ray.dir, OBSERVER)),
+            bits(WhittedEnv::new(plain).leaf_at(ray.origin, ray.dir, OBSERVER)),
+            "{preset:?}"
+        );
+        assert_eq!(
+            bits(trace(&[], attached, 12, ray)),
+            bits(trace(&[], plain, 12, ray)),
+            "{preset:?}"
+        );
+        assert!(
+            env.leaf(Vec3::NEG_Y, OBSERVER).max_element() > 0.0,
+            "{preset:?}: the paper is still lit"
+        );
+    }
+    let attached = lit(TRAY)
+        .with_tray_shadow(Some(&shadow))
+        .with_tray_mirror(Some(mirror));
+    assert_ne!(
+        bits(trace(&[], attached, 12, ray)),
+        bits(trace(&[], lit(TRAY), 12, ray)),
+        "the control: the lit studio reads both"
     );
 }
 

@@ -7,6 +7,8 @@
 
 use super::{super::*, fixtures::temp_db_path};
 
+mod patch;
+
 /// The designer, citation, file and category fields must survive a `save_diagram_detail`
 /// round trip into their typed columns. `shape_category` is an `Option<String>` bound into
 /// an INTEGER column, so this pins down that it lands as a number, not text.
@@ -58,8 +60,6 @@ fn save_diagram_detail_persists_the_designer_split_and_competition_fields() {
     assert_eq!(gem, None);
     // Read back as an integer, not the "5" string that went in.
     assert_eq!(category, Some(5));
-
-    let _ = std::fs::remove_file(&path);
 }
 
 /// `get_derived_from_title` resolves the recorded source row's id and title, returns `None`
@@ -106,11 +106,10 @@ fn get_derived_from_title_resolves_the_source_rows_id_and_title() {
         )
         .expect("delete source row");
     assert_eq!(db.get_derived_from_title(derived_id).unwrap(), None);
-
-    let _ = std::fs::remove_file(&path);
 }
 
-/// Every `diagram_details` column that [`MetadataUpdate`] does not cover. Each must survive
+/// Every `diagram_details` column that [`MetadataUpdate`] does not cover (the concave
+/// columns included, at non-zero values). Each must survive
 /// a metadata edit byte for byte, including fields `FullDiagramRecord` does not expose.
 /// See `update_diagram_metadata`'s doc comment for the trap this guards against.
 type UntouchedDetailColumnsRow = (
@@ -165,33 +164,10 @@ fn read_untouched_detail_columns(db: &Database, entry_id: i64) -> UntouchedDetai
         .expect("read untouched diagram_details columns")
 }
 
-/// Pins down the trap `update_diagram_metadata` exists to avoid: a fully-populated
-/// detail row gets one narrow call that changes exactly two fields (`shape`,
-/// `refractive_index`) and resubmits every other `MetadataUpdate` field unchanged,
-/// as a pre-filled editor form would. Every column outside `MetadataUpdate` --
-/// and `angle_settings`/`attached_files` entirely -- must come back byte-for-byte
-/// identical; a regression to delete-and-reinsert would zero those columns or
-/// change child rows' ids, either of which this test catches.
-#[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "one round trip through a fully-populated detail row, a narrow edit, and \
-                  every 'must still equal what it started as' assertion; splitting it \
-                  would separate the setup from the assertions it's checking"
-)]
-fn update_diagram_metadata_touches_only_its_own_fields_and_nothing_else() {
-    let path = temp_db_path("metadata_update_narrow");
-    let db = Database::new(Some(path.to_str().unwrap())).expect("create migrated db");
-    let entry = FacetingDiagramEntry {
-        title: "Utopia".to_string(),
-        url: "https://facetdiagrams.org/diagramus/utopia-narrow/".to_string(),
-        design_id: String::new(),
-    };
-    let entry_id = db
-        .save_diagram_entry(&entry, LEGACY_SOURCE_ID)
-        .expect("save entry");
-
-    let original = FacetingDiagramDetail {
+/// A detail with every field set, one angle row and one attached file, the concave counts
+/// non-zero so a narrow edit that reset them to their default 0 would be seen.
+fn fully_populated_detail() -> FacetingDiagramDetail {
+    FacetingDiagramDetail {
         page_url: "https://facetdiagrams.org/diagramus/utopia-narrow/".to_string(),
         diagram_image_name: Some("utopia.svg".to_string()),
         diagram_image_data: Some(vec![1, 2, 3, 4]),
@@ -228,10 +204,53 @@ fn update_diagram_metadata_touches_only_its_own_fields_and_nothing_else() {
         pdf_file: Some("2002SSCMasters.pdf".to_string()),
         gem_file: Some("utopia.gem".to_string()),
         shape_category: Some("5".to_string()),
-        // Non-zero, so a narrow edit that reset them to their default 0 would be seen.
         concave_tiers: 2,
         concave_facets: 14,
+    }
+}
+
+/// The angle row count of `detail_id`, and the id and bytes of its one attached file.
+fn read_child_rows(db: &Database, detail_id: i64) -> (i64, i64, Vec<u8>) {
+    let angles: i64 = db
+        .conn
+        .query_row(
+            "SELECT COUNT(*) FROM angle_settings WHERE detail_id = ?1",
+            params![detail_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let (file_id, content): (i64, Vec<u8>) = db
+        .conn
+        .query_row(
+            "SELECT id, content FROM attached_files WHERE detail_id = ?1",
+            params![detail_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    (angles, file_id, content)
+}
+
+/// Pins down the trap `update_diagram_metadata` exists to avoid: a fully-populated
+/// detail row gets one narrow call that changes exactly two fields (`shape`,
+/// `refractive_index`) and resubmits every other `MetadataUpdate` field unchanged,
+/// as a pre-filled editor form would. Every column outside `MetadataUpdate` --
+/// and `angle_settings`/`attached_files` entirely -- must come back byte-for-byte
+/// identical; a regression to delete-and-reinsert would zero those columns or
+/// change child rows' ids, either of which this test catches.
+#[test]
+fn update_diagram_metadata_touches_only_its_own_fields_and_nothing_else() {
+    let path = temp_db_path("metadata_update_narrow");
+    let db = Database::new(Some(path.to_str().unwrap())).expect("create migrated db");
+    let entry = FacetingDiagramEntry {
+        title: "Utopia".to_string(),
+        url: "https://facetdiagrams.org/diagramus/utopia-narrow/".to_string(),
+        design_id: String::new(),
     };
+    let entry_id = db
+        .save_diagram_entry(&entry, LEGACY_SOURCE_ID)
+        .expect("save entry");
+
+    let original = fully_populated_detail();
     db.save_diagram_detail(&original, entry_id)
         .expect("save original detail");
 
@@ -245,22 +264,8 @@ fn update_diagram_metadata_touches_only_its_own_fields_and_nothing_else() {
             |r| r.get(0),
         )
         .unwrap();
-    let angle_count_before: i64 = db
-        .conn
-        .query_row(
-            "SELECT COUNT(*) FROM angle_settings WHERE detail_id = ?1",
-            params![detail_id],
-            |r| r.get(0),
-        )
-        .unwrap();
-    let (attachment_id_before, attachment_content_before): (i64, Vec<u8>) = db
-        .conn
-        .query_row(
-            "SELECT id, content FROM attached_files WHERE detail_id = ?1",
-            params![detail_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .unwrap();
+    let (angle_count_before, attachment_id_before, attachment_content_before) =
+        read_child_rows(&db, detail_id);
 
     let update = MetadataUpdate {
         designer_info: original.designer_info.clone(),
@@ -311,39 +316,24 @@ fn update_diagram_metadata_touches_only_its_own_fields_and_nothing_else() {
     );
 
     // Never a delete-and-reinsert of children: same row count, same attachment id/bytes.
-    let angle_count_after: i64 = db
-        .conn
-        .query_row(
-            "SELECT COUNT(*) FROM angle_settings WHERE detail_id = ?1",
-            params![detail_id],
-            |r| r.get(0),
-        )
-        .unwrap();
+    let (angle_count_after, attachment_id_after, attachment_content_after) =
+        read_child_rows(&db, detail_id);
     assert_eq!(angle_count_after, angle_count_before);
-    let (attachment_id_after, attachment_content_after): (i64, Vec<u8>) = db
-        .conn
-        .query_row(
-            "SELECT id, content FROM attached_files WHERE detail_id = ?1",
-            params![detail_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .unwrap();
     assert_eq!(
         attachment_id_after, attachment_id_before,
         "attached_files row must not be deleted and reinserted (its id would change)"
     );
     assert_eq!(attachment_content_after, attachment_content_before);
-
-    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
 fn update_diagram_metadata_rejects_unknown_entry_id() {
     let path = temp_db_path("metadata_update_unknown");
     let db = Database::new(Some(path.to_str().unwrap())).expect("create migrated db");
-    let result = db.update_diagram_metadata(999_999, &MetadataUpdate::clear_all());
-    assert!(result.is_err());
-    let _ = std::fs::remove_file(&path);
+    let error = db
+        .update_diagram_metadata(999_999, &MetadataUpdate::clear_all())
+        .unwrap_err();
+    assert!(error.downcast_ref::<DetailRowNotFound>().is_some());
 }
 
 /// A comma decimal (`1,76`) must be a hard error naming the field. It must never be stored
@@ -389,7 +379,6 @@ fn update_diagram_metadata_rejects_unparsable_numeric_text_naming_the_field() {
         stored, None,
         "the rejected edit must write nothing, not the raw text"
     );
-    let _ = std::fs::remove_file(&path);
 }
 
 /// `save_diagram_detail` binds the numeric fields as numbers: text that is not a plain
@@ -418,7 +407,8 @@ fn save_diagram_detail_stores_unparsable_numeric_text_as_null() {
             hw_ratio: Some(" 0.61 ".to_string()),
             index_gear: Some("96.0".to_string()),
             symmetry_order: Some("eight".to_string()),
-            shape_category: Some("5".to_string()),
+            // A whole number far outside the i64 range: NULL, not a wrapped or saturated value.
+            shape_category: Some("1e30".to_string()),
             ..Default::default()
         },
         entry_id,
@@ -438,7 +428,7 @@ fn save_diagram_detail_stores_unparsable_numeric_text_as_null() {
         .expect("read column types");
     assert_eq!(
         types,
-        ["null", "null", "null", "real", "integer", "null", "integer"]
+        ["null", "null", "null", "real", "integer", "null", "null"]
     );
     let stored_gear: i64 = db
         .conn
@@ -449,8 +439,6 @@ fn save_diagram_detail_stores_unparsable_numeric_text_as_null() {
         )
         .unwrap();
     assert_eq!(stored_gear, 96);
-
-    let _ = std::fs::remove_file(&path);
 }
 
 /// Changing `designer_info` clears the machine split of it (`designer`,
@@ -518,8 +506,6 @@ fn changing_the_designer_info_clears_the_split_designer_and_the_old_name_stops_m
         )
         .unwrap();
     assert_eq!((designer, citation), (None, None));
-
-    let _ = std::fs::remove_file(&path);
 }
 
 /// The detail edit and the revision-stamp bump are one transaction: when the bump cannot be
@@ -574,8 +560,51 @@ fn update_diagram_metadata_rolls_back_when_the_revision_stamp_cannot_advance() {
         Some("Round"),
         "the detail edit must roll back with the stamp"
     );
+}
 
-    let _ = std::fs::remove_file(&path);
+/// `save_diagram_entry` is one transaction. The upsert branch (the url is taken) updates the
+/// row and then reads its id back; here a trigger moves the row's url when the update lands, so the
+/// read-back finds nothing and the call fails after the update has run. The update must be rolled
+/// back with it: on the autocommit code the new title, `design_id` and source were already
+/// committed.
+#[test]
+fn save_diagram_entry_rolls_back_the_update_when_the_id_cannot_be_read_back() {
+    let db = Database::new(Some(":memory:")).expect("create in-memory db");
+    let entry = |title: &str, design_id: &str| FacetingDiagramEntry {
+        title: title.to_string(),
+        url: "local://upsert.asc".to_string(),
+        design_id: design_id.to_string(),
+    };
+    let id = db
+        .save_diagram_entry(&entry("First", "d-1"), "source-a")
+        .expect("save entry");
+    db.conn
+        .execute_batch(
+            "CREATE TEMP TRIGGER move_url AFTER UPDATE OF title ON diagram_entries
+             BEGIN UPDATE diagram_entries SET url = 'local://moved.asc' WHERE id = NEW.id; END;",
+        )
+        .expect("create the trigger");
+
+    let result = db.save_diagram_entry(&entry("Second", "d-2"), "source-b");
+    assert!(result.is_err(), "the id cannot be read back by the url");
+    let (title, url, design_id, source_id): (String, String, String, String) = db
+        .conn
+        .query_row(
+            "SELECT title, url, design_id, source_id FROM diagram_entries WHERE id = ?1",
+            params![id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        (
+            title.as_str(),
+            url.as_str(),
+            design_id.as_str(),
+            source_id.as_str()
+        ),
+        ("First", "local://upsert.asc", "d-1", "source-a"),
+        "the update must roll back with the failed call"
+    );
 }
 
 /// A blank hand-typed numeric field is a valid edit (clears the value) -- must not be
@@ -619,5 +648,4 @@ fn update_diagram_metadata_treats_blank_numeric_text_as_clearing_the_value() {
         )
         .unwrap();
     assert_eq!(stored, None);
-    let _ = std::fs::remove_file(&path);
 }

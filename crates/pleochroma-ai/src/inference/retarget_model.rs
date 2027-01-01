@@ -16,6 +16,7 @@
 #[cfg(test)]
 use super::report::report_design;
 use super::{
+    PolicyWork,
     config::InferenceConfig,
     error::InferenceError,
     policy::{check_network, network_of, run_policy},
@@ -44,11 +45,14 @@ pub struct RlRetargetProposal {
     pub target_score: f32,
     /// Number of policy steps taken.
     pub steps_taken: usize,
-    /// Candidate evaluations the rollout spent (at the rollout fidelity): between one and the
-    /// number of line-search scales per step that reached the scorer. The two report
-    /// evaluations (before and after) are not counted.
+    /// Candidate scorer calls during rollout, excluding endpoint scoring. A step
+    /// that only encounters refusals before scoring or unchanged geometry costs zero.
     #[serde(default)]
     pub evaluations: usize,
+    /// Exact policy work when produced by a deployed rollout. Absent for historical
+    /// reports and for endpoints scored without the underlying step records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_work: Option<PolicyWork>,
     /// `(tier_index, angle_deg)` of the tiers whose angle the policy changed, in tier order;
     /// signed degrees (crown positive, pavilion negative). Tiers the policy left alone and
     /// tiers that follow a relation are not listed; empty when nothing improved.
@@ -171,6 +175,16 @@ impl RlRetargetModel {
     }
 
     /// Run a retarget and return its exact certified materialized geometry.
+    ///
+    /// # Errors
+    ///
+    /// [`InferenceError::Env`] when the configuration is out of range or the design does not
+    /// solve into a closed, scorable stone with a movable tier in the target material,
+    /// [`InferenceError::Model`] when the network rejects an observation,
+    /// [`InferenceError::Unscorable`] when an endpoint cannot be scored,
+    /// [`InferenceError::Preservation`] when the selected design fails the original-relative
+    /// preservation check, and [`InferenceError::EvaluationCountOverflow`] when the evaluation
+    /// count cannot be represented.
     pub fn retarget_certified(
         &self,
         design: &Design,
@@ -204,7 +218,9 @@ impl RlRetargetModel {
             config.stall_steps,
         )?;
 
-        env.retarget_result(config.report_fidelity, run.evaluations)
+        let mut result = env.retarget_result(config.report_fidelity, run.evaluations)?;
+        result.proposal.policy_work = Some(run.work());
+        Ok(result)
     }
 }
 
@@ -269,6 +285,7 @@ impl RetargetEnv {
             target_score,
             steps_taken: self.step_count(),
             evaluations,
+            policy_work: None,
             proposed_angles_deg,
             solved_angles_deg: solved_angles_deg.clone(),
             solved_masts: solved_masts.clone(),
@@ -291,7 +308,7 @@ impl RetargetEnv {
 mod tests {
     use super::*;
     use crate::{
-        env::{DEFAULT_LINE_SEARCH, OBS_LAYOUT_VERSION},
+        env::OBS_LAYOUT_VERSION,
         model::{ModelTier, WeightError},
     };
     use pleochroma_cut_core::{
@@ -329,7 +346,10 @@ mod tests {
         assert!((1..=4).contains(&proposal.steps_taken));
         // Between one and the whole line search per step.
         assert!(
-            (1..=proposal.steps_taken * DEFAULT_LINE_SEARCH.len()).contains(&proposal.evaluations),
+            (1..=InferenceConfig::retarget()
+                .with_steps(proposal.steps_taken)
+                .candidate_evaluation_limit())
+                .contains(&(proposal.evaluations as u128)),
             "{proposal:?}"
         );
         for &(index, angle) in &proposal.proposed_angles_deg {
@@ -358,10 +378,10 @@ mod tests {
                 .any(|(after, before)| after.to_bits() != before.to_bits());
         assert_eq!(proposal.solved_angles_deg.len(), design.tiers.len());
         assert_eq!(proposal.solved_masts.len(), design.tiers.len());
-        if !has_materialized_motion {
-            assert_eq!(proposal.target_score, proposal.base_score);
-        } else {
+        if has_materialized_motion {
             assert!(proposal.target_score < proposal.base_score);
+        } else {
+            assert_eq!(proposal.target_score, proposal.base_score);
         }
     }
 
@@ -460,6 +480,7 @@ mod tests {
         assert!(proposal.angle_of(2).is_some());
         assert_eq!(proposal.steps_taken, run.steps);
         assert_eq!(proposal.evaluations, run.evaluations);
+        assert_eq!(proposal.policy_work, Some(run.work()));
         assert_eq!(proposal.base_score, before.score);
         assert_eq!(proposal.target_score, after.score);
         let expected: Vec<(usize, f64)> = angle_changes(&design, end)
@@ -483,7 +504,10 @@ mod tests {
         assert_eq!(proposal.proposed_angles_deg.len(), 0);
         assert_eq!(proposal.target_score, proposal.base_score);
         assert!((1..=4).contains(&proposal.steps_taken));
-        assert!(proposal.evaluations <= proposal.steps_taken * DEFAULT_LINE_SEARCH.len());
+        let limit = InferenceConfig::retarget()
+            .with_steps(proposal.steps_taken)
+            .candidate_evaluation_limit();
+        assert!((proposal.evaluations as u128) <= limit);
     }
 
     #[test]
@@ -583,6 +607,7 @@ mod tests {
             target_score: 38.0,
             steps_taken: 3,
             evaluations: 7,
+            policy_work: None,
             proposed_angles_deg: vec![(2, -41.5), (5, 33.0)],
             solved_angles_deg: vec![-41.5, 33.0],
             solved_masts: vec![1.0, 1.0],
@@ -597,6 +622,7 @@ mod tests {
             "steps_taken":3,"proposed_angles_deg":[[2,-41.5]]}"#;
         let proposal: RlRetargetProposal = serde_json::from_str(json).expect("an older proposal");
         assert_eq!(proposal.evaluations, 0);
+        assert_eq!(proposal.policy_work, None);
         assert_eq!(proposal.steps_taken, 3);
         assert_eq!(proposal.angle_of(2), Some(-41.5));
     }

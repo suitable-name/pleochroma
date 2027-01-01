@@ -590,13 +590,10 @@ pub(super) fn pivot(
                     // Plain `a - f * b`: a target without hardware FMA (wasm32, x86-64 built
                     // without `+fma`) would make `mul_add` a library call per tableau cell
                     // that also stops the loop from vectorising. rustc never fuses the two
-                    // operations by itself, so the result is the same on every target.
-                    #[expect(
-                        clippy::suboptimal_flops,
-                        reason = "mul_add is a library call per cell without hardware FMA"
-                    )]
-                    let updated = tableau[r_offset + c] - factor * tableau[p_offset + c];
-                    tableau[r_offset + c] = updated;
+                    // operations by itself, so the result is the same on every target. The
+                    // product is its own statement so the lint for fused forms stays quiet.
+                    let product = factor * tableau[p_offset + c];
+                    tableau[r_offset + c] -= product;
                 }
                 tableau[r_offset + enter_col] = 0.0;
             }

@@ -1,10 +1,10 @@
 //! Tests for [`super::sheet`]'s `CuttingSheet`/`CutSheetRow` rendering,
-//! [`super::build`]'s `Design` methods, and [`super::diff`]'s [`diff_tiers`].
+//! [`super::build`]'s `Design` methods, and [`super::diff`]'s concave diff and position set.
 
 use super::{
     ConcaveRowInfo, ConcaveTierDelta, CutSheetRow, CuttingSheet,
     build::{DepthPlacement, meet_instruction},
-    diff_concave_tiers, diff_tiers, format_sheet_index, format_sheet_indices,
+    diff_concave_tiers, format_sheet_index, format_sheet_indices, same_position_set,
 };
 use crate::{
     design::{
@@ -15,29 +15,9 @@ use crate::{
     preform::PreformSpec,
     templates::TEMPLATES,
 };
-use pleochroma::{
-    geometry::meet_solver::{MeetConstraint, MeetNameResolver, SolvedTier},
-    optics::materials::GemMaterial,
-};
+use pleochroma::geometry::meet_solver::{MeetConstraint, MeetNameResolver, SolvedTier};
 
-fn round_brilliant_design() -> Design {
-    Design::new(
-        PreformSpec::block(2.0, 1.0, 2.0),
-        ScheduleMeta::standard_round_brilliant(),
-        ConstraintTier::standard_round_brilliant(),
-    )
-}
-
-fn custom_garnet(n_d: f32) -> GemMaterial {
-    let mut gem = GemMaterial::diamond();
-    gem.name = "My Garnet".to_string();
-    gem.dispersion = pleochroma::optics::dispersion::DispersionModel::Cauchy {
-        a: n_d,
-        b: 0.0,
-        c: 0.0,
-    };
-    gem
-}
+use crate::design::tests::fixtures::{custom_garnet, round_brilliant_design};
 
 /// A design on a CUSTOM catalogue material prints that material's own `n_D` in the
 /// "Refractive index" header line via `try_cutting_sheet_with`. The built-ins-only
@@ -198,7 +178,7 @@ fn depth_mm_is_populated_only_once_a_girdle_diameter_anchors_a_real_scale() {
     let scale = design
         .yield_report(&solved)
         .mm_per_unit
-        .expect("a closed design with a girdle diameter set must measure a scale");
+        .expect("a closed design with a girdle width set must measure a scale");
     // The rows follow the cutting order, the masts the stored one: each row carries its own
     // tier's mast (see `cutting_sheet_has_one_row_per_tier_in_cutting_order`).
     for row in &anchored.rows {
@@ -207,7 +187,29 @@ fn depth_mm_is_populated_only_once_a_girdle_diameter_anchors_a_real_scale() {
     }
 }
 
-/// The header must carry a "Carat weight" line once a girdle diameter
+/// The header names the girdle width only when it is set.
+#[test]
+fn the_sheet_names_the_girdle_width_only_when_it_is_set() {
+    let mut design = round_brilliant_design();
+    let solved = design
+        .solve()
+        .expect("every tier is pinned via ScaleReference");
+    let girdle_lines = |design: &Design| -> Vec<String> {
+        design
+            .try_cutting_sheet(&solved)
+            .expect("the solve has one entry per tier")
+            .header
+            .into_iter()
+            .filter(|line| line.starts_with("Girdle"))
+            .collect()
+    };
+    design.girdle_diameter_mm = Some(8.0);
+    assert_eq!(girdle_lines(&design), ["Girdle width: 8.000 mm"]);
+    design.girdle_diameter_mm = None;
+    assert_eq!(girdle_lines(&design), Vec::<String>::new());
+}
+
+/// The header must carry a "Carat weight" line once a girdle width
 /// anchors a real scale, and must not otherwise.
 #[test]
 fn header_carries_a_carat_weight_line_only_once_anchored() {
@@ -327,7 +329,7 @@ fn to_text_renders_header_and_rows() {
 /// An explicit-depth design gets an instruction on every row, worked out from the stone as it is
 /// when each tier is cut ([`Design::cut_meets`]). The girdle, cut first here, sets the stone size.
 /// The pavilion mains, cut while the girdle's vertical facets form no point yet, print their depth
-/// ("Cut to depth .. mm." once a girdle diameter gives millimetres, else their mast). Later tiers
+/// ("Cut to depth .. mm." once a girdle width gives millimetres, else their mast). Later tiers
 /// pass through none of the points left by earlier ones, so they print their depth alone. The
 /// lower girdles cut away the mains' corners, so the mains never "Set girdle line."; the stars do
 /// not reach the girdle, so no row says "Set girdle width."; and the culet keeps the mains from
@@ -375,7 +377,7 @@ fn depth_placed_rows_follow_the_stone_cut_so_far() {
     assert_eq!(codes, ["G1", "P1", "P2", "Culet", "C1", "C2", "C3", "T"]);
     for row in &sheet.rows {
         assert!(row.concave.is_none(), "a planar design");
-        let mm = row.depth_mm.expect("a girdle diameter gives millimeters");
+        let mm = row.depth_mm.expect("a girdle width gives millimeters");
         let expected = match row.code.as_str() {
             "G1" => "Set stone size.".to_string(),
             _ => format!("Cut to depth {mm:.2} mm."),
@@ -556,15 +558,6 @@ fn named_tier(name: &str, angle_deg: f64, constraint: MeetConstraint) -> Constra
     }
 }
 
-/// A design holding exactly these tiers.
-fn design_of(tiers: Vec<ConstraintTier>) -> Design {
-    Design::new(
-        PreformSpec::block(2.0, 1.0, 2.0),
-        ScheduleMeta::standard_round_brilliant(),
-        tiers,
-    )
-}
-
 /// A solved mast is signed, and the sheet row and its depth in millimeters carry the magnitude.
 #[test]
 fn rows_carry_the_magnitude_of_the_mast() {
@@ -654,6 +647,7 @@ fn flat_row(sequence: usize) -> CutSheetRow {
         depth_mm: None,
         concave: None,
         frosting: None,
+        note: None,
     }
 }
 
@@ -676,4 +670,6 @@ fn cylinder_row(sequence: usize) -> CutSheetRow {
 }
 
 mod diff_concave;
+mod notes;
+mod prepared;
 mod template;

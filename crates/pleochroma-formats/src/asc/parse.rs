@@ -6,6 +6,7 @@ use super::{
     schedule::{AscLineEnding, AscSchedule},
     tier::AscTier,
 };
+use crate::limits::{MAX_MAGNITUDE, in_range};
 use std::{num::ParseFloatError, str::SplitWhitespace};
 
 /// Splits `content` into physical lines and reassembles `a` records that `GemCAD`
@@ -22,10 +23,12 @@ use std::{num::ParseFloatError, str::SplitWhitespace};
 ///   corrupt rather than silently defaulted;
 /// - an `a` record's angle or mast field is missing or non-numeric (the two fields
 ///   this parser exists to extract reliably);
-/// - an angle, mast, index position, refractive index, or gear reference angle parses
+/// - an angle, mast, index position, refractive index, or gear index offset parses
 ///   to `NaN` or an infinity (see [`AscParseError::NonFiniteValue`]) -- these values
 ///   feed the meet solver and stone measurement directly, where a non-finite value
 ///   would otherwise poison a result silently instead of failing loudly;
+/// - one of those values is finite but beyond 1e6 in magnitude (see
+///   [`AscParseError::ValueTooLarge`]): it overflows in the first product downstream;
 /// - the symmetry order is exactly zero or larger than [`AscParseError::MAX_GEAR_TEETH`],
 ///   or the refractive index is not greater than `1.0` (see
 ///   [`AscParseError::SymmetryOrderZero`], [`AscParseError::SymmetryOrderTooLarge`] and
@@ -45,10 +48,9 @@ use std::{num::ParseFloatError, str::SplitWhitespace};
 /// first tier, if none is known yet), and a
 /// `g`/`y`/`I` keyword glued to its value (`g96 0.0`, `y8y`, `I1.54`) is split apart.
 ///
-/// A record wrapped right after its `n` marker puts the facet name on the next line. A name that
-/// is a lone record keyword (`g`, `y`, `I`, `H`, `F` or `a` on a line of its own) is read as the
-/// name. A name that is a keyword followed by more tokens (`g 84 76`) cannot be told from a real
-/// record of that keyword and is read as one.
+/// A record wrapped right after its `n` marker takes the first word on the next nonblank,
+/// non-comment line as its facet name, even if it is a record keyword. The rest of that
+/// line continues the same tier.
 ///
 /// A leading UTF-8 byte-order mark is ignored, and the line terminator (`\n` or
 /// `\r\n`) is recorded in [`AscSchedule::line_ending`]. This takes text; for raw
@@ -69,6 +71,13 @@ pub fn parse_asc(content: &str) -> Result<AscSchedule, AscParseError> {
 pub fn parse_asc_with_gear_line(
     content: &str,
 ) -> Result<(AscSchedule, Option<usize>), AscParseError> {
+    parse_records(content, None)
+}
+
+pub(super) fn parse_records(
+    content: &str,
+    tier_lines: Option<&mut Vec<usize>>,
+) -> Result<(AscSchedule, Option<usize>), AscParseError> {
     let content = content.strip_prefix('\u{feff}').unwrap_or(content);
     if content.trim().is_empty() {
         return Err(AscParseError::EmptyInput);
@@ -81,6 +90,7 @@ pub fn parse_asc_with_gear_line(
         },
         gear_teeth: None,
         gear_line: None,
+        tier_lines,
         symmetry_order: None,
         refractive_index: None,
         seen_any_tier: false,
@@ -96,13 +106,15 @@ pub fn parse_asc_with_gear_line(
 }
 
 /// Everything [`parse_asc`] accumulates while it walks the lines of a file.
-struct ParseState<'a> {
+struct ParseState<'a, 'lines> {
     /// The schedule being built.
     schedule: AscSchedule,
     /// The `g` record's tooth count, once seen.
     gear_teeth: Option<i32>,
     /// The 1-based line of the gear record that set [`Self::gear_teeth`] (the last one).
     gear_line: Option<usize>,
+    /// Optional output for the start line of each successfully parsed tier.
+    tier_lines: Option<&'lines mut Vec<usize>>,
     /// The `y` record's symmetry order, once seen.
     symmetry_order: Option<u32>,
     /// The `I` record's refractive index, once seen.
@@ -119,15 +131,18 @@ struct ParseState<'a> {
     name_scan: (usize, bool, bool),
 }
 
-impl<'a> ParseState<'a> {
+impl<'a> ParseState<'a, '_> {
     /// Turns the open `a` record, if any, into a tier.
     fn flush_pending(&mut self) -> Result<(), AscParseError> {
         self.name_scan = (0, false, false);
-        finalize_pending(
-            &mut self.pending,
-            &mut self.schedule.tiers,
-            &mut self.schedule.warnings,
-        )
+        if let Some((start_line, tokens)) = self.pending.take() {
+            let tier = parse_tier(start_line, &tokens, &mut self.schedule.warnings)?;
+            self.schedule.tiers.push(tier);
+            if let Some(lines) = &mut self.tier_lines {
+                lines.push(start_line);
+            }
+        }
+        Ok(())
     }
 
     /// Handles one physical line (`line_no` is 1-based).
@@ -136,11 +151,12 @@ impl<'a> ParseState<'a> {
         if line.is_empty() || line.starts_with(';') || line.starts_with('#') {
             return Ok(());
         }
-        // A lone record keyword right after an `n` marker is the facet name written on
-        // the next line of a wrapped record, not a record of its own.
-        if matches!(line, "g" | "y" | "I" | "H" | "F" | "a") && self.pending_awaits_name() {
+        // A record wrapped right after an `n` marker puts the facet name first on the next
+        // line: that token is the name whatever it reads like, and the rest of the line
+        // continues the record.
+        if self.pending_awaits_name() {
             if let Some((_, buf)) = self.pending.as_mut() {
-                buf.push((line_no, line));
+                buf.extend(line.split_whitespace().map(|tok| (line_no, tok)));
             }
             return Ok(());
         }
@@ -229,7 +245,7 @@ impl<'a> ParseState<'a> {
         expect_name
     }
 
-    /// The `g` record: gear tooth count and reference angle.
+    /// The `g` record: gear tooth count and index offset.
     fn read_gear_line(
         &mut self,
         line_no: usize,
@@ -248,17 +264,25 @@ impl<'a> ParseState<'a> {
             token: rest[0].to_string(),
         })?;
         let teeth_i32 = require_nonzero_gear_teeth(teeth, line_no, rest[0])?;
-        let ref_angle: f64 =
-            parse_number(rest[1]).map_err(|_| AscParseError::GearReferenceAngleNotNumeric {
+        let index_offset: f64 =
+            parse_number(rest[1]).map_err(|_| AscParseError::GearIndexOffsetNotNumeric {
                 line: line_no,
                 token: rest[1].to_string(),
             })?;
-        if !ref_angle.is_finite() {
+        if !index_offset.is_finite() {
             return Err(AscParseError::NonFiniteValue {
                 line: line_no,
-                field: "gear reference angle",
+                field: "gear index offset",
                 token: rest[1].to_string(),
-                value: ref_angle,
+                value: index_offset,
+            });
+        }
+        if index_offset.abs() > MAX_MAGNITUDE {
+            return Err(AscParseError::ValueTooLarge {
+                line: line_no,
+                field: "gear index offset",
+                token: rest[1].to_string(),
+                value: index_offset,
             });
         }
         if rest.len() > 2 {
@@ -274,7 +298,7 @@ impl<'a> ParseState<'a> {
         }
         self.gear_teeth = Some(teeth_i32);
         self.gear_line = Some(line_no);
-        self.schedule.gear_reference_angle = ref_angle;
+        self.schedule.gear_index_offset = index_offset;
         Ok(())
     }
 
@@ -353,6 +377,14 @@ impl<'a> ParseState<'a> {
                 value: ri,
             });
         }
+        if ri.abs() > MAX_MAGNITUDE {
+            return Err(AscParseError::ValueTooLarge {
+                line: line_no,
+                field: "refractive index",
+                token: val.to_string(),
+                value: ri,
+            });
+        }
         if ri <= 1.0 {
             return Err(AscParseError::RefractiveIndexOutOfRange {
                 line: line_no,
@@ -376,7 +408,8 @@ impl<'a> ParseState<'a> {
     }
 
     /// A line whose first token is no record keyword: a wrapped continuation of the open
-    /// `a` record, a bare gear line, or stray text.
+    /// `a` record, a bare gear line, or stray text. A continuation of a record that waits
+    /// for a facet name never reaches it: [`Self::parse_line`] takes that line whole.
     fn read_other_line(&mut self, line_no: usize, line: &'a str) {
         if let Some((_, buf)) = self.pending.as_mut() {
             // A continuation starts with a bare, finite index number (read as the tier
@@ -402,12 +435,12 @@ impl<'a> ParseState<'a> {
             let bare: Vec<&str> = line.split_whitespace().collect();
             if bare.len() == 2
                 && let (Ok(teeth), Ok(refang)) = (parse_number(bare[0]), parse_number(bare[1]))
-                && refang.is_finite()
+                && in_range(refang)
                 && let Ok(teeth_i32) = require_nonzero_gear_teeth(teeth, line_no, bare[0])
             {
                 self.gear_teeth = Some(teeth_i32);
                 self.gear_line = Some(line_no);
-                self.schedule.gear_reference_angle = refang;
+                self.schedule.gear_index_offset = refang;
             } else {
                 // An unrecognized header-area line: skipped, with a warning.
                 push_unrecognized_line_warning(&mut self.schedule.warnings, line_no, line);
@@ -509,10 +542,6 @@ const INTEGRAL_TOLERANCE: f64 = 1e-9;
 /// can legitimately be negative (an internal handedness convention), so this checks
 /// magnitude, not sign. A plain `as i32` would silently truncate or saturate; this
 /// reports the exact line and token instead.
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "the value is checked to be finite, whole and within i32 range before the cast"
-)]
 fn require_integral_i32(
     value: f64,
     line_no: usize,
@@ -535,7 +564,7 @@ fn require_integral_i32(
             value,
         });
     }
-    Ok(value.round() as i32)
+    Ok(crate::cast::f64_to_i32(value.round()))
 }
 
 /// Parses and validates a gear-tooth-count token exactly like [`require_integral_i32`],
@@ -566,11 +595,6 @@ fn require_nonzero_gear_teeth(
 /// Same contract as [`require_integral_i32`], narrowed to `u32` instead -- used for
 /// the `y` (symmetry order) header field, which (unlike gear teeth) has no negative
 /// convention, so this also rejects negative values outright.
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "the value is checked to be finite, whole and within 0..=u32::MAX before the cast"
-)]
 fn require_integral_u32(
     value: f64,
     line_no: usize,
@@ -595,19 +619,7 @@ fn require_integral_u32(
             value,
         });
     }
-    Ok(value.round() as u32)
-}
-
-fn finalize_pending(
-    pending: &mut Option<(usize, Vec<(usize, &str)>)>,
-    tiers: &mut Vec<AscTier>,
-    warnings: &mut Vec<String>,
-) -> Result<(), AscParseError> {
-    let Some((line_no, tokens)) = pending.take() else {
-        return Ok(());
-    };
-    tiers.push(parse_tier(line_no, &tokens, warnings)?);
-    Ok(())
+    Ok(crate::cast::f64_to_u32(value.round()))
 }
 
 /// Parses one accumulated `a` record's token buffer (everything after the leading
@@ -676,6 +688,14 @@ fn parse_tier(
                     value: v,
                 });
             }
+            if v.abs() > MAX_MAGNITUDE {
+                return Err(AscParseError::ValueTooLarge {
+                    line: tok_line,
+                    field: "index",
+                    token: tok.to_string(),
+                    value: v,
+                });
+            }
             indices.push(v);
         } else {
             // Neither a number nor a marker, and not right after "n": indistinguishable
@@ -719,12 +739,28 @@ fn parse_angle_and_mast(
             value: angle_deg,
         });
     }
+    if angle_deg.abs() > MAX_MAGNITUDE {
+        return Err(AscParseError::ValueTooLarge {
+            line: angle_line,
+            field: "angle",
+            token: angle_token.to_string(),
+            value: angle_deg,
+        });
+    }
     let mast = parse_number(mast_token).map_err(|_| AscParseError::MastNotNumeric {
         line: mast_line,
         token: mast_token.to_string(),
     })?;
     if !mast.is_finite() {
         return Err(AscParseError::NonFiniteValue {
+            line: mast_line,
+            field: "mast distance",
+            token: mast_token.to_string(),
+            value: mast,
+        });
+    }
+    if mast.abs() > MAX_MAGNITUDE {
+        return Err(AscParseError::ValueTooLarge {
             line: mast_line,
             field: "mast distance",
             token: mast_token.to_string(),

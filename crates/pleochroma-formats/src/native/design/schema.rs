@@ -23,7 +23,7 @@
 //! # Tables
 //!
 //! - `format`, `version`: header, always first.
-//! - `girdle_diameter_mm`: real-world girdle diameter, when anchored.
+//! - `girdle_diameter_mm`: real-world girdle width, when anchored.
 //! - `draft`: `true` when the design did not solve at save time (informational).
 //! - `[meta]`: descriptive facts that cannot be recomputed ([`DesignMetadata`]).
 //! - `[preform]`: rough shape and size ([`PreformTable`]). A plane-set rough makes the
@@ -128,9 +128,9 @@
 //! or hash that does not match the bytes, a repeated name or an oversize payload makes
 //! the whole file refused on read. The writer refuses the same, except that it compares the
 //! length of `data` with the declared size instead of decoding every entry again (see
-//! [`super::to_string`]). A name is a plain file name: no path separator or colon, no
-//! control character, not `.`, `..` or a name ending in a dot or space, not a Windows device
-//! name, and unique without regard to case.
+//! [`super::to_string`]). A name is a plain file name: no path separator, control character
+//! or one of `: < > " | ? *`, not `.`, `..` or a name ending in a dot or space, not a Windows
+//! device name, and unique without regard to case.
 //!
 //! # What is deliberately absent
 //!
@@ -320,8 +320,11 @@ pub struct ScheduleTable {
     pub gemcad_version: String,
     /// Tooth count of the index gear; negative for a gear counted the other way.
     pub gear_teeth: i32,
-    /// Reference angle of the index gear, in degrees.
-    pub gear_reference_angle: f64,
+    /// Offset of the index wheel, in teeth: see
+    /// [`crate::asc::AscSchedule::gear_index_offset`]. The file key keeps its original
+    /// spelling, `gear_reference_angle`.
+    #[serde(rename = "gear_reference_angle")]
+    pub gear_index_offset: f64,
     /// Rotational symmetry order.
     pub symmetry_order: u32,
     /// Whether the schedule carries mirror symmetry.
@@ -372,14 +375,14 @@ pub struct RenderEffectsTable {
     pub edge_rounding_radius: f64,
     /// Width of the abraded band along every facet edge, in model units; `0.0` is off and not
     /// written.
-    #[serde(default, skip_serializing_if = "is_zero")]
+    #[serde(default, skip_serializing_if = "crate::native::schema::is_default")]
     pub edge_abrasion_width: f64,
     /// GGX roughness of the abraded band; not written while `0.0`.
-    #[serde(default, skip_serializing_if = "is_zero")]
+    #[serde(default, skip_serializing_if = "crate::native::schema::is_default")]
     pub edge_abrasion_alpha: f64,
     /// The polish roughness (nm Rq) the facet next to the band is dulled to at the band's rim;
     /// `0.0` is off and not written.
-    #[serde(default, skip_serializing_if = "is_zero")]
+    #[serde(default, skip_serializing_if = "crate::native::schema::is_default")]
     pub edge_abrasion_halo_rq_nm: f64,
     /// The inclusion choice (`[render_effects.inclusions]`); absent (and not written) when off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -391,19 +394,6 @@ pub struct RenderEffectsTable {
     /// Keys a newer build wrote that this build does not claim; written back as read.
     #[serde(flatten, default)]
     pub unknown: toml::Table,
-}
-
-/// Whether `value` is exactly zero: the "not set" state of the optional numeric keys.
-#[cfg_attr(
-    target_pointer_width = "64",
-    expect(
-        clippy::trivially_copy_pass_by_ref,
-        reason = "serde's `skip_serializing_if` passes the field by reference; the lint's size \
-                  limit is the pointer width, so an 8-byte `f64` only trips it on 64-bit targets"
-    )
-)]
-const fn is_zero(value: &f64) -> bool {
-    *value == 0.0
 }
 
 impl RenderEffectsTable {
@@ -468,7 +458,26 @@ pub struct CrystalAxisPlanTable {
 }
 
 /// The whole self-contained design document -- see the module documentation.
+///
+/// The struct is `#[non_exhaustive]` and [`Self::version`] is not a public field:
+/// code outside this crate builds a document with [`DesignFile::new`] (which derives the
+/// version from the content) and can neither write a literal that sets a stale version nor
+/// assign one. [`DesignFile::version`] reads it; [`DesignFile::raise_version_to_needed`]
+/// brings it up after the content changed.
+///
+/// ```
+/// fn read(file: &pleochroma_formats::native::design::DesignFile) -> u32 {
+///     file.version()
+/// }
+/// ```
+///
+/// ```compile_fail
+/// fn stale(file: &mut pleochroma_formats::native::design::DesignFile) {
+///     file.version = 0;
+/// }
+/// ```
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[non_exhaustive]
 pub struct DesignFile {
     /// The format name; always [`DESIGN_FORMAT`] for a file this build writes.
     #[serde(default = "default_format")]
@@ -481,15 +490,16 @@ pub struct DesignFile {
     /// [`DESIGN_VERSION_TARGET_KINDS`] for a file in which a tier's target is a share of the
     /// width or a center point (see [`DesignFile::needed_version`]). The writer refuses a value below
     /// [`DesignFile::needed_version`], so a field changed after construction needs this
-    /// updated too.
+    /// updated too ([`DesignFile::raise_version_to_needed`]). Read it with
+    /// [`DesignFile::version`].
     #[serde(default = "default_version")]
-    pub version: u32,
-    /// Real-world girdle diameter in millimetres, when the design is anchored.
+    pub(crate) version: u32,
+    /// Real-world girdle width in millimetres, when the design is anchored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub girdle_diameter_mm: Option<f64>,
     /// `true` when the design did not solve when the file was saved. Informational:
     /// every tier carries its full geometry either way.
-    #[serde(default, skip_serializing_if = "crate::native::schema::is_false")]
+    #[serde(default, skip_serializing_if = "crate::native::schema::is_default")]
     pub draft: bool,
     /// The frame convention the concave tiers are expressed in: [`CONCAVE_FRAME_V0`] or
     /// [`CONCAVE_FRAME_V1`] when [`Self::concave_tiers`] is non-empty, empty otherwise. Declared
@@ -601,6 +611,19 @@ impl DesignFile {
         } else {
             DESIGN_VERSION_CONCAVE
         }
+    }
+
+    /// The major schema version of this document (see the field documentation above).
+    #[must_use]
+    pub const fn version(&self) -> u32 {
+        self.version
+    }
+
+    /// Raises the version to [`Self::needed_version`] when the content outgrew it; a
+    /// version that is already higher (read from a file) is kept. Call it after changing
+    /// tiers, the preform or concave tiers through their public fields.
+    pub fn raise_version_to_needed(&mut self) {
+        self.version = self.version.max(self.needed_version());
     }
 
     /// Sets [`Self::meta`].

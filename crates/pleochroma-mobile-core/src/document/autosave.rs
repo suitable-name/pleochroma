@@ -22,9 +22,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use pleochroma_cut_core::native::{DesignExtras, design_from_str, design_to_string};
+use pleochroma_cut_core::native::{DesignExtras, design_from_str, design_to_string_remembering};
 use pleochroma_editor::EditorSession;
 use pleochroma_formats::native::design::DESIGN_EXTENSION_DOTTED;
+use pleochroma_web_core::document_material::load_notes_sentence;
 use serde::{Deserialize, Serialize};
 
 use super::{
@@ -70,8 +71,22 @@ pub struct RestoreReport {
     pub title: String,
     /// Whether it had unsaved changes when the app went away.
     pub dirty: bool,
-    /// Sentences about the file (a material that could not be restored).
+    /// Sentences about the file: a problem with its material, a draft, what the loader set
+    /// aside.
     pub notes: Vec<String>,
+}
+
+impl RestoreReport {
+    /// The text of the restore message: "Restored your last design", followed by the notes.
+    #[must_use]
+    pub fn message(&self) -> String {
+        let mut text = "Restored your last design".to_owned();
+        if !self.notes.is_empty() {
+            text.push_str(". ");
+            text.push_str(&self.notes.join(" "));
+        }
+        text
+    }
 }
 
 fn dir_of(state: &AppState) -> PathBuf {
@@ -103,18 +118,19 @@ pub fn autosave(state: &mut AppState) -> io::Result<()> {
         state.document.autosaved = mark;
         return Ok(());
     }
-    let design = &state.session.design;
-    let history = state.session.history.description_log().to_vec();
+    let history = state.session.history().description_log().to_vec();
     let snapshot = super::save_snapshot(state);
-    let text = design_to_string(
-        design,
-        state.document.printed_proportions.as_ref(),
+    let text = design_to_string_remembering(
+        &super::native_named_design(state),
+        state.session.printed_proportions().as_ref(),
         &DesignExtras {
             custom_material: snapshot.as_ref(),
             history_entries: &history,
             metadata: Some(&state.document.metadata),
             attachments: &state.document.attachments,
         },
+        false,
+        &state.document.compat_color,
     )
     .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
     let note = Note {
@@ -177,15 +193,24 @@ pub fn restore(state: &mut AppState) -> Option<RestoreReport> {
                 session,
                 document,
                 restored,
-                notes,
+                mut notes,
+                load_notes,
                 ..
             } = loaded;
-            install(state, session, document, restored);
+            let said = install(state, session, document, restored);
+            notes.extend(load_notes_sentence(
+                &load_notes,
+                said.as_ref().map(|(note, _)| note.as_str()),
+            ));
+            // Which material the design uses was said when it was opened; a start says it again
+            // only when something is wrong with it.
+            if let Some((note, true)) = said {
+                notes.insert(0, note);
+            }
             let dirty = note.as_ref().is_some_and(|note| note.dirty);
             if dirty {
-                // Generations only grow, so the maximum reads as "never saved" until the
-                // next save.
-                state.session.saved_generation = u64::MAX;
+                // Reads as "never saved" until the next save.
+                state.session.mark_unsaved_without_edit();
             }
             state.document.autosaved = Mark(Some((
                 state.session.current_generation(),
@@ -264,9 +289,9 @@ impl DocumentState {
             return false;
         }
         self.origin = DocumentOrigin::New;
-        // Generations only grow, so the maximum reads as "never saved" (what `restore`
-        // does for a design that had unsaved changes).
-        session.saved_generation = u64::MAX;
+        // Reads as "never saved" (what `restore` does for a design that had unsaved
+        // changes).
+        session.mark_unsaved_without_edit();
         self.autosaved = Mark(Some((session.current_generation(), session.is_dirty())));
         true
     }

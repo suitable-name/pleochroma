@@ -76,7 +76,7 @@
        finds nothing to apply and the binary is optimised as if untrained.
     2. run the pgo_train.exe produced by that build, once or twice per the two-run tier
        training above. Stages: tracer (denoised with and without a path signature),
-       lighting (every preset + a procedural 1024x512 HDR map), brep, solver (synthetic AND
+       lighting (every preset + a procedural 1024x512 HDR map), branching, adaptive, brep, solver (synthetic AND
        real designs, CAD-preview mesh extraction), tilt (per-azimuth), guide (path-signature
        prepass at 800x600 and 1080p), denoise_sig (denoiser with a real signature at
        800x600), tilt_sweep (the apps' all-axes sweep entry points, parallel and stepped),
@@ -165,8 +165,8 @@
   Same as scripts/pgo-bolt-build.sh's --quick.
 .PARAMETER Experimental
   Off by default. Builds the experimental features in as well: each selected app's
-  `experimental` Cargo feature (pleochroma-cut: the physical color editor, beam tracing and
-  adaptive sampling; pleochroma-worker: beam tiles and adaptive live passes; with -Quick also
+  `experimental` Cargo feature (pleochroma-cut: the physical color editor and
+  adaptive sampling; pleochroma-worker: adaptive live passes; with -Quick also
   pleochroma-cli's bundle). The instrumented and the optimised build get the same feature list,
   so the profile applies as usual. Everything of an experimental build carries the suffix
   `-experimental` in its combination name: its target directories, its profiles

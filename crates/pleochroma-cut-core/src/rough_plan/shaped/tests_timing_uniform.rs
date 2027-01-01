@@ -13,7 +13,7 @@
 //! cargo test -p pleochroma-cut-core --lib --release -- --ignored uniform_dual_screen_timings --nocapture
 //! ```
 //!
-//! Every result line starts with `MEASURE CI-7`. Its columns:
+//! Every result line starts with `MEASURE uniform`. Its columns:
 //!
 //! - `rough`, `designs`, `grids` (the grids of at most 99 cells), `layouts` (what one pass
 //!   returns).
@@ -120,7 +120,7 @@ fn push_stone(bits: &mut Vec<u64>, stone: &PlacedStone) {
 
 /// Every number of `layouts`, as bits, in a fixed order: two layout lists are the same bit for
 /// bit exactly when their fingerprints are equal.
-fn fingerprint(layouts: &[RoughLayout]) -> Vec<u64> {
+pub(super) fn fingerprint(layouts: &[RoughLayout]) -> Vec<u64> {
     let mut bits = Vec::new();
     for layout in layouts {
         bits.push(layout.cut_order.index() as u64);
@@ -179,7 +179,7 @@ fn measure_case(name: &str, model: &RoughModel, designs: &[CandidateDesign]) {
         1.0 - tableau_on as f64 / tableau_off as f64
     };
     println!(
-        "MEASURE CI-7 rough={name} designs={} grids={} layouts={} screen_on_ms={on_ms:.3} \
+        "MEASURE uniform rough={name} designs={} grids={} layouts={} screen_on_ms={on_ms:.3} \
          screen_off_ms={off_ms:.3} saved_ms={:.3} speedup={:.3} dual_lps={duals} \
          ruled_out={ruled_out} tableau_on={tableau_on} tableau_off={tableau_off} \
          tableau_skipped={skipped:.3} identical_bits={identical} runs_on={runs_on} \
@@ -197,13 +197,82 @@ fn measure_case(name: &str, model: &RoughModel, designs: &[CandidateDesign]) {
     );
 }
 
+/// The dual screen only prunes. On a corner-cut block every layout of the pass with the
+/// screen equals, bit for bit, the layout of the pass without it, the screen ran, and it never
+/// costs more tableau solves than the pass without it.
+#[test]
+fn the_dual_screen_prunes_without_changing_a_layout() {
+    let settings = settings_with(3, 0.3, 0.2, 1.0);
+    let model = corner_cut_model();
+    let ctx = ShapedCtx::new(&model, &settings).expect("the rough has a context");
+    let designs = random_designs(&mut Lcg(5), 2);
+    let pass = |screen_off: bool| {
+        SCREEN_OFF.set(screen_off);
+        SCREEN_COUNTS.set([0; 3]);
+        let layouts = shaped_uniform_layouts(&ctx, &designs, &settings, 1, &mut |_| true)
+            .expect("not cancelled");
+        (layouts, SCREEN_COUNTS.get())
+    };
+    let (with_screen, [duals, _, tableau_on]) = pass(false);
+    let (without_screen, [no_duals, _, tableau_off]) = pass(true);
+    SCREEN_OFF.set(false);
+    assert!(!with_screen.is_empty(), "the rough yields layouts");
+    assert_eq!(fingerprint(&with_screen), fingerprint(&without_screen));
+    assert!(duals > 0, "the screen never ran");
+    assert_eq!(no_duals, 0, "the screen ran while it was switched off");
+    assert!(
+        tableau_on <= tableau_off,
+        "{tableau_on} against {tableau_off}"
+    );
+}
+
+/// The dual screen's extra LP per unpruned assignment is bounded and counted.
+/// `screened_out` costs one extra LP per unpruned assignment; that cost is
+/// pinned as a count (dual solves against ruled-out and tableau solves), never as a time.
+/// `screened_out` costs at most one dual LP per unpruned assignment, and
+/// each of those assignments is then either ruled out (no tableau solve) or solved by the
+/// tableau once: the dual solves never exceed ruled-out plus tableau solves, and every assignment
+/// the screen rules out is a tableau solve the pass without the screen makes. The cost per
+/// assignment is a count here, not a time (the timing tool above measures the time).
+#[test]
+fn the_dual_screen_costs_one_dual_lp_per_unpruned_assignment() {
+    let settings = settings_with(3, 0.3, 0.2, 1.0);
+    let model = corner_cut_model();
+    let ctx = ShapedCtx::new(&model, &settings).expect("the rough has a context");
+    let designs = random_designs(&mut Lcg(5), 2);
+    let pass = |screen_off: bool| {
+        SCREEN_OFF.set(screen_off);
+        SCREEN_COUNTS.set([0; 3]);
+        shaped_uniform_layouts(&ctx, &designs, &settings, 1, &mut |_| true).expect("not cancelled");
+        SCREEN_COUNTS.get()
+    };
+    let [duals, ruled_out, tableau_on] = pass(false);
+    let [no_duals, no_ruled_out, tableau_off] = pass(true);
+    SCREEN_OFF.set(false);
+    assert!(duals > 0, "the screen never ran, so nothing is pinned");
+    assert!(
+        duals <= ruled_out + tableau_on,
+        "{duals} dual solves for {ruled_out} ruled out and {tableau_on} tableau solves"
+    );
+    assert_eq!(
+        (no_duals, no_ruled_out),
+        (0, 0),
+        "the switched-off pass screens"
+    );
+    assert!(
+        ruled_out + tableau_on <= tableau_off,
+        "{ruled_out} ruled out and {tableau_on} solved are more than the {tableau_off} the \
+         unscreened pass solves"
+    );
+}
+
 /// Times the uniform pass of every rough with the first two and the first five of five random
 /// designs, with the dual screen on and off.
 #[test]
 #[ignore = "timing tool: measures the uniform pass with and without the dual screen; run with --release -- --ignored --nocapture"]
 fn uniform_dual_screen_timings() {
     println!(
-        "MEASURE CI-7 columns: rough designs grids layouts, mean ms of one uniform pass with the \
+        "MEASURE uniform columns: rough designs grids layouts, mean ms of one uniform pass with the \
          screen on and off (one lane), the dual solves, the assignments they ruled out, the \
          tableau solves with the screen on and off, the share of tableau solves skipped, and \
          whether both passes return the same bits"

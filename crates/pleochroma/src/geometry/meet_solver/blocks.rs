@@ -12,7 +12,7 @@ use crate::geometry::plane::tier_is_crown_side;
 /// Classified like [`solve_meet_points`](super::solve_meet_points)'s arrangement:
 /// by the sign/magnitude of the tier's normal `y`-component, a pure function of
 /// `angle_deg` and crown/pavilion side (same for every index instance of a tier).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Block {
     Crown,
     Pavilion,

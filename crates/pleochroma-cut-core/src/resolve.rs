@@ -36,20 +36,20 @@ use crate::{
     design::{Design, DesignSolveError},
     edit::Edit,
 };
-use pleochroma::geometry::meet_solver::SolvedTier;
+use pleochroma::geometry::meet_solver::{MeetConstraint, SolvedTier};
 use std::collections::BTreeSet;
 
 /// What an [`Edit`] does to the solved masts, from least to most. The order is the order in
 /// which a batch takes the strongest effect of its sub-edits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum MastEffect {
-    /// A finish, a note, the crystal-axis plan, the RI-range choice or tier-id
-    /// bookkeeping: no mast, whatever the design authors.
+    /// A finish, a note, the header lines and footnotes, the crystal-axis plan, the
+    /// RI-range choice or tier-id bookkeeping: no mast, whatever the design authors.
     Finish,
     /// Concave tiers have no mast, meet constraint or target, and the flat solve never
     /// reads them, so none of these can move a flat mast.
     Inert,
-    /// The preform, its offset, the girdle diameter or the schedule meta: no mast moves,
+    /// The preform, its offset, the girdle width or the index offset: no mast moves,
     /// unless a `TierTarget` is authored. A target's mast can depend on all
     /// of these, and a resolved target looks like an ordinary anchor.
     TargetInput,
@@ -68,16 +68,27 @@ enum MastEffect {
 impl Edit {
     /// Whether this edit leaves every solved mast, and the cut geometry, exactly as they were:
     /// it only changes a finish (render effects, material, frosting, surface), a note, the
-    /// crystal-axis plan, the RI-range choice or tier-id bookkeeping.
+    /// header lines and footnotes, the crystal-axis plan, the RI-range choice or tier-id
+    /// bookkeeping.
     ///
     /// [`resolve_after_edit`] uses it to keep `previous`, and the editor uses it to keep a
     /// solved design solved after such an edit, so the two cannot drift apart. A batch keeps
-    /// the masts only when every sub-edit does. `_design` is the design after the edit; no
-    /// variant reads it today, and it stays in the signature so one that must (like the five
-    /// target-dependent edits of [`resolve_after_edit`]) needs no new one.
+    /// the masts only when every sub-edit does. The answer depends on the edit alone, whatever
+    /// the design authors: the edits that a `TierTarget` makes move masts are not finish-only.
     #[must_use]
-    pub fn keeps_masts(&self, _design: &Design) -> bool {
+    pub fn keeps_masts(&self) -> bool {
         self.mast_effect() == MastEffect::Finish
+    }
+
+    /// Whether this edit changes neither the geometry nor the look: the RI range choice, or an
+    /// empty batch (the step of a change to the printed proportions).
+    #[must_use]
+    pub const fn changes_no_look(&self) -> bool {
+        match self {
+            Self::SetRiRangeChoice { .. } => true,
+            Self::Batch(edits) => edits.is_empty(),
+            _ => false,
+        }
     }
 
     /// The effect of this edit on the masts: the one classification of every [`Edit`]
@@ -91,6 +102,7 @@ impl Edit {
             | Self::SetTierFrosting { .. }
             | Self::SetTierSurface { .. }
             | Self::SetTierNote { .. }
+            | Self::SetDesignText { .. }
             | Self::RestoreTierId { .. } => MastEffect::Finish,
             Self::AddConcaveTier { .. }
             | Self::InsertConcaveTier { .. }
@@ -99,12 +111,12 @@ impl Edit {
             | Self::MoveConcaveTier { .. }
             | Self::RestoreConcaveTierId { .. }
             | Self::RestoreConcaveIndices { .. } => MastEffect::Inert,
-            // `SetMeta`'s `gear_reference_angle` rotates the planes, not the masts:
+            // The index offset rotates the planes, not the masts:
             // `Design::planes_from_solved` reads it fresh on every call.
             Self::SetPreform { .. }
             | Self::SetPreformYOffset { .. }
             | Self::SetGirdleDiameterMm { .. }
-            | Self::SetMeta { .. } => MastEffect::TargetInput,
+            | Self::SetGearIndexOffset { .. } => MastEffect::TargetInput,
             // A cheater offset turns the tier's index positions the solver reads
             // (`Design::meet_tier_inputs`), so it can move any non-anchor tier's mast.
             Self::SetCheaterOffset { .. }
@@ -129,6 +141,35 @@ impl Edit {
                 .max()
                 .unwrap_or(MastEffect::Finish),
         }
+    }
+}
+
+impl Design {
+    /// The positions of the tiers whose masts an edit of the stone's size (girdle width,
+    /// preform, preform offset) can move: none while no [`TierTarget`] is authored (the
+    /// condition of [`resolve_after_edit`]), else every tier with a target and every tier that
+    /// is not held by a fixed depth of its own ([`MeetConstraint::ScaleReference`]).
+    ///
+    /// The second group belongs to it because the solver rebuilds all planes, so a moved
+    /// target can move any tier whose mast is solved (see the module docs). Targets given as
+    /// a share of the width count too. A new index offset feeds the targets in the same way,
+    /// so it moves the same tiers.
+    ///
+    /// [`TierTarget`]: crate::design::TierTarget
+    #[must_use]
+    pub fn tiers_moved_by_size(&self) -> BTreeSet<usize> {
+        if self.tier_targets.is_empty() {
+            return BTreeSet::new();
+        }
+        self.tiers
+            .iter()
+            .enumerate()
+            .filter(|(index, tier)| {
+                self.tier_target(*index).is_some()
+                    || !matches!(tier.constraint, MeetConstraint::ScaleReference(_))
+            })
+            .map(|(index, _)| index)
+            .collect()
     }
 }
 
@@ -159,13 +200,10 @@ pub fn resolve_after_edit(
 ) -> Result<Vec<SolvedTier>, DesignSolveError> {
     // The finish-only edits (see `Edit::keeps_masts`) keep `previous`, whatever else the
     // design authors: none of them is a `TierTarget` input.
-    if edit.keeps_masts(design) {
-        return Ok(previous.to_vec());
-    }
     match edit.mast_effect() {
         MastEffect::Finish | MastEffect::Inert => Ok(previous.to_vec()),
         // With any `TierTarget` authored, a target's mast can depend on the girdle
-        // diameter, the preform, the cheater offsets or another target (see
+        // width, the preform, the cheater offsets or another target (see
         // `crate::design::targets`), so the edits that feed those need a solve.
         MastEffect::TargetInput if design.tier_targets.is_empty() => Ok(previous.to_vec()),
         MastEffect::TargetInput | MastEffect::Full => design.solve(),
@@ -177,7 +215,88 @@ pub fn resolve_after_edit(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pleochroma::geometry::meet_solver::MeetConstraint;
+
+    /// The round brilliant at width 6.5 with tier 3 constrained by `third` and, when given,
+    /// a target on one tier.
+    fn sized_brilliant(
+        third: MeetConstraint,
+        target: Option<(usize, crate::design::TierTarget)>,
+    ) -> Design {
+        use crate::{
+            design::{ConstraintTier, ScheduleMeta},
+            preform::PreformSpec,
+        };
+
+        let mut design = Design::new(
+            PreformSpec::block(2.0, 1.0, 2.0),
+            ScheduleMeta::standard_round_brilliant(),
+            ConstraintTier::standard_round_brilliant(),
+        );
+        design.girdle_diameter_mm = Some(6.5);
+        design.tiers[3].constraint = third;
+        if let Some((index, target)) = target {
+            let id = design.tier_id_at(index).expect("tier must exist");
+            design.tier_targets.insert(id, target);
+        }
+        design
+    }
+
+    #[test]
+    fn a_size_edit_moves_the_targets_and_every_tier_without_a_fixed_depth() {
+        use crate::{design::TierTarget, preform::PreformSpec};
+        /// The third tier's constraint, the target set on one tier and the tiers that move.
+        type Row = (
+            MeetConstraint,
+            Option<(usize, TierTarget)>,
+            &'static [usize],
+        );
+
+        let fixed = || MeetConstraint::ScaleReference(0.67);
+        let depth = Some((5, TierTarget::DepthMm(2.8)));
+        let named = MeetConstraint::MeetNamed(vec!["Girdle".into()]);
+        let ratio = Some((4, TierTarget::GirdleThicknessRatio(0.03)));
+        let rows: [Row; 6] = [
+            (fixed(), None, &[]),
+            (MeetConstraint::MeetExisting, None, &[]),
+            (fixed(), depth, &[5]),
+            (MeetConstraint::MeetExisting, depth, &[3, 5]),
+            (named, depth, &[3, 5]),
+            (fixed(), ratio, &[4]),
+        ];
+        for (third, target, expected) in rows {
+            let case = format!("{third:?} {target:?}");
+            let moved = sized_brilliant(third, target).tiers_moved_by_size();
+            let expected: BTreeSet<usize> = expected.iter().copied().collect();
+            assert_eq!(moved, expected, "{case}");
+        }
+        let empty = Design::fresh(PreformSpec::block(1.0, 1.0, 2.0), 96, 4, 1.62);
+        assert_eq!(empty.tiers_moved_by_size(), BTreeSet::new());
+    }
+
+    #[test]
+    fn every_mast_a_new_width_moves_is_in_the_named_set() {
+        use crate::design::TierTarget;
+
+        let mut design = sized_brilliant(
+            MeetConstraint::MeetExisting,
+            Some((5, TierTarget::DepthMm(2.8))),
+        );
+        let before = design.solve().expect("must solve");
+        design.girdle_diameter_mm = Some(8.0);
+        let after = design.solve().expect("must solve");
+        let moved: BTreeSet<usize> = before
+            .iter()
+            .zip(&after)
+            .enumerate()
+            .filter(|(_, (old, new))| old.mast.to_bits() != new.mast.to_bits())
+            .map(|(index, _)| index)
+            .collect();
+        assert!(moved.contains(&5), "{moved:?}");
+        assert!(
+            moved.is_subset(&design.tiers_moved_by_size()),
+            "{moved:?}"
+        );
+    }
 
     /// Setting a target on a tier, and undoing it, always re-solves: the tier's mast source
     /// changes, whether or not another target is authored. The undo of the first target
@@ -231,6 +350,51 @@ mod tests {
         }
     }
 
+    /// The girdle width is a target input and nothing else: with a target authored,
+    /// `resolve_after_edit` solves again and the depth target's mast follows the new diameter;
+    /// with none, it returns the masts it was given. Both answers come from the one
+    /// classification of the edit.
+    #[test]
+    fn a_girdle_diameter_edit_re_solves_exactly_when_a_target_is_authored() {
+        use crate::{
+            design::{ConstraintTier, Design, ScheduleMeta, TierTarget},
+            edit::History,
+            preform::PreformSpec,
+        };
+
+        let pavilion_main = 5;
+        for authored in [true, false] {
+            let mut design = Design::new(
+                PreformSpec::block(2.0, 1.0, 2.0),
+                ScheduleMeta::standard_round_brilliant(),
+                ConstraintTier::standard_round_brilliant(),
+            );
+            design.girdle_diameter_mm = Some(6.5);
+            if authored {
+                let id = design.tier_id_at(pavilion_main).expect("tier must exist");
+                design.tier_targets.insert(id, TierTarget::DepthMm(2.8));
+            }
+            let baseline = design.solve().expect("must solve");
+            let edit = Edit::SetGirdleDiameterMm {
+                girdle_diameter_mm: Some(8.0),
+            };
+            History::new()
+                .apply(&mut design, edit.clone())
+                .expect("apply must succeed");
+            let resolved = resolve_after_edit(&design, &baseline, &edit).expect("must resolve");
+            let expected = if authored {
+                design.solve().expect("must solve")
+            } else {
+                baseline.clone()
+            };
+            for (r, e) in resolved.iter().zip(&expected) {
+                assert_eq!(r.mast.to_bits(), e.mast.to_bits(), "authored {authored}");
+            }
+            let moved = (resolved[pavilion_main].mast - baseline[pavilion_main].mast).abs() > 1e-3;
+            assert_eq!(moved, authored, "the depth target follows the diameter");
+        }
+    }
+
     /// `Edit::keeps_masts` and `resolve_after_edit` agree: every finish-only edit (and a batch of
     /// only those) gets `previous` back unchanged, with and without authored targets, and an edit
     /// that does move masts is not classified as keeping them.
@@ -269,11 +433,15 @@ mod tests {
                 index: 0,
                 note: None,
             },
+            Edit::SetDesignText {
+                headers: vec!["New Title".into()],
+                footnotes: vec!["F".into()],
+            },
         ];
         for edit in &finish_only {
-            assert!(edit.keeps_masts(&design), "{edit:?}");
+            assert!(edit.keeps_masts(), "{edit:?}");
             let batch = Edit::Batch(vec![edit.clone(), edit.clone()]);
-            assert!(batch.keeps_masts(&design), "a batch of {edit:?}");
+            assert!(batch.keeps_masts(), "a batch of {edit:?}");
             for candidate in [edit, &batch] {
                 let resolved =
                     resolve_after_edit(&design, &previous, candidate).expect("must resolve");
@@ -287,9 +455,45 @@ mod tests {
             index: 0,
             constraint: MeetConstraint::ScaleReference(0.7),
         };
-        assert!(!moving.keeps_masts(&design));
-        assert!(!Edit::Batch(vec![finish_only[0].clone(), moving]).keeps_masts(&design));
-        assert!(!Edit::RemoveTier { index: 0 }.keeps_masts(&design));
+        assert!(!moving.keeps_masts());
+        assert!(!Edit::Batch(vec![finish_only[0].clone(), moving]).keeps_masts());
+        let turned = Edit::SetGearIndexOffset { teeth: 1.0 };
+        assert!(!turned.keeps_masts());
+        let text = Edit::SetDesignText {
+            headers: Vec::new(),
+            footnotes: Vec::new(),
+        };
+        assert!(!Edit::Batch(vec![text, turned]).keeps_masts());
+        assert!(!Edit::RemoveTier { index: 0 }.keeps_masts());
+    }
+
+    #[test]
+    fn an_edit_without_a_look_is_the_range_or_an_empty_batch() {
+        let range = Edit::SetRiRangeChoice {
+            choice: crate::native::RiRangeChoice::Estimate,
+        };
+        let cases = [
+            (range.clone(), true),
+            (Edit::Batch(Vec::new()), true),
+            (Edit::Batch(vec![range]), false),
+            (
+                Edit::SetTierNote {
+                    index: 0,
+                    note: None,
+                },
+                false,
+            ),
+            (
+                Edit::RetargetAngles {
+                    changes: vec![(0, 40.0, 41.0)],
+                },
+                false,
+            ),
+        ];
+        for (edit, expected) in cases {
+            assert_eq!(edit.changes_no_look(), expected, "{edit:?}");
+            assert!(!expected || edit.keeps_masts(), "{edit:?}");
+        }
     }
 
     /// Undo, composed with [`resolve_after_edit`], must restore byte-identical

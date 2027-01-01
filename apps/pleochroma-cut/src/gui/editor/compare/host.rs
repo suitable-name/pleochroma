@@ -1,19 +1,18 @@
-//! The compare surfaces and the one live session -- everything between the render
-//! workers and Slint.
+//! The compare surfaces and their sessions -- everything between the render workers and
+//! Slint.
 //!
-//! # Two surfaces, one live session, UI thread only
+//! # Two surfaces, a session each, UI thread only
 //!
 //! A comparison is shown on a [`Surface`]: the pop-out `CompareWindow`, or the
-//! comparison pane embedded in the Retarget dialog (the main window's own
-//! `CompareModel` instance -- Slint instantiates every global once per top-level
-//! window). [`COMPARE`] holds the window (created on first use, then only hidden and
-//! re-shown, since a real OS window is expensive to create), a weak handle to the main
-//! window, and the ONE live session, which sits on exactly one surface at a time.
-//! A `thread_local!`
-//! for the same reason `callbacks::retarget_actions::RETARGET_ASYNC` is one: Slint's
-//! event loop is single-threaded. Opening while a session is live replaces it --
-//! dropping the old session drops its workers (their threads end) and its timer,
-//! and its late frames are rejected on their session id.
+//! comparison pane embedded in the main window (that window's own `CompareModel`
+//! instance -- Slint instantiates every global once per top-level window). [`COMPARE`]
+//! holds the window (created on first use, then only hidden and re-shown, since a real
+//! OS window is expensive to create), a weak handle to the main window, and one
+//! [`Place`] per surface: its live session, the camera a dropped session left behind and
+//! its solve thread. The two surfaces are independent. The registry releases this state
+//! with the window. Opening on a surface that has a live session replaces it -- dropping
+//! the old session drops its workers (their threads end) and its timer, and its late
+//! frames are rejected on their session id.
 //!
 //! Every borrow of [`COMPARE`] here is short and never spans a call that could
 //! re-enter this module: model setters, `show`/`hide`, and the originating feature's
@@ -23,30 +22,29 @@
 //!
 //! The instant solid pair (and the difference overlay riding on it) follows an orbit
 //! drag live; the traced pair never starts while the mouse button is held
-//! ([`set_drag`], [`session::traced_may_start`]) -- it starts `TRACED_DEBOUNCE`
+//! (`requests::set_drag`, [`shared::traced_may_start`]) -- it starts `TRACED_DEBOUNCE`
 //! after the release, or after the last wheel tick.
 
 use super::{
-    metrics::{
-        self, MAP_SIZE, PatternReport, PatternRunRequest, SessionMetrics, StripText, TiltEvent,
-        TiltReport, TiltRequest,
-    },
+    follow::Follow,
     origins::KeepGuard,
-    overlay::overlay_for_frame,
-    render::{
-        self, FrameEvent, FrameMsg, LatestWorker, Pixels, SideGeometry, TRACED_SPP, ViewRequest,
-    },
-    session::{
-        self, CompareOrigin, CompareSession, FrameBook, FrameKind, Renderer, TracedProgress,
-    },
+    render::{self, LatestWorker, SideGeometry, ViewRequest},
+    session::{CompareSession, status_text},
 };
 use crate::{
     CompareMetricRow, CompareModel, CompareWindow, MainWindow, TiltWindows,
     gui::solid_preview::preview_state::CameraPose,
 };
-use slint::{ComponentHandle, Image, ModelRc, Timer, TimerMode, VecModel, Weak};
+use pleochroma_editor::compare_view::{
+    session::{
+        self as shared, CompareOrigin, FrameBook, Renderer, SolveFailure, TRACED_SPP,
+        TracedProgress, comparison_failed_text, figures_note_text,
+    },
+    sizes::pixel_size,
+    strip::{PatternRunRequest, SessionMetrics, StripText, TiltRequest},
+};
+use slint::{ComponentHandle, Timer, Weak};
 use std::{
-    cell::RefCell,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -57,38 +55,73 @@ use tracing::warn;
 
 /// How long the pose must stay still before a traced pair is started -- orbiting
 /// shows the instant solid pair meanwhile.
-pub(super) const TRACED_DEBOUNCE: Duration = Duration::from_millis(250);
-
-/// The embedded pane's status line while its session is shown in the pop-out window.
-pub(super) const POPPED_OUT_STATUS: &str = "Shown in the Compare window";
+pub(super) const TRACED_DEBOUNCE: Duration = Duration::from_millis(shared::TRACED_SETTLE_MS);
 
 /// `CompareModel.mode_index` of the difference-overlay layout.
 const MODE_OVERLAY: i32 = 2;
 
-thread_local! {
-    /// The window, the main-window handle and the live session -- see this module's
+crate::gui::window_local::window_local! {
+    /// The window, the main-window handle and the two places -- see this module's
     /// doc comment.
-    static COMPARE: RefCell<Host> = const { RefCell::new(Host::new()) };
+    static COMPARE: Host, holds: |host| {
+        host.window.is_some()
+            || host.ui.is_some()
+            || host.popped_out.live.is_some()
+            || host.pane.live.is_some()
+    };
 }
 
 /// The pop-out window when it was created (it may be hidden). UI harness only.
 #[cfg(feature = "ui-harness")]
 pub fn harness_window() -> Option<CompareWindow> {
     COMPARE.with(|cell| {
-        cell.borrow()
+        cell
             .window
             .as_ref()
             .map(ComponentHandle::clone_strong)
     })
 }
 
+/// Why the comparison on screen is not of its present view yet, or `None` when it is; the pane
+/// of the main window before the pop-out window. UI harness only.
+#[cfg(feature = "ui-harness")]
+pub fn harness_unsettled() -> Option<String> {
+    COMPARE.with(|cell| unsettled(cell.pane.live.as_ref().or(cell.popped_out.live.as_ref())))
+}
+
+#[cfg(feature = "ui-harness")]
+fn unsettled(live: Option<&LiveSession>) -> Option<String> {
+    use super::settled::{Pictures, Shown, unsettled_text};
+
+    let shown = live.map(|live| Shown {
+        failure: live.failure.as_deref(),
+        pictures: live.ready.as_ref().map(|ready| Pictures {
+            current: ready.frames.is_current(),
+            traced: live.renderer.is_traced(),
+            progress: ready.traced_progress,
+        }),
+    });
+    unsettled_text(shown.as_ref())
+}
+
+#[cfg(feature = "ui-harness")]
+mod harness;
+#[cfg(feature = "ui-harness")]
+pub use harness::{CompareSurface, SettledCompareView, harness_settled_view};
+
 /// Where a comparison is shown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Surface {
     /// The pop-out `CompareWindow`.
     Window,
-    /// The pane embedded in the Retarget dialog (the main window's own model).
+    /// The pane of the main window (that window's own model): Retarget's dialog and the
+    /// Optimize tab.
     Embedded,
+}
+
+impl Surface {
+    /// Both surfaces.
+    const ALL: [Self; 2] = [Self::Window, Self::Embedded];
 }
 
 /// A strong handle to a [`Surface`]'s top-level window, so its `CompareModel`
@@ -119,24 +152,41 @@ impl SurfaceHandle {
 }
 
 /// [`COMPARE`]'s payload.
+#[derive(Default)]
 struct Host {
     window: Option<CompareWindow>,
     ui: Option<Weak<MainWindow>>,
-    next_id: u64,
+    /// The comparison of the pop-out window.
+    popped_out: Place,
+    /// The comparison of the main window's pane.
+    pane: Place,
+}
+
+/// One surface's comparison.
+#[derive(Default)]
+struct Place {
     live: Option<LiveSession>,
-    /// The camera of an embedded session that was dropped (a proposal that did not solve)
-    /// while its dialog stays open: the next session continues from it.
+    /// The camera of a session that was dropped (a proposal that did not solve) while its
+    /// surface stays in use: the next session continues from it.
     retained_pose: Option<CameraPose>,
+    /// The solve thread.
+    solver: Solver,
 }
 
 impl Host {
-    const fn new() -> Self {
-        Self {
-            window: None,
-            ui: None,
-            next_id: 0,
-            live: None,
-            retained_pose: None,
+    /// The comparison of `surface`.
+    const fn place(&self, surface: Surface) -> &Place {
+        match surface {
+            Surface::Window => &self.popped_out,
+            Surface::Embedded => &self.pane,
+        }
+    }
+
+    /// [`Self::place`], to change it.
+    const fn place_mut(&mut self, surface: Surface) -> &mut Place {
+        match surface {
+            Surface::Window => &mut self.popped_out,
+            Surface::Embedded => &mut self.pane,
         }
     }
 }
@@ -153,6 +203,10 @@ pub(super) struct NewLive {
     pub(super) renderer: Renderer,
     /// The image slot in physical pixels, `(0, 0)` until laid out.
     pub(super) size_px: (u32, u32),
+    /// The entry of "Compare Against" its pictures were built for.
+    pub(super) reference_index: i32,
+    /// What a window comparison was built from; `None` for the pane, which follows by itself.
+    pub(super) follow: Option<Follow>,
 }
 
 /// One open comparison. `ready` is `None` while both sides are still solving.
@@ -164,24 +218,41 @@ pub(super) struct LiveSession {
     renderer: Renderer,
     /// The image slot in physical pixels, `(0, 0)` until the surface has laid out.
     size_px: (u32, u32),
+    /// The entry of "Compare Against" the pictures were built for.
+    reference_index: i32,
     /// Whether the mouse button is held on the image (an orbit drag in progress).
     drag_held: bool,
     /// A layout switch happened and the new slot size has not been pushed yet
-    /// ([`layout_switched`], cleared by [`set_size`]). A trace started now would render at
-    /// the previous layout's size, so [`submit_traced`] waits for the size first.
+    /// (`requests::layout_switched`, cleared by `requests::set_size`). A trace started now
+    /// would render at the previous layout's size, so `requests::trace_if_due` waits for the
+    /// size first.
     size_settling: bool,
-    /// How many times [`submit_traced`] has already waited for the size to settle.
+    /// How many times `requests::trace_if_due` has already waited for the size to settle.
     settle_polls: u8,
     /// The pose this session was opened with; stands in for the live pose until it has
     /// solved, so a refresh that lands while this one is still solving keeps the camera.
     seed_pose: Option<CameraPose>,
     ready: Option<ReadySession>,
+    /// Why the session will never be built; it stays the status line.
+    failure: Option<String>,
+    /// What the session was built from, to build it again when the design moves.
+    follow: Option<Follow>,
 }
 
 impl LiveSession {
-    /// The surface this session is shown on.
-    pub(super) const fn surface(&self) -> Surface {
-        self.surface
+    /// The feature that asked for this session.
+    pub(super) const fn origin(&self) -> CompareOrigin {
+        self.origin
+    }
+
+    /// The entry of "Compare Against" this session was built for.
+    pub(super) const fn reference_index(&self) -> i32 {
+        self.reference_index
+    }
+
+    /// What the session was built from.
+    pub(super) const fn follow(&self) -> Option<&Follow> {
+        self.follow.as_ref()
     }
 
     /// The session's current shared pose, once it has solved.
@@ -205,16 +276,31 @@ struct ReadySession {
     /// The samples per pixel each side's last traced frame used; below [`TRACED_SPP`]
     /// only for a slow concave side.
     traced_spp: [u32; 2],
-    /// A current Ray-Traced preparation refusal, never hidden by a late solid frame.
+    /// A current traced preparation refusal or lost-light note, never hidden by a late solid
+    /// frame.
     trace_refusal: Option<String>,
-    /// The optical figures of both sides and the tilt run (see [`metrics`]).
+    /// Why the pictures of the current view are not there: a refused thread or a panic.
+    draw_problem: Option<String>,
+    /// The optical figures of both sides and the tilt run (see `super::metrics`).
     metrics: SessionMetrics,
+}
+
+/// The strip text of `metrics`, the tilt rows averaged over the Preferences range in force.
+fn strip_of(metrics: &SessionMetrics) -> StripText {
+    metrics.strip(crate::gui::preferences::display_tilt_window_deg())
 }
 
 /// The status line for `live`'s current state.
 fn current_status(live: &LiveSession) -> String {
+    // A later view change must not bring "Solving..." back over a failure.
+    if let Some(failure) = &live.failure {
+        return failure.clone();
+    }
     let ready = live.ready.as_ref();
-    let mut status = session::status_text(
+    if let Some(problem) = ready.and_then(|ready| ready.draw_problem.as_ref()) {
+        return problem.clone();
+    }
+    let mut status = status_text(
         ready.map(|r| &r.session),
         live.renderer,
         ready.map_or(TracedProgress::Done, |r| r.traced_progress),
@@ -223,7 +309,7 @@ fn current_status(live: &LiveSession) -> String {
     if live.renderer == Renderer::Traced
         && let Some(ready) = ready
         && ready.traced_progress == TracedProgress::Done
-        && let Some(note) = session::reduced_spp_note(ready.traced_spp, TRACED_SPP)
+        && let Some(note) = shared::reduced_spp_note(ready.traced_spp, TRACED_SPP)
     {
         status.push_str("  ·  ");
         status.push_str(&note);
@@ -235,9 +321,36 @@ fn current_status(live: &LiveSession) -> String {
     status
 }
 
+/// Session `id` will never be built (its solve thread panicked or never started): says so in
+/// place of "Solving...", with the step its origin offers, iff `id` is still the live session of
+/// its surface. Returns whether it was.
+pub(super) fn on_session_failed(id: u64, what: SolveFailure) -> bool {
+    COMPARE.with_mut(|host| {
+        for surface in Surface::ALL {
+            if let Some(live) = host.place_mut(surface).live.as_mut()
+                && awaits(Some(&*live), id)
+            {
+                live.failure = Some(comparison_failed_text(what, live.origin));
+            }
+        }
+    });
+    let shown = with_session(id, |live| {
+        live.failure.clone().filter(|_| awaits(Some(&*live), id))
+    });
+    let Some((handle, Some(status))) = shown else {
+        return false;
+    };
+    // A comparison that stopped is never solved: the button must not promise an answer.
+    handle.with_model(|model| {
+        push_keep_problem(&model, Some(&status));
+        model.set_status(status.into());
+    });
+    true
+}
+
 /// The status line while both sides are still solving.
 pub(super) fn solving_status(renderer: Renderer) -> String {
-    session::status_text(None, renderer, TracedProgress::Done, TRACED_SPP)
+    status_text(None, renderer, TracedProgress::Done, TRACED_SPP)
 }
 
 /// A strong handle to `surface`'s window, `None` before it exists (or once the
@@ -258,12 +371,20 @@ fn handle_for(host: &Host, surface: Surface) -> Option<SurfaceHandle> {
 
 /// A strong handle to `surface`'s window.
 pub(super) fn handle(surface: Surface) -> Option<SurfaceHandle> {
-    COMPARE.with(|cell| handle_for(&cell.borrow(), surface))
+    COMPARE.with(|host| handle_for(host, surface))
+}
+
+/// The size of `handle`'s picture slot in physical pixels, as its view last wrote it.
+pub(super) fn slot_size(handle: &SurfaceHandle) -> (u32, u32) {
+    let scale = handle.scale_factor();
+    handle.with_model(|model: CompareModel<'_>| {
+        pixel_size(model.get_image_width(), model.get_image_height(), scale)
+    })
 }
 
 /// Remembers the main window (the embedded surface's owner) -- once, at setup.
 pub(super) fn set_main_window(ui: &MainWindow) {
-    COMPARE.with(|cell| cell.borrow_mut().ui = Some(ui.as_weak()));
+    COMPARE.with_mut(|host| host.ui = Some(ui.as_weak()));
     // A high-contrast switch draws the open comparison again in the other palette. The sink
     // is first called while it registers, which is not a switch.
     let weak = ui.as_weak();
@@ -273,7 +394,10 @@ pub(super) fn set_main_window(ui: &MainWindow) {
             return false;
         }
         if registered.replace(true) {
-            request_frames(TRACED_DEBOUNCE);
+            for surface in Surface::ALL {
+                request_frames(surface, TRACED_DEBOUNCE);
+                show_maps(surface);
+            }
         }
         true
     });
@@ -292,158 +416,201 @@ pub(super) fn set_main_window(ui: &MainWindow) {
 /// The pop-out window, once created.
 pub(super) fn window() -> Option<CompareWindow> {
     COMPARE.with(|cell| {
-        cell.borrow()
+        cell
             .window
             .as_ref()
             .map(ComponentHandle::clone_strong)
     })
 }
 
-/// Drops the pop-out window, the main-window handle and the live session (its workers and
-/// timer end with it). The cell is released before anything is dropped.
-pub(super) fn release() {
-    let old = COMPARE.with(|cell| std::mem::replace(&mut *cell.borrow_mut(), Host::new()));
-    if let Some(window) = &old.window {
-        let _ = window.hide();
-    }
-    drop(old);
-}
-
-/// Whether the pop-out window, the main-window handle or a live session is still kept.
-#[cfg(feature = "ui-harness")]
-pub(super) fn holds_state() -> bool {
-    COMPARE.with(|cell| {
-        let host = cell.borrow();
-        host.window.is_some() || host.ui.is_some() || host.live.is_some()
-    })
-}
-
 /// Stores the freshly created pop-out window.
 pub(super) fn store_window(window: &CompareWindow) {
-    COMPARE.with(|cell| cell.borrow_mut().window = Some(window.clone_strong()));
+    COMPARE.with_mut(|cell| cell.window = Some(window.clone_strong()));
 }
 
-/// Runs `f` on the live session (if any), returning its surface's handle alongside
-/// the result so the caller can touch Slint with the cell released.
-pub(super) fn with_live<T>(f: impl FnOnce(&mut LiveSession) -> T) -> Option<(SurfaceHandle, T)> {
-    COMPARE.with(|cell| {
-        let mut host = cell.borrow_mut();
-        let surface = host.live.as_ref()?.surface;
-        let handle = handle_for(&host, surface)?;
-        let live = host.live.as_mut()?;
-        Some((handle, f(live)))
-    })
-}
-
-/// [`with_live`], but only when the live session sits on `surface`.
+/// Runs `f` on `surface`'s live session (if it has one and its window exists), returning the
+/// surface's handle alongside the result so the caller can touch Slint with the cell released.
 pub(super) fn with_live_on<T>(
     surface: Surface,
     f: impl FnOnce(&mut LiveSession) -> T,
 ) -> Option<(SurfaceHandle, T)> {
-    let (handle, result) = with_live(|live| (live.surface == surface).then(|| f(live)))?;
-    result.map(|result| (handle, result))
+    COMPARE.with_mut(|host| {
+        let handle = handle_for(host, surface)?;
+        let live = host.place_mut(surface).live.as_mut()?;
+        Some((handle, f(live)))
+    })
 }
 
-/// The live session's surface and origin, if any.
-pub(super) fn live_kind() -> Option<(Surface, CompareOrigin)> {
-    with_live(|live| (live.surface, live.origin)).map(|(_, kind)| kind)
+/// [`with_live_on`] for the session `id`, on whichever surface holds it: the way every answer of
+/// a worker finds its session, or nothing.
+pub(super) fn with_session<T>(
+    id: u64,
+    f: impl FnOnce(&mut LiveSession) -> T,
+) -> Option<(SurfaceHandle, T)> {
+    let surface = COMPARE.with(|host| {
+        Surface::ALL.into_iter().find(|&surface| {
+            host.place(surface)
+                .live
+                .as_ref()
+                .is_some_and(|live| live.id == id)
+        })
+    })?;
+    with_live_on(surface, f)
 }
 
-/// The live window session's Keep guard, iff both sides solved.
+/// The pane's Keep guard, iff it holds an Optimize comparison with both sides solved. Only the
+/// pane has something to keep.
 pub(super) fn keep_guard() -> Option<KeepGuard> {
-    with_live(|live| {
-        live.ready
+    with_live_on(Surface::Embedded, |live| {
+        let solved = live
+            .ready
             .as_ref()
-            .is_some_and(|ready| ready.session.can_keep())
-            .then_some(())
-            .filter(|()| {
-                matches!(
-                    live.guard,
-                    KeepGuard::Retarget(_) | KeepGuard::Optimize { .. }
-                )
-            })
-            .map(|()| live.guard.clone())
+            .is_some_and(|ready| ready.session.can_keep());
+        (solved && matches!(live.guard, KeepGuard::Optimize { .. })).then(|| live.guard.clone())
     })
     .and_then(|(_, guard)| guard)
 }
 
-/// Makes `new` the live session, returning its id and the session it replaced (to
-/// be dropped by the caller with the cell released).
+/// The last session id handed out, by which a late answer is told from a current one. It lives
+/// outside [`Host`] on purpose: a host that is recreated with its window starts with nothing, and
+/// a counter inside it would hand out ids that an earlier host's late frames and metrics still
+/// carry, so they would populate the new session.
+static LAST_SESSION_ID: AtomicU64 = AtomicU64::new(0);
+
+/// A session id no earlier session of this process ever had.
+fn next_session_id() -> u64 {
+    LAST_SESSION_ID.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+/// Makes `new` the live session of its surface, returning its id and the session of that
+/// surface it replaced (to be dropped by the caller with the cell released).
 pub(super) fn replace_live(new: NewLive) -> (u64, Option<LiveSession>) {
-    COMPARE.with(|cell| {
-        let mut host = cell.borrow_mut();
-        host.next_id = host.next_id.wrapping_add(1);
+    COMPARE.with_mut(|host| {
+        let id = next_session_id();
+        let surface = new.surface;
         let live = LiveSession {
-            id: host.next_id,
-            surface: new.surface,
+            id,
+            surface,
             origin: new.origin,
             guard: new.guard,
             renderer: new.renderer,
             size_px: new.size_px,
+            reference_index: new.reference_index,
             drag_held: false,
             size_settling: false,
             settle_polls: 0,
             seed_pose: None,
             ready: None,
+            failure: None,
+            follow: new.follow,
         };
-        (host.next_id, host.live.replace(live))
+        (id, host.place_mut(surface).live.replace(live))
     })
+}
+
+/// Whether `id` is a live session that still waits for its solved sides: the only state in which
+/// a built session may be published and its render workers started.
+pub(super) fn awaits_build(id: u64) -> bool {
+    COMPARE.with(|host| {
+        Surface::ALL.into_iter().any(|surface| {
+            awaits(host.place(surface).live.as_ref(), id) && handle_for(host, surface).is_some()
+        })
+    })
+}
+
+/// [`awaits_build`]'s identity part: `live` is session `id` and has not been published yet.
+fn awaits(live: Option<&LiveSession>, id: u64) -> bool {
+    live.is_some_and(|live| live.id == id && live.ready.is_none())
 }
 
 /// Records the pose live session `id` was opened with (see [`LiveSession::pose`]).
 pub(super) fn seed_pose(id: u64, pose: CameraPose) {
-    COMPARE.with(|cell| {
-        if let Some(live) = cell.borrow_mut().live.as_mut().filter(|live| live.id == id) {
-            live.seed_pose = Some(pose);
+    COMPARE.with_mut(|host| {
+        for surface in Surface::ALL {
+            if let Some(live) = host
+                .place_mut(surface)
+                .live
+                .as_mut()
+                .filter(|live| live.id == id)
+            {
+                live.seed_pose = Some(pose);
+            }
         }
     });
 }
 
-/// The camera a dropped embedded session left behind, taken once.
-pub(super) fn take_retained_pose() -> Option<CameraPose> {
-    COMPARE.with(|cell| cell.borrow_mut().retained_pose.take())
+/// The camera a dropped session of `surface` left behind, taken once.
+pub(super) fn take_retained_pose(surface: Surface) -> Option<CameraPose> {
+    COMPARE.with_mut(|host| host.place_mut(surface).retained_pose.take())
 }
 
-/// Forgets the retained camera (the dialog is closing).
-fn clear_retained_pose() {
-    COMPARE.with(|cell| cell.borrow_mut().retained_pose = None);
+/// Forgets the retained camera of `surface` (its comparison is closing).
+fn clear_retained_pose(surface: Surface) {
+    COMPARE.with_mut(|host| host.place_mut(surface).retained_pose = None);
 }
 
-include!("host_model.rs");
-
-/// Takes the live session iff it sits on `surface`.
-fn take_live_on(surface: Surface) -> Option<LiveSession> {
-    COMPARE.with(|cell| {
-        let mut host = cell.borrow_mut();
-        if host
-            .live
-            .as_ref()
-            .is_some_and(|live| live.surface == surface)
-        {
-            host.live.take()
-        } else {
-            None
+/// Makes both surfaces' solve threads refuse, so a comparison opens with everything but the
+/// solve.
+#[cfg(test)]
+pub(super) fn refuse_solves() {
+    COMPARE.with_mut(|host| {
+        for surface in Surface::ALL {
+            host.place_mut(surface).solver = Solver(LatestWorker::without_thread());
         }
+    });
+}
+
+mod frames;
+mod pattern_run;
+mod requests;
+mod solve;
+mod strip_model;
+#[cfg(test)]
+mod tests;
+mod tilt_run;
+
+use frames::post_frame;
+use pattern_run::{show_maps, spawn_pattern_run};
+pub(super) use pattern_run::start_pattern;
+pub(in crate::gui) use requests::backdrop_changed;
+pub(super) use requests::{
+    change_pose, layout_switched, request_frames, set_drag, set_renderer, set_size,
+};
+use solve::Solver;
+pub(super) use solve::{SolveJob, submit_solve};
+use strip_model::push_strip;
+pub(super) use strip_model::{clear_strip, push_keep_problem, reset_surface};
+use tilt_run::spawn_tilt_run;
+pub(super) use tilt_run::{bind_tilt_range, cancel_tilt, represent_tilt, start_tilt};
+
+/// Takes the live session of `surface`. A session that is not built yet stops its solve.
+fn take_live_on(surface: Surface) -> Option<LiveSession> {
+    COMPARE.with_mut(|host| {
+        let place = host.place_mut(surface);
+        let taken = place.live.take();
+        if taken.as_ref().is_some_and(|live| live.ready.is_none()) {
+            place.solver.0.cancel();
+        }
+        taken
     })
 }
 
 /// Drops the window's live session (its workers and timer with it) and empties the
 /// window; hides it when `hide` (`false` from the titlebar close, which hides the
-/// window itself). Returns the origin of the dropped session, if there was one.
-pub(super) fn close_window(hide: bool) -> Option<CompareOrigin> {
-    let window = handle(Surface::Window)?;
-    let old = take_live_on(Surface::Window);
-    let origin = old.as_ref().map(|live| live.origin);
+/// window itself).
+pub(super) fn close_window(hide: bool) {
+    let Some(window) = handle(Surface::Window) else {
+        return;
+    };
     // Dropped with the cell released: the timer and worker senders go here.
-    drop(old);
+    drop(take_live_on(Surface::Window));
     reset_surface(&window, "");
-    if hide
-        && let SurfaceHandle::Window(window) = &window
-        && let Err(error) = window.hide()
-    {
-        warn!("Could not hide the compare window: {error}");
+    if hide && let SurfaceHandle::Window(window) = &window {
+        match window.hide() {
+            Ok(()) => crate::gui::keyboard_home::hidden(window),
+            Err(error) => warn!("Could not hide the Compare window: {error}"),
+        }
     }
-    origin
 }
 
 /// Drops the embedded pane's session (if it has one) and shows `status` in the
@@ -451,7 +618,7 @@ pub(super) fn close_window(hide: bool) -> Option<CompareOrigin> {
 pub(super) fn drop_embedded(status: &str) {
     let dropped = take_live_on(Surface::Embedded);
     if let Some(pose) = dropped.as_ref().and_then(LiveSession::pose) {
-        COMPARE.with(|cell| cell.borrow_mut().retained_pose = Some(pose));
+        COMPARE.with_mut(|host| host.pane.retained_pose = Some(pose));
     }
     drop(dropped);
     if let Some(pane) = handle(Surface::Embedded) {
@@ -459,305 +626,51 @@ pub(super) fn drop_embedded(status: &str) {
     }
 }
 
-/// The Retarget dialog is closing: drops the embedded pane's session, and a
-/// Retarget session that was popped out into the window goes with it.
+/// The dialog or the tab that shows the pane was closed: its session and its camera go.
 pub(super) fn close_embedded_session() {
-    if live_kind() == Some((Surface::Window, CompareOrigin::Retarget)) {
-        close_window(true);
-    }
     drop_embedded("");
-    clear_retained_pose();
-}
-
-/// Records the image slot's new size on `surface`'s live session; `false` when the
-/// session is not on that surface.
-pub(super) fn set_size(surface: Surface, size_px: (u32, u32)) -> bool {
-    with_live_on(surface, |live| {
-        live.size_px = size_px;
-        live.size_settling = false;
-        live.settle_polls = 0;
-    })
-    .is_some()
-}
-
-/// Switches `surface`'s live session to `renderer`; `false` when the session is not
-/// on that surface.
-pub(super) fn set_renderer(surface: Surface, renderer: Renderer) -> bool {
-    with_live_on(surface, |live| live.renderer = renderer).is_some()
-}
-
-/// The layout (side by side, split, overlay) of `surface` changed. `renderer` is what the
-/// UI shows as selected (`CompareModel.renderer_index`), the single source of truth: the
-/// live session adopts it, so the highlighted renderer is the one that renders. The slot
-/// size is about to change with the layout, so a trace waits for that push instead of
-/// tracing at the old size. `false` when the session is not on that surface.
-pub(super) fn layout_switched(surface: Surface, renderer: Renderer) -> bool {
-    with_live_on(surface, |live| {
-        live.renderer = renderer;
-        live.size_settling = true;
-        live.settle_polls = 0;
-    })
-    .is_some()
-}
-
-/// Hands a worker report to the UI thread -- the `post` every worker is spawned
-/// with. Fails silently only once the event loop has already quit.
-fn post_frame(msg: FrameMsg) {
-    let _ = slint::invoke_from_event_loop(move || deliver_frame(msg));
-}
-
-/// What one accepted worker report changes on screen.
-struct FrameUpdate {
-    images: Option<(Pixels, Pixels)>,
-    overlay: Option<Pixels>,
-    status: String,
-}
-
-/// Whether the live session's surface is showing the Overlay layout -- the demand a
-/// solid request carries ([`ViewRequest::overlay_wanted`]). Read before the request is
-/// issued; `false` with no live session.
-fn overlay_layout_showing() -> bool {
-    live_kind()
-        .and_then(|(surface, _)| handle(surface))
-        .is_some_and(|handle| handle.with_model(|model| model.get_mode_index() == MODE_OVERLAY))
-}
-
-/// The status line for a preview worker that panicked: which preview stopped and how
-/// to get it back.
-fn worker_failed_text(worker: &str) -> String {
-    format!(
-        "The {worker} preview stopped after an internal error. Change the view to try again, or close and reopen the compare window to restart it."
-    )
-}
-
-/// Applies `msg` to the live session `live` (if it still belongs to it) and says
-/// what to show. A solid pair newer than the one on screen is shown even while the
-/// view has moved on (an orbit drag), so the picture follows the drag. The difference
-/// overlay travels with the solid pair and describes the view on screen, so it is
-/// kept even when a traced frame of the same view already owns the images.
-fn accept_frame(live: &mut LiveSession, msg: FrameMsg) -> Option<FrameUpdate> {
-    if live.id != msg.session_id {
-        return None;
-    }
-    let renderer = live.renderer;
-    let ready = live.ready.as_mut()?;
-    let current = msg.generation == ready.frames.generation();
-    let mut update = FrameUpdate {
-        images: None,
-        overlay: None,
-        status: String::new(),
-    };
-    match msg.event {
-        FrameEvent::Solid {
-            before,
-            after,
-            overlay,
-        } => {
-            let size = (before.width(), before.height());
-            if ready
-                .frames
-                .accept(FrameKind::Solid, msg.generation, renderer)
-            {
-                update.images = Some((before, after));
-            }
-            update.overlay =
-                overlay_for_frame(overlay, ready.frames.overlay_fits(msg.generation), size);
-        }
-        FrameEvent::TracedProgress { side } => {
-            if current && renderer.is_traced() {
-                ready.traced_progress = TracedProgress::Rendering { side };
-            }
-        }
-        FrameEvent::Traced {
-            before,
-            after,
-            spp,
-            refusal,
-        } => {
-            if ready
-                .frames
-                .accept(FrameKind::Traced, msg.generation, renderer)
-            {
-                ready.traced_progress = TracedProgress::Done;
-                ready.traced_spp = spp;
-                ready.trace_refusal = refusal;
-                update.images = Some((before, after));
-            }
-        }
-        FrameEvent::WorkerFailed { worker } => {
-            update.status = worker_failed_text(worker);
-            return Some(update);
-        }
-    }
-    update.status = current_status(live);
-    Some(update)
-}
-
-/// Shows a worker report iff it belongs to the live session and [`FrameBook::accept`]
-/// takes it (a solid pair newer than the one on screen, a traced pair of the current
-/// view). The overlay image is pushed only while the overlay layout is showing.
-fn deliver_frame(msg: FrameMsg) {
-    let Some((handle, Some(update))) = with_live(|live| accept_frame(live, msg)) else {
-        return;
-    };
-    handle.with_model(|model| {
-        if let Some((before, after)) = update.images {
-            model.set_before_image(crate::bridge::pixel_buffer::rgba_image(before));
-            model.set_after_image(crate::bridge::pixel_buffer::rgba_image(after));
-        }
-        if let Some(overlay) = update.overlay
-            && model.get_mode_index() == MODE_OVERLAY
-        {
-            model.set_overlay_image(crate::bridge::pixel_buffer::rgba_image(overlay));
-        }
-        model.set_status(update.status.into());
-    });
-}
-
-/// Starts a new view generation: the solid pair right away, and -- in Traced mode
-/// -- the traced pair after `traced_delay` of no further view change (and never
-/// while a drag is held).
-pub(super) fn request_frames(traced_delay: Duration) {
-    // Read outside `with_live` (it needs the surface handle); a layout switch calls
-    // here again (`mode_changed`), so entering Overlay always issues a request that
-    // carries the demand.
-    let overlay_wanted = overlay_layout_showing();
-    // The theme at request time (UI thread): the solid worker draws in that palette.
-    let high_contrast = crate::gui::preferences::high_contrast_enabled();
-    let status = with_live(|live| {
-        let size = live.size_px;
-        let renderer = live.renderer;
-        if let Some(ready) = live.ready.as_mut()
-            && size.0 > 0
-            && size.1 > 0
-        {
-            let generation = ready.frames.bump();
-            ready.trace_refusal = None;
-            ready.latest.store(generation, Ordering::Release);
-            ready.solid.submit(ViewRequest {
-                generation,
-                pose: ready.session.pose,
-                size,
-                renderer,
-                overlay_wanted,
-                high_contrast,
-            });
-            if renderer.is_traced() {
-                ready.traced_progress = TracedProgress::Waiting;
-                ready
-                    .traced_timer
-                    .start(TimerMode::SingleShot, traced_delay, submit_traced);
-            } else {
-                ready.traced_timer.stop();
-            }
-        }
-        current_status(live)
-    });
-    if let Some((handle, status)) = status {
-        handle.with_model(|model| model.set_status(status.into()));
-    }
-}
-
-/// The traced debounce timer's action: traces the CURRENT view (whatever the
-/// latest generation is by now) -- unless a drag is held, in which case the
-/// release ([`set_drag`]) starts the wait again.
-fn submit_traced() {
-    let status = with_live(|live| {
-        let size = live.size_px;
-        if live.renderer.is_traced()
-            && session::traced_waits_for_layout(live.size_settling, live.settle_polls)
-            && let Some(ready) = live.ready.as_mut()
-        {
-            // The layout switched and its slot size has not arrived: look again shortly
-            // (bounded, in case the new layout kept the old size and no push follows).
-            live.settle_polls += 1;
-            ready.traced_timer.start(
-                TimerMode::SingleShot,
-                session::SIZE_SETTLE_POLL,
-                submit_traced,
-            );
-        } else if live.renderer.is_traced()
-            && session::traced_may_start(live.drag_held)
-            && let Some(ready) = live.ready.as_mut()
-        {
-            live.size_settling = false;
-            ready.traced.submit(ViewRequest {
-                generation: ready.frames.generation(),
-                pose: ready.session.pose,
-                size,
-                renderer: live.renderer,
-                // The overlay always comes from the solid pair; the traced worker
-                // never builds one.
-                overlay_wanted: false,
-                high_contrast: false,
-            });
-            ready.traced_progress = TracedProgress::Rendering { side: 1 };
-        }
-        current_status(live)
-    });
-    if let Some((handle, status)) = status {
-        handle.with_model(|model| model.set_status(status.into()));
-    }
-}
-
-/// The mouse button went down (`held`) or up on `surface`'s image. On release, a
-/// traced pair still waiting for the pose to settle restarts its debounce.
-pub(super) fn set_drag(surface: Surface, held: bool) {
-    with_live_on(surface, |live| {
-        live.drag_held = held;
-        let renderer = live.renderer;
-        if !held
-            && renderer.is_traced()
-            && let Some(ready) = live.ready.as_mut()
-            && ready.traced_progress == TracedProgress::Waiting
-        {
-            ready
-                .traced_timer
-                .start(TimerMode::SingleShot, TRACED_DEBOUNCE, submit_traced);
-        }
-    });
-}
-
-/// Applies `change` to `surface`'s shared pose (`None` while still solving), then
-/// re-renders with the traced debounce.
-pub(super) fn change_pose(surface: Surface, change: impl FnOnce(CameraPose, f64) -> CameraPose) {
-    let changed = with_live_on(surface, |live| {
-        live.ready.as_mut().map(|ready| {
-            ready.session.pose = change(ready.session.pose, ready.session.radius);
-        })
-    });
-    if matches!(changed, Some((_, Some(())))) {
-        request_frames(TRACED_DEBOUNCE);
-    }
+    clear_retained_pose(Surface::Embedded);
 }
 
 /// A freshly solved session arrives with its measured figures: keeps it iff it is still
-/// the live one, spawns its two workers, shows the figures with the pattern rating and the tilt
-/// average already running ([`start_shown_runs`]), and renders the first view.
+/// the live one, spawns its two workers and renders the first view. With both sides there the
+/// figures show, with the pattern rating and the tilt average already running
+/// ([`start_shown_runs`]). The labels were set when the session was opened.
 pub(super) fn on_session_built(id: u64, session: CompareSession, metrics: SessionMetrics) {
+    // Validate before spawning: a session that is no longer the one waiting for its solve
+    // (replaced, closed, its window gone) starts no render thread at all.
+    if !awaits_build(id) {
+        return;
+    }
     let sides = || {
         (
-            SideGeometry::from_side(&session.before),
-            SideGeometry::from_side(&session.after),
+            session.before.as_ref().map(SideGeometry::from_side),
+            session.after.as_ref().map(SideGeometry::from_side),
         )
     };
     let latest = Arc::new(AtomicU64::new(0));
     let solid = render::spawn_solid_worker(id, sides(), Arc::clone(&latest), post_frame);
     let traced = render::spawn_traced_worker(id, sides(), Arc::clone(&latest), post_frame);
-    let can_keep = session.can_keep();
-    let labels = (session.before.label.clone(), session.after.label.clone());
+    let keep_problem = session.keep_problem();
+    let shows_strip = session.before.is_some() && session.after.is_some();
     // The figures ignore Inclusions, Surface Finish and Play-of-Color, if either side has them.
     let figures_note = {
         let [inclusions, surface, structure] = std::array::from_fn::<bool, 3, _>(|i| {
-            session.before.figures_ignored[i] || session.after.figures_ignored[i]
+            [&session.before, &session.after]
+                .into_iter()
+                .flatten()
+                .any(|side| side.figures_ignored[i])
         });
-        crate::gui::render::physics_effects_ui::figures_note_text(inclusions, surface, structure)
-            .unwrap_or_default()
+        figures_note_text(inclusions, surface, structure).unwrap_or_default()
     };
-    let stored = with_live(|live| {
-        if live.id != id {
-            return false;
-        }
+    // Read here, not at the opening: a view mounted while the sides solved has written its own
+    // size by now.
+    let Some((slot, ())) = with_session(id, |_| ()) else {
+        return;
+    };
+    let size_px = slot_size(&slot);
+    let stored = with_session(id, |live| {
+        live.size_px = size_px;
         live.ready = Some(ReadySession {
             session,
             frames: FrameBook::default(),
@@ -768,26 +681,22 @@ pub(super) fn on_session_built(id: u64, session: CompareSession, metrics: Sessio
             traced_progress: TracedProgress::Done,
             traced_spp: [TRACED_SPP; 2],
             trace_refusal: None,
+            draw_problem: None,
             metrics,
         });
-        true
+        live.surface
     });
-    let Some((handle, true)) = stored else {
+    let Some((handle, surface)) = stored else {
         return;
     };
-    let shows_strip = handle.with_model(|model| {
-        model.set_can_keep(
-            can_keep && !model.get_after_waiting() && !model.get_before_unavailable(),
-        );
-        model.set_before_label(labels.0.into());
-        model.set_after_label(labels.1.into());
+    handle.with_model(|model| {
+        push_keep_problem(&model, keep_problem);
         model.set_figures_note(figures_note.into());
-        !model.get_after_waiting() && !model.get_before_unavailable()
     });
     if shows_strip {
         start_shown_runs(id, &handle);
     }
-    request_frames(Duration::ZERO);
+    request_frames(surface, Duration::ZERO);
 }
 
 /// The strip of session `id` is shown: its pattern rating and its tilt average start at once,
@@ -796,13 +705,11 @@ pub(super) fn on_session_built(id: u64, session: CompareSession, metrics: Sessio
 /// nothing starts). Both runs end with the session; the buttons only start one again after a
 /// Cancel or a failure.
 fn start_shown_runs(id: u64, handle: &SurfaceHandle) {
-    // The palette of the maps, read on the UI thread.
-    let high_contrast = crate::gui::preferences::high_contrast_enabled();
-    let begun = with_live(|live| {
-        let ready = live.ready.as_mut().filter(|_| live.id == id)?;
-        let pattern = ready.metrics.begin_pattern(&ready.session, high_contrast);
+    let begun = with_session(id, |live| {
+        let ready = live.ready.as_mut()?;
+        let pattern = ready.metrics.begin_pattern(&ready.session);
         let tilt = ready.metrics.begin_tilt(&ready.session);
-        Some((pattern, tilt, ready.metrics.strip()))
+        Some((pattern, tilt, strip_of(&ready.metrics)))
     });
     let Some((_, Some((pattern, tilt, strip)))) = begun else {
         return;
@@ -813,23 +720,5 @@ fn start_shown_runs(id: u64, handle: &SurfaceHandle) {
     }
     if let Some(request) = tilt {
         spawn_tilt_run(id, request);
-    }
-}
-
-include!("host_tilt.rs");
-include!("host_pattern.rs");
-
-#[cfg(test)]
-mod tests {
-    use super::worker_failed_text;
-
-    /// The failure text names the preview and says how to restart it.
-    #[test]
-    fn the_failure_text_names_the_preview_and_how_to_restart_it() {
-        for worker in ["solid", "traced"] {
-            let text = worker_failed_text(worker);
-            assert!(text.starts_with(&format!("The {worker} preview stopped")));
-            assert!(text.contains("close and reopen the compare window"));
-        }
     }
 }

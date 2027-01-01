@@ -1,7 +1,11 @@
 use super::{SHADER_SOURCE, WhittedGpuError, context};
 use crate::{
     diag::{self, Engine, PrepareStep},
-    renderer::gpu::{GpuContext, compute},
+    renderer::gpu::{
+        GpuContext,
+        compute::{PipelineSource, validate_compute_pipeline},
+        context::GpuFailure,
+    },
 };
 
 pub struct WhittedGpuRenderer {
@@ -18,7 +22,7 @@ pub struct WhittedGpuRenderer {
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) traced_upload: u64,
     /// The browser's reusable dispatch and readback slot; `None` until the first chunk.
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(any(target_arch = "wasm32", test))]
     pub(super) web_slot: Option<super::web_dispatch::WebSlot>,
     /// The device. Declared last on purpose: the pipeline and the buffers above drop first,
     /// so the context's last clone tears the device down inside its lifecycle turn.
@@ -26,6 +30,19 @@ pub struct WhittedGpuRenderer {
 }
 
 static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+struct ClearUnfinishedPreparation(bool);
+
+impl Drop for ClearUnfinishedPreparation {
+    fn drop(&mut self) {
+        if self.0 {
+            diag::clear_prepare(Engine::RayTraced);
+        }
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod failure_tests;
 
 impl WhittedGpuRenderer {
     /// Blocking form of [`Self::new_async`].
@@ -44,14 +61,6 @@ impl WhittedGpuRenderer {
     ///
     /// Returns [`WhittedGpuError::Declined`] when no suitable device can be
     /// acquired or the shader fails validation.
-    #[cfg_attr(
-        target_arch = "wasm32",
-        expect(
-            clippy::future_not_send,
-            reason = "wgpu's web backend futures are inherently !Send (browser-side Rc \
-                      handles); wasm32-unknown-unknown has no second thread regardless"
-        )
-    )]
     pub async fn new_async() -> Result<Self, WhittedGpuError> {
         let ctx = context::acquire()
             .await
@@ -65,38 +74,39 @@ impl WhittedGpuRenderer {
     ///
     /// Returns [`WhittedGpuError::Declined`] when the device offers fewer than four
     /// storage buffers or the shader fails validation.
-    #[cfg_attr(
-        target_arch = "wasm32",
-        expect(
-            clippy::future_not_send,
-            reason = "wgpu's web backend futures are inherently !Send (browser-side Rc \
-                      handles); wasm32-unknown-unknown has no second thread regardless"
-        )
-    )]
     pub async fn from_context_async(ctx: GpuContext) -> Result<Self, WhittedGpuError> {
         if !super::limits_admit(&ctx.device.limits()) {
             return Err(WhittedGpuError::Declined(
                 "Ray-Traced needs four storage and seven total buffer bindings".into(),
             ));
         }
+        let mut unfinished = ClearUnfinishedPreparation(true);
         diag::set_prepare(Engine::RayTraced, PrepareStep::BuildingShaders, 0, 1);
-        let scope = ctx.device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let pipeline = compute::create_persisted_compute_pipeline(
-            &ctx.device,
-            &ctx.adapter.get_info(),
-            "Ray-Traced",
-            SHADER_SOURCE,
-            "whitted_main",
-            &[],
-        );
-        if let Some(error) = scope.pop().await {
-            diag::clear_prepare(Engine::RayTraced);
-            return Err(WhittedGpuError::Declined(format!(
-                "Ray-Traced shader: {error}"
-            )));
-        }
-        diag::set_prepare(Engine::RayTraced, PrepareStep::BuildingShaders, 1, 1);
         let info = ctx.adapter.get_info();
+        let pipeline = match validate_compute_pipeline(
+            &ctx,
+            Some(&info),
+            PipelineSource {
+                label: "Ray-Traced",
+                source: SHADER_SOURCE,
+                entry: "whitted_main",
+                constants: &[],
+            },
+        )
+        .await
+        {
+            Ok(validated) => validated.publish(),
+            Err(failure) => {
+                return Err(match failure {
+                    GpuFailure::Declined(detail) => {
+                        WhittedGpuError::Declined(format!("Ray-Traced shader: {detail}"))
+                    }
+                    GpuFailure::Lost(detail) => WhittedGpuError::DeviceLost(detail),
+                });
+            }
+        };
+        diag::set_prepare(Engine::RayTraced, PrepareStep::BuildingShaders, 1, 1);
+        unfinished.0 = false;
         let label = format!("{} ({:?}; Ray-Traced)", info.name, info.backend);
         let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(Self {
@@ -111,7 +121,7 @@ impl WhittedGpuRenderer {
             timing: super::native_dispatch::ChunkTiming::default(),
             #[cfg(not(target_arch = "wasm32"))]
             traced_upload: 0,
-            #[cfg(target_arch = "wasm32")]
+            #[cfg(any(target_arch = "wasm32", test))]
             web_slot: None,
         })
     }
@@ -122,18 +132,8 @@ impl WhittedGpuRenderer {
     }
 
     pub(super) fn healthy(&self) -> Result<(), WhittedGpuError> {
-        use std::sync::atomic::Ordering;
-        if self.ctx.validation_error_seen.load(Ordering::Relaxed) {
-            let text = self
-                .ctx
-                .last_uncaptured_error
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone()
-                .unwrap_or_else(|| "Ray-Traced GPU device is unavailable".into());
-            Err(WhittedGpuError::DeviceLost(text))
-        } else {
-            Ok(())
-        }
+        self.ctx
+            .take_declined_failure()
+            .map_or(Ok(()), |failure| Err(super::whitted_error(failure)))
     }
 }

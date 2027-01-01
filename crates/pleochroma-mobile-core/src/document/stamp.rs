@@ -11,7 +11,9 @@ use std::{
 };
 
 use pleochroma_cut_core::native::DesignMetadata;
-use pleochroma_web_core::design_meta::{iso8601_utc_from_epoch_ms, stamped_for_save};
+use pleochroma_web_core::design_meta::{
+    iso8601_utc_from_epoch_ms, stamped_for_save, uuid_v4_from_bytes,
+};
 
 /// Now as ISO-8601 UTC text (`2026-10-02T09:30:00Z`).
 fn now_iso() -> String {
@@ -35,6 +37,11 @@ fn random_bytes() -> [u8; 16] {
         chunk.copy_from_slice(&word[..chunk.len()]);
     }
     bytes
+}
+
+/// A new random id, as a design's own.
+pub(super) fn fresh_id() -> String {
+    uuid_v4_from_bytes(random_bytes())
 }
 
 /// The metadata a save writes: what the design was opened with, stamped with the

@@ -1,11 +1,13 @@
 import { ScrollView } from "std-widgets.slint";
 import { Theme } from "../../theme.slint";
 import { CuttingModeModel } from "../../models/cutting_mode.slint";
-import { SolidPreviewModel } from "../../models/solid_preview.slint";
 import { HelpTopics } from "../../models/help.slint";
+import { ControlRules } from "../../models/control_rules.slint";
 import { HelpButton } from "../help_button.slint";
 import { CmAxisPicture } from "axis_picture.slint";
+import { CmStepStrip } from "step_strip.slint";
 import { CmButton } from "cm_button.slint";
+import { CmFooterRow } from "cm_footer_row.slint";
 import { CmChips } from "index_chips.slint";
 import { CmIndexWheel } from "index_wheel.slint";
 
@@ -66,6 +68,8 @@ component CmBadge inherits Rectangle {
 // width the panel is given; the angle's size follows it so it never runs out of the card.
 component CmStepPanel inherits VerticalLayout {
     in property <length> avail_w;
+    // The top and the height, within this panel, of what the page must scroll to.
+    callback reveal(length, length);
     property <length> angle_size: Math.min(96px, Math.max(36px, (root.avail_w - 150px) / 4.0));
     spacing: 14px;
 
@@ -134,14 +138,21 @@ component CmStepPanel inherits VerticalLayout {
     }
 
     Text {
-        text: "Indices (Click One to Tick It Off)";
+        text: CuttingModeModel.chips.length > 0 ? "Indices (Click One to Tick It Off)" : "Indices";
         font-size: 13px;
         font-weight: 600;
         color: Theme.text-muted;
     }
-    CmChips {
+    if CuttingModeModel.chips.length > 0: CmChips {
         chips: CuttingModeModel.chips;
+        focus_chip: CuttingModeModel.focused_chip;
         toggled(index) => { CuttingModeModel.chip_clicked(index); }
+        reveal(top, height) => { root.reveal(self.y + top, height); }
+    }
+    if CuttingModeModel.chips.length == 0 && CuttingModeModel.step_index >= 0 && CuttingModeModel.step_index < CuttingModeModel.schedule.length: Text {
+        text: CuttingModeModel.schedule[CuttingModeModel.step_index].indices;
+        font-size: 18px;
+        color: Theme.text-primary;
     }
 
     // "Cut to" card, in words: the tier's own name, then what it meets (`Crown Main: Meet P1, P2`),
@@ -162,12 +173,10 @@ component CmStepPanel inherits VerticalLayout {
                         value: CuttingModeModel.meet_text;
                     }
                 }
-                if CuttingModeModel.depth_text != "": VerticalLayout {
-                    horizontal-stretch: 1;
-                    CmFact {
-                        label: "Depth";
-                        value: CuttingModeModel.depth_text;
-                    }
+                if CuttingModeModel.depth_text != "" || CuttingModeModel.mast_text != "": VerticalLayout {
+                    horizontal-stretch: 1; alignment: start; spacing: 12px;
+                    if CuttingModeModel.depth_text != "": CmFact { label: "Depth"; value: CuttingModeModel.depth_text; }
+                    if CuttingModeModel.mast_text != "": CmFact { label: "Mast"; value: CuttingModeModel.mast_text; }
                 }
             }
             if CuttingModeModel.tool_text != "": CmFact {
@@ -227,38 +236,65 @@ component CmStepPanel inherits VerticalLayout {
         }
     }
 
-    // The first step also draws how the rough must sit for the crystal axis.
+    // The first step also says and draws how the rough must sit for the crystal axis.
+    if CuttingModeModel.orientation_text != "": CmFact {
+        label: "Orientation";
+        value: CuttingModeModel.orientation_text;
+    }
     if CuttingModeModel.axis_shown: CmAxisPicture {
-        height: Math.clamp(root.avail_w / 2 + 34px, 120px, 250px);
+        height: Math.clamp(root.avail_w / 2, 86px, 216px) + self.chrome_h;
         description: CuttingModeModel.axis_description;
         frame: CuttingModeModel.axis_frame;
         axis: CuttingModeModel.axis_path;
+        dots: CuttingModeModel.axis_dots_path;
         optic: CuttingModeModel.axis_optic_path;
+        index_label: CuttingModeModel.axis_index_label;
+        index_x: CuttingModeModel.axis_index_x;
+        index_y: CuttingModeModel.axis_index_y;
     }
 }
 
-// The stone after this step, as large as the room allows. The render uses the size shown:
-// `SolidPreviewModel.viewport_width/height` is the size the solid picture is rendered at. While
-// this picture is up it writes its own size there (debounced by the timer, then
-// `viewport_resized`). Rust restores the editor's size when the screen closes
-// (`cutting_mode/viewport.rs`).
+// The stone after this step, as large as the room allows. The picture has its own size: the
+// area reports it once it rests (`stone_resized`) and Rust draws a picture for it.
 component CmStonePicture inherits Rectangle {
     background: Theme.viewport-bg;
     border-radius: Theme.radius-md;
     clip: true;
+
+    // Counts the changes of the size and the theme; the timer reports once for a burst.
+    property <int> pulse;
+    property <int> pulse_seen;
+    // The pulse the last tick saw: while it still moves, the size is not reported.
+    property <int> pulse_waiting;
+    property <bool> contrast: Theme.high-contrast;
+
+    init => { root.pulse += 1; }
+    changed width => { root.pulse += 1; }
+    changed height => { root.pulse += 1; }
+    changed contrast => { root.pulse += 1; }
 
     Image {
         x: 0px;
         y: 0px;
         width: parent.width;
         height: parent.height;
-        source: SolidPreviewModel.image;
+        source: CuttingModeModel.stone_image;
         image-fit: contain;
         accessible-role: AccessibleRole.image;
         accessible-label: "The Stone After This Step";
         accessible-description: CuttingModeModel.stone_caption;
     }
-    if !SolidPreviewModel.has_solid: Text {
+    if CuttingModeModel.stone_problem != "": Text {
+        text: CuttingModeModel.stone_problem;
+        font-size: 15px;
+        color: Theme.text-muted;
+        wrap: word-wrap;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        width: parent.width;
+        height: parent.height;
+    }
+    if CuttingModeModel.stone_problem == "" && !CuttingModeModel.stone_drawn: Text {
         text: "The picture of the stone is still being drawn...";
         font-size: 15px;
         color: Theme.text-muted;
@@ -271,13 +307,13 @@ component CmStonePicture inherits Rectangle {
 
     Timer {
         interval: 60ms;
-        running: root.width > 8px && root.height > 8px;
+        running: root.pulse != root.pulse_seen;
         triggered => {
-            if (Math.abs(SolidPreviewModel.viewport_width - root.width) > 1px
-                || Math.abs(SolidPreviewModel.viewport_height - root.height) > 1px) {
-                SolidPreviewModel.viewport_width = root.width;
-                SolidPreviewModel.viewport_height = root.height;
-                SolidPreviewModel.viewport_resized();
+            if root.pulse_waiting != root.pulse {
+                root.pulse_waiting = root.pulse;
+            } else {
+                root.pulse_seen = root.pulse;
+                CuttingModeModel.stone_resized(root.width, root.height);
             }
         }
     }
@@ -408,6 +444,7 @@ export component CuttingModeScreen inherits Rectangle {
                 topic: HelpTopics.cutting-mode;
                 hint: "Open the manual page on cutting mode";
                 diameter: 36px;
+                kbd_ring: CuttingModeModel.focus_index == 0 && !CuttingModeModel.confirm_reset;
             }
         }
         VerticalLayout {
@@ -418,130 +455,18 @@ export component CuttingModeScreen inherits Rectangle {
                 hint: "Leave cutting mode and go back to the editor. Esc does the same. Your marks are kept.";
                 icon: @image-url("../../icons/close.svg");
                 button_h: 36px;
+                focused: CuttingModeModel.focus_index == 1 && !CuttingModeModel.confirm_reset;
                 clicked => { CuttingModeModel.close(); }
             }
         }
     }
 
-    // --- Step strip: the progress line and one named cell per step (a check when done). Above 20
-    // steps it shows a window of 18 around the current step, with a "..." cell at each cut end. ---
-    if root.ready: strip_row := Rectangle {
+    // --- Step strip: the progress line and one named cell per step. ---
+    if root.ready: CmStepStrip {
         x: root.pad;
         y: root.pad + root.head_h + 4px;
         width: root.body_w;
         height: root.strip_h;
-
-        property <length> text_w: 230px;
-        property <int> n: max(1, CuttingModeModel.schedule.length);
-        property <bool> windowed: self.n > 20;
-        property <int> vis: self.windowed ? 18 : self.n;
-        property <int> start: self.windowed ? Math.clamp(CuttingModeModel.step_index - 9, 0, self.n - self.vis) : 0;
-        property <bool> more_before: self.start > 0;
-        property <bool> more_after: self.start + self.vis < self.n;
-        property <length> mark_w: 34px;
-        property <length> cells_x: self.text_w + 12px + (self.more_before ? self.mark_w + 4px : 0px);
-        property <length> cells_w: max(0px, self.width - self.cells_x - (self.more_after ? self.mark_w + 4px : 0px));
-        property <length> cell_w: Math.clamp((self.cells_w - (self.vis - 1) * 4px) / self.vis, 20px, 96px);
-
-        Text {
-            x: 0px;
-            width: strip_row.text_w;
-            height: parent.height;
-            text: CuttingModeModel.progress_text;
-            font-size: 15px;
-            font-weight: 600;
-            color: CuttingModeModel.done_count >= CuttingModeModel.step_count && CuttingModeModel.step_count > 0 ? Theme.success : Theme.text-primary;
-            vertical-alignment: center;
-            overflow: elide;
-        }
-        if strip_row.more_before: Rectangle {
-            x: strip_row.text_w + 12px;
-            width: strip_row.mark_w;
-            height: parent.height;
-            border-radius: 6px;
-            background: Theme.bg-input;
-            accessible-role: AccessibleRole.button;
-            accessible-label: "Earlier Steps";
-            accessible-description: "Show the steps before the ones in view.";
-            accessible-action-default => { CuttingModeModel.jump_to(strip_row.start - 1); }
-            Text { width: 100%; height: 100%; text: "…"; font-size: 15px; font-weight: 700; color: Theme.text-secondary; horizontal-alignment: center; vertical-alignment: center; }
-            TouchArea {
-                mouse-cursor: MouseCursor.pointer;
-                clicked => { CuttingModeModel.jump_to(strip_row.start - 1); }
-            }
-        }
-        for row[i] in CuttingModeModel.schedule: rectangle-code-2 := Rectangle {
-            x: strip_row.cells_x + (i - strip_row.start) * (strip_row.cell_w + 4px);
-            width: strip_row.cell_w;
-            height: parent.height;
-
-            if i >= strip_row.start && i < strip_row.start + strip_row.vis: Rectangle {
-                width: parent.width;
-                height: parent.height;
-                border-radius: 6px;
-                background: row.state == 1 ? Theme.badge-emerald-bg : row.state == 2 ? Theme.badge-amber-bg : i == CuttingModeModel.step_index ? Theme.accent-cyan-surface : Theme.bg-input;
-                border-width: i == CuttingModeModel.step_index ? 2px : 1px;
-                border-color: i == CuttingModeModel.step_index ? Theme.accent-cyan : Theme.border-subtle;
-
-                accessible-role: AccessibleRole.button;
-                accessible-label: "Go to Step "+ (i + 1) + ", " + row.code;
-                accessible-description: row.side == 0 ? "Pavilion" : (row.side == 1 ? "Girdle" : "Crown");
-                accessible-action-default => { CuttingModeModel.jump_to(i); }
-
-                HorizontalLayout {
-                    alignment: center;
-                    spacing: 4px;
-                    if row.state == 1: VerticalLayout {
-                        alignment: center;
-                        Image { source: @image-url("../../icons/check.svg"); colorize: Theme.success; width: 14px; height: 14px; }
-                    }
-                    Text {
-                        text: row.code;
-                        font-size: 13px;
-                        font-weight: 700;
-                        color: row.state == 2 ? Theme.accent-amber : (i == CuttingModeModel.step_index ? Theme.text-primary : Theme.text-secondary);
-                        vertical-alignment: center;
-                        overflow: elide;
-                    }
-                    if row.state == 2: Text {
-                        text: "!";
-                        font-size: 14px;
-                        font-weight: 800;
-                        color: Theme.accent-amber;
-                        vertical-alignment: center;
-                    }
-                }
-                // The side of the stone: pavilion violet, girdle grey, crown cyan.
-                Rectangle {
-                    x: 5px;
-                    y: parent.height - 4px;
-                    width: parent.width - 10px;
-                    height: 2px;
-                    border-radius: 1px;
-                    background: row.side == 0 ? Theme.accent-purple : (row.side == 1 ? Theme.text-muted : Theme.accent-cyan);
-                }
-                TouchArea {
-                    mouse-cursor: MouseCursor.pointer;
-                    clicked => { CuttingModeModel.jump_to(i); }
-                }
-            }
-        }
-        if strip_row.more_after: Rectangle {
-            x: parent.width - strip_row.mark_w;
-            width: strip_row.mark_w;
-            height: parent.height;
-            border-radius: 6px;
-            background: Theme.bg-input;
-            accessible-role: AccessibleRole.button;
-            accessible-label: "Later Steps";
-            accessible-description: "Show the steps after the ones in view.";
-            accessible-action-default => { CuttingModeModel.jump_to(strip_row.start + strip_row.vis); }
-            Text { width: 100%; height: 100%; text: "…"; font-size: 15px; font-weight: 700; color: Theme.text-secondary; horizontal-alignment: center; vertical-alignment: center; }
-            TouchArea {
-                mouse-cursor: MouseCursor.pointer;
-                clicked => { CuttingModeModel.jump_to(strip_row.start + strip_row.vis); }
-            }
-        }
     }
 
     // --- Body: busy, the reason there is nothing to cut, or the step. ---
@@ -590,7 +515,7 @@ export component CuttingModeScreen inherits Rectangle {
             height: parent.height;
 
             // The step, scrolling when the window is too short for all of it.
-            ScrollView {
+            wide_scroll := ScrollView {
                 x: 0px;
                 y: 0px;
                 width: parent.width;
@@ -598,12 +523,24 @@ export component CuttingModeScreen inherits Rectangle {
                 content-width: self.width;
                 content-height: step_panel.preferred-height + 32px;
 
+                // Up and Down: the model counts the presses, the page owns its position.
+                property <int> steps_seen;
+                property <int> steps: CuttingModeModel.scroll_steps;
+                init => { self.steps_seen = CuttingModeModel.scroll_steps; }
+                changed steps => {
+                    self.content-y = ControlRules.scrolled_y(self.content-y, self.steps - self.steps_seen, self.visible-height, self.content-height);
+                    self.steps_seen = self.steps;
+                }
+
                 step_panel := CmStepPanel {
                     x: 20px;
                     y: 16px;
                     width: parent.width - 40px - 12px;
                     height: self.preferred-height;
                     avail_w: self.width;
+                    reveal(top, height) => {
+                        wide_scroll.content-y = ControlRules.reveal_y(step_panel.y + top, height, wide_scroll.content-y, wide_scroll.visible-height);
+                    }
                 }
             }
         }
@@ -634,6 +571,14 @@ export component CuttingModeScreen inherits Rectangle {
         property <length> col_w: self.width - 12px;
         property <length> stone_h: Math.clamp(self.col_w * 0.75, 260px, 460px);
 
+        property <int> steps_seen;
+        property <int> steps: CuttingModeModel.scroll_steps;
+        init => { self.steps_seen = CuttingModeModel.scroll_steps; }
+        changed steps => {
+            self.content-y = ControlRules.scrolled_y(self.content-y, self.steps - self.steps_seen, self.visible-height, self.content-height);
+            self.steps_seen = self.steps;
+        }
+
         narrow_step := CmCard {
             x: 0px;
             y: 0px;
@@ -646,6 +591,9 @@ export component CuttingModeScreen inherits Rectangle {
                 width: parent.width - 40px;
                 height: self.preferred-height;
                 avail_w: self.width;
+                reveal(top, height) => {
+                    narrow_body.content-y = ControlRules.reveal_y(narrow_step.y + narrow_panel.y + top, height, narrow_body.content-y, narrow_body.visible-height);
+                }
             }
         }
         CmStoneCard {
@@ -669,102 +617,11 @@ export component CuttingModeScreen inherits Rectangle {
         width: root.body_w;
         height: root.foot_h;
 
-        HorizontalLayout {
+        CmFooterRow {
             x: 0px;
             y: 0px;
             width: parent.width;
             height: 44px;
-            spacing: 12px;
-
-            Rectangle {
-                horizontal-stretch: 1;
-                min-width: 0px;
-            }
-            if !CuttingModeModel.confirm_reset: HorizontalLayout {
-                horizontal-stretch: 0;
-                spacing: 12px;
-                CmButton {
-                    text: "Previous";
-                    hint: CuttingModeModel.has_previous
-                        ? "Go back to the previous step. The Left arrow or Page Up does the same."
-                        : "This is the first step.";
-                    icon: @image-url("../../icons/chevron-right.svg");
-                    icon_rotation: 180deg;
-                    enabled: CuttingModeModel.has_previous;
-                    clicked => { CuttingModeModel.previous(); }
-                }
-                cm-button-step-state := CmButton {
-                    text: CuttingModeModel.step_state == 1 ? "Mark Not Done"
-                        : CuttingModeModel.tier_name + (CuttingModeModel.has_next ? " Done · Next" : " Done");
-                    access_label: CuttingModeModel.step_state == 1 ? "Mark Not Done" : "Mark Step Done";
-                    hint: CuttingModeModel.step_state == 1
-                        ? "Take the done mark back from this step, for example when you have to cut it again."
-                        : "Mark this step as cut and remember it, then go on to the next step. Space or D does the same.";
-                    icon: @image-url("../../icons/check.svg");
-                    primary: CuttingModeModel.step_state != 1;
-                    clicked => {
-                        if CuttingModeModel.step_state == 1 {
-                            CuttingModeModel.toggle_done();
-                        } else {
-                            CuttingModeModel.mark_done_and_next();
-                        }
-                    }
-                }
-                CmButton {
-                    text: "Next";
-                    hint: CuttingModeModel.has_next
-                        ? "Go on to the next step without marking this one. The Right arrow or Page Down does the same."
-                        : "This is the last step.";
-                    icon: @image-url("../../icons/chevron-right.svg");
-                    icon_after: true;
-                    enabled: CuttingModeModel.has_next;
-                    clicked => { CuttingModeModel.next(); }
-                }
-            }
-            if CuttingModeModel.confirm_reset: HorizontalLayout {
-                horizontal-stretch: 0;
-                spacing: 12px;
-                VerticalLayout {
-                    alignment: center;
-                    Text {
-                        text: "Remove every mark for this design?";
-                        font-size: 16px;
-                        font-weight: 600;
-                        color: Theme.danger;
-                        vertical-alignment: center;
-                    }
-                }
-                CmButton {
-                    text: "Reset";
-                    hint: "Yes, remove every done mark of this design.";
-                    danger: true;
-                    clicked => {
-                        CuttingModeModel.confirm_reset = false;
-                        CuttingModeModel.reset_confirmed();
-                    }
-                }
-                CmButton {
-                    text: "Keep My Marks";
-                    hint: "Do not reset. Esc does the same.";
-                    clicked => { CuttingModeModel.confirm_reset = false; }
-                }
-            }
-            Rectangle {
-                horizontal-stretch: 1;
-                min-width: 0px;
-
-                if !CuttingModeModel.confirm_reset: CmButton {
-                    // Its own width (a child of a plain Rectangle would fill it), at the right
-                    // end of the row.
-                    width: self.preferred-width;
-                    x: parent.width - self.width;
-                    y: 0px;
-                    text: "Reset Progress";
-                    hint: "Remove every done mark of this design. You are asked to confirm first.";
-                    icon: @image-url("../../icons/rotate-ccw.svg");
-                    clicked => { CuttingModeModel.confirm_reset = true; }
-                }
-            }
         }
 
         Text {
@@ -772,7 +629,7 @@ export component CuttingModeScreen inherits Rectangle {
             y: 50px;
             width: parent.width;
             height: 16px;
-            text: "Left and Right arrows: previous and next step  ·  Space or D: mark done and go on  ·  Esc: leave";
+            text: CuttingModeModel.confirm_reset ? "Tab: choose an answer  ·  Enter: press it  ·  Esc: keep my marks" : "Left and Right: change step  ·  Space or D: mark done and go on  ·  Up and Down: scroll  ·  Esc: leave";
             font-size: 12px;
             color: Theme.text-muted;
             horizontal-alignment: center;

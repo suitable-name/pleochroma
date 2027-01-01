@@ -5,7 +5,7 @@
 use super::{
     ConcaveResolveError,
     concave_frame::{
-        CONCAVE_FRAME_VERSION, ConcaveFrame, contact_point_in, dop_frame, stone_width,
+        CONCAVE_FRAME_VERSION, ConcaveFrame, contact_point_in, dop_frame, narrow, stone_width,
         support_vertex_in, tool_axis, tool_centre,
     },
 };
@@ -22,6 +22,14 @@ use pleochroma_formats::native::design::{CONCAVE_FRAME_V0, CONCAVE_FRAME_V1};
 
 fn close(a: DVec3, b: DVec3, tol: f64) -> bool {
     (a - b).length() <= tol
+}
+
+/// `count` distinct wheel positions, evenly spread over a wheel of `gear` teeth.
+fn spread_positions(count: usize, gear: f64) -> Vec<f64> {
+    let step = gear / f64::from(u32::try_from(count).expect("a small count"));
+    (0..count)
+        .map(|k| f64::from(u32::try_from(k).expect("a small count")) * step)
+        .collect()
 }
 
 /// A dop frame that presses along `n`: the `V0` rule reads the third vector alone.
@@ -130,7 +138,7 @@ fn a_concave_tier_on_a_flat_facets_phi_and_index_picks_the_deterministic_corner(
     // The fixture's flat pavilion tier -42 sits at indices 0, 4, 8, 12 of a 16
     // wheel; so does the concave tier's reference, at every one of them.
     let gear = design.meta.gear_teeth;
-    let reference = design.meta.gear_reference_angle;
+    let reference = design.meta.gear_index_offset;
     for index in [0.0, 4.0, 8.0, 12.0] {
         let (_, _, n) = dop_frame(-42.0, index, reference, gear);
         let (flat_normal, offset) = planes
@@ -206,15 +214,6 @@ fn concave_frame_version_matches_the_formats_constant() {
     assert_eq!(CONCAVE_FRAME_VERSION, CONCAVE_FRAME_V1);
     assert_eq!(ConcaveFrame::V0.as_str(), CONCAVE_FRAME_V0);
     assert_eq!(ConcaveFrame::V1.as_str(), CONCAVE_FRAME_V1);
-}
-
-/// `f32` narrowing exactly as `concave_frame::narrow`, for the expectations below.
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "the resolver narrows its f64 geometry to f32 once; the expectations mirror that"
-)]
-const fn narrow(x: f64) -> f32 {
-    x as f32
 }
 
 /// Every ratio is taken of the finished flat stone's `width_axis`, computed in the
@@ -498,7 +497,12 @@ fn concave_tools_from_solved_rejects_an_invalid_tier_and_too_many_placements() {
     ));
 
     let mut crowded = base;
-    crowded.concave_tiers[0].indices = vec![0.0; MAX_TOOL_PRIMITIVES];
+    // 128 copies of one position are one tool,
+    // so the test's old input (`vec![0.0; 128]`) is not crowded; 128 distinct positions are.
+    crowded.concave_tiers[0].indices = spread_positions(
+        MAX_TOOL_PRIMITIVES,
+        f64::from(crowded.meta.gear_teeth.unsigned_abs()),
+    );
     // 128 + the dimple's 4 placements.
     assert_eq!(
         crowded.concave_tools_from_solved(&solved),
@@ -509,6 +513,7 @@ fn concave_tools_from_solved_rejects_an_invalid_tier_and_too_many_placements() {
     );
 }
 
+/// A repeated index, or one equal on the gear ring (0 and the gear), resolves to one tool.
 #[test]
 fn a_repeated_or_ring_equal_index_emits_one_tool() {
     let mut design = Design::concave_fixture();
@@ -534,6 +539,44 @@ fn a_repeated_or_ring_equal_index_emits_one_tool() {
             assert_ne!(tool, other, "no two tools coincide");
         }
     }
+}
+
+/// The placement ceiling counts the tools the placements resolve to, not the raw
+/// placements: a tier that lists one position (or `0` and the gear) over the ceiling's count
+/// resolves to one tool, so it is not refused with `TooManyPlacements`, for a design and for
+/// loose tiers alike.
+#[test]
+fn repeats_of_one_position_are_not_counted_against_the_placement_ceiling() {
+    let mut design = Design::concave_fixture();
+    let solved = design.solve().expect("the fixture pins every mast");
+    let gear = f64::from(design.meta.gear_teeth.unsigned_abs());
+    let mut indices = vec![0.0, gear];
+    indices.extend(std::iter::repeat_n(0.0, 2 * MAX_TOOL_PRIMITIVES));
+    design.concave_tiers[0].indices = indices;
+    assert!(
+        design.concave_placement_count() > MAX_TOOL_PRIMITIVES,
+        "the premise"
+    );
+    let (tools, placements) = design
+        .concave_tools_from_solved(&solved)
+        .expect("one position is not too many placements");
+    assert_eq!(placements.iter().filter(|&&(tier, _)| tier == 0).count(), 1);
+    assert_eq!(
+        tools.len(),
+        1 + 4,
+        "the repeated position and the dimple's four"
+    );
+
+    let planes = design.planes_from_solved(&solved);
+    let (loose, _) = super::resolve_tiers_on_planes_in(
+        design.concave_frame,
+        &planes,
+        &design.concave_tiers,
+        design.meta.gear_teeth,
+        design.meta.gear_index_offset,
+    )
+    .expect("loose tiers are counted the same way");
+    assert_eq!(loose.len(), tools.len());
 }
 
 #[test]
@@ -703,7 +746,7 @@ fn loose_tiers_resolve_to_the_tools_a_design_holding_them_makes() {
         &planes,
         &design.concave_tiers,
         design.meta.gear_teeth,
-        design.meta.gear_reference_angle,
+        design.meta.gear_index_offset,
     )
     .expect("the fixture's tiers resolve");
     assert_eq!(loose, tools);
@@ -717,20 +760,23 @@ fn loose_tiers_resolve_to_the_tools_a_design_holding_them_makes() {
             &planes,
             &bad,
             design.meta.gear_teeth,
-            design.meta.gear_reference_angle
+            design.meta.gear_index_offset
         ),
         Err(ConcaveResolveError::Invalid { tier: 0, .. })
     ));
 
     let mut crowded = design.concave_tiers.clone();
-    crowded[0].indices = vec![0.0; MAX_TOOL_PRIMITIVES];
+    crowded[0].indices = spread_positions(
+        MAX_TOOL_PRIMITIVES,
+        f64::from(design.meta.gear_teeth.unsigned_abs()),
+    );
     assert_eq!(
         super::resolve_tiers_on_planes_in(
             design.concave_frame,
             &planes,
             &crowded,
             design.meta.gear_teeth,
-            design.meta.gear_reference_angle
+            design.meta.gear_index_offset
         ),
         Err(ConcaveResolveError::TooManyPlacements {
             count: MAX_TOOL_PRIMITIVES + 4,
@@ -744,7 +790,7 @@ fn loose_tiers_resolve_to_the_tools_a_design_holding_them_makes() {
             &[],
             &design.concave_tiers,
             design.meta.gear_teeth,
-            design.meta.gear_reference_angle
+            design.meta.gear_index_offset
         ),
         Err(ConcaveResolveError::NoFlatSolid),
         "a stone that does not close has no width to place the tools against"

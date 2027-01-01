@@ -1,0 +1,62 @@
+import { Theme } from "../theme.slint";
+import { RoughPill } from "../components/rough_planner/fields.slint";
+import { FollowCombo } from "../components/follow_controls.slint";
+import { StepTitle, Note } from "../components/rough_colour/parts.slint";
+import { ColourReloadPill } from "reload_pill.slint";
+
+export component ColourRigStep inherits VerticalLayout {
+    in property <[string]> rig_names;
+    in property <int> rig_index;
+    in property <bool> busy;
+    in property <string> busy_reason;
+    in property <string> align_text;
+    in property <bool> reload_offered;
+    in property <string> checklist_title;
+    in property <[string]> checklist;
+
+    callback rig_selected(int);
+    callback open_locate();
+    callback reload_stored();
+
+    spacing: 6px;
+    StepTitle { text: "RIG"; }
+    HorizontalLayout {
+        spacing: 6px;
+        FollowCombo {
+            options: root.rig_names;
+            index: root.rig_index;
+            label: "Camera Rig";
+            hint: "The camera rig the photos were taken on.";
+            enabled: !root.busy && root.rig_names.length > 0;
+            picked(i) => {
+                root.rig_selected(i);
+            }
+            reason: root.busy ? root.busy_reason : "";
+        }
+        RoughPill {
+            text: "Locate...";
+            hint: "Open Locate Inclusion from Photos to create a rig and align the mesh to it.";
+            clicked => { root.open_locate(); }
+        }
+    }
+    Note {
+        text: root.align_text;
+        text_color: Theme.text-secondary;
+    }
+    if root.reload_offered: HorizontalLayout {
+        alignment: start;
+        ColourReloadPill {
+            busy: root.busy;
+            busy_reason: root.busy_reason;
+            clicked => {
+                root.reload_stored();
+            }
+        }
+    }
+    Rectangle { height: 6px; }
+    StepTitle { text: root.checklist_title; }
+    for line in root.checklist: Note {
+        text: "\u{2022} " + line;
+        text_color: Theme.text-secondary;
+    }
+}

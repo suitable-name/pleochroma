@@ -15,7 +15,7 @@ use crate::optics::raytracer::hash_u32;
 
 /// A deterministic uniform number in `[0, 1]` for the index `i` of the stream `salt`.
 fn uniform(i: u32, salt: u32) -> f32 {
-    hash_u32(i.wrapping_mul(0x9E37_79B9) ^ salt) as f32 / 4_294_967_295.0
+    crate::optics::raytracer::unit_from_u32(hash_u32(i.wrapping_mul(0x9E37_79B9) ^ salt))
 }
 
 /// The unit vector of polar angle `theta` and azimuth `phi`.
@@ -86,12 +86,6 @@ fn the_visible_normal_density_integrates_to_one_and_g1_is_its_normaliser() {
 
 /// The sample histogram of `sample_visible` against the density it should follow.
 #[test]
-#[expect(
-    clippy::suboptimal_flops,
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "test arithmetic written as the formula; histogram bins are small non-negative indices"
-)]
 fn the_visible_normal_sampler_follows_its_density() {
     let lobe = GgxLobe {
         alpha_x: 0.4,
@@ -107,8 +101,8 @@ fn the_visible_normal_sampler_follows_its_density() {
         // Bins uniform in the squared polar angle's cosine complement and in the azimuth.
         let t = (1.0 - m.z).sqrt().min(0.999_999);
         let phi = m.y.atan2(m.x).rem_euclid(TAU);
-        let a = (t * n_cos as f32) as usize;
-        let b = ((phi / TAU) * n_phi as f32) as usize;
+        let a = crate::cast::f32_to_usize(t * n_cos as f32);
+        let b = crate::cast::f32_to_usize((phi / TAU) * n_phi as f32);
         counts[a.min(n_cos - 1) * n_phi + b.min(n_phi - 1)] += 1;
     }
     for a in 0..n_cos {
@@ -120,7 +114,8 @@ fn the_visible_normal_sampler_follows_its_density() {
                 for sb in 0..sub {
                     let t = (a as f32 + (sa as f32 + 0.5) / sub as f32) / n_cos as f32;
                     let phi = (b as f32 + (sb as f32 + 0.5) / sub as f32) / n_phi as f32 * TAU;
-                    let cos_t = 1.0 - t * t;
+                    let t_sq = t * t;
+                    let cos_t = 1.0 - t_sq;
                     let m = direction(cos_t.clamp(-1.0, 1.0).acos(), phi);
                     let cell =
                         (2.0 * t / n_cos as f32 / sub as f32) * (TAU / n_phi as f32 / sub as f32);
@@ -129,8 +124,9 @@ fn the_visible_normal_sampler_follows_its_density() {
             }
             let observed = f64::from(counts[a * n_phi + b]) / f64::from(samples);
             let sigma = (expected * (1.0 - expected) / f64::from(samples)).sqrt();
+            let five_sigma = 5.0 * sigma;
             assert!(
-                (observed - expected).abs() < 5.0 * sigma + 2e-4,
+                (observed - expected).abs() < five_sigma + 2e-4,
                 "bin ({a}, {b}): observed {observed}, expected {expected}"
             );
         }
@@ -309,12 +305,6 @@ fn custom_angle_and_no_sweep_override_the_fan() {
 
 /// The sampled scratch angles against the analytic density of a uniform sweep in contact radius.
 #[test]
-#[expect(
-    clippy::suboptimal_flops,
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "test arithmetic written as the formula; histogram bins are small non-negative indices"
-)]
 fn the_sweep_angle_histogram_matches_the_analytic_density() {
     let machine = FacetingMachine {
         arm_offset_deg: 5.0,
@@ -329,7 +319,7 @@ fn the_sweep_angle_histogram_matches_the_analytic_density() {
     let mut counts = vec![0u32; bins];
     for i in 0..draws {
         let angle = machine.sample_angle_deg((i as f32 + 0.5) / draws as f32);
-        let bin = (((angle - lo) / (hi - lo)) * bins as f32) as usize;
+        let bin = crate::cast::f32_to_usize(((angle - lo) / (hi - lo)) * bins as f32);
         counts[bin.min(bins - 1)] += 1;
     }
     let width = (hi - lo) / bins as f32;
@@ -338,7 +328,8 @@ fn the_sweep_angle_histogram_matches_the_analytic_density() {
         let sub = 200usize;
         let mut expected = 0.0f32;
         for s in 0..sub {
-            let angle = lo + width * (bin as f32 + (s as f32 + 0.5) / sub as f32);
+            let spread = width * (bin as f32 + (s as f32 + 0.5) / sub as f32);
+            let angle = lo + spread;
             expected += machine.angle_density_per_deg(angle) * width / sub as f32;
         }
         total += expected;

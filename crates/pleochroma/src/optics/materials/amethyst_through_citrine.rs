@@ -101,9 +101,9 @@ impl GemMaterial {
                 // only its shape is claimed. No polarized citrine spectrum exists and citrine's
                 // pleochroism is very weak, so the o- and e-ray sets are equal.
                 // Strength: the fit at 0.53 of the table per mm over the 9.905 mm face-up path
-                // (peaks stored as per mm x 0.53 x 9.905), the owner's strength of 2026-10-27.
-                // Restored 2026-11-16: the saturation round's `.scaled(2.0)` of 2026-11-04 (swatch
-                // L*85 C*77 h 87, to match the dealer photos' s_uv 0.79) is superseded, since an
+                // (peaks stored as per mm x 0.53 x 9.905), the owner's strength.
+                // The saturation round's `.scaled(2.0)` (swatch
+                // L*85 C*77 h 87, to match the dealer photos' s_uv 0.79) is not applied, since an
                 // external reference render of the same designs is a pale beige, nearer this one.
                 // Swatch L*92 C*51 h 94.
                 // Calibration record: docs/chromophores/calibration-records.md#citrine

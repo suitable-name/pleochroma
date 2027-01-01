@@ -1,13 +1,16 @@
 //! The gear-remap step that moves the facet positions of a tier frosted facet by facet, the
 //! pruning of facet positions a modified tier no longer names, and the helper the three facet
-//! remaps (frosting, surface, picked corners) share. Split from `apply` to keep that file
+//! remaps (frosting, surface, picked corners) share. Kept beside `apply` to keep that file
 //! readable.
 
 use super::{
-    apply::{SAME_POSITION_EPSILON, remap_index, ring_gap},
+    apply::remap_index,
     edit_type::{Edit, RemapRounding},
 };
-use crate::design::{Design, TierFrosting, TierId};
+use crate::{
+    design::{Design, TierFrosting, TierId},
+    orbit::{SAME_POSITION_EPSILON, ring_distance},
+};
 use std::collections::BTreeMap;
 
 /// Replaces, in `map`, every entry that `selects` and whose tier is one of `tier_ids` by
@@ -75,7 +78,7 @@ impl Design {
         let named = |position: f64| {
             new_indices
                 .iter()
-                .any(|&facet| ring_gap(facet, position, gear) < SAME_POSITION_EPSILON)
+                .any(|&facet| ring_distance(facet, position, gear) < SAME_POSITION_EPSILON)
         };
         if let Some(TierFrosting::Facets(list)) = self.tier_frosting.get(&id).cloned()
             && list.iter().any(|&p| !named(p))
@@ -98,7 +101,7 @@ impl Design {
         {
             let mut kept = old.clone();
             kept.facets.retain(|&(p, _)| named(p));
-            match kept.normalised() {
+            match kept.normalised_on_gear(gear) {
                 Some(kept) => {
                     self.tier_surfaces.insert(id, kept);
                 }

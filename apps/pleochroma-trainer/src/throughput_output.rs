@@ -3,6 +3,7 @@
 use std::{
     fs::{File, OpenOptions},
     io::{self, Write},
+    ops::AddAssign,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, PoisonError,
@@ -14,19 +15,57 @@ use std::{
 };
 
 use crate::runner::progress::TrainingProgress;
+use serde::Serialize;
 use serde_json::{Value, json};
 
 #[derive(Clone)]
 pub struct Journal(Arc<JournalInner>);
 
 struct JournalInner {
-    file: Mutex<(File, u64)>,
+    state: Mutex<JournalState>,
     started: Instant,
+}
+
+struct JournalState {
+    sink: Box<dyn DurableWrite>,
+    timing: DiagnosticTiming,
+    failure: Option<(io::ErrorKind, String)>,
+}
+
+pub trait DurableWrite: Write + Send {
+    fn sync_data(&mut self) -> io::Result<()>;
+}
+
+impl DurableWrite for File {
+    fn sync_data(&mut self) -> io::Result<()> {
+        Self::sync_data(self)
+    }
+}
+
+#[derive(Clone, Copy, Default, Serialize)]
+pub struct DiagnosticTiming {
+    records: u64,
+    formatting_wall_secs: f64,
+    queue_wait_wall_secs: f64,
+    write_wall_secs: f64,
+    flush_wall_secs: f64,
+    sync_wall_secs: f64,
+}
+
+impl AddAssign for DiagnosticTiming {
+    fn add_assign(&mut self, rhs: Self) {
+        self.records += rhs.records;
+        self.formatting_wall_secs += rhs.formatting_wall_secs;
+        self.queue_wait_wall_secs += rhs.queue_wait_wall_secs;
+        self.write_wall_secs += rhs.write_wall_secs;
+        self.flush_wall_secs += rhs.flush_wall_secs;
+        self.sync_wall_secs += rhs.sync_wall_secs;
+    }
 }
 
 pub struct Output {
     pub journal: Journal,
-    summary: File,
+    summary: Box<dyn DurableWrite>,
     pub directory: PathBuf,
 }
 
@@ -45,18 +84,30 @@ impl Output {
         let events = new_file(&directory.join("events.jsonl"))?;
         let summary = new_file(&directory.join("summary.json"))?;
         write_json(&mut meta, metadata)?;
-        Ok(Self {
-            journal: Journal(Arc::new(JournalInner {
-                file: Mutex::new((events, 0)),
-                started: Instant::now(),
-            })),
-            summary,
-            directory: directory.to_path_buf(),
-        })
+        Ok(Self::from_sinks(directory.to_path_buf(), events, summary))
     }
 
-    pub fn finish(&mut self, summary: &Value) -> io::Result<()> {
-        write_json(&mut self.summary, summary)
+    pub(super) fn from_sinks(
+        directory: PathBuf,
+        events: impl DurableWrite + 'static,
+        summary: impl DurableWrite + 'static,
+    ) -> Self {
+        Self {
+            journal: Journal(Arc::new(JournalInner {
+                state: Mutex::new(JournalState {
+                    sink: Box::new(events),
+                    timing: DiagnosticTiming::default(),
+                    failure: None,
+                }),
+                started: Instant::now(),
+            })),
+            summary: Box::new(summary),
+            directory,
+        }
+    }
+
+    pub(super) fn finish(&mut self, summary: &Value) -> io::Result<DiagnosticTiming> {
+        write_json(&mut *self.summary, summary)
     }
 }
 
@@ -68,27 +119,74 @@ fn new_file(path: &Path) -> io::Result<File> {
         .map_err(|error| io::Error::new(error.kind(), format!("{}: {error}", path.display())))
 }
 
-fn write_json(file: &mut File, value: &Value) -> io::Result<()> {
-    serde_json::to_writer(&mut *file, value).map_err(io::Error::other)?;
-    file.write_all(b"\n")?;
-    file.flush()?;
-    file.sync_data()
+fn write_json(sink: &mut dyn DurableWrite, value: &Value) -> io::Result<DiagnosticTiming> {
+    let formatting = Instant::now();
+    let mut line = serde_json::to_vec(value).map_err(io::Error::other)?;
+    line.push(b'\n');
+    let writing = Instant::now();
+    sink.write_all(&line)?;
+    let flushing = Instant::now();
+    sink.flush()?;
+    let syncing = Instant::now();
+    sink.sync_data()?;
+    Ok(DiagnosticTiming {
+        records: 1,
+        formatting_wall_secs: writing.duration_since(formatting).as_secs_f64(),
+        write_wall_secs: flushing.duration_since(writing).as_secs_f64(),
+        flush_wall_secs: syncing.duration_since(flushing).as_secs_f64(),
+        sync_wall_secs: syncing.elapsed().as_secs_f64(),
+        ..DiagnosticTiming::default()
+    })
 }
 
 impl Journal {
     pub fn event(&self, kind: &str, data: Value) -> io::Result<()> {
-        let mut locked = self.0.file.lock().unwrap_or_else(PoisonError::into_inner);
-        let sequence = locked.1;
+        self.timed_event(kind, || data).map(|_| ())
+    }
+
+    pub(super) fn timed_event(
+        &self,
+        kind: &str,
+        data: impl FnOnce() -> Value,
+    ) -> io::Result<DiagnosticTiming> {
+        let formatting = Instant::now();
+        let data = data();
+        let queued = Instant::now();
+        let mut state = self.0.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let locked = Instant::now();
+        if let Some((kind, message)) = &state.failure {
+            return Err(io::Error::new(*kind, message.clone()));
+        }
         let row = json!({
-            "sequence": sequence,
+            "sequence": state.timing.records,
             "utc": crate::stats::rfc3339_utc_now(),
             "elapsed_wall_secs": self.0.started.elapsed().as_secs_f64(),
             "event": kind,
             "data": data,
         });
-        write_json(&mut locked.0, &row)?;
-        locked.1 += 1;
-        Ok(())
+        let payload_and_envelope = queued.duration_since(formatting) + locked.elapsed();
+        match write_json(&mut *state.sink, &row) {
+            Ok(mut timing) => {
+                timing.formatting_wall_secs += payload_and_envelope.as_secs_f64();
+                timing.queue_wait_wall_secs = locked.duration_since(queued).as_secs_f64();
+                state.timing += timing;
+                drop(state);
+                Ok(timing)
+            }
+            Err(error) => {
+                state.failure = Some((error.kind(), error.to_string()));
+                drop(state);
+                Err(error)
+            }
+        }
+    }
+
+    pub(super) fn timing(&self) -> DiagnosticTiming {
+        self.0
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .timing
     }
 }
 
@@ -125,8 +223,8 @@ impl Heartbeat {
         let handle = thread::Builder::new()
             .name("throughput-heartbeat".into())
             .spawn(move || {
-                while let Err(mpsc::RecvTimeoutError::Timeout) =
-                    receive.recv_timeout(Duration::from_secs(2))
+                while receive.recv_timeout(Duration::from_secs(2))
+                    == Err(mpsc::RecvTimeoutError::Timeout)
                 {
                     let (phase, progress) = {
                         let watched = worker_watch.lock().unwrap_or_else(PoisonError::into_inner);
@@ -163,7 +261,7 @@ impl Heartbeat {
 
     pub fn phase(&self, phase: &str, progress: Option<TrainingProgress>) {
         let mut watched = self.watch.lock().unwrap_or_else(PoisonError::into_inner);
-        watched.phase = phase.to_owned();
+        phase.clone_into(&mut watched.phase);
         watched.progress = progress;
     }
 

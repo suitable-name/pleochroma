@@ -11,8 +11,21 @@
 //! - **History**: [`labels_newest_first`] and [`jump_message`] for the History tab.
 
 use pleochroma_cut_core::{Design, design::TierRef};
-use pleochroma_editor::view_model::CuttingRow;
+use pleochroma_editor::{loading::eval_number, view_model::CuttingRow};
 use std::collections::BTreeSet;
+
+/// The Position field of a flat tier's Facets panel accepts arithmetic in teeth.
+///
+/// # Errors
+///
+/// The entry is neither a number nor a valid calculation, or the result is nonfinite.
+pub fn facet_position(text: &str) -> Result<f64, String> {
+    let position = eval_number(text, None).map_err(|error| error.message("Position", text))?;
+    if !position.is_finite() {
+        return Err("The facet position must be finite.".to_owned());
+    }
+    Ok(position)
+}
 
 /// What a flat-only action says when it is aimed at a concave row instead of acting.
 ///
@@ -184,6 +197,19 @@ mod tests {
         let relation = design.parse_relation(text).expect("relation reads");
         let id = design.tier_ids[index];
         design.tier_relations.insert(id, relation);
+    }
+
+    #[test]
+    fn facet_position_accepts_arithmetic_and_only_finite_numbers() {
+        assert_eq!(facet_position("96/16"), Ok(6.0));
+        assert_eq!(facet_position(" 13.71 "), Ok(13.71));
+        for text in ["NaN", "inf", "96/", "96/0", "bogus"] {
+            let error = facet_position(text).expect_err("an invalid chip position");
+            assert!(
+                error.starts_with("Position") || error.contains("finite"),
+                "{error}"
+            );
+        }
     }
 
     #[test]

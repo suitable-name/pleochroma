@@ -40,6 +40,46 @@ fn pattern_of(name: &str, tag: &str) -> MaterialPatternRow {
     }
 }
 
+#[test]
+fn every_stored_pattern_is_listed_by_name() {
+    let db = in_memory_db();
+    assert_eq!(
+        db.all_material_patterns().expect("empty listing"),
+        Vec::<MaterialPatternRow>::new()
+    );
+
+    for name in ["b", "a", "C"] {
+        db.save_material_pattern(&pattern_of(name, name))
+            .expect("save pattern");
+    }
+    let ordered = ["a", "b", "C"].map(|name| {
+        db.load_material_pattern(name)
+            .expect("read pattern")
+            .expect("stored pattern")
+    });
+    assert_eq!(db.all_material_patterns().expect("ordered patterns"), ordered);
+
+    db.conn
+        .execute_batch("UPDATE material_pattern SET version = 'x' WHERE material_name = 'a';")
+        .expect("damage the version type");
+    assert_eq!(db.all_material_patterns().expect("remaining patterns"), ordered[1..]);
+
+    db.conn
+        .execute_batch("UPDATE material_pattern SET version = -1 WHERE material_name = 'b';")
+        .expect("damage the version range");
+    assert_eq!(db.all_material_patterns().expect("remaining pattern"), ordered[2..]);
+
+    db.conn.execute_batch("DROP TABLE material_pattern;").expect("drop table");
+    assert_eq!(
+        db.all_material_patterns().expect("missing table"),
+        Vec::<MaterialPatternRow>::new()
+    );
+    db.conn
+        .execute_batch("CREATE TABLE material_pattern (material_name TEXT);")
+        .expect("create an invalid schema");
+    assert!(db.all_material_patterns().is_err());
+}
+
 fn zoning_of(name: &str) -> MaterialZoningRow {
     MaterialZoningRow {
         material_name: name.to_string(),
@@ -205,8 +245,8 @@ fn deleting_removes_the_pattern_and_the_zones_but_not_the_material() {
     db.delete_material_pattern_and_zoning("Melon").unwrap();
 }
 
-/// The pattern and the zones go in one transaction: when the second delete fails, the first is
-/// undone and both rows are still there.
+/// The pattern and the zones go in one transaction: when the second delete fails, the
+/// first is undone and both rows are still there.
 #[test]
 fn a_refused_delete_of_the_zones_keeps_the_pattern() {
     let db = in_memory_db();
@@ -228,6 +268,8 @@ fn a_refused_delete_of_the_zones_keeps_the_pattern() {
     assert!(db.load_material_zoning("Melon").unwrap().is_some());
 }
 
+/// The prune uses the one orphan test of the pattern and zoning stores: a pattern and a
+/// zoning row of a deleted material both go, those of a kept material stay.
 #[test]
 fn pruning_removes_the_patterns_of_deleted_materials() {
     let db = in_memory_db();
@@ -239,10 +281,14 @@ fn pruning_removes_the_patterns_of_deleted_materials() {
     .unwrap();
     db.save_material_pattern(&pattern_of("Deleted", "b"))
         .unwrap();
+    db.save_material_zoning(&zoning_of("Deleted")).unwrap();
+    db.save_material_zoning(&zoning_of("Kept")).unwrap();
     let removed = db.prune_zoning_orphans().unwrap();
-    assert_eq!(removed, 1);
+    assert_eq!(removed, 2, "the orphan pattern and the orphan zones");
     assert!(db.load_material_pattern("Kept").unwrap().is_some());
+    assert!(db.load_material_zoning("Kept").unwrap().is_some());
     assert!(db.load_material_pattern("Deleted").unwrap().is_none());
+    assert!(db.load_material_zoning("Deleted").unwrap().is_none());
 }
 
 #[test]
@@ -260,12 +306,31 @@ fn presets_round_trip_sorted_and_delete() {
         vec![preset("Alpha", "2"), preset("beta", "3")]
     );
 
-    assert_eq!(db.delete_color_pattern_preset("ALPHA").unwrap(), 1);
-    assert_eq!(db.delete_color_pattern_preset("ALPHA").unwrap(), 0);
+    assert_eq!(db.delete_color_pattern_preset("Alpha").unwrap(), 1);
+    assert_eq!(db.delete_color_pattern_preset("Alpha").unwrap(), 0);
     assert_eq!(
         db.load_color_pattern_presets().unwrap(),
         vec![preset("beta", "3")]
     );
+}
+
+/// A delete removes the row stored under exactly that name. Names that differ only in case
+/// cannot coexist (the name is a `NOCASE` key, a save of "mine" over "Mine" updates the row), so
+/// "mine" finds nothing while "Mine" is stored, and "Mine" removes it.
+#[test]
+fn a_preset_is_deleted_by_its_exact_name() {
+    let db = in_memory_db();
+    db.save_color_pattern_preset(&preset("Mine", "1")).unwrap();
+    db.save_color_pattern_preset(&preset("mine", "2")).unwrap();
+    assert_eq!(
+        db.load_color_pattern_presets().unwrap(),
+        vec![preset("Mine", "2")],
+        "one row, in the first spelling"
+    );
+    assert_eq!(db.delete_color_pattern_preset("mine").unwrap(), 0);
+    assert_eq!(db.load_color_pattern_presets().unwrap().len(), 1);
+    assert_eq!(db.delete_color_pattern_preset("Mine").unwrap(), 1);
+    assert_eq!(db.load_color_pattern_presets().unwrap().len(), 0);
 }
 
 #[test]
@@ -277,12 +342,15 @@ fn a_read_only_connection_reads_nothing_and_refuses_writes() {
         db.save_material_pattern(&pattern_of("Ro", "a")).unwrap();
         db.save_color_pattern_preset(&preset("Ro", "a")).unwrap();
         db.conn
-            .execute_batch(
+            // The table names of the stored format keep their old spelling.
+            .execute_batch(concat!(
                 "DROP TABLE material_pattern; DROP TABLE color_pattern_presets;
-                 DROP TABLE rough_colour; DROP TABLE rough_colour_photo;
+                 DROP TABLE rough_col",
+                "our; DROP TABLE rough_col",
+                "our_photo;
                  DROP TABLE stone_pose_choice; DROP TABLE material_zoning;
-                 DROP TABLE render_job_zoning;",
-            )
+                 DROP TABLE render_job_zoning; DROP TABLE best_color_plan;"
+            ))
             .unwrap();
     }
     let ro = Database::open_read_only(path_text).expect("open read-only");
@@ -296,7 +364,4 @@ fn a_read_only_connection_reads_nothing_and_refuses_writes() {
     assert_eq!(ro.prune_zoning_orphans().unwrap(), 0);
     assert!(ro.save_material_pattern(&pattern_of("No", "x")).is_err());
     drop(ro);
-    let _ = std::fs::remove_file(&path);
-    let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
-    let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
 }

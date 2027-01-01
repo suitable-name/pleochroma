@@ -20,42 +20,41 @@
 //! drain of the turn (`run_turn_chunks`' tail).
 //!
 //! Per PASS (`gpu_timing pass`, one `GpuBackend` request): the totals, the scratch zero-fill
-//! and the scratch add, and the derived percentages. [`take_last_pass_summary`] hands the same
-//! numbers to a caller that wants them in a JSON report.
+//! and the scratch add, and the derived percentages. [`end_pass`] returns the same numbers as a
+//! [`PassSummary`], which the request hands back to its caller with its result (no global slot).
 //!
-//! All state is process-global: read it with ONE GPU request in flight at a time (the
-//! benchmark does). Several concurrent requests interleave their chunks and the per-pass
-//! totals mix.
-
-use std::{
-    cell::Cell,
-    sync::{Mutex, MutexGuard, PoisonError},
-    time::{Duration, Instant},
-};
+//! # Whose counters
+//!
+//! Every request owns its counters: [`begin_pass`] makes a [`PassTiming`], and the request
+//! carries it through its turns and chunks (the renderer holds it for the turn, a dispatched chunk
+//! keeps it until it drains). Requests that overlap, on one backend or on several, each report
+//! their own events only, and each gets its own summary from [`end_pass`].
 
 #[cfg(not(target_arch = "wasm32"))]
-use std::sync::OnceLock;
+use std::{
+    cell::Cell,
+    sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError},
+    time::{Duration, Instant},
+};
 
 /// The environment variable that turns the timing log on (anything but empty or `0`).
 pub const ENV_VAR: &str = "PLEOCHROMA_GPU_TIMING";
 
 /// Whether timing is on. Read once; the disabled path of every probe is this load plus a
 /// branch.
+///
+/// Native only: the browser has no environment and no `std::time::Instant`, so its frame path
+/// carries no probes.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var_os(ENV_VAR).is_some_and(|v| !v.is_empty() && v != "0"))
 }
 
-/// The browser has no environment and no `std::time::Instant`: never on.
-#[cfg(target_arch = "wasm32")]
-pub(crate) const fn enabled() -> bool {
-    false
-}
-
 /// Per-chunk phases (CPU or blocked time on the renderer's thread). Dispatch phases are
 /// recorded while the chunk is submitted, drain phases while it is read back (one chunk
 /// later); [`ChunkTiming`] carries the first group across.
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Copy)]
 pub(crate) enum Slot {
     /// `queue.write_buffer` of the chunk's `GpuTransportParams`.
@@ -93,9 +92,11 @@ pub(crate) enum Slot {
 }
 
 /// Number of [`Slot`] variants.
+#[cfg(not(target_arch = "wasm32"))]
 const SLOTS: usize = Slot::Accumulate as usize + 1;
 
 /// Per-turn phases, recorded straight into the global state.
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Copy)]
 pub(crate) enum TurnSlot {
     /// Ticket, turnstile wait and renderer lock before the turn (lands in the NEXT turn
@@ -114,9 +115,11 @@ pub(crate) enum TurnSlot {
 }
 
 /// Number of [`TurnSlot`] variants.
+#[cfg(not(target_arch = "wasm32"))]
 const TURN_SLOTS: usize = TurnSlot::TailDrain as usize + 1;
 
 /// Per-request phases of `GpuBackend::accumulate_geom_surface` outside the turns.
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Copy)]
 pub(crate) enum PassSlot {
     /// Taking and zero-filling the scratch buffer.
@@ -126,14 +129,18 @@ pub(crate) enum PassSlot {
 }
 
 /// Number of [`PassSlot`] variants.
+#[cfg(not(target_arch = "wasm32"))]
 const PASS_SLOTS: usize = PassSlot::ScratchAdd as usize + 1;
 
 /// Chunk sizes a [`PassSummary`] lists at most.
+#[cfg(not(target_arch = "wasm32"))]
 const MAX_LOGGED_CHUNKS: usize = 4096;
 
 /// A running clock for one probe; `None` (no clock read at all) when timing is off.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct Mark(Option<Instant>);
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Mark {
     /// Starts a clock, unless timing is off.
     pub(crate) fn now() -> Self {
@@ -156,19 +163,21 @@ impl Mark {
         }
     }
 
-    /// Adds the time since the last lap to the turn phase `slot` and restarts the clock.
-    pub(crate) fn lap_turn(&mut self, slot: TurnSlot) {
-        if let Some(ns) = self.restart() {
-            let mut state = lock_state();
+    /// Adds the time since the last lap to the turn phase `slot` of `pass` and restarts the
+    /// clock. A turn that belongs to no timed request (`None`) books nowhere.
+    pub(crate) fn lap_turn(&mut self, pass: Option<&PassTiming>, slot: TurnSlot) {
+        if let (Some(ns), Some(pass)) = (self.restart(), pass) {
+            let mut state = pass.lock();
             state.pass.turn_ns[slot as usize] += ns;
             state.turn.turn_ns[slot as usize] += ns;
         }
     }
 
-    /// Adds the time since the last lap to the request phase `slot` and restarts the clock.
-    pub(crate) fn lap_pass(&mut self, slot: PassSlot) {
-        if let Some(ns) = self.restart() {
-            lock_state().pass_ns[slot as usize] += ns;
+    /// Adds the time since the last lap to the request phase `slot` of `pass` and restarts the
+    /// clock.
+    pub(crate) fn lap_pass(&mut self, pass: Option<&PassTiming>, slot: PassSlot) {
+        if let (Some(ns), Some(pass)) = (self.restart(), pass) {
+            pass.lock().pass_ns[slot as usize] += ns;
         }
     }
 
@@ -181,22 +190,27 @@ impl Mark {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn nanos(duration: Duration) -> u64 {
     u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn count(n: usize) -> u64 {
     u64::try_from(n).unwrap_or(u64::MAX)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 const fn micros(ns: u64) -> u64 {
     ns / 1_000
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 const fn millis(ns: u64) -> f64 {
     ns as f64 / 1.0e6
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 thread_local! {
     /// The chunk phases of the chunk being dispatched or drained on this thread. Taken
     /// (and zeroed) at the end of `dispatch_chunk` and at the end of the drain, so the two
@@ -204,11 +218,13 @@ thread_local! {
     static CHUNK: Cell<[u64; SLOTS]> = const { Cell::new([0; SLOTS]) };
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn take_chunk_slots() -> [u64; SLOTS] {
     CHUNK.with(|cell| cell.replace([0; SLOTS]))
 }
 
 /// Discards stray chunk phases (a failed dispatch or drain leaves its half behind).
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn reset_chunk() {
     if enabled() {
         let _ = take_chunk_slots();
@@ -217,8 +233,12 @@ pub(crate) fn reset_chunk() {
 
 /// The dispatch half of one chunk's timing, carried from `dispatch_chunk` to the drain in
 /// `PendingChunk`.
-#[derive(Clone, Copy)]
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone)]
 pub(crate) struct ChunkTiming {
+    /// The request the chunk belongs to; its drain books there, whichever request is running by
+    /// then. `None` for a chunk outside a timed request.
+    pass: Option<PassTiming>,
     slots: [u64; SLOTS],
     chunk_index: usize,
     pixels: usize,
@@ -226,12 +246,17 @@ pub(crate) struct ChunkTiming {
 }
 
 /// Takes the dispatch phases of the chunk just submitted; `None` when timing is off.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn take_dispatch(
+    pass: Option<&PassTiming>,
     chunk_index: usize,
     pixels: usize,
     tuples: usize,
 ) -> Option<ChunkTiming> {
-    enabled().then(|| ChunkTiming {
+    // A request that carries counters books its chunks whether or not the log is on: the
+    // counters are the request's own (the test seam `test_pass` makes one without the variable).
+    (enabled() || pass.is_some()).then(|| ChunkTiming {
+        pass: pass.cloned(),
         slots: take_chunk_slots(),
         chunk_index,
         pixels,
@@ -240,6 +265,7 @@ pub(crate) fn take_dispatch(
 }
 
 /// Sums and counts of a set of chunks (a turn or a whole request).
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Copy)]
 struct Totals {
     chunks: u64,
@@ -255,6 +281,7 @@ struct Totals {
     idle_ns: u64,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Totals {
     const EMPTY: Self = Self {
         chunks: 0,
@@ -276,6 +303,7 @@ impl Totals {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 struct State {
     pass_began: Option<Instant>,
     turn_began: Option<Instant>,
@@ -289,9 +317,9 @@ struct State {
     turn_wall_ns: u64,
     turns: u32,
     chunk_pixels: Vec<u64>,
-    last: Option<PassSummary>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl State {
     const EMPTY: Self = Self {
         pass_began: None,
@@ -304,7 +332,6 @@ impl State {
         turn_wall_ns: 0,
         turns: 0,
         chunk_pixels: Vec::new(),
-        last: None,
     };
 
     /// Books one drained chunk and returns `(idle_before_ns, gpu_wall_ns)`.
@@ -354,34 +381,62 @@ impl State {
     }
 }
 
-static STATE: Mutex<State> = Mutex::new(State::EMPTY);
-
-fn lock_state() -> MutexGuard<'static, State> {
-    STATE.lock().unwrap_or_else(PoisonError::into_inner)
+/// The counters of one request, owned by it.
+///
+/// Cloning shares the counters (the renderer holds a clone for the turn, a dispatched chunk one
+/// until it drains); a new [`begin_pass`] makes new ones, so no request can reset or merge
+/// another's.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone)]
+pub(crate) struct PassTiming {
+    state: Arc<Mutex<State>>,
 }
 
-/// Starts a request: clears every counter. Call at the top of `accumulate_geom_surface`.
-pub(crate) fn begin_pass() {
-    if enabled() {
-        let mut state = lock_state();
-        *state = State::EMPTY;
-        state.pass_began = Some(Instant::now());
+#[cfg(not(target_arch = "wasm32"))]
+impl PassTiming {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
-/// Starts a turn (`accumulate_turn`).
-pub(crate) fn begin_turn() {
-    if enabled() {
-        lock_state().turn_began = Some(Instant::now());
+/// A request with counters of its own, or `None` when timing is off. Call at the top of
+/// `accumulate_geom_surface`.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn begin_pass() -> Option<PassTiming> {
+    enabled().then(new_pass)
+}
+
+/// A request's counters whatever the environment says (tests of the ownership rules).
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) fn test_pass() -> PassTiming {
+    new_pass()
+}
+
+/// A request with fresh counters.
+#[cfg(not(target_arch = "wasm32"))]
+fn new_pass() -> PassTiming {
+    let mut state = State::EMPTY;
+    state.pass_began = Some(Instant::now());
+    PassTiming {
+        state: Arc::new(Mutex::new(state)),
     }
 }
 
-/// Ends a turn: prints its line and clears the per-turn counters.
-pub(crate) fn end_turn() {
-    if !enabled() {
+/// Starts a turn (`accumulate_turn`) of `pass`.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn begin_turn(pass: Option<&PassTiming>) {
+    if let Some(pass) = pass {
+        pass.lock().turn_began = Some(Instant::now());
+    }
+}
+
+/// Ends a turn of `pass`: prints its line and clears the per-turn counters.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn end_turn(pass: Option<&PassTiming>) {
+    let Some(pass) = pass else {
         return;
-    }
-    let mut state = lock_state();
+    };
+    let mut state = pass.lock();
     let wall = state
         .turn_began
         .take()
@@ -415,13 +470,22 @@ pub(crate) fn end_turn() {
 /// Books one drained chunk and prints its line. `pending` is the dispatch half
 /// (`PendingChunk::timing`), `drain_began` the instant `drain_pending_chunk` started (from
 /// its [`Mark`]), `ema_ns_per_tuple` the chunk-size EMA AFTER this chunk updated it.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn finish_chunk(
-    pending: Option<ChunkTiming>,
+    pending: Option<&ChunkTiming>,
     submitted_at: Instant,
     drain_began: Option<Instant>,
     ema_ns_per_tuple: Option<f64>,
 ) {
-    let (Some(pending), Some(began)) = (pending, drain_began) else {
+    let Some(pending) = pending else {
+        return;
+    };
+    // A request with its own counters but no probe clock (log off) books the drain from here.
+    let Some(began) = drain_began.or_else(|| pending.pass.as_ref().map(|_| Instant::now())) else {
+        return;
+    };
+    let Some(pass) = &pending.pass else {
+        let _ = take_chunk_slots();
         return;
     };
     let drain = take_chunk_slots();
@@ -433,7 +497,7 @@ pub(crate) fn finish_chunk(
     let cycle = submitted_at.elapsed();
     let drain_began_after = nanos(began.saturating_duration_since(submitted_at));
     let (turn, idle_before, gpu_wall) = {
-        let mut state = lock_state();
+        let mut state = pass.lock();
         let turn = state.turns;
         let (idle, wall) = state.record_chunk(
             &slots,
@@ -549,6 +613,7 @@ pub struct PassSummary {
     pub startup_pct_of_wall: f64,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 const fn pct(part: f64, whole: f64) -> f64 {
     if whole > 0.0 {
         100.0 * part / whole
@@ -557,6 +622,7 @@ const fn pct(part: f64, whole: f64) -> f64 {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl State {
     /// The request totals as a [`PassSummary`] (`wall` is the request's wall time).
     fn summarise(&self, wall: Duration, completed: bool) -> PassSummary {
@@ -617,18 +683,14 @@ impl State {
     }
 }
 
-/// Ends a request: prints the pass line and keeps the summary for
-/// [`take_last_pass_summary`].
-pub(crate) fn end_pass(completed: bool) {
-    if !enabled() {
-        return;
-    }
-    let mut state = lock_state();
-    let Some(began) = state.pass_began else {
-        return;
-    };
+/// Ends a request: prints the pass line and returns the request's own summary, `None` when
+/// timing is off.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn end_pass(pass: Option<&PassTiming>, completed: bool) -> Option<PassSummary> {
+    let pass = pass?;
+    let state = pass.lock();
+    let began = state.pass_began?;
     let summary = state.summarise(began.elapsed(), completed);
-    state.last = Some(summary.clone());
     drop(state);
 
     let s = &summary;
@@ -676,126 +738,8 @@ pub(crate) fn end_pass(completed: bool) {
         s.startup_pct_of_wall,
         s.chunk_pixels,
     );
-}
-
-/// The summary of the most recent GPU request, once; `None` when timing is off, when no
-/// GPU request ran since the last call, or when the last request never reached the GPU.
-#[must_use]
-pub fn take_last_pass_summary() -> Option<PassSummary> {
-    if !enabled() {
-        return None;
-    }
-    lock_state().last.take()
+    Some(summary)
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn at(base: Instant, ms: u64) -> Instant {
-        base + Duration::from_millis(ms)
-    }
-
-    #[test]
-    fn slot_counts_match_their_enums() {
-        assert_eq!(SLOTS, 16);
-        assert_eq!(TURN_SLOTS, 4);
-        assert_eq!(PASS_SLOTS, 2);
-    }
-
-    #[test]
-    fn a_disabled_mark_reads_no_clock_and_records_nothing() {
-        // The test environment does not set PLEOCHROMA_GPU_TIMING.
-        if enabled() {
-            return;
-        }
-        let mut mark = Mark::now();
-        assert!(mark.instant().is_none());
-        mark.lap(Slot::PollWait);
-        assert_eq!(take_chunk_slots(), [0; SLOTS]);
-        assert!(take_dispatch(0, 1, 1).is_none());
-        assert!(take_last_pass_summary().is_none());
-    }
-
-    #[test]
-    fn idle_is_startup_for_the_first_chunk_and_the_gap_to_the_last_completion_after() {
-        let base = Instant::now();
-        let mut state = State::EMPTY;
-        state.pass_began = Some(base);
-        let slots = [0; SLOTS];
-
-        // First chunk submitted 7 ms after the request began, done at 30 ms.
-        let (idle, wall) = state.record_chunk(
-            &slots,
-            (100, 100),
-            (at(base, 7), at(base, 30)),
-            Duration::from_millis(25),
-        );
-        assert_eq!((idle, wall), (7_000_000, 23_000_000));
-        assert_eq!(state.startup_ns, 7_000_000);
-        assert_eq!(state.pass.idle_ns, 0);
-
-        // Second chunk queued while the first still ran: no idle.
-        let (idle, _) = state.record_chunk(
-            &slots,
-            (100, 100),
-            (at(base, 10), at(base, 55)),
-            Duration::from_millis(45),
-        );
-        assert_eq!(idle, 0);
-
-        // Third chunk submitted 12 ms after the second completed (a turn boundary): idle.
-        let (idle, _) = state.record_chunk(
-            &slots,
-            (60, 60),
-            (at(base, 67), at(base, 80)),
-            Duration::from_millis(13),
-        );
-        assert_eq!(idle, 12_000_000);
-        assert_eq!(state.pass.idle_ns, 12_000_000);
-        assert_eq!(state.pass.chunks, 3);
-        assert_eq!(state.pass.pixels, 260);
-        assert_eq!(state.chunk_pixels, vec![100, 100, 60]);
-        assert_eq!(state.last_done, Some(at(base, 80)));
-    }
-
-    #[test]
-    fn summary_derives_the_decision_percentages() {
-        let base = Instant::now();
-        let mut state = State::EMPTY;
-        state.pass_began = Some(base);
-        let mut slots = [0; SLOTS];
-        slots[Slot::TransportBind as usize] = 1_000_000;
-        slots[Slot::TransportEncode as usize] = 2_000_000;
-        slots[Slot::TransportSubmit as usize] = 3_000_000;
-        slots[Slot::DispatchTotal as usize] = 8_000_000;
-        state.record_chunk(
-            &slots,
-            (10, 10),
-            (at(base, 1), at(base, 101)),
-            Duration::from_millis(100),
-        );
-        state.turns = 1;
-        state.turn_wall_ns = 110_000_000;
-        state.pass.turn_ns[TurnSlot::SceneUpload as usize] = 1_000_000;
-        state.pass.turn_ns[TurnSlot::TailDrain as usize] = 10_000_000;
-
-        let summary = state.summarise(Duration::from_millis(200), true);
-        assert!(summary.completed);
-        assert_eq!(summary.chunks, 1);
-        assert!((summary.bind_group_ms - 1.0).abs() < 1e-9);
-        assert!((summary.encode_ms - 2.0).abs() < 1e-9);
-        assert!((summary.submit_ms - 3.0).abs() < 1e-9);
-        assert!((summary.p24_bind_encode_submit_pct_of_chunk_wall - 6.0).abs() < 1e-9);
-        assert!((summary.p24_bind_encode_submit_pct_of_wall - 3.0).abs() < 1e-9);
-        assert!((summary.p24_dispatch_cpu_pct_of_wall - 4.0).abs() < 1e-9);
-        assert!((summary.h04_upload_plus_tail_pct_of_turn_wall - 10.0).abs() < 1e-9);
-        assert!((summary.startup_gap_ms - 1.0).abs() < 1e-9);
-    }
-
-    #[test]
-    fn percentages_of_nothing_are_zero() {
-        assert!(pct(1.0, 0.0).abs() < f64::EPSILON);
-        assert!((pct(1.0, 4.0) - 25.0).abs() < 1e-12);
-    }
-}
+mod tests;

@@ -1,10 +1,12 @@
 import { ComboBox, LineEdit } from "std-widgets.slint";
+import { TipBox } from "../tip_box.slint";
 import { Theme } from "../../theme.slint";
 import { FormRow } from "../editor_inspector/form_row.slint";
 import { WarningLine } from "../warning_line.slint";
 import { DispersionEditorModel, DispersionView } from "../../models/dispersion_editor.slint";
 import { GuideModel } from "../../models/guide.slint";
 import { SegmentPill } from "../pill_button.slint";
+import { FollowCombo } from "../follow_controls.slint";
 
 // The state of the per-axis curves section of the Gem Material Editor. It lives in this global,
 // not in the dialog: Rust fills it when the dialog's pre-fill is pushed
@@ -19,10 +21,30 @@ export global AxisCurvesModel {
     in-out property <[int]> kinds: [2, 2];
     // The coefficient fields, six per curve (curve 0 first), in the order Rust lists them.
     in-out property <[string]> texts: ["", "", "", "", "", "", "", "", "", "", "", ""];
+    // What each curve's model and fields were last filled with: the stored curves (Rust) or the
+    // Cauchy seed below. Save compares the curves with it, so a field that still holds its fill
+    // does not count as changed.
+    in-out property <[int]> filled_kinds: [2, 2];
+    in-out property <[string]> filled_texts: ["", "", "", "", "", "", "", "", "", "", "", ""];
+
+    // ---- the shared rules and labels (`pleochroma_editor::material_editor::curves`) ----
+    in property <[string]> curve_for_labels;
+    in property <string> extraordinary_ray;
+    in property <string> biaxial_note;
+    // The text of field `slot` (curve * 6 + field) of the Cauchy fit a new curve starts from:
+    // (refractive index, dispersion, birefringence, biaxial delta, optical-character index,
+    // slot).
+    pure callback seed_text(float, float, float, float, int, int) -> string;
+    // The readout line under a curve's fields: (model-kind index, the six field texts).
+    pure callback readout(int, [string]) -> string;
+    // The Copy From list of a ray (0 extraordinary, 1 alpha, 2 gamma) for a model kind; empty hides it.
+    pure callback copy_options(int, int) -> [string];
+    // Coefficient `field` of the entry `name` of that list: (ray, model kind, name, field).
+    pure callback coefficient(int, int, string, int) -> string;
 }
 
 // One coefficient field of a curve. The typed text is mirrored into `AxisCurvesModel.texts`, and
-// a change made there (clearing a curve, seeding it) is mirrored back, so the field never shows
+// a change made there (another model, a seed) is mirrored back, so the field never shows
 // stale text after the user has typed in it.
 component CurveField inherits FormRow {
     in property <int> slot;
@@ -38,10 +60,15 @@ component CurveField inherits FormRow {
             root.value = root.external;
         }
     }
-    LineEdit {
-        text <=> root.value;
-        placeholder-text: root.placeholder;
-        accessible-label: "Axis Curve Coefficient " + root.label;
+    coefficient_tip := TipBox {
+        hint: root.tooltip;
+        horizontal-stretch: 1;
+        LineEdit {
+            text <=> root.value;
+            placeholder-text: root.placeholder;
+            accessible-label: "Axis Curve Coefficient " + root.label;
+            accessible-description: coefficient_tip.said;
+        }
     }
 }
 
@@ -53,21 +80,25 @@ component CurveKind inherits FormRow {
 
     label: "Model";
     label_width: 56px;
-    tooltip: "The kind of equation the coefficients belong to. Choosing another model clears the fields of this curve.";
-    callback chosen();
+    tooltip: "The kind of equation the coefficients belong to. Each model keeps its own numbers.";
+    callback chosen(int);
     init => { root.kind_idx = AxisCurvesModel.kinds[root.curve]; }
     changed external => {
         if (root.kind_idx != root.external) {
             root.kind_idx = root.external;
         }
     }
-    ComboBox {
-        model: ["Sellmeier, 1 Term", "Sellmeier, 3 Terms", "Cauchy"];
-        current-index <=> root.kind_idx;
-        accessible-label: "Axis Curve Model";
-        selected(value) => {
-            AxisCurvesModel.kinds[root.curve] = root.kind_idx;
-            root.chosen();
+    model_tip := TipBox {
+        hint: root.tooltip;
+        horizontal-stretch: 1;
+        ComboBox {
+            model: DispersionEditorModel.kind_labels;
+            current-index <=> root.kind_idx;
+            accessible-label: "Axis Curve Model";
+            accessible-description: model_tip.said;
+            selected(value) => {
+                root.chosen(root.kind_idx);
+            }
         }
     }
 }
@@ -76,25 +107,65 @@ component CurveKind inherits FormRow {
 component CurveEditor inherits VerticalLayout {
     in property <int> curve;
     in property <DispersionView> view;
-    callback kind_chosen();
+    // The readout line of the curve, shown while it is usable.
+    in property <string> readout;
+    callback kind_chosen(int);
+
+    // Which ray the curve describes: 0 extraordinary, 1 alpha, 2 gamma.
+    in property <int> ray;
+    property <int> kind: AxisCurvesModel.kinds[root.curve];
+    property <[string]> copy_names: AxisCurvesModel.copy_options(root.ray, root.kind);
+
+    // Fills the six fields with the curve of the built-in material `name`.
+    function copy(name: string) {
+        AxisCurvesModel.texts[root.curve * 6] = AxisCurvesModel.coefficient(root.ray, root.kind, name, 0);
+        AxisCurvesModel.texts[root.curve * 6 + 1] = AxisCurvesModel.coefficient(root.ray, root.kind, name, 1);
+        AxisCurvesModel.texts[root.curve * 6 + 2] = AxisCurvesModel.coefficient(root.ray, root.kind, name, 2);
+        AxisCurvesModel.texts[root.curve * 6 + 3] = AxisCurvesModel.coefficient(root.ray, root.kind, name, 3);
+        AxisCurvesModel.texts[root.curve * 6 + 4] = AxisCurvesModel.coefficient(root.ray, root.kind, name, 4);
+        AxisCurvesModel.texts[root.curve * 6 + 5] = AxisCurvesModel.coefficient(root.ray, root.kind, name, 5);
+    }
 
     // How many fields the curve's model has (as the Dispersion section shows them). Taken from
     // the model kind, not from `view`: `view` is re-evaluated on every keystroke, and a repeater
     // over it would rebuild the fields while the user types in one.
-    property <int> field_count: AxisCurvesModel.kinds[root.curve] == 1 ? 6
-        : AxisCurvesModel.kinds[root.curve] == 0 ? 2 : 3;
+    property <int> field_count: root.kind == 1 ? 6 : root.kind == 0 ? 2 : 3;
 
     spacing: 8px;
 
     CurveKind {
         curve: root.curve;
-        chosen => { root.kind_chosen(); }
+        chosen(kind) => { root.kind_chosen(kind); }
+    }
+    // The first entry stands for "nothing copied", so the combo goes back to it.
+    if root.copy_names.length > 0 : FormRow {
+        label: "Copy From";
+        tooltip: "Fill the fields with this ray's coefficients of a built-in material, as a starting point.";
+        label_width: 56px;
+        FollowCombo {
+            options: root.copy_names;
+            index: 0;
+            label: "Copy This Ray's Coefficients from a Built-In Material";
+            hint: "Fill the fields with this ray's coefficients of a built-in material, as a starting point.";
+            show_hint: false;
+            picked(i) => {
+                if (i > 0) {
+                    root.copy(root.copy_names[i]);
+                }
+            }
+        }
+    }
+    Text {
+        text: DispersionEditorModel.formula(root.kind);
+        font-size: 9px;
+        color: Theme.text-muted;
+        wrap: word-wrap;
     }
     for i in root.field_count : CurveField {
         slot: root.curve * 6 + i;
         label: root.view.labels[i];
         placeholder: root.view.placeholders[i];
-        tooltip: "A coefficient of this ray's curve. The formulas are the ones of the Dispersion section above.";
+        tooltip: "A coefficient of this ray's curve, in the equation above.";
         invalid: root.view.field_errors[i] != "";
         error: root.view.field_errors[i];
     }
@@ -111,7 +182,7 @@ component CurveEditor inherits VerticalLayout {
         font_weight: 600;
     }
     if root.view.valid : Text {
-        text: "nd " + root.view.n_d + "   ΔnF−C " + root.view.delta + "   Abbe Number " + root.view.abbe;
+        text: root.readout;
         font-size: 10px;
         font-weight: 600;
         color: Theme.accent-cyan;
@@ -131,7 +202,7 @@ component CurveEditor inherits VerticalLayout {
 // ordinary (uniaxial) or beta (biaxial) ray.
 //
 // Shown for every material that is not isotropic. The Simple interface hides the switch unless
-// the material already has curves. `save_ok` keeps Save disabled while a typed curve is unusable;
+// the material has curves or had them when the dialog opened. `save_ok` keeps Save disabled while a typed curve is unusable;
 // `dirty` feeds the dialog's unsaved-changes check.
 export component MaterialAxisCurves inherits VerticalLayout {
     // The dialog's optical character combo: 0 = Isotropic, 1/2 = Uniaxial, 3/4 = Biaxial.
@@ -150,7 +221,11 @@ export component MaterialAxisCurves inherits VerticalLayout {
     property <int> cur: root.biaxial ? root.axis_idx : 0;
     property <DispersionView> view0: DispersionEditorModel.evaluate(AxisCurvesModel.kinds[0], root.texts_of(0));
     property <DispersionView> view1: DispersionEditorModel.evaluate(AxisCurvesModel.kinds[1], root.texts_of(1));
-    property <bool> shown: root.character_idx != 0 && (GuideModel.shows_advanced() || AxisCurvesModel.mode == 1);
+    // The Curves mode was left with the switch: the Simple interface keeps the switch until the
+    // dialog closes, so that it does not go from under the keyboard and leaving can be taken back.
+    property <bool> was_used: false;
+    property <bool> shown: root.character_idx != 0
+        && (GuideModel.shows_advanced() || AxisCurvesModel.mode == 1 || root.was_used);
 
     // Save is allowed in Simple mode, and in Curves mode while every needed curve is usable.
     out property <bool> save_ok: root.character_idx == 0 || AxisCurvesModel.mode == 0
@@ -173,55 +248,93 @@ export component MaterialAxisCurves inherits VerticalLayout {
         ];
     }
 
-    // The refractive index a new curve starts from: the extraordinary ray of a uniaxial material
-    // is the main index plus the birefringence; for a biaxial one the main index is the beta ray.
-    pure function seed_index(k: int) -> float {
-        return root.biaxial
-            ? (k == 0 ? root.ri_val - root.delta_val : root.ri_val - root.delta_val + root.biref_val)
-            : root.ri_val + root.biref_val;
+    // Leaving Curves records the Simple values. A replacement clears the comparison.
+    in-out property <[float]> left_at: [];
+
+    // What a new curve is seeded from; the last number tells a two-axis material from a one-axis one.
+    pure function numbers() -> [float] {
+        return [root.ri_val, root.disp_val, root.biref_val, root.delta_val, root.biaxial ? 1.0 : 0.0];
     }
 
-    init => {
-        root.baseline_signature = root.signature;
-    }
-
-    // Back to the Simple mode: the dialog calls this when a template has just proposed numbers.
-    public function reset_to_simple() {
+    function leave_curves() {
+        if (AxisCurvesModel.mode == 0) {
+            return;
+        }
+        root.left_at = root.numbers();
+        root.was_used = true;
         AxisCurvesModel.mode = 0;
     }
 
-    // Choosing another model starts its curve's fields empty: the same number means something else
-    // in each equation.
-    function clear_curve(k: int) {
-        AxisCurvesModel.texts[k * 6] = "";
-        AxisCurvesModel.texts[k * 6 + 1] = "";
-        AxisCurvesModel.texts[k * 6 + 2] = "";
-        AxisCurvesModel.texts[k * 6 + 3] = "";
-        AxisCurvesModel.texts[k * 6 + 4] = "";
-        AxisCurvesModel.texts[k * 6 + 5] = "";
+    init => {
+        root.texts_replaced();
+        root.baseline_signature = root.signature;
     }
 
-    // The Cauchy fit of the dialog's numbers: the curve the Simple mode would trace, as a
-    // starting point to edit.
+    // A template or physics host proposes fresh Simple values and invalidates the comparison.
+    public function reset_to_simple() {
+        root.left_at = [];
+        AxisCurvesModel.mode = 0;
+    }
+
+    // The model list of curve `k` picked the kind `to`: each kind keeps its own numbers. Written into the
+    // model; the fields mirror it.
+    function switch_kind(k: int, to: int) {
+        let kept = DispersionEditorModel.switch_kind(k + 1, to, root.texts_of(k));
+        AxisCurvesModel.kinds[k] = to;
+        AxisCurvesModel.texts[k * 6] = kept[0];
+        AxisCurvesModel.texts[k * 6 + 1] = kept[1];
+        AxisCurvesModel.texts[k * 6 + 2] = kept[2];
+        AxisCurvesModel.texts[k * 6 + 3] = kept[3];
+        AxisCurvesModel.texts[k * 6 + 4] = kept[4];
+        AxisCurvesModel.texts[k * 6 + 5] = kept[5];
+    }
+
+    // Both curves were refilled. Undo separately restores the comparison.
+    public function texts_replaced() {
+        DispersionEditorModel.curve_refilled(1, AxisCurvesModel.kinds[0]);
+        DispersionEditorModel.curve_refilled(2, AxisCurvesModel.kinds[1]);
+        if (AxisCurvesModel.mode == 1) {
+            root.left_at = [];
+        }
+    }
+
+    pure function seed_of(slot: int) -> string {
+        return AxisCurvesModel.seed_text(
+            root.ri_val, root.disp_val, root.biref_val, root.delta_val, root.character_idx, slot);
+    }
+
+    // The shared Cauchy fit of the dialog's numbers: the curve the Simple mode would trace, as
+    // a starting point to edit.
     function seed_curve(k: int) {
         AxisCurvesModel.kinds[k] = 2;
-        AxisCurvesModel.texts[k * 6] = DispersionEditorModel.cauchy_seed(root.seed_index(k), root.disp_val, 0);
-        AxisCurvesModel.texts[k * 6 + 1] = DispersionEditorModel.cauchy_seed(root.seed_index(k), root.disp_val, 1);
-        AxisCurvesModel.texts[k * 6 + 2] = DispersionEditorModel.cauchy_seed(root.seed_index(k), root.disp_val, 2);
-        AxisCurvesModel.texts[k * 6 + 3] = "";
-        AxisCurvesModel.texts[k * 6 + 4] = "";
-        AxisCurvesModel.texts[k * 6 + 5] = "";
+        AxisCurvesModel.filled_kinds[k] = 2;
+        root.fill_field(k * 6);
+        root.fill_field(k * 6 + 1);
+        root.fill_field(k * 6 + 2);
+        root.fill_field(k * 6 + 3);
+        root.fill_field(k * 6 + 4);
+        root.fill_field(k * 6 + 5);
+        DispersionEditorModel.curve_refilled(k + 1, 2);
+    }
+
+    // Writes the seed of one field and records it as that field's fill.
+    function fill_field(slot: int) {
+        AxisCurvesModel.texts[slot] = root.seed_of(slot);
+        AxisCurvesModel.filled_texts[slot] = AxisCurvesModel.texts[slot];
     }
 
     function switch_to_curves() {
         if (AxisCurvesModel.mode == 1) {
             return;
         }
+        let first = DispersionEditorModel.texts_still_fit(root.texts_of(0), root.left_at, root.numbers());
+        let second = DispersionEditorModel.texts_still_fit(root.texts_of(1), root.left_at, root.numbers());
+        root.left_at = [];
         AxisCurvesModel.mode = 1;
-        if (AxisCurvesModel.texts[0] == "") {
+        if (!first) {
             root.seed_curve(0);
         }
-        if (root.biaxial && AxisCurvesModel.texts[6] == "") {
+        if (root.biaxial && !second) {
             root.seed_curve(1);
         }
     }
@@ -239,12 +352,12 @@ export component MaterialAxisCurves inherits VerticalLayout {
                 color: Theme.text-secondary;
                 vertical-alignment: center;
             }
-            SegmentPill {
+            simple-mode := SegmentPill {
                 width: 70px;
                 text: "Simple";
                 hint: "Use the main refractive-index curve for every ray, with the birefringence added as one constant.";
                 selected: AxisCurvesModel.mode == 0;
-                picked => { AxisCurvesModel.mode = 0; }
+                picked => { root.leave_curves(); }
             }
             SegmentPill {
                 width: 70px;
@@ -258,17 +371,22 @@ export component MaterialAxisCurves inherits VerticalLayout {
         if AxisCurvesModel.mode == 1 : VerticalLayout {
             spacing: 8px;
 
-            FormRow {
+            ray_row := FormRow {
                 label: "Curve For";
                 tooltip: "Which ray this curve describes. The main curve above stays the ordinary ray of a uniaxial stone, or the beta ray of a biaxial one.";
                 label_width: 56px;
-                if root.biaxial : ComboBox {
-                    model: ["Alpha Ray (Lowest Index)", "Gamma Ray (Highest Index)"];
-                    current-index <=> root.axis_idx;
-                    accessible-label: "Curve For";
+                if root.biaxial : ray_tip := TipBox {
+                    hint: ray_row.tooltip;
+                    horizontal-stretch: 1;
+                    ComboBox {
+                        model: AxisCurvesModel.curve_for_labels;
+                        current-index <=> root.axis_idx;
+                        accessible-label: "Curve For";
+                        accessible-description: ray_tip.said;
+                    }
                 }
                 if !root.biaxial : Text {
-                    text: "Extraordinary Ray";
+                    text: AxisCurvesModel.extraordinary_ray;
                     font-size: 11px;
                     color: Theme.text-primary;
                     vertical-alignment: center;
@@ -278,17 +396,21 @@ export component MaterialAxisCurves inherits VerticalLayout {
             // One editor per curve, so switching the ray rebuilds the fields from the stored texts.
             if root.cur == 0 : CurveEditor {
                 curve: 0;
+                ray: root.biaxial ? 1 : 0;
                 view: root.view0;
-                kind_chosen => { root.clear_curve(0); }
+                readout: AxisCurvesModel.readout(AxisCurvesModel.kinds[0], root.texts_of(0));
+                kind_chosen(kind) => { root.switch_kind(0, kind); }
             }
             if root.cur == 1 : CurveEditor {
                 curve: 1;
+                ray: 2;
                 view: root.view1;
-                kind_chosen => { root.clear_curve(1); }
+                readout: AxisCurvesModel.readout(AxisCurvesModel.kinds[1], root.texts_of(1));
+                kind_chosen(kind) => { root.switch_kind(1, kind); }
             }
 
             if root.biaxial && !(root.view0.valid && root.view1.valid) : Text {
-                text: "A biaxial stone needs both the alpha and the gamma curve. Pick the other one with Curve For.";
+                text: AxisCurvesModel.biaxial_note;
                 font-size: 9px;
                 color: Theme.text-muted;
                 wrap: word-wrap;

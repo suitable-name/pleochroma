@@ -113,6 +113,7 @@ fn a_partial_piece_tries_past_the_fifth_pair_only_while_nothing_has_fit() {
     assert_eq!(value, f64::NEG_INFINITY);
 }
 
+/// A convex piece whose floor is the tableau scale keeps its stone in the table.
 #[test]
 fn a_convex_piece_at_the_tableau_scale_is_valued_like_the_layout_builder_fits_it() {
     let norm = Norm {
@@ -158,6 +159,57 @@ fn a_convex_piece_at_the_tableau_scale_is_valued_like_the_layout_builder_fits_it
         checked += 1;
     }
     assert!(checked > 10);
+}
+
+/// The job of one a-range ranks only the sizes of its own plane (G^2 of the G^3 sizes),
+/// and what it holds for them is what the shortlist of the whole grid holds.
+#[test]
+fn the_shortlist_of_an_a_range_job_holds_only_its_own_plane_and_the_same_pairs() {
+    let fx = crate::rough_plan::shaped::tests_dp::cylinder_fixture([4, 3, 5]);
+    let cells = fx.grid.cells;
+    let params = fx.params(0..cells[0], None);
+    let norms: Vec<Norm> = fx.front.iter().map(Norm::of).collect();
+    let full = SizeShortlist::build(&params, &norms, None);
+    assert_eq!(full.counts.len(), cells[0] * cells[1] * cells[2]);
+    for plane in 1..=cells[0] {
+        let part = SizeShortlist::build(&params, &norms, Some(plane));
+        assert_eq!(part.counts.len(), cells[1] * cells[2], "plane {plane}");
+        assert_eq!(
+            part.pairs.len(),
+            cells[1] * cells[2] * CLIP_SHORTLIST_MAX,
+            "plane {plane}"
+        );
+        for gy in 1..=cells[1] {
+            for gz in 1..=cells[2] {
+                let (own, all) = (
+                    part.pairs_of([plane, gy, gz]),
+                    full.pairs_of([plane, gy, gz]),
+                );
+                assert_eq!(own.len(), all.len(), "size {plane} {gy} {gz}");
+                for (a, b) in own.iter().zip(all) {
+                    assert_eq!(a.bound.to_bits(), b.bound.to_bits());
+                    assert_eq!((a.design, a.orient), (b.design, b.orient));
+                }
+            }
+        }
+    }
+}
+
+/// A dual scale next to the floor is decided by the tableau solver, a clear one is not.
+#[test]
+fn a_dual_scale_next_to_the_floor_is_left_to_the_tableau_solver() {
+    let floor = 3.0;
+    // Just below the floor (inside the slack): the tableau scale at the floor decides, so the
+    // piece keeps its stone like the layout builder keeps it.
+    let below = floor * 0.5f64.mul_add(-MESH_SCREEN_SLACK, 1.0);
+    let decided = near_floor_decided(below, floor, || Some((floor, [0.0; 3])));
+    assert_eq!(decided.map(f64::to_bits), Some(floor.to_bits()));
+    // The tableau solver finds no stone there: none is valued.
+    assert_eq!(near_floor_decided(below, floor, || None), None);
+    // Clear of the floor the dual scale stands and the tableau solver is not asked.
+    let clear = floor * (1.0 + 1.0e-3);
+    let kept = near_floor_decided(clear, floor, || panic!("the tableau solver is not needed"));
+    assert_eq!(kept.map(f64::to_bits), Some(clear.to_bits()));
 }
 
 #[test]

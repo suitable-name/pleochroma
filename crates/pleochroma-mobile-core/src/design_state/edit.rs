@@ -18,11 +18,16 @@ mod indices;
 
 use std::{fmt, time::Duration};
 
+use pleochroma::geometry::stone_metrics::ExternalProportions;
 use pleochroma_cut_core::{Edit, EditError};
 use pleochroma_editor::{
     EditChange, EditorSession,
     adoption::AdoptionBaseline,
-    session::{InlineAngle, RemoveTierError, TierIndexMap, selection_after_remove},
+    nudge_stop_message,
+    session::{
+        HistoryDesignId, InlineAngle, RemoveTierError, SessionEditError, TierIndexMap,
+        selection_after_remove,
+    },
 };
 
 use super::solve::DirtyScope;
@@ -36,8 +41,39 @@ pub use indices::{add_index, remove_index, rotate_indices, set_indices_from_text
 pub struct Edited {
     /// Whether the design changed (the front end then runs `design::after_edit`).
     pub changed: bool,
-    /// A sentence worth a toast, if any ("Removed P3 (8 facets)", "No change.").
+    /// A sentence worth a toast, if any.
     pub notice: Option<String>,
+    /// An adjacent Undo action for a successful single-tier removal.
+    pub removal_undo: Option<TierRemovalUndo>,
+}
+
+/// The history step offered by a single-tier removal notice.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TierRemovalUndo {
+    design: HistoryDesignId,
+    generation: u64,
+}
+
+impl TierRemovalUndo {
+    fn new(state: &AppState) -> Self {
+        Self {
+            design: state.session.current_design_id(),
+            generation: state.session.current_generation(),
+        }
+    }
+
+    /// The removal must still be the immediately preceding edit of this document.
+    #[must_use]
+    pub fn is_current(&self, state: &AppState) -> bool {
+        state.session.current_generation() == self.generation
+            && state.session.current_design_id() == self.design
+    }
+
+    /// Executes the ordinary Undo when the removal still owns that history step.
+    #[must_use]
+    pub fn apply_to(self, state: &mut AppState) -> Option<EditOutcome> {
+        self.is_current(state).then(|| undo(state))
+    }
 }
 
 impl Edited {
@@ -45,6 +81,7 @@ impl Edited {
         Self {
             changed: true,
             notice: None,
+            removal_undo: None,
         }
     }
 
@@ -52,6 +89,7 @@ impl Edited {
         Self {
             changed: true,
             notice: Some(notice.into()),
+            removal_undo: None,
         }
     }
 
@@ -59,6 +97,7 @@ impl Edited {
         Self {
             changed: false,
             notice: Some(notice.into()),
+            removal_undo: None,
         }
     }
 
@@ -101,18 +140,14 @@ fn failed(text: impl Into<String>) -> EditRefusal {
     EditRefusal::Failed(text.into())
 }
 
-/// The text of an edit error, preferring the typed reason a tier relation gave.
-fn refusal_text(session: &mut EditorSession, error: &EditError) -> String {
-    session
-        .take_refusal()
-        .map_or_else(|| error.to_string(), |refusal| refusal.to_string())
+/// The text of an edit error; a tier relation's refusal is already worded in it.
+fn refusal_text(error: &impl fmt::Display) -> String {
+    error.to_string()
 }
 
 /// Applies `edit`, with a refusal worded for the cutter.
 fn apply_edit(session: &mut EditorSession, edit: Edit) -> Result<EditChange, String> {
-    session
-        .apply(edit)
-        .map_err(|error| refusal_text(session, &error))
+    session.apply(edit).map_err(|error| refusal_text(&error))
 }
 
 /// Runs `run`, then tells the solve state which tiers the edit made untrustworthy when the
@@ -143,7 +178,7 @@ fn tracked<R>(state: &mut AppState, run: impl FnOnce(&mut AppState) -> (R, Dirty
 ///
 /// The session's [`EditError`], verbatim; nothing changes then.
 pub fn apply_keeping_solve(state: &mut AppState, edit: Edit) -> Result<EditChange, EditError> {
-    let keeps = edit.keeps_masts(&state.session.design);
+    let keeps = edit.keeps_masts();
     let before = state.session.current_generation();
     let held = keeps
         .then(|| crate::deep_solve::hold_result(state))
@@ -153,6 +188,28 @@ pub fn apply_keeping_solve(state: &mut AppState, edit: Edit) -> Result<EditChang
         rebase_solve(state, before, held.as_ref());
     }
     Ok(change)
+}
+
+/// Changes the design's printed proportions as one undo step; `false` when the figures are
+/// already those.
+///
+/// A solved design stays solved, as the figures move no mast, while a running
+/// Deep Solve works against the old figures and its operation ends.
+///
+/// # Errors
+///
+/// The session's [`SessionEditError`]; nothing changes then.
+pub fn set_printed_proportions(
+    state: &mut AppState,
+    printed: Option<ExternalProportions>,
+) -> Result<bool, SessionEditError> {
+    let before = state.session.current_generation();
+    if state.session.set_printed_proportions(printed)?.is_none() {
+        return Ok(false);
+    }
+    state.operations.invalidate();
+    rebase_solve(state, before, None);
+    Ok(true)
 }
 
 /// Re-stamps a solve that was current at `before` to the session's generation now, and the
@@ -253,7 +310,7 @@ pub fn set_angle_value(
         let outcome = match state.session.set_tier_angle(tier, signed, now) {
             Ok(Some(_)) => Ok(Edited::applied()),
             Ok(None) => Ok(Edited::default()),
-            Err(error) => Err(failed(refusal_text(&mut state.session, &error))),
+            Err(error) => Err(failed(refusal_text(&error))),
         };
         (outcome, DirtyScope::one(tier))
     })
@@ -305,12 +362,15 @@ fn nudge_targets(
             .nudge_displayed_angles(targets, delta_deg, now)
         {
             Ok(None) => Ok(Edited::default()),
-            Ok(Some(nudged)) if nudged.clamped_labels.is_empty() => Ok(Edited::applied()),
-            Ok(Some(nudged)) => Ok(Edited::applied_with(format!(
-                "{} stopped at 0\u{b0}. Type the angle with a minus sign to cross to the other block.",
-                nudged.clamped_labels.join(", ")
-            ))),
-            Err(error) => Err(failed(refusal_text(&mut state.session, &error))),
+            Ok(Some(nudged)) => Ok(
+                match (nudged.change.is_some(), nudge_stop_message(&nudged)) {
+                    (true, None) => Edited::applied(),
+                    (true, Some(message)) => Edited::applied_with(message),
+                    (false, Some(message)) => Edited::unchanged(message),
+                    (false, None) => Edited::default(),
+                },
+            ),
+            Err(error) => Err(failed(refusal_text(&error))),
         };
         (outcome, scope)
     })
@@ -336,10 +396,7 @@ pub fn duplicate(state: &mut AppState, tier: usize) -> EditOutcome {
             )
         }
         Ok(None) => (Ok(Edited::default()), DirtyScope::All),
-        Err(error) => (
-            Err(failed(refusal_text(&mut state.session, &error))),
-            DirtyScope::All,
-        ),
+        Err(error) => (Err(failed(refusal_text(&error))), DirtyScope::All),
     })
 }
 
@@ -352,7 +409,7 @@ fn remove_anyway_question(error: &RemoveTierError) -> String {
             "Removing {subject}: {} still meet it by name. Remove anyway and clear those references?",
             labels.join(", ")
         ),
-        RemoveTierError::Edit(error) => error.to_string(),
+        RemoveTierError::Plan(_) | RemoveTierError::Edit(_) => error.to_string(),
     }
 }
 
@@ -367,16 +424,10 @@ pub fn remove(state: &mut AppState, tier: usize, cascade: bool) -> EditOutcome {
         match state.session.remove_tier_with(tier, cascade) {
             Ok(removed) => {
                 state.selected_tier = selection_after_remove(state.selected_tier, tier);
-                let plural = if removed.facet_count == 1 { "" } else { "s" };
                 let relations = state.session.take_relation_notice().map(|n| n.to_string());
-                (
-                    Ok(Edited::applied_with(format!(
-                        "Removed {} ({} facet{plural}).",
-                        removed.name, removed.facet_count
-                    ))
-                    .with_extra(relations)),
-                    DirtyScope::All,
-                )
+                let mut outcome = Edited::applied_with(removed.toast_text()).with_extra(relations);
+                outcome.removal_undo = Some(TierRemovalUndo::new(state));
+                (Ok(outcome), DirtyScope::All)
             }
             Err(error @ RemoveTierError::HasDependants { .. }) => (
                 Err(EditRefusal::NeedsConfirmation(remove_anyway_question(
@@ -401,15 +452,8 @@ pub fn remove_multi(state: &mut AppState, cascade: bool) -> EditOutcome {
             state.selected_tier = None;
         }
         let outcome = match result {
-            Ok(0) => Ok(Edited::default()),
-            Ok(count) => {
-                let relations = state.session.take_relation_notice().map(|n| n.to_string());
-                let plural = if count == 1 { "" } else { "s" };
-                Ok(
-                    Edited::applied_with(format!("Removed {count} tier{plural}."))
-                        .with_extra(relations),
-                )
-            }
+            Ok(None) => Ok(Edited::default()),
+            Ok(Some(removed)) => Ok(Edited::applied_with(removed.sentence())),
             Err(error @ RemoveTierError::HasDependants { .. }) => Err(
                 EditRefusal::NeedsConfirmation(remove_anyway_question(&error)),
             ),
@@ -432,7 +476,7 @@ pub fn move_tier(state: &mut AppState, tier: usize, direction: i32) -> EditOutco
                 Ok(Edited::applied())
             }
             Ok(None) => Ok(Edited::default()),
-            Err(error) => Err(failed(refusal_text(&mut state.session, &error))),
+            Err(error) => Err(failed(refusal_text(&error))),
         };
         (outcome, DirtyScope::All)
     })
@@ -455,7 +499,7 @@ pub fn toggle_detach(state: &mut AppState, tier: usize) -> EditOutcome {
                 Ok(Edited::applied_with(format!("{verb} {}.", toggled.label)))
             }
             Ok(None) => Ok(Edited::default()),
-            Err(error) => Err(failed(refusal_text(&mut state.session, &error))),
+            Err(error) => Err(failed(refusal_text(&error))),
         };
         (outcome, DirtyScope::one(tier))
     })
@@ -467,12 +511,15 @@ pub fn toggle_detach(state: &mut AppState, tier: usize) -> EditOutcome {
 /// The last apply error, as text.
 pub fn complete_orbit(state: &mut AppState, tier: usize) -> EditOutcome {
     tracked(state, |state| {
+        // A symmetry order that does not divide the gear puts the added facets between the
+        // teeth of the index wheel; the notice says so.
+        let step_warning = state.session.orbit_step_warning();
         let outcome = match state.session.complete_orbit(tier) {
-            Ok(true) => Ok(Edited::applied()),
-            Ok(false) => Ok(Edited::unchanged(
+            Ok(Some(_)) => Ok(step_warning.map_or_else(Edited::applied, Edited::applied_with)),
+            Ok(None) => Ok(Edited::unchanged(
                 "Nothing to complete: this tier's orbit is already whole.",
             )),
-            Err(error) => Err(failed(refusal_text(&mut state.session, &error))),
+            Err(error) => Err(failed(refusal_text(&error))),
         };
         (outcome, DirtyScope::one(tier))
     })
@@ -486,7 +533,7 @@ pub fn mirror_indices(state: &mut AppState, tier: usize) -> EditOutcome {
     tracked(state, |state| {
         let outcome = match state.session.mirror_indices(tier) {
             Ok(_) => Ok(Edited::applied()),
-            Err(error) => Err(failed(refusal_text(&mut state.session, &error))),
+            Err(error) => Err(failed(refusal_text(&error))),
         };
         (outcome, DirtyScope::one(tier))
     })
@@ -515,7 +562,7 @@ pub fn adopt(state: &mut AppState, tier: usize) -> EditOutcome {
             Ok(false) => Ok(Edited::unchanged(
                 "This tier has no imported meet to adopt.",
             )),
-            Err(error) => Err(failed(refusal_text(&mut state.session, &error))),
+            Err(error) => Err(failed(refusal_text(&error))),
         };
         (outcome, DirtyScope::one(tier))
     });
@@ -547,7 +594,7 @@ pub fn adopt_all(state: &mut AppState) -> EditOutcome {
     let outcome = tracked(state, |state| {
         let outcome = match state.session.adopt_all_imported_meets() {
             Ok(count) => Ok(adopted(count, false)),
-            Err(error) => Err(failed(refusal_text(&mut state.session, &error))),
+            Err(error) => Err(failed(refusal_text(&error))),
         };
         (outcome, DirtyScope::All)
     });
@@ -565,7 +612,7 @@ pub fn adopt_selected(state: &mut AppState) -> EditOutcome {
     let outcome = tracked(state, |state| {
         let outcome = match state.session.adopt_selected_imported_meets() {
             Ok(count) => Ok(adopted(count, true)),
-            Err(error) => Err(failed(refusal_text(&mut state.session, &error))),
+            Err(error) => Err(failed(refusal_text(&error))),
         };
         (outcome, DirtyScope::All)
     });
@@ -578,19 +625,19 @@ pub fn adopt_selected(state: &mut AppState) -> EditOutcome {
 /// Whether there is something to undo.
 #[must_use]
 pub const fn can_undo(state: &AppState) -> bool {
-    state.session.history.can_undo()
+    state.session.history().can_undo()
 }
 
 /// Whether there is something to redo.
 #[must_use]
 pub const fn can_redo(state: &AppState) -> bool {
-    state.session.history.can_redo()
+    state.session.history().can_redo()
 }
 
 /// Words for the step an undo would take back ("Add tier C3"), empty when none.
 #[must_use]
 pub fn undo_hint(state: &AppState) -> String {
-    let history = &state.session.history;
+    let history = state.session.history();
     history.undo_label().map_or_else(
         || {
             history
@@ -604,7 +651,7 @@ pub fn undo_hint(state: &AppState) -> String {
 /// Words for the step a redo would bring back, empty when none.
 #[must_use]
 pub fn redo_hint(state: &AppState) -> String {
-    let history = &state.session.history;
+    let history = state.session.history();
     history.redo_label().map_or_else(
         || {
             history
@@ -631,21 +678,13 @@ fn follow_selection(state: &mut AppState, change: &EditChange, renumbering: &Tie
         .filter(|&row| row < flat_after);
 }
 
-/// Makes the custom-material catalogue follow an undo or redo (a variant opened with
-/// another definition of a custom material changed it as part of its step).
-fn follow_recipes(state: &mut AppState) {
-    if crate::recipe_steps::sync(state) {
-        state.operations.invalidate();
-    }
-}
-
 /// Undoes the last step; the selection follows its tier.
 ///
 /// # Errors
 /// The failed replay of the recorded inverse, as text.
 pub fn undo(state: &mut AppState) -> EditOutcome {
     let hint = undo_hint(state);
-    let keeps = replay_keeps_masts(&state.session.design, state.session.history.peek_undo());
+    let keeps = replay_keeps_masts(state.session.history().peek_undo());
     let held = keeps
         .then(|| crate::deep_solve::hold_result(state))
         .flatten();
@@ -654,7 +693,6 @@ pub fn undo(state: &mut AppState) -> EditOutcome {
         let outcome = match state.session.undo_mapped() {
             Ok(Some((change, renumbering))) => {
                 follow_selection(state, &change, &renumbering);
-                follow_recipes(state);
                 Ok(Edited::applied_with(history_notice("Undid", &hint)))
             }
             Ok(None) => Ok(Edited::unchanged("Nothing to undo.")),
@@ -668,8 +706,8 @@ pub fn undo(state: &mut AppState) -> EditOutcome {
 
 /// Whether replaying `edit` (what `History::peek_undo` or `peek_redo` returns) moves no mast.
 /// `None`, nothing to replay, is not.
-fn replay_keeps_masts(design: &pleochroma_cut_core::Design, edit: Option<&Edit>) -> bool {
-    edit.is_some_and(|edit| edit.keeps_masts(design))
+fn replay_keeps_masts(edit: Option<&Edit>) -> bool {
+    edit.is_some_and(Edit::keeps_masts)
 }
 
 /// After an undo or redo: a finish-only step that went through keeps the solve current.
@@ -691,7 +729,7 @@ fn finish_history_move(
 /// The failed replay of the recorded edit, as text.
 pub fn redo(state: &mut AppState) -> EditOutcome {
     let hint = redo_hint(state);
-    let keeps = replay_keeps_masts(&state.session.design, state.session.history.peek_redo());
+    let keeps = replay_keeps_masts(state.session.history().peek_redo());
     let held = keeps
         .then(|| crate::deep_solve::hold_result(state))
         .flatten();
@@ -700,7 +738,6 @@ pub fn redo(state: &mut AppState) -> EditOutcome {
         let outcome = match state.session.redo_mapped() {
             Ok(Some((change, renumbering))) => {
                 follow_selection(state, &change, &renumbering);
-                follow_recipes(state);
                 Ok(Edited::applied_with(history_notice("Redid", &hint)))
             }
             Ok(None) => Ok(Edited::unchanged("Nothing to redo.")),

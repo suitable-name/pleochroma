@@ -1,5 +1,6 @@
 import { Theme } from "../../theme.slint";
 import { ComboBox, Slider } from "std-widgets.slint";
+import { TooltipText } from "../../shared/tooltip.slint";
 
 // Kit inputs: a dropdown and a slider pinned to 28 px, each with a tooltip (`hint`) and a label.
 
@@ -15,7 +16,6 @@ export component KitCombo inherits Rectangle {
     callback selected(int);
 
     height: 28px;
-    if root.hint != "": Tooltip { text: @markdown("\{root.hint}"); }
     ComboBox {
         x: 0px;
         y: 0px;
@@ -28,11 +28,14 @@ export component KitCombo inherits Rectangle {
         accessible-description: root.hint;
         selected(value) => { root.selected(root.current_index); }
     }
+    if root.hint != "": Tooltip { TooltipText { text: @markdown("\{root.hint}"); } }
 }
 
 // The standard slider pinned to a 28 px row, with a tooltip.
 export component KitSlider inherits Rectangle {
     in property <string> hint;
+    // false: the row around it draws the tooltip; a screen reader still gets `hint`.
+    in property <bool> show_hint: true;
     in property <string> label;
     in property <float> minimum: 0;
     in property <float> maximum: 1;
@@ -44,7 +47,6 @@ export component KitSlider inherits Rectangle {
     callback released(float);
 
     height: 28px;
-    if root.hint != "": Tooltip { text: @markdown("\{root.hint}"); }
     Slider {
         x: 0px;
         y: 0px;
@@ -60,4 +62,5 @@ export component KitSlider inherits Rectangle {
         changed(v) => { root.moved(v); }
         released(v) => { root.released(v); }
     }
+    if root.show_hint && root.hint != "": Tooltip { TooltipText { text: @markdown("\{root.hint}"); } }
 }

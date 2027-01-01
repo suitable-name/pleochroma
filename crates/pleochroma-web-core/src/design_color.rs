@@ -9,9 +9,10 @@
 //!
 //! # Parts
 //!
-//! - [`DesignColors`]: the combo's rows for the open design, the row that shows its color, the
-//!   "Legacy Color: No Pleochroism" flag, and the rule that turns a picked row into a
-//!   [`MaterialSelection`] ([`DesignColors::material_for_apply`]).
+//! - [`DesignColors`]: the combo's rows for the open design, the across color of each
+//!   pleochroic row's tile, the row that shows its color, the "Legacy Color: No Pleochroism"
+//!   flag, and the rule that turns a picked row into a [`MaterialSelection`]
+//!   ([`DesignColors::material_for_apply`]).
 //! - [`AxisEditor`]: the Custom editor's state. One L*C*h row per direction of the host (one,
 //!   two or three), each solved by the shared 7-band solver. The page runs the solves in the
 //!   analysis Worker and feeds the answers back. [`AxisEditor::applied_to`] stores all rows as
@@ -24,32 +25,44 @@
 //! A variant's `reference_path_mm` is the STONE WIDTH (mm) its numbers are calibrated for
 //! ([`stone_width_mm`] is the width of the open design): the editor stores it with every Custom
 //! color and a saved variant keeps it, while the editor's own solves run at the solver path
-//! (girdle times 1.5).
+//! (the face-up light path of that width).
+
+use std::{borrow::Cow, rc::Rc, sync::Arc};
 
 use pleochroma::{
+    color::body_color::srgb_to_lab,
     optics::materials::{
         AbsorptionUnit, GemMaterial,
         variants::{ColorVariant, TensorRank, VariantProvenance, VariantTensorRows, host_rank},
     },
     render_setup::PHYSICS_DEFAULT_STONE_WIDTH_MM,
 };
-use pleochroma_cut_core::{Design, MaterialLookup, MaterialSelection, material::VariantChoice};
+use pleochroma_cut_core::{
+    Design, MaterialSelection,
+    material::{VariantChoice, color::nearest_legacy_rgb},
+};
 use pleochroma_editor::{
     lch_color::{
-        LchSolve, axis_rows, badge_text, color_family, custom_choice, direction_swatches,
+        ColorSubject, LchSolve, axis_rows, badge_text, color_family, custom_choice, direction_swatches,
         lch_from_material, recoloured_with_choice, recoloured_with_solve, seed_axis_lch,
         swatch_labels, tensor_from_solves,
     },
     material::{
-        ColorEntry, ColorEntryItem, color_entries_for_design, entry_for_selection,
-        legacy_color_on_pleochroic_host, listed_variants, selection_with_entry,
-        with_body_color_choice,
+        ColorEntry, ColorEntryItem, across_colors, color_entries_for_design, entry_for_selection,
+        legacy_color_on_pleochroic_host, listed_variants, selection_with_entry, shown_swatch,
+        unresolved_host, with_body_color_choice,
     },
-    material_lookup::{EditorMaterialLookup, traced_material_for},
+    material_lookup::design_host_material,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::design_meta::uuid_v4_from_bytes;
+use list_key::ListKey;
+pub use save_ticket::SaveTicket;
+
+mod list_key;
+mod save_ticket;
+mod subject;
 
 // ---------------------------------------------------------------------------------------
 // Saved variants as stored records
@@ -200,46 +213,13 @@ pub fn variant_from_record(record: &ColorVariantRecord) -> Result<ColorVariant, 
 
 /// The design's material as the host of its color, without any color override.
 ///
-/// It is the material the design traces (`traced_material_for`), so its rank and its own
-/// tensor are the host's. `None` when the design names no resolvable material, and for a design
-/// with no material name: a refractive-index guess is not a host (a later index change could
-/// guess a material of another rank), so a nameless design gets the plain list and no variant.
+/// The rule is [`design_host_material`], the desktop's: `None` when the design names no
+/// resolvable material, and for a design with no material name or a blank one (a
+/// refractive-index guess is not a host), so a nameless design gets the plain list and no
+/// variant. An owned copy, for the editors that keep the host.
 #[must_use]
 pub fn host_material(design: &Design, custom: &[GemMaterial]) -> Option<GemMaterial> {
-    if design
-        .material
-        .name
-        .as_deref()
-        .is_none_or(|name| name.trim().is_empty())
-    {
-        return None;
-    }
-    let (name, unresolved) = traced_material_for(design, custom);
-    if unresolved.is_some() {
-        return None;
-    }
-    EditorMaterialLookup::new(custom).lookup(&name)
-}
-
-/// The isotropic stand-in host of a design whose material cannot be resolved: the plain list of
-/// the material's own color, the presets and Custom.
-fn unresolved_host() -> GemMaterial {
-    GemMaterial::new_custom("", 1.5, 0.0, 0.0, [0.0; 3])
-}
-
-/// What a combo list was built from: it is rebuilt only when one of these changes, not on every
-/// refresh (a refresh runs after every edit).
-#[derive(Debug, Clone, PartialEq)]
-struct ListKey {
-    host_name: String,
-    host_rank: TensorRank,
-    host_absorption: pleochroma::optics::absorption::AbsorptionTensor,
-    /// The legacy preset triple of the design (the "Legacy" row exists only for it).
-    legacy_triple: Option<[f32; 3]>,
-    /// Whether the design stores legacy L*C*h bands (the "Legacy" row exists only without them).
-    legacy_bands: bool,
-    /// The keys of the saved variants of the host's material.
-    saved_keys: Vec<String>,
+    design_host_material(design, custom).map(Cow::into_owned)
 }
 
 /// The design color combo for the design on the bench.
@@ -248,24 +228,30 @@ pub struct DesignColors {
     /// The rows in combo order: Material Default, the material's variants (built in, then
     /// saved), the generic presets (isotropic hosts only), Custom last.
     pub items: Vec<ColorEntryItem>,
+    /// The second color of each row's tile, in row order: the color across the crystal axis of
+    /// a pleochroic row (`across_colors`) when it differs from the row's face-up swatch, else
+    /// `None` (a one-color row, a preset, Custom, or two colors that read the same). Same
+    /// length as `items`.
+    pub across: Vec<Option<[u8; 3]>>,
     /// The row that shows the design's own color.
     pub selected: usize,
     /// The design carries a legacy single color on a pleochroic material: the dialog shows the
     /// "Legacy Color: No Pleochroism" note with "Convert".
     pub legacy_note: bool,
-    /// The resolved host, `None` when the design's material does not resolve.
-    pub host: Option<GemMaterial>,
-    variants: Vec<ColorVariant>,
-    key: ListKey,
+    /// The resolved host, `None` when the design's material does not resolve. A refresh that
+    /// reuses the rows shares it, without copying its tensor.
+    pub host: Option<Arc<GemMaterial>>,
+    variants: Arc<Vec<ColorVariant>>,
+    key: Arc<ListKey>,
 }
 
 impl DesignColors {
     /// The combo for `design`, reusing the rows of `previous` when nothing they depend on changed.
     ///
     /// The rows depend on the host, the legacy color and the saved variants of the material, so
-    /// an unchanged set keeps the swatches instead of recomputing them. `saved` is every saved
-    /// variant of the browser; the ones of another material or that the host does not accept
-    /// are skipped by the list.
+    /// an unchanged set keeps the swatches and their across colors instead of recomputing them.
+    /// `saved` is every saved variant of the browser; the ones of another material or that the
+    /// host does not accept are skipped by the list.
     #[must_use]
     pub fn for_design(
         previous: Option<&Self>,
@@ -273,39 +259,42 @@ impl DesignColors {
         custom: &[GemMaterial],
         saved: &[ColorVariant],
     ) -> Self {
-        let host = host_material(design, custom);
-        let listed = host.clone().unwrap_or_else(unresolved_host);
-        let key = ListKey {
-            host_name: listed.name.clone(),
-            host_rank: host_rank(&listed),
-            host_absorption: listed.absorption.clone(),
-            legacy_triple: design.material.body_color_override,
-            legacy_bands: design
-                .material
-                .body_color_bands_override
-                .as_ref()
-                .is_some_and(|bands| !bands.is_empty()),
-            saved_keys: saved
-                .iter()
-                .filter(|variant| variant.material.eq_ignore_ascii_case(&listed.name))
-                .map(|variant| variant.key.clone())
-                .collect(),
-        };
-        let (items, variants) = match previous {
-            Some(previous) if previous.key == key => {
-                (previous.items.clone(), previous.variants.clone())
-            }
-            _ => (
-                color_entries_for_design(&listed, saved, &design.material),
-                listed_variants(&listed, saved),
-            ),
-        };
+        let resolved = design_host_material(design, custom);
+        let is_resolved = resolved.is_some();
+        let listed = resolved
+            .as_deref()
+            .map_or_else(|| Cow::Owned(unresolved_host()), Cow::Borrowed);
+        let legacy_note = is_resolved && legacy_color_on_pleochroic_host(&design.material, &listed);
+        let reused = previous.filter(|list| list.key.matches(is_resolved, &listed, design, saved));
+        let (items, variants, across, host, key) = reused.map_or_else(
+            || {
+                let items = color_entries_for_design(&listed, saved, &design.material);
+                let variants = listed_variants(&listed, saved);
+                let swatches: Vec<Option<[u8; 3]>> =
+                    items.iter().map(ColorEntryItem::swatch_rgb).collect();
+                let across = across_colors(&listed, &items, &variants)
+                    .into_iter()
+                    .zip(&swatches)
+                    .map(|(second, swatch)| second.filter(|rgb| Some(*rgb) != *swatch))
+                    .collect();
+                let key = Arc::new(ListKey::of(is_resolved, &listed, design, saved));
+                let host = is_resolved.then(|| Arc::new(listed.as_ref().clone()));
+                (items, Arc::new(variants), across, host, key)
+            },
+            |list| {
+                (
+                    list.items.clone(),
+                    Arc::clone(&list.variants),
+                    list.across.clone(),
+                    list.host.clone(),
+                    Arc::clone(&list.key),
+                )
+            },
+        );
         let selected = entry_for_selection(&design.material, &items);
-        let legacy_note = host
-            .as_ref()
-            .is_some_and(|host| legacy_color_on_pleochroic_host(&design.material, host));
         Self {
             items,
+            across,
             selected,
             legacy_note,
             host,
@@ -333,6 +322,17 @@ impl DesignColors {
     #[must_use]
     pub fn tips(&self) -> Vec<String> {
         self.items.iter().map(|item| item.tooltip.clone()).collect()
+    }
+
+    /// The design's color face up: the swatch of its row, else, for a color no tile shows, the
+    /// color at the design's own width. `None` when neither is known.
+    #[must_use]
+    pub fn design_swatch(&self, design: &Design) -> Option<[u8; 3]> {
+        let width = pleochroma::cast::f64_to_f32(design.girdle_diameter_mm.unwrap_or(0.0));
+        self.items
+            .get(self.selected)
+            .and_then(ColorEntryItem::swatch_rgb)
+            .or_else(|| shown_swatch(&design.material, width, self.host.as_deref()))
     }
 
     /// The entry of combo row `index`; `None` outside the list.
@@ -376,7 +376,7 @@ pub const DEFAULT_LCH: [f64; 3] = [55.0, 40.0, 260.0];
 /// What the badge says while a row is still being solved.
 pub const MATCHING_BADGE: &str = "Matching...";
 
-/// The width (mm) of the stone of `design`: its girdle diameter, or the default stone width
+/// The width (mm) of the stone of `design`: its girdle width, or the default stone width
 /// (7 mm) for a design with none. This is the number a stored color's `reference_path_mm` holds.
 #[must_use]
 pub fn stone_width_mm(design: &Design) -> f64 {
@@ -390,7 +390,8 @@ pub fn stone_width_mm(design: &Design) -> f64 {
 #[derive(Debug, Clone, PartialEq)]
 pub struct AxisPreview {
     /// The swatches (sRGB 0..1): the face-up color, then one per direction for a two- or
-    /// three-color host; else the solved color at 3 mm, 5 mm, 10 mm and the stone's path.
+    /// three-color host; else the solved color in stones 3, 5 and 10 mm wide and in the
+    /// design's own.
     pub swatches: Vec<[f32; 3]>,
     /// The swatch captions.
     pub labels: Vec<String>,
@@ -412,7 +413,8 @@ pub struct AxisEditor {
     rank: TensorRank,
     /// The stone width (mm) a stored color is calibrated for (its `reference_path_mm`).
     stone_width_mm: f64,
-    /// The solver path (mm): the stone's girdle times 1.5.
+    /// The face-up light path (mm) the rows are solved at: `face_up_path_mm` of the stone's
+    /// width.
     path_mm: f64,
     rows: Vec<[f64; 3]>,
     solves: Vec<Option<LchSolve>>,
@@ -422,6 +424,10 @@ pub struct AxisEditor {
     /// A legacy single color on a pleochroic host is not such a color: "Convert" exists to turn
     /// it into a per-axis one, so an untouched Apply stores that conversion.
     opened: Option<Vec<[f64; 3]>>,
+    /// The identity of the draft on screen ([`Self::begin_save`]).
+    draft: Rc<()>,
+    /// The stone the rows were solved for ([`Self::bound_to`]).
+    subject: Option<ColorSubject>,
 }
 
 impl AxisEditor {
@@ -441,13 +447,13 @@ impl AxisEditor {
             || {
                 (
                     TensorRank::Isotropic,
-                    vec![lch_from_material(material, path_mm).unwrap_or(DEFAULT_LCH)],
+                    vec![lch_from_material(material, stone_width_mm).unwrap_or(DEFAULT_LCH)],
                 )
             },
             |host| {
                 (
                     host_rank(host),
-                    seed_axis_lch(material, host, stone_width_mm, path_mm),
+                    seed_axis_lch(material, host, stone_width_mm),
                 )
             },
         );
@@ -464,6 +470,8 @@ impl AxisEditor {
             rows,
             active: 0,
             opened,
+            draft: Rc::default(),
+            subject: None,
         }
     }
 
@@ -531,8 +539,11 @@ impl AxisEditor {
     /// The sliders (or the picker) set the active row, which makes the editor touched.
     pub fn set_active_lch(&mut self, lch: [f64; 3]) {
         self.opened = None;
-        if let Some(row) = self.rows.get_mut(self.active) {
+        if let Some(row) = self.rows.get_mut(self.active)
+            && *row != lch
+        {
             *row = lch;
+            self.draft = Rc::default();
         }
     }
 
@@ -594,6 +605,22 @@ impl AxisEditor {
         custom_choice(self.rank, &self.ready_solves()?, self.stone_width_mm)
     }
 
+    /// The legacy `[R, G, B]` triple nearest the solved face-up color, the one a stored
+    /// color recipe keeps beside the band rows; `None` while a row is still being solved.
+    ///
+    /// The face-up color is the isotropic solve's own stone-path swatch, or the first
+    /// direction swatch of a pleochroic material ([`direction_swatches`]).
+    #[must_use]
+    pub fn legacy_triple(&self) -> Option<[f32; 3]> {
+        let solves = self.ready_solves()?;
+        if self.rank == TensorRank::Isotropic {
+            return solves.first().map(LchSolve::legacy_triple);
+        }
+        let tensor = tensor_from_solves(self.rank, &solves)?;
+        let face_up = direction_swatches(&tensor, self.path_mm).first().copied()?;
+        Some(nearest_legacy_rgb(srgb_to_lab(face_up.map(f64::from))))
+    }
+
     /// What the editor shows now.
     #[must_use]
     pub fn preview(&self) -> AxisPreview {
@@ -601,7 +628,7 @@ impl AxisEditor {
         let captions = rows
             .iter()
             .zip(&self.rows)
-            .map(|(row, lch)| format!("{}: {}", row.label, color_family(*lch)))
+            .map(|(row, lch)| format!("{}: {}", row.label, color_family(*lch).unwrap_or("Color")))
             .collect();
         let row_colors = (0..self.rows.len())
             .map(|row| {
@@ -640,7 +667,7 @@ impl AxisEditor {
         let (swatches, labels) = if self.rank == TensorRank::Isotropic {
             solves
                 .first()
-                .map_or_default(|solve| (solve.swatches.clone(), swatch_labels(self.path_mm)))
+                .map_or_default(|solve| (solve.swatches.clone(), swatch_labels(self.stone_width_mm)))
         } else {
             tensor_from_solves(self.rank, &solves).map_or_else(
                 || (Vec::new(), Vec::new()),

@@ -31,6 +31,41 @@ fn set_schedule_then_undo_restores_the_old_gear_symmetry_mirror() {
     assert_eq!(design, before);
 }
 
+#[test]
+fn remapping_the_gear_undoes_its_own_offset() {
+    let mut design = fresh_design();
+    design.meta.gear_teeth = 96;
+    design.meta.headers = vec!["First".to_string()];
+    design.meta.gear_index_offset = 1.5;
+    let mut history = History::new();
+    history
+        .apply(
+            &mut design,
+            Edit::RemapIndices {
+                from_gear: 96,
+                to_gear: 80,
+                rounding: RemapRounding::Nearest,
+            },
+        )
+        .expect("the remap applies");
+    assert_eq!(design.meta.gear_index_offset, 1.25);
+    history
+        .apply(
+            &mut design,
+            Edit::SetDesignText {
+                headers: vec!["Second".to_string()],
+                footnotes: Vec::new(),
+            },
+        )
+        .expect("the texts apply");
+
+    assert!(history.undo(&mut design).unwrap());
+    assert_eq!(design.meta.headers, ["First"]);
+    assert!(history.undo(&mut design).unwrap());
+    assert_eq!(design.meta.gear_index_offset.to_bits(), 1.5_f64.to_bits());
+    assert_eq!(design.meta.headers, ["First"]);
+}
+
 /// A gear or symmetry order beyond what the file formats accept is refused, by either edit
 /// that sets them, and the design stays as it was; the bound itself is accepted.
 #[test]

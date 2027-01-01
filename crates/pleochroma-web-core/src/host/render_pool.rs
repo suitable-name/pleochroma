@@ -7,18 +7,16 @@ use std::{
 };
 
 use glam::Vec3;
-use pleochroma::geometry::tool::ToolPrimitive;
+use pleochroma::{color::metrics::OpticalImage, geometry::tool::ToolPrimitive};
 
 use super::{
-    cancel_url::CancelUrl,
     gpu_slot::{GpuSlot, VerdictKey},
-    handle::WorkerHandle,
     now_ms,
     picture_worker::PictureWorker,
+    port::{CancelUrl, Timer, WorkerHandle},
     render_callbacks::{Callbacks, Deferred, finish},
     render_spawn::{spawn_picture_worker, spawn_render_worker, start_watchdog},
     slot_u32,
-    watchdog::Watchdog,
 };
 use crate::{
     hdr::{HdrAdmission, admit_hdr},
@@ -84,19 +82,21 @@ impl Slot {
     }
 }
 
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "four independent pool flags (GPU enabled, GPU admitted, running, scene failed), \
-              each read and written on its own; a state enum would only hide that"
-)]
+/// Whether the GPU may be used: the page's setting and the admission gate's answer, each set
+/// on its own.
+#[derive(Debug, Default, Clone, Copy)]
+pub(super) struct GpuPermit {
+    pub(super) enabled: bool,
+    pub(super) admitted: bool,
+}
+
 pub(super) struct Inner {
     pub(super) self_weak: Weak<RefCell<Self>>,
     pub(super) callbacks: Rc<Callbacks>,
     default_workers: u32,
     pub(super) slots: Vec<Slot>,
     pub(super) gpu: Option<GpuSlot>,
-    pub(super) gpu_enabled: bool,
-    pub(super) gpu_admitted: bool,
+    pub(super) gpu_permit: GpuPermit,
     pub(super) hdr_texels: Option<u64>,
     /// The Worker that makes pictures, spawned on the first request.
     pub(super) picture_worker: Option<PictureWorker>,
@@ -120,9 +120,13 @@ pub(super) struct Inner {
     target_spp: u32,
     running: bool,
     pub(super) scene_failed: bool,
+    /// The optical diagnostics pass in flight, if any.
+    pub(super) optical: Option<super::optical::OpticalPass>,
+    /// The serial of the pattern-stack request in flight, if any.
+    pub(super) pattern: Option<u64>,
     /// Finds Workers that went quiet while holding a chunk; held only to keep its timer
     /// running until the pool is dropped.
-    _watchdog: Option<Watchdog>,
+    _watchdog: Option<Timer>,
 }
 
 /// The render Workers and the page's full-frame accumulation. A cheap `Rc` handle.
@@ -148,8 +152,7 @@ impl RenderPool {
                 default_workers: workers,
                 slots: Vec::new(),
                 gpu: None,
-                gpu_enabled: false,
-                gpu_admitted: false,
+                gpu_permit: GpuPermit::default(),
                 hdr_texels: None,
                 verdict_cache: None,
                 picture_worker: None,
@@ -166,6 +169,8 @@ impl RenderPool {
                 target_spp: DEFAULT_LIVE_SPP,
                 running: false,
                 scene_failed: false,
+                optical: None,
+                pattern: None,
                 _watchdog: start_watchdog(weak, &callbacks),
             })
         });
@@ -217,8 +222,9 @@ impl RenderPool {
         self.set_scene_with_effects(spec, tools, engine, crate::scene::EffectsSpec::default());
     }
 
-    /// [`Self::set_scene_with_engine`] with the design's render physics (view-only in the
-    /// browser: the page reads them from the design's settings). A default record is exactly
+    /// [`Self::set_scene_with_engine`] with the design's render physics (the design's
+    /// `[render_effects]` keys, its tier surface finishes and the user's Faceting Machine
+    /// preference). A default record is exactly
     /// [`Self::set_scene_with_engine`], and no `SetEffects` message is sent. A scene that sets
     /// any is traced on the CPU Workers (see [`Self::gpu_ineligibility_reason`]).
     pub fn set_scene_with_effects(
@@ -235,7 +241,7 @@ impl RenderPool {
             inner.tools = tools;
             inner.effects = effects;
             if inner.engine.engine != engine.engine {
-                inner.gpu_admitted = false;
+                inner.gpu_permit.admitted = false;
             }
             inner.engine = engine;
             inner.target_spp = engine.target_samples(inner.target_spp);
@@ -402,6 +408,23 @@ impl RenderPool {
         *self.callbacks.picture.borrow_mut() = Some(Box::new(callback));
     }
 
+    /// Calls `callback` with every finished [`Self::request_optical`] pass as
+    /// `(serial, image)`, or with why the pass failed (replaces any earlier callback).
+    /// Answers of a pass a newer request replaced are dropped.
+    pub fn on_optical(&self, callback: impl FnMut(u64, Result<OpticalImage, String>) + 'static) {
+        *self.callbacks.optical.borrow_mut() = Some(Box::new(callback));
+    }
+
+    /// Calls `callback` with every finished [`Self::request_pattern_stack`] as
+    /// `(serial, stack)`, or with why the trace failed (replaces any earlier callback).
+    /// Answers of a request a newer one replaced are dropped.
+    pub fn on_pattern_stack(
+        &self,
+        callback: impl FnMut(u64, Result<super::PatternResult, String>) + 'static,
+    ) {
+        *self.callbacks.pattern.borrow_mut() = Some(Box::new(callback));
+    }
+
     /// Sends the current scene's running sum to the picture Worker to make `kind` from
     /// it (the settled live view's denoise, or an export PNG), so neither the page nor a
     /// tracing Worker runs that work. Returns the scene id the result will carry.
@@ -446,6 +469,14 @@ impl RenderPool {
             .ok_or("the picture worker is not running")?;
         worker.request(scene_id, &spec, &tools, sample_count, sums, kind)?;
         Ok(scene_id)
+    }
+
+    /// Whether the current scene stopped: a Worker refused to build it (`SceneError`), a
+    /// chunk of it was lost, or a Worker failed while tracing it. The pool traces nothing
+    /// more for the scene until a new scene is set or the Workers are restarted.
+    #[must_use]
+    pub fn scene_failed(&self) -> bool {
+        self.inner.borrow().scene_failed
     }
 
     /// Render Workers that crashed too often or refused to start. Such a pool cannot
@@ -559,6 +590,10 @@ impl Inner {
         }
         self.scene_id += 1;
         self.scene_failed = false;
+        // A replaced scene's diagnostics were traced for the old stone: answers still in
+        // flight are dropped.
+        self.optical = None;
+        self.pattern = None;
         let partitions = slot_u32(self.slots.len().max(1));
         let (width, height) = self
             .spec

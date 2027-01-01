@@ -1,19 +1,25 @@
 //! The `push_*` renderers that copy the retarget view model into the Slint window.
 //!
 //! The view model is Slint-free (`pleochroma_editor::retarget::view`, shared with the web app).
-//! The renderers write `MainWindow`'s `editor_retarget_*` and `RetargetModel` properties.
+//! The renderers write the properties of `RetargetModel`.
 
-use crate::{MainWindow, RetargetCandidateItem, RetargetModel, RetargetRowItem};
-use pleochroma_cut_core::{MaterialSelection, ResolvedMaterial, optimize::display_score};
-use pleochroma_editor::retarget::{
-    search::{CandidateKind, CandidateRole, SearchCandidate, SearchReport},
-    validity::ValidityStatus,
+use crate::{
+    MainWindow, RetargetCandidateItem, RetargetModel, RetargetRisk, RetargetRowItem,
+    gui::editor::stale::{self, ResultKind},
 };
-use slint::{Color, ComponentHandle, ModelRc, SharedString, VecModel};
+use pleochroma_cut_core::{MaterialSelection, Risk, optimize::display_score};
+use pleochroma_editor::{
+    material_lookup::StoneMaterial,
+    retarget::{
+        search::{CandidateKind, CandidateRole, SearchCandidate, SearchReport},
+        validity::ValidityStatus,
+    },
+};
+use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
-#[cfg(test)]
-pub(super) use pleochroma_editor::retarget::view::retarget_view;
-pub(super) use pleochroma_editor::retarget::view::{CheckView, RetargetView, plan_view};
+pub(super) use pleochroma_editor::retarget::view::{
+    CheckView, RetargetRowView, RetargetView, RowRisk, plan_view,
+};
 
 /// One option of a finished Optimize search as the candidate list shows it: every number
 /// already formatted, so the Slint side only places text.
@@ -25,15 +31,17 @@ pub(super) struct CandidateRowView {
     pub(super) label: String,
     /// The combined score as a person reads it: `100 - loss`, higher is better.
     pub(super) score: String,
-    /// Light leaking straight out of the pavilion.
+    /// The part of the face that is see-through.
     pub(super) windowing: String,
-    /// Light returned to the eye.
+    /// Light that comes back through the stone to the eye.
     pub(super) brilliance: String,
-    /// Light trapped or lost.
+    /// The part of the face that reads dark.
     pub(super) extinction: String,
     /// The share of the rough the finished stone gives up.
     pub(super) yield_loss: String,
-    /// `Valid` for an option that passed the gate.
+    /// Whether the option can be applied ([`option_is_eligible`]).
+    pub(super) valid: bool,
+    /// `Valid` or `Not valid`.
     pub(super) verdict: String,
     /// Whether the option changes the design's look (`RetargetValidity::keeps_look`).
     pub(super) look_changed: bool,
@@ -48,6 +56,18 @@ const fn role_text(role: CandidateRole) -> &'static str {
     }
 }
 
+/// Whether an option can back an Apply: its verdict is Valid. The one rule behind the list's
+/// verdict column, the summary's count and the pick.
+pub(super) fn option_is_eligible(candidate: &SearchCandidate) -> bool {
+    candidate.validity.status == ValidityStatus::Valid
+}
+
+/// The option a finished search picks for the cutter: the first eligible one, or `None` when
+/// no option is.
+pub(super) fn first_eligible(candidates: &[SearchCandidate]) -> Option<usize> {
+    candidates.iter().position(option_is_eligible)
+}
+
 /// The list rows for `candidates`, in the report's order: the options that keep the design's
 /// look first, each group best first.
 pub(super) fn candidate_row_views(candidates: &[SearchCandidate]) -> Vec<CandidateRowView> {
@@ -60,6 +80,7 @@ pub(super) fn candidate_row_views(candidates: &[SearchCandidate]) -> Vec<Candida
                 CandidateKind::Partial { percent } => {
                     format!("Part of the Shift change ({percent} %)")
                 }
+                CandidateKind::Whole => "Whole change of the critical angle".to_string(),
                 CandidateKind::Optimized => "Searched angles".to_string(),
             };
             // The role comes from the search's own frontier selection, not from the position
@@ -69,11 +90,8 @@ pub(super) fn candidate_row_views(candidates: &[SearchCandidate]) -> Vec<Candida
                 Some(role) => format!("{} - {origin}", role_text(role)),
                 None => origin,
             };
-            let verdict = if candidate.validity.status == ValidityStatus::Valid {
-                "Valid"
-            } else {
-                "Not valid"
-            };
+            let valid = option_is_eligible(candidate);
+            let verdict = if valid { "Valid" } else { "Not valid" };
             CandidateRowView {
                 rank: i32::try_from(index + 1).unwrap_or(i32::MAX),
                 label,
@@ -82,6 +100,7 @@ pub(super) fn candidate_row_views(candidates: &[SearchCandidate]) -> Vec<Candida
                 brilliance: format!("{:.1} %", candidate.numbers.brilliance_pct),
                 extinction: format!("{:.1} %", candidate.numbers.extinction_pct),
                 yield_loss: format!("{:.1} %", candidate.numbers.yield_loss_pct),
+                valid,
                 verdict: verdict.to_string(),
                 look_changed: candidate.validity.keeps_look() == Some(false),
             }
@@ -91,25 +110,38 @@ pub(super) fn candidate_row_views(candidates: &[SearchCandidate]) -> Vec<Candida
 
 /// One sentence on what a finished search found.
 pub(super) fn search_summary_line(report: &SearchReport) -> String {
-    let count = report.candidates.len();
+    let eligible: Vec<&SearchCandidate> = report
+        .candidates
+        .iter()
+        .filter(|candidate| option_is_eligible(candidate))
+        .collect();
+    let count = eligible.len();
     if count == 0 {
         // A Shift that changes no angle starts the search from the design itself, which is no
         // option: finding nothing then means the design is the best stone the search saw.
-        return if report.shift_changes_nothing() {
-            "Nothing better than the design as it is was found. To change the material only, switch to 1. Shift and press Apply."
-        } else {
-            "No valid option was found."
+        if report.candidates.is_empty() && report.shift_changes_nothing() {
+            return "Nothing better than the design as it is was found. To change the material only, switch to 1. Shift and press Apply."
+                .to_string();
         }
-        .to_string();
+        // Say why: the first option's own verdict (the missing-baseline sentence included, as
+        // `refuse_options_without_baseline` makes it the first reason).
+        return report.candidates.first().map_or_else(
+            || "No valid candidate was found.".to_string(),
+            |first| {
+                format!(
+                    "No valid candidate was found. The first candidate: {}",
+                    first.validity.headline()
+                )
+            },
+        );
     }
-    let options = if count == 1 {
-        "1 valid option".to_string()
+    let counted = if count == 1 {
+        "1 valid candidate".to_string()
     } else {
-        format!("{count} valid options")
+        format!("{count} valid candidates")
     };
     let with_look = |kept: bool| {
-        report
-            .candidates
+        eligible
             .iter()
             .any(|candidate| candidate.validity.keeps_look() == Some(kept))
     };
@@ -122,7 +154,7 @@ pub(super) fn search_summary_line(report: &SearchReport) -> String {
         _ => "best score first (higher is better)",
     };
     format!(
-        "{options}, {order}. The search used {} steps.",
+        "{counted}, {order}. The search used {} steps.",
         report.evaluations
     )
 }
@@ -139,6 +171,7 @@ pub(super) fn push_candidates(ui: &MainWindow, rows: Vec<CandidateRowView>) {
             brilliance: row.brilliance.into(),
             extinction: row.extinction.into(),
             yield_loss: row.yield_loss.into(),
+            valid: row.valid,
             verdict: row.verdict.into(),
             look_changed: row.look_changed,
         })
@@ -182,27 +215,42 @@ pub(super) fn push_check_view(ui: &MainWindow, view: &CheckView) {
     model.set_metrics_cells(strings(view.metrics.as_slice()));
 }
 
-/// Pushes [`RetargetView`] into `MainWindow`'s `editor_retarget_rows`/`_notes`/
-/// `_anchored_errors`/`_solve_error` -- the only place a `RetargetRowView` becomes
+/// The dialog's state for what the Risk column of a row says.
+pub(super) const fn risk_item(risk: RowRisk) -> RetargetRisk {
+    match risk {
+        RowRisk::NotChanged => RetargetRisk::NotChanged,
+        RowRisk::NoMeasure => RetargetRisk::NoMeasure,
+        RowRisk::Rated(Risk::Safe) => RetargetRisk::Safe,
+        RowRisk::Rated(Risk::Marginal) => RetargetRisk::Marginal,
+        RowRisk::Rated(Risk::Windows) => RetargetRisk::Windows,
+    }
+}
+
+/// The table's rows as the dialog draws them -- the only place a `RetargetRowView` becomes
 /// a real `RetargetRowItem`.
-///
-/// A row the retarget leaves alone arrives with `risk_label` `"Not changed"` and the dialog
-/// greys it; so does a row with no risk (`"\u{2014}"`). Their `risk_color` is unused.
-pub(super) fn push_retarget_view(ui: &MainWindow, view: RetargetView) {
-    let rows: Vec<RetargetRowItem> = view
-        .rows
-        .into_iter()
+pub(super) fn retarget_row_items(rows: Vec<RetargetRowView>) -> Vec<RetargetRowItem> {
+    rows.into_iter()
         .map(|r| RetargetRowItem {
+            // First: it borrows the whole row, before the fields below are moved out.
+            place: r.place_text().into(),
             tier_index: i32::try_from(r.tier_index).unwrap_or(i32::MAX),
             block: r.block.into(),
             name: r.name.into(),
             old_angle: r.old_angle.into(),
             new_angle: r.new_angle.into(),
             margin: r.margin.into(),
-            risk_label: r.risk_label.into(),
-            risk_color: Color::from_rgb_u8(r.risk_rgb.0, r.risk_rgb.1, r.risk_rgb.2),
+            risk: risk_item(r.risk),
+            risk_label: r.risk.label().into(),
         })
-        .collect();
+        .collect()
+}
+
+/// Pushes the view into `RetargetModel.rows` and `notes`.
+///
+/// A row the retarget leaves alone arrives as `RetargetRisk::NotChanged` and the dialog greys
+/// it.
+pub(super) fn push_retarget_view(ui: &MainWindow, view: RetargetView) {
+    let rows = retarget_row_items(view.rows);
     ui.global::<RetargetModel>()
         .set_rows(ModelRc::new(VecModel::from(rows)));
     ui.global::<RetargetModel>()
@@ -212,15 +260,18 @@ pub(super) fn push_retarget_view(ui: &MainWindow, view: RetargetView) {
                 .map(SharedString::from)
                 .collect::<Vec<_>>(),
         )));
+}
+
+/// The material list exactly as the dialog shows it. The editor's `TargetForm` resolves the
+/// picked index against this list, so a catalogue change since the list was shown is refused
+/// instead of silently naming another material.
+pub(super) fn shown_target_options(ui: &MainWindow) -> Vec<String> {
+    use slint::Model as _;
     ui.global::<RetargetModel>()
-        .set_anchored_tier_errors(ModelRc::new(VecModel::from(
-            view.anchored_errors
-                .into_iter()
-                .map(SharedString::from)
-                .collect::<Vec<_>>(),
-        )));
-    ui.global::<RetargetModel>()
-        .set_solve_error(view.solve_error.into());
+        .get_material_options()
+        .iter()
+        .map(|option| option.to_string())
+        .collect()
 }
 
 /// Pushes the target material readout. Also clears `RetargetModel.target_material_error`
@@ -229,14 +280,14 @@ pub(super) fn push_retarget_view(ui: &MainWindow, view: RetargetView) {
 pub(super) fn push_target_readout(
     ui: &MainWindow,
     selection: &MaterialSelection,
-    target: &ResolvedMaterial,
+    target: &StoneMaterial,
 ) {
     ui.global::<RetargetModel>()
         .set_target_material_name(super::material::target_display_name(selection).into());
     ui.global::<RetargetModel>()
-        .set_target_material_ri(format!("{:.4}", target.n_d).into());
+        .set_target_material_ri(format!("{:.4}", target.n_d()).into());
     ui.global::<RetargetModel>()
-        .set_target_critical_angle(format!("{:.2}\u{b0}", target.critical_angle_deg).into());
+        .set_target_critical_angle(format!("{:.2}\u{b0}", target.critical_angle_deg()).into());
     ui.global::<RetargetModel>()
         .set_target_material_error("".into());
 }
@@ -248,15 +299,10 @@ pub(super) fn push_target_readout(
 pub(super) fn push_target_error(ui: &MainWindow, message: &str) {
     ui.global::<RetargetModel>()
         .set_target_material_error(message.into());
+    super::optimize_run::clear_probe(ui);
     // No proposal is shown, so no verdict applies.
     super::check_run::reset_check(ui);
-    push_retarget_view(
-        ui,
-        RetargetView {
-            rows: Vec::new(),
-            notes: Vec::new(),
-            anchored_errors: Vec::new(),
-            solve_error: String::new(),
-        },
-    );
+    push_retarget_view(ui, RetargetView::default());
+    // The table is empty, so there is nothing to badge.
+    stale::clear(ui, ResultKind::Retarget);
 }

@@ -1,0 +1,14 @@
+// The Design dock's layout state, kept in a global because two places size it: the resize
+// handles in `design_dock.slint`, and `app.slint`, which lays the dock out beside the main view
+// (or over it on a narrow window). The Design Settings dialog also opens the dock's overlay
+// when its Material line sends the cutter to the Stone tab.
+export global DockModel {
+    // The dock's width; the left-edge handle drags it.
+    in-out property <length> width: 400px;
+    // The inspector's height; the handle above it drags it.
+    in-out property <length> inspector-height: 230px;
+    // On a narrow window the dock is an overlay, opened by a toggle in `app.slint`.
+    in-out property <bool> overlay-open: false;
+    out property <length> min-width: 400px;
+    out property <length> max-width: 820px;
+}

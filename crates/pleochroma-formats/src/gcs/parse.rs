@@ -79,15 +79,10 @@ fn number(raw: &str) -> Option<f64> {
         .filter(|value: &f64| value.is_finite())
 }
 
-/// The largest magnitude any numeric attribute (other than the `<index>` integers) may
-/// have. Real designs are normalised to `max(|x|,|y|) = 1` with angles up to 180, so a
-/// bound of a million is generous, and it keeps every product and sum the readers and
-/// the converter form (`n·v` sums, `angle * teeth`) finite.
-const MAX_MAGNITUDE: f64 = 1e6;
-
-/// Like [`number`], and additionally within [`MAX_MAGNITUDE`] in magnitude.
+/// Like [`number`], and additionally within [`crate::limits::MAX_MAGNITUDE`] in magnitude:
+/// the bound every numeric attribute (other than the `<index>` integers) has.
 fn coordinate(raw: &str) -> Option<f64> {
-    number(raw).filter(|value| value.abs() <= MAX_MAGNITUDE)
+    number(raw).filter(|value| crate::limits::in_range(*value))
 }
 
 fn index_f64(tag: &RawTag, key: &'static str) -> Result<Option<f64>, GcsParseError> {
@@ -116,12 +111,7 @@ fn index_u32(
         value: raw.to_string(),
     })?;
     if (0.0..=f64::from(u32::MAX)).contains(&value) {
-        #[expect(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "the guard above keeps value finite and within 0..=u32::MAX"
-        )]
-        let index = value.round() as u32;
+        let index = crate::cast::f64_to_u32(value.round());
         // Read as the nearest whole number, never rejected: existing files keep opening.
         if (value - value.round()).abs() > 1e-9 {
             warnings.push(format!(
@@ -317,16 +307,27 @@ const ANGLE_TOLERANCE: f64 = 1e-3;
 fn checked_tier_angle(angle_deg: f64) -> Option<f64> {
     (-ANGLE_TOLERANCE..=180.0 + ANGLE_TOLERANCE)
         .contains(&angle_deg)
-        .then(|| angle_deg.clamp(0.0, 180.0))
+        // The addition turns a written `-0` into `+0`: a polar zero is the table, and in
+        // `.asc` the sign of a zero angle names the side.
+        .then(|| angle_deg.clamp(0.0, 180.0) + 0.0)
 }
 
-/// A boolean attribute: `true`/`1` and `false`/`0` in any letter case, `default` when the
-/// attribute is absent or says anything else.
-fn flag(tag: &RawTag, key: &str, default: bool) -> bool {
-    match tag.attr(key).map(|raw| raw.trim().to_ascii_lowercase()) {
-        Some(raw) if raw == "true" || raw == "1" => true,
-        Some(raw) if raw == "false" || raw == "0" => false,
-        _ => default,
+/// A boolean attribute: `true`/`1` and `false`/`0` in any letter case. An absent attribute
+/// is `default`; any other value is `default` too, with a warning.
+fn flag(tag: &RawTag, key: &str, default: bool, warnings: &mut Vec<String>) -> bool {
+    let Some(written) = tag.attr(key) else {
+        return default;
+    };
+    match written.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" => true,
+        "false" | "0" => false,
+        _ => {
+            warnings.push(format!(
+                "line {}: <{}> attribute {key}=\"{written}\" is neither true nor false; read as {default}",
+                tag.line, tag.name
+            ));
+            default
+        }
     }
 }
 
@@ -400,13 +401,15 @@ fn parse_tier(
             attr: "depth",
         })?,
     };
+    let visible = flag(open, "visible", true, warnings);
+    let guide = flag(open, "guide", false, warnings);
     Ok(GcsTier {
         angle_deg,
         depth,
         name: open.attr("name").unwrap_or_default().to_string(),
         instructions: open.attr("instructions").unwrap_or_default().to_string(),
-        visible: flag(open, "visible", true),
-        guide: flag(open, "guide", false),
+        visible,
+        guide,
         frosting,
         facets,
     })

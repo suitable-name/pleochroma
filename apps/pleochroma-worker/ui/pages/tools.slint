@@ -5,7 +5,9 @@
 // `src/gui/pages/tools.rs` answers the callbacks, runs the render on a background thread and
 // fills the state. Built from the coordinator kit (`../frame.slint`).
 import { LineEdit, ScrollView } from "std-widgets.slint";
-import { Theme, KitButton, KitCard, KitSegment, KitSegmentBar, CIcons, H2, Sub, Muted } from "../frame.slint";
+import { Theme, KitButton, KitCard, KitSegment, KitSegmentBar, KitFillSegments, CIcons, H2, Sub, Muted } from "../frame.slint";
+import { Bar } from "../parts.slint";
+import { FormRow, ModeLabels } from "page_parts.slint";
 
 export global ToolsState {
     in property <bool> loaded: false;
@@ -57,39 +59,7 @@ export global ToolsState {
     callback copy-command();
 }
 
-// One labelled row: the label sits left of the controls in a wide page and above them in a narrow
-// one.
-component ToolRow inherits Rectangle {
-    in property <string> label;
-    in property <bool> wide: true;
-
-    height: lay.preferred-height;
-    lay := HorizontalLayout {
-        spacing: 12px;
-        if root.wide: Rectangle {
-            width: 110px;
-            Text {
-                width: parent.width;
-                height: parent.height;
-                text: root.label;
-                font-size: 13px;
-                color: Theme.text-secondary;
-                vertical-alignment: center;
-            }
-        }
-        VerticalLayout {
-            spacing: 6px;
-            if !root.wide: Text {
-                text: root.label;
-                font-size: 12px;
-                color: Theme.text-secondary;
-            }
-            @children
-        }
-    }
-}
-
-// A read-only path box (the file's name end stays visible) beside its Browse button.
+// A path box the owner can type in or fill with Browse, beside its Browse button.
 component PathRow inherits HorizontalLayout {
     in-out property <string> value;
     in property <string> placeholder;
@@ -137,6 +107,8 @@ export component ToolsPage inherits Rectangle {
             spacing: 16px;
             alignment: start;
 
+            if !ToolsState.loaded: Muted { text: "Loading…"; }
+
             // Render a scene file.
             KitCard {
                 height: render-body.preferred-height + 48px;
@@ -148,9 +120,9 @@ export component ToolsPage inherits Rectangle {
                         H2 { text: "Render a scene file"; }
                         Sub { text: "Renders on this computer, without a phone."; wrap: word-wrap; }
                     }
-                    ToolRow {
+                    FormRow {
                         label: "Scene file";
-                        wide: root.wide;
+                        compact: !root.wide;
                         PathRow {
                             value <=> ToolsState.scene-path;
                             placeholder: "A scene file (.json)";
@@ -160,9 +132,9 @@ export component ToolsPage inherits Rectangle {
                             }
                         }
                     }
-                    ToolRow {
+                    FormRow {
                         label: "Size";
-                        wide: root.wide;
+                        compact: !root.wide;
                         HorizontalLayout {
                             spacing: 10px;
                             alignment: start;
@@ -184,9 +156,9 @@ export component ToolsPage inherits Rectangle {
                             }
                         }
                     }
-                    ToolRow {
+                    FormRow {
                         label: "Samples";
-                        wide: root.wide;
+                        compact: !root.wide;
                         HorizontalLayout {
                             spacing: 10px;
                             alignment: start;
@@ -202,9 +174,9 @@ export component ToolsPage inherits Rectangle {
                             }
                         }
                     }
-                    ToolRow {
+                    FormRow {
                         label: "Engine";
-                        wide: root.wide;
+                        compact: !root.wide;
                         HorizontalLayout {
                             alignment: start;
                             KitSegmentBar {
@@ -235,40 +207,27 @@ export component ToolsPage inherits Rectangle {
                             }
                         }
                     }
-                    ToolRow {
+                    FormRow {
                         label: "Device";
-                        wide: root.wide;
+                        compact: !root.wide;
+                        // The same words as the render mode of the other pages: the first choice
+                        // is the graphics card, with the processor taking over when it cannot.
                         HorizontalLayout {
                             alignment: start;
-                            KitSegmentBar {
+                            KitFillSegments {
+                                width: 240px;
                                 height: 34px;
-                                width: device-row.preferred-width;
-                                device-row := HorizontalLayout {
-                                    padding: 3px;
-                                    spacing: 3px;
-                                    KitSegment {
-                                        text: "GPU";
-                                        hint: "The graphics card; the processor takes over if it cannot";
-                                        on: ToolsState.device == 0;
-                                        picked => {
-                                            ToolsState.device = 0;
-                                        }
-                                    }
-                                    KitSegment {
-                                        text: "CPU";
-                                        hint: "The processor only";
-                                        on: ToolsState.device == 1;
-                                        picked => {
-                                            ToolsState.device = 1;
-                                        }
-                                    }
+                                labels: ModeLabels.two;
+                                picked: ToolsState.device;
+                                selected(index) => {
+                                    ToolsState.device = index;
                                 }
                             }
                         }
                     }
-                    ToolRow {
+                    FormRow {
                         label: "Output file";
-                        wide: root.wide;
+                        compact: !root.wide;
                         PathRow {
                             value <=> ToolsState.out-path;
                             placeholder: "The picture to write (.png)";
@@ -308,24 +267,8 @@ export component ToolsPage inherits Rectangle {
                             horizontal-stretch: 1;
                             alignment: center;
                             spacing: 6px;
-                            if ToolsState.rendering: Rectangle {
-                                // An unmeasured wait: a bar sweeps back and forth.
-                                height: 6px;
-                                border-radius: 3px;
-                                background: Theme.bg-input;
-                                clip: true;
-                                accessible-role: AccessibleRole.text;
-                                accessible-label: "Rendering";
-                                Rectangle {
-                                    property <float> phase: mod(animation-tick() / 1.6s, 1.0);
-                                    property <float> sweep: phase < 0.5 ? phase * 2 : (1 - phase) * 2;
-                                    width: parent.width * 0.3;
-                                    height: parent.height;
-                                    x: (parent.width - self.width) * sweep;
-                                    border-radius: 3px;
-                                    background: Theme.accent-cyan;
-                                }
-                            }
+                            // An unmeasured wait: the shared bar sweeps along.
+                            if ToolsState.rendering: Bar { determinate: false; }
                             if ToolsState.status != "": Sub {
                                 text: ToolsState.status;
                                 overflow: elide;
@@ -382,7 +325,7 @@ export component ToolsPage inherits Rectangle {
                     VerticalLayout {
                         spacing: 2px;
                         H2 { text: "Run without the window"; }
-                        Sub { text: "Starts the coordinator in the background with the same settings."; wrap: word-wrap; }
+                        Sub { text: "Starts the coordinator without the window, with the settings file this window uses."; wrap: word-wrap; }
                     }
                     if ToolsState.command-problem != "": Text {
                         text: ToolsState.command-problem;
@@ -402,7 +345,7 @@ export component ToolsPage inherits Rectangle {
                             width: parent.width - 28px;
                             text: ToolsState.command;
                             font-size: 12px;
-                            font-family: "Consolas";
+                            font-family: Theme.font-mono;
                             color: Theme.text-primary;
                             wrap: word-wrap;
                         }
@@ -429,7 +372,7 @@ export component ToolsPage inherits Rectangle {
                         wrap: word-wrap;
                     }
                     Muted {
-                        text: "For a Linux service, see the packaging folder and chapter 10 of the manual.";
+                        text: "For a Linux service, see chapter 10 of the manual.";
                         wrap: word-wrap;
                     }
                 }

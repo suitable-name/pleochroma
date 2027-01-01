@@ -21,6 +21,7 @@ mod export;
 mod network;
 pub use export::check_schedule_precision;
 mod provenance;
+pub use provenance::AffectedSurface;
 mod reach;
 mod shape;
 pub(crate) mod telemetry;
@@ -29,25 +30,36 @@ pub use telemetry::SearchDiagnostics;
 
 use crate::design::Design;
 use glam::DVec3;
-pub(crate) use network::CertifiedGeometry;
+pub(crate) use network::{Assessment, CertifiedGeometry};
 pub use network::{
     BaselineStructure, BranchDiagnosis, GateCheck, GateObjection, IDENTIFY_FRACTION, MeetMisses,
     MeetPreservationBaseline, ShapeDeltas, SolvedGeometry,
 };
-use pleochroma::geometry::meet_solver::{SolveControl, SolveStrategy, SolvedTier};
+use pleochroma::geometry::{
+    meet_solver::{SolveControl, SolveError, SolveStrategy, SolvedTier},
+    stone_metrics::SolidIncompleteReason,
+};
 
 /// A hard geometric failure, independent of optical quality.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PreservationViolation {
     /// The caller cancelled before geometry validation completed.
     Cancelled,
-    /// A geometry failure annotated with the original authored support names.
+    /// Reconstruction stopped before the meet topology could be classified.
+    GeometryIncomplete(SolidIncompleteReason),
+    /// A geometry failure annotated with the original authored supports.
     AtSurfaces {
         /// The failure that is annotated: a detached junction, a lost facet or a collapsed edge.
         inner: Box<Self>,
-        /// The names of the authored surfaces the failure concerns.
-        surfaces: Vec<String>,
+        /// The identities and names of the authored surfaces the failure concerns.
+        surfaces: Vec<AffectedSurface>,
     },
+    /// The original meet solve failed before capture.
+    BaselineSolve(SolveError),
+    /// The candidate's own meet solve failed during validation.
+    CandidateSolve(SolveError),
+    /// The requested tier targets could not be resolved before projection.
+    TargetResolution(String),
     /// The original network cannot be certified.
     InvalidBaseline(String),
     /// A tier relation forbids the requested change or cannot be evaluated; the reason is
@@ -72,16 +84,26 @@ pub enum PreservationViolation {
     /// Ordinary authored state cannot realize a projected result.
     Unrepresentable,
     /// The bounded numerical search stopped; this is not proof of infeasibility.
-    ProjectionFailed { stage: String, reason: String },
+    ProjectionFailed { stage: String, reason: Box<Self> },
 }
 
 impl std::fmt::Display for PreservationViolation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::AtSurfaces { inner, surfaces } => {
-                write!(f, "{inner} Affected surfaces: {}.", surfaces.join(", "))
+                write!(f, "{inner} Affected surfaces: ")?;
+                for (i, surface) in surfaces.iter().enumerate() {
+                    if i != 0 {
+                        f.write_str(", ")?;
+                    }
+                    write!(f, "{surface}")?;
+                }
+                f.write_str(".")
             }
             Self::Cancelled => write!(f, "Meet-preserving search was cancelled."),
+            Self::GeometryIncomplete(reason) => {
+                write!(f, "Meet reconstruction did not finish ({reason}).")
+            }
             Self::InvalidBaseline(reason) => {
                 write!(
                     f,
@@ -89,7 +111,17 @@ impl std::fmt::Display for PreservationViolation {
                     reason.trim_end_matches('.')
                 )
             }
-            Self::Relation(reason) => write!(f, "{reason}"),
+            Self::BaselineSolve(error) => write!(
+                f,
+                "Cannot establish the original meets: {}.",
+                error.to_string().trim_end_matches('.')
+            ),
+            Self::CandidateSolve(error) => write!(
+                f,
+                "The candidate's facet boundary could not be resolved: {}.",
+                error.to_string().trim_end_matches('.')
+            ),
+            Self::Relation(reason) | Self::TargetResolution(reason) => f.write_str(reason),
             Self::CandidateTopology(reason) => write!(
                 f,
                 "The candidate's facet boundary could not be resolved: {}.",
@@ -120,12 +152,23 @@ impl std::fmt::Display for PreservationViolation {
             Self::ProjectionFailed { stage, reason } => write!(
                 f,
                 "Meet-preserving projection stopped during {stage}. Candidate geometry check: {}.",
-                reason.trim_end_matches('.')
+                reason.to_string().trim_end_matches('.')
             ),
         }
     }
 }
-impl std::error::Error for PreservationViolation {}
+
+impl std::error::Error for PreservationViolation {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::ProjectionFailed { reason, .. } | Self::AtSurfaces { inner: reason, .. } => {
+                Some(reason.as_ref())
+            }
+            Self::BaselineSolve(error) | Self::CandidateSolve(error) => Some(error),
+            _ => None,
+        }
+    }
+}
 
 impl PreservationViolation {
     /// A stable `snake_case` name of the violation for machine-readable output (the census).
@@ -137,10 +180,12 @@ impl PreservationViolation {
     pub fn kind(&self) -> &'static str {
         match self {
             Self::Cancelled => "cancelled",
+            Self::GeometryIncomplete(_) => "geometry_incomplete",
             Self::AtSurfaces { inner, .. } => inner.kind(),
-            Self::InvalidBaseline(_) => "invalid_baseline",
+            Self::InvalidBaseline(_) | Self::BaselineSolve(_) => "invalid_baseline",
+            Self::TargetResolution(_) => "target_resolution",
             Self::Relation(_) => "relation",
-            Self::CandidateTopology(_) => "candidate_topology",
+            Self::CandidateTopology(_) | Self::CandidateSolve(_) => "candidate_topology",
             Self::StaleCandidate => "stale_candidate",
             Self::DetachedJunction(_) => "detached_junction",
             Self::LostFacet(_) => "lost_facet",
@@ -397,9 +442,10 @@ pub(crate) fn solve_checked_controlled(
         return Err(PreservationViolation::Cancelled);
     }
     let solved = design.solve_with(control).map_err(|e| match e {
-        crate::design::DesignSolveError::Solve(
-            pleochroma::geometry::meet_solver::SolveError::Cancelled,
-        ) => PreservationViolation::Cancelled,
+        error if error.is_cancelled() => PreservationViolation::Cancelled,
+        crate::design::DesignSolveError::Solve(error) => {
+            PreservationViolation::BaselineSolve(error)
+        }
         other => PreservationViolation::InvalidBaseline(other.to_string()),
     })?;
     if solved.len() != design.tiers.len()

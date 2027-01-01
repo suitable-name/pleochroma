@@ -40,7 +40,7 @@ pub(super) fn candidate_row(line: &CandidateLine) -> OptimizeCandidateRow {
     }
 }
 
-/// An sRGB triple as the opaque Slint colour the swatches draw.
+/// An sRGB triple as the opaque Slint color the swatches draw.
 pub(super) const fn srgb_color([red, green, blue]: [u8; 3]) -> slint::Color {
     slint::Color::from_rgb_u8(red, green, blue)
 }
@@ -97,6 +97,7 @@ mod tests {
             name: "P2".to_string(),
             angle_deg: -41.0,
             driven,
+            keeps_target: false,
             min_deg: -46.0,
             max_deg: -36.0,
         }
@@ -195,6 +196,7 @@ mod tests {
             name: "C1".to_string(),
             angle_deg: 34.5,
             driven: false,
+            keeps_target: false,
             min_deg: 29.5,
             max_deg: 39.5,
         };

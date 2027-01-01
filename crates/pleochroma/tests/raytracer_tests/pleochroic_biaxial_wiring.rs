@@ -11,7 +11,7 @@ use pleochroma::{
     optics::{
         birefringence::{AbsorptionTensor3, BirefringenceParams, effective_pleochroic_alpha},
         materials::GemMaterial,
-        raytracer::{LightingPreset, Ray, hash_u32, trace_spectral_ray},
+        raytracer::{LightingPreset, Ray, TraceRay, hash_u32, trace_spectral_ray},
     },
 };
 
@@ -32,13 +32,15 @@ fn all_builtin_materials_render_finite_through_pleochroic_absorption() {
     for material in GemMaterial::all_materials() {
         for seed in [1u32, 2, 42, 4242] {
             let xyz = trace_spectral_ray(
-                ray,
+                TraceRay {
+                    initial_ray: ray,
+                    max_bounces: 12,
+                    environment: LightingPreset::RingLights.studio(1.0, 0.85, 0.95),
+                    rng_seed: seed,
+                    hero_rand: pleochroma::optics::raytracer::unit_from_u32(hash_u32(seed)),
+                },
                 &planes,
                 &material,
-                12,
-                LightingPreset::RingLights.studio(1.0, 0.85, 0.95),
-                seed,
-                (hash_u32(seed) as f32) / 4_294_967_295.0,
                 None,
             );
             assert!(
@@ -78,26 +80,15 @@ fn sapphire_pleochroic_absorption_still_attenuates_end_to_end() {
     let mut sum_colorless = Vec3::ZERO;
     for i in 0..SAMPLES {
         let seed = hash_u32(0xC0FF_EE00 ^ hash_u32(i));
-        sum_absorbing += trace_spectral_ray(
-            ray,
-            &planes,
-            &sapphire,
-            12,
-            LightingPreset::RingLights.studio(1.0, 0.85, 0.95),
-            seed,
-            (hash_u32(seed) as f32) / 4_294_967_295.0,
-            None,
-        );
-        sum_colorless += trace_spectral_ray(
-            ray,
-            &planes,
-            &sapphire_colorless,
-            12,
-            LightingPreset::RingLights.studio(1.0, 0.85, 0.95),
-            seed,
-            (hash_u32(seed) as f32) / 4_294_967_295.0,
-            None,
-        );
+        let trace_ray = TraceRay {
+            initial_ray: ray,
+            max_bounces: 12,
+            environment: LightingPreset::RingLights.studio(1.0, 0.85, 0.95),
+            rng_seed: seed,
+            hero_rand: pleochroma::optics::raytracer::unit_from_u32(hash_u32(seed)),
+        };
+        sum_absorbing += trace_spectral_ray(trace_ray, &planes, &sapphire, None);
+        sum_colorless += trace_spectral_ray(trace_ray, &planes, &sapphire_colorless, None);
     }
     let luma_absorbing = sum_absorbing.y;
     let luma_colorless = sum_colorless.y;
@@ -147,6 +138,8 @@ fn tanzanite_biaxial_eigenmodes_diverge_from_uniaxial_fallback_off_axis() {
     );
 }
 
+/// Pinned platform stated below, hex output through `assert_golden`.
+///
 /// Non-biaxial materials (cubic or uniaxial) must render bit for bit as pinned, so the biaxial
 /// refraction wiring cannot change them. The pins are literal `f32` bit patterns (`to_bits()`).
 /// They cover two cubic materials (Diamond, Cubic Zirconia) and three uniaxial ones with
@@ -154,7 +147,7 @@ fn tanzanite_biaxial_eigenmodes_diverge_from_uniaxial_fallback_off_axis() {
 /// pleochroism) and Synthetic Moissanite (hexagonal, the strongest birefringence in the
 /// catalogue).
 #[test]
-fn non_biaxial_materials_render_is_pinned_to_current_post_chapter_04_values() {
+fn non_biaxial_materials_render_is_pinned_bit_for_bit() {
     const SEED: u32 = 1;
 
     let planes = StandardGemCuts::standard_round_brilliant();
@@ -169,17 +162,12 @@ fn non_biaxial_materials_render_is_pinned_to_current_post_chapter_04_values() {
     // are expected to move whenever the uniaxial Fresnel/absorption/exit-splitting
     // machinery changes.
     //
-    // The golden reflects three things:
-    // (1) `color::cie1931` uses the tabulated CIE 1931 2-degree observer, not the Wyman,
-    //     Sloan and Shirley Gaussian fit. This moves every isotropic row.
-    // (2) `raytracer::absorption` takes pleochroic absorption from the geometric assigned-mode
-    //     alpha (`birefringence::assigned_mode_alpha`), not the Stokes degree-of-polarization
-    //     heuristic.
-    // (3) The Mueller frame-rotation mirror fix (`polarization.rs`) sets the oblique uniaxial
-    //     rows: corundum absorbs the assigned mode's true E-field, so the mirrored oblique paths
-    //     are brighter than an unmirrored frame would give. Other candidates were ruled out by
-    //     toggle or proof: mode re-coupling, the TIR guard, exit splitting, the observer, the
-    //     backdrop, the RNG streams and the studio lighting.
+    // The golden depends on three parts of the code:
+    // (1) `color::cie1931`: the tabulated CIE 1931 2-degree observer (every row).
+    // (2) `raytracer::absorption`: pleochroic absorption from the geometric assigned-mode alpha
+    //     (`birefringence::assigned_mode_alpha`).
+    // (3) The mirrored Mueller frame rotation of `polarization.rs` (the oblique uniaxial rows):
+    //     corundum absorbs the assigned mode's true E-field.
     //
     // The values are drift detectors captured from the code's output, not verified physics. An
     // independent check would need a single-wavelength Beer-Lambert case: one channel through a
@@ -188,19 +176,19 @@ fn non_biaxial_materials_render_is_pinned_to_current_post_chapter_04_values() {
     //
     // The bits are for the optimised test profile (`[profile.test.package.pleochroma]`): the
     // studio sampler rounds a few ULP differently in unoptimised builds. They hold on the
-    // pinned platform only (Windows, MSVC toolchain); another toolchain or libm can move them
+    // pinned platform only (x86_64 Linux with glibc); another toolchain or libm can move them
     // by a few ULP without any physics change.
     let golden: &[(&str, u32, u32, u32)] = &[
         ("Diamond", 0x3F1D_28F1, 0x3F1B_88A3, 0x3F1F_C34B),
-        ("Cubic Zirconia", 0x3FDA_E1B5, 0x3FD1_A482, 0x4018_44F6),
+        ("Cubic Zirconia", 0x3FDA_E1B3, 0x3FD1_A480, 0x4018_44F7),
         // Per material, the x, y and z bits of the same ray and seed.
-        ("Sapphire", 0x3B2E_2DF7, 0x3AD8_490D, 0x3C4E_B2F6),
-        ("Ruby", 0x3BDE_F2D1, 0x3B50_5ABE, 0x38F3_B91E),
+        ("Sapphire", 0x3B5B_BAFC, 0x3B08_499C, 0x3C82_7479),
+        ("Ruby", 0x3C0C_1612, 0x3B82_F9EA, 0x3919_4F4B),
         (
             "Synthetic Moissanite",
-            0x3E9B_3BAE,
-            0x3E98_983B,
-            0x3ED9_ECB8,
+            0x3F94_1F4A,
+            0x3F8E_5943,
+            0x400E_77C3,
         ),
     ];
 
@@ -211,13 +199,15 @@ fn non_biaxial_materials_render_is_pinned_to_current_post_chapter_04_values() {
         let material = GemMaterial::by_name(name)
             .unwrap_or_else(|| panic!("{name} must be a built-in material"));
         let xyz = trace_spectral_ray(
-            ray,
+            TraceRay {
+                initial_ray: ray,
+                max_bounces: 12,
+                environment: LightingPreset::RingLights.studio(1.0, 0.85, 0.95),
+                rng_seed: SEED,
+                hero_rand: pleochroma::optics::raytracer::unit_from_u32(hash_u32(SEED)),
+            },
             &planes,
             &material,
-            12,
-            LightingPreset::RingLights.studio(1.0, 0.85, 0.95),
-            SEED,
-            (hash_u32(SEED) as f32) / 4_294_967_295.0,
             None,
         );
         assert!(xyz.is_finite(), "{name} traced to a non-finite {xyz:?}");
@@ -270,26 +260,15 @@ fn biaxial_materials_measurably_differ_from_uniaxial_fallback_in_refraction() {
         let mut sum_fallback = Vec3::ZERO;
         for i in 0..samples {
             let seed = i.wrapping_mul(7919).wrapping_add(13);
-            sum_biaxial += trace_spectral_ray(
-                ray,
-                &planes,
-                &biaxial,
-                12,
-                LightingPreset::RingLights.studio(1.0, 0.85, 0.95),
-                seed,
-                (hash_u32(seed) as f32) / 4_294_967_295.0,
-                None,
-            );
-            sum_fallback += trace_spectral_ray(
-                ray,
-                &planes,
-                &uniaxial_fallback,
-                12,
-                LightingPreset::RingLights.studio(1.0, 0.85, 0.95),
-                seed,
-                (hash_u32(seed) as f32) / 4_294_967_295.0,
-                None,
-            );
+            let trace_ray = TraceRay {
+                initial_ray: ray,
+                max_bounces: 12,
+                environment: LightingPreset::RingLights.studio(1.0, 0.85, 0.95),
+                rng_seed: seed,
+                hero_rand: pleochroma::optics::raytracer::unit_from_u32(hash_u32(seed)),
+            };
+            sum_biaxial += trace_spectral_ray(trace_ray, &planes, &biaxial, None);
+            sum_fallback += trace_spectral_ray(trace_ray, &planes, &uniaxial_fallback, None);
         }
         let avg_biaxial = sum_biaxial / samples as f32;
         let avg_fallback = sum_fallback / samples as f32;

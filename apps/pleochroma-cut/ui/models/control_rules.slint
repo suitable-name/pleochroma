@@ -1,0 +1,54 @@
+// Layout arithmetic of shared controls, kept as pure functions so the component that draws it and
+// a test read the same numbers.
+export global ControlRules {
+    // Cut Mode's step strip: how many step cells fit in `w` beside the strip's text (`text_w`),
+    // without the "..." cells (`fit_plain`) and with both (`fit_marked`, each `mark_w` wide). A
+    // cell is 30px wide at least, with 4px of gap; the strip never shows fewer than 3 cells.
+    public pure function fit_plain(w: length, text_w: length) -> int {
+        return Math.max(3, Math.min(20, Math.floor((w - text_w - 12px + 4px) / 34px)));
+    }
+
+    public pure function fit_marked(w: length, text_w: length, mark_w: length) -> int {
+        return Math.max(3, Math.min(18, Math.floor((w - text_w - 12px - 2 * (mark_w + 4px) + 4px) / 34px)));
+    }
+
+    // The first cell of a window of `vis` of `n` cells that keeps step `step` near its middle.
+    public pure function strip_start(step: int, vis: int, n: int) -> int {
+        return Math.clamp(step - Math.floor(vis / 2), 0, Math.max(0, n - vis));
+    }
+
+    // The typing pause of the tier builder's angle field: the number is built once it has rested
+    // for `pause_ms`. The timer ticks every `pause_tick_ms`; a key sets the idle time back to zero
+    // (the restart), a tick adds one tick, and the build fires once the field is dirty and idle.
+    public pure function pause_tick_ms() -> int { return 50; }
+    public pure function pause_ms() -> int { return 600; }
+    public pure function pause_idle(idle: int, key_typed: bool) -> int {
+        return key_typed ? 0 : idle + root.pause_tick_ms();
+    }
+    public pure function pause_fires(idle: int, dirty: bool) -> bool {
+        return dirty && idle >= root.pause_ms();
+    }
+
+    // The merge-partner list of the tier builder shows at most `partner_rows_shown` rows; the rest
+    // scrolls, so Merge and Cancel stay in reach in a window 480 px high.
+    public pure function partner_rows_shown() -> int { return 5; }
+    public pure function partner_list_height(count: int) -> length {
+        return Math.min(count, root.partner_rows_shown()) * 26px;
+    }
+
+    // Where a scroll area's `content-y` must be so that what lies from `top` to `top + height` shows.
+    public pure function reveal_y(top: length, height: length, y: length, visible: length) -> length {
+        return top < -y ? -top : (top + height > -y + visible ? visible - top - height : y);
+    }
+
+    // `content-y` after the page was scrolled by `steps` presses of Down (less than 0: Up).
+    public pure function scrolled_y(y: length, steps: int, visible: length, content: length) -> length {
+        return Math.max(Math.min(y - steps * 60px, 0px), Math.min(0px, visible - content));
+    }
+
+    // Where the list's `content-y` must be for row `partner` to be fully shown, given where it is
+    // now (`y`, zero or negative) and `count` rows.
+    public pure function partner_scroll_y(partner: int, y: length, count: int) -> length {
+        return root.reveal_y(partner * 26px, 26px, y, root.partner_list_height(count));
+    }
+}

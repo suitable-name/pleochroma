@@ -23,7 +23,7 @@ use crate::{
 };
 use glam::Vec3;
 
-use super::{SHADER_SRC, UlpAccumulator, UlpCheckResult};
+use super::{InCheck, SHADER_SRC, SelfCheck, UlpAccumulator, UlpCheckResult};
 
 /// The budget for the closed-form pieces (lobe, TIS, albedo lookups, decoders).
 const SURFACE_ULP_BUDGET: u32 = 1024;
@@ -50,7 +50,7 @@ fn dispatch<C: bytemuck::Pod>(
     bindings: (u32, u32),
     out_floats: usize,
     with_table: bool,
-) -> Vec<f32> {
+) -> SelfCheck<Vec<f32>> {
     let total = cases.len();
     let in_buf = compute::upload(&ctx.device, entry, cases, wgpu::BufferUsages::STORAGE);
     let out_buf = compute::zeroed_buffer::<f32>(
@@ -59,16 +59,19 @@ fn dispatch<C: bytemuck::Pod>(
         total * out_floats,
         wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
     );
-    let table_buf = compute::upload(
-        &ctx.device,
-        "surface compensation table",
-        compensation::table_values(),
-        wgpu::BufferUsages::STORAGE,
-    );
+    // The table buffer is built only for the entries that bind it.
+    let table_buf = with_table.then(|| {
+        compute::upload(
+            &ctx.device,
+            "surface compensation table",
+            compensation::table_values(),
+            wgpu::BufferUsages::STORAGE,
+        )
+    });
     let pipeline = compute::create_compute_pipeline(&ctx.device, entry, SHADER_SRC, entry);
     let mut entries = vec![(bindings.0, &in_buf), (bindings.1, &out_buf)];
-    if with_table {
-        entries.push((116, &table_buf));
+    if let Some(table) = &table_buf {
+        entries.push((116, table));
     }
     let bind_group = compute::bind_buffers(&ctx.device, entry, &pipeline, &entries);
     let workgroups = u32::try_from(total)
@@ -80,8 +83,9 @@ fn dispatch<C: bytemuck::Pod>(
         &pipeline,
         &bind_group,
         (workgroups, 1, 1),
-    );
-    compute::readback(&ctx.device, &ctx.queue, &out_buf, total * out_floats)
+    )
+    .in_check("surface::readback")?;
+    ctx.checked_readback(&out_buf, total * out_floats, "surface::readback")
 }
 
 /// Records an exact (integer or flag) comparison as `0` against `0` or `1`.
@@ -98,6 +102,15 @@ fn record_exact<C: Clone>(
 
 const fn flag(value: bool) -> f32 {
     if value { 1.0 } else { 0.0 }
+}
+
+/// The angle field of a packed word in degrees whether or not the Custom Angle bit is set: what
+/// the shader's `surf_custom_angle_deg` returns. With the bit set it is
+/// `FacetSurface::custom_angle_deg`.
+fn custom_angle_field_deg(word: u32) -> f32 {
+    FacetSurface::from_packed(word)
+        .custom_angle_deg()
+        .unwrap_or(((word >> 20) & 0x3ff) as f32 * (180.0 / 1023.0))
 }
 
 fn unit(x: f32, y: f32, z: f32) -> [f32; 3] {
@@ -178,10 +191,15 @@ fn lobe_cases() -> Vec<SurfLobeCase> {
 /// # Panics
 ///
 /// Panics if the number of cases does not fit in `u32`, which the fixed case table never reaches.
-#[must_use]
-pub fn run_surface_lobe(ctx: &crate::renderer::gpu::GpuContext) -> UlpCheckResult<SurfLobeCase> {
+/// # Errors
+///
+/// A [`SelfCheckError`](crate::renderer::gpu::self_check_error::SelfCheckError) naming the check
+/// when the dispatch or the readback fails or the context recorded a GPU failure.
+pub fn run_surface_lobe(
+    ctx: &crate::renderer::gpu::GpuContext,
+) -> SelfCheck<UlpCheckResult<SurfLobeCase>> {
     let cases = lobe_cases();
-    let gpu = dispatch(ctx, "surf_lobe_main", &cases, (110, 111), 8, false);
+    let gpu = dispatch(ctx, "surf_lobe_main", &cases, (110, 111), 8, false)?;
     let mut acc = UlpAccumulator::new(
         "surface GGX lobe (d, lambda, g1, g2, visible density, VNDF sample)",
         SURFACE_ULP_BUDGET,
@@ -210,7 +228,7 @@ pub fn run_surface_lobe(ctx: &crate::renderer::gpu::GpuContext) -> UlpCheckResul
             acc.record(case, name, expected, gpu[idx * 8 + slot]);
         }
     }
-    acc.finish()
+    Ok(acc.finish())
 }
 
 // ---------------------------------------------------------------------------------
@@ -259,10 +277,14 @@ fn tis_cases() -> Vec<SurfTisCase> {
 /// # Panics
 ///
 /// Panics if the number of cases does not fit in `u32`, which the fixed case table never reaches.
-#[must_use]
-pub fn run_surface_tis(ctx: &crate::renderer::gpu::GpuContext) -> UlpCheckResult<SurfTisCase> {
+/// # Errors
+///
+/// As [`run_surface_lobe`].
+pub fn run_surface_tis(
+    ctx: &crate::renderer::gpu::GpuContext,
+) -> SelfCheck<UlpCheckResult<SurfTisCase>> {
     let cases = tis_cases();
-    let gpu = dispatch(ctx, "surf_tis_main", &cases, (112, 113), 4, false);
+    let gpu = dispatch(ctx, "surf_tis_main", &cases, (112, 113), 4, false)?;
     let mut acc = UlpAccumulator::new(
         "surface TIS (reflection, transmission, halo alpha, Fresnel)",
         SURFACE_ULP_BUDGET,
@@ -285,7 +307,7 @@ pub fn run_surface_tis(ctx: &crate::renderer::gpu::GpuContext) -> UlpCheckResult
             acc.record(case, name, expected, gpu[idx * 4 + slot]);
         }
     }
-    acc.finish()
+    Ok(acc.finish())
 }
 
 // ---------------------------------------------------------------------------------
@@ -448,10 +470,14 @@ fn machine_of(case: &SurfWordCase) -> FacetingMachine {
 /// # Panics
 ///
 /// Panics if the number of cases does not fit in `u32`, which the fixed case table never reaches.
-#[must_use]
-pub fn run_surface_word(ctx: &crate::renderer::gpu::GpuContext) -> UlpCheckResult<SurfWordCase> {
+/// # Errors
+///
+/// As [`run_surface_lobe`].
+pub fn run_surface_word(
+    ctx: &crate::renderer::gpu::GpuContext,
+) -> SelfCheck<UlpCheckResult<SurfWordCase>> {
     let cases = word_cases();
-    let gpu = dispatch(ctx, "surf_word_main", &cases, (114, 115), 12, false);
+    let gpu = dispatch(ctx, "surf_word_main", &cases, (114, 115), 12, false)?;
     let mut acc = UlpAccumulator::new(
         "surface packed word (decoders, floor, sweep angle, scratch direction)",
         SURFACE_ULP_BUDGET,
@@ -475,9 +501,14 @@ pub fn run_surface_word(ctx: &crate::renderer::gpu::GpuContext) -> UlpCheckResul
         acc.record(case, "rq_nm", surface.rq_nm(), out[1]);
         acc.record(case, "ground_alpha", surface.ground_alpha(), out[2]);
         acc.record(case, "anisotropy", surface.anisotropy(), out[3]);
-        if let Some(custom) = surface.custom_angle_deg() {
-            acc.record(case, "custom_angle", custom, out[4]);
-        }
+        // The decoder runs for every word, so a word without the Custom Angle bit is checked
+        // too: its field must decode the same as on the CPU.
+        acc.record(
+            case,
+            "custom_angle",
+            custom_angle_field_deg(case.word),
+            out[4],
+        );
         acc.record_with_floor(case, "scratch_angle", angle, out[5], ANGLE_ABS_FLOOR_DEG);
         acc.record_with_floor(case, "across.x", across.x, out[6], DIRECTION_ABS_FLOOR);
         acc.record_with_floor(case, "across.y", across.y, out[7], DIRECTION_ABS_FLOOR);
@@ -504,7 +535,7 @@ pub fn run_surface_word(ctx: &crate::renderer::gpu::GpuContext) -> UlpCheckResul
             out[11],
         );
     }
-    acc.finish()
+    Ok(acc.finish())
 }
 
 // ---------------------------------------------------------------------------------
@@ -558,12 +589,14 @@ fn albedo_cases() -> Vec<SurfAlbedoCase> {
 /// # Panics
 ///
 /// Panics if the number of cases does not fit in `u32`, which the fixed case table never reaches.
-#[must_use]
+/// # Errors
+///
+/// As [`run_surface_lobe`].
 pub fn run_surface_albedo(
     ctx: &crate::renderer::gpu::GpuContext,
-) -> UlpCheckResult<SurfAlbedoCase> {
+) -> SelfCheck<UlpCheckResult<SurfAlbedoCase>> {
     let cases = albedo_cases();
-    let gpu = dispatch(ctx, "surf_albedo_main", &cases, (117, 118), 1, true);
+    let gpu = dispatch(ctx, "surf_albedo_main", &cases, (117, 118), 1, true)?;
     let mut acc = UlpAccumulator::new(
         "surface ground albedo (trilinear table lookup)",
         SURFACE_ULP_BUDGET,
@@ -573,7 +606,7 @@ pub fn run_surface_albedo(
         let expected = compensation::ground_albedo(case.alpha, case.cos_i, case.eta_rel);
         acc.record_with_floor(case, "albedo", expected, gpu[idx], ALBEDO_ABS_FLOOR);
     }
-    acc.finish()
+    Ok(acc.finish())
 }
 
 // ---------------------------------------------------------------------------------
@@ -604,10 +637,6 @@ pub struct SurfGroundCase {
 
 const _: () = assert!(size_of::<SurfGroundCase>() == 96);
 
-#[expect(
-    clippy::suboptimal_flops,
-    reason = "the WGSL twin and the pinned goldens use this exact arithmetic"
-)]
 fn ground_cases() -> Vec<SurfGroundCase> {
     let normal = Vec3::new(0.2, 0.9, 0.3).normalize();
     let tangent = normal.cross(Vec3::X).normalize();
@@ -641,9 +670,11 @@ fn ground_cases() -> Vec<SurfGroundCase> {
                     // An anisotropic lobe depends on the azimuth the noise basis picks.
                     continue;
                 }
-                let sin_i = (1.0 - cos_i * cos_i).sqrt();
-                let k_in = (tangent * sin_i - normal * cos_i).normalize();
-                let sin2_t = (n1 / n2) * (n1 / n2) * (1.0 - cos_i * cos_i);
+                // The host builds these inputs; both sides read the same values.
+                let sin_sq_incident = cos_i.mul_add(-cos_i, 1.0);
+                let sin_incident = sin_sq_incident.sqrt();
+                let k_in = (tangent * sin_incident - normal * cos_i).normalize();
+                let sin2_t = (n1 / n2) * (n1 / n2) * sin_sq_incident;
                 let mirror = k_in - 2.0 * k_in.dot(normal) * normal;
                 for (d, &(u1, u2, u_branch)) in draws.iter().enumerate() {
                     let reflect_eval = (l + d) % 2 == 0;
@@ -684,12 +715,14 @@ fn ground_cases() -> Vec<SurfGroundCase> {
 /// # Panics
 ///
 /// Panics if the number of cases does not fit in `u32`, which the fixed case table never reaches.
-#[must_use]
+/// # Errors
+///
+/// As [`run_surface_lobe`].
 pub fn run_surface_ground(
     ctx: &crate::renderer::gpu::GpuContext,
-) -> UlpCheckResult<SurfGroundCase> {
+) -> SelfCheck<UlpCheckResult<SurfGroundCase>> {
     let cases = ground_cases();
-    let gpu = dispatch(ctx, "surf_ground_main", &cases, (119, 120), 12, true);
+    let gpu = dispatch(ctx, "surf_ground_main", &cases, (119, 120), 12, true)?;
     let mut acc = UlpAccumulator::new(
         "surface ground event (VNDF sample, weight, pdf, eval)",
         GROUND_ULP_BUDGET,
@@ -746,5 +779,8 @@ pub fn run_surface_ground(
             acc.record(case, "eval_pdf", eval.pdf, out[11]);
         }
     }
-    acc.finish()
+    Ok(acc.finish())
 }
+
+#[cfg(test)]
+mod tests;

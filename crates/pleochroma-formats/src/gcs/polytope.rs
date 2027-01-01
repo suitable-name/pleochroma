@@ -6,12 +6,22 @@
 //! half-space in input order (Sutherland-Hodgman). No hashing, no sorting by
 //! floating-point keys: the output depends only on the input order.
 
+use super::write::WriteObserver;
+
 /// Points within this signed distance outside a half-space count as inside, for a
 /// solid of reach 1 (see [`polytope_faces`]: the tolerance scales with the reach).
 const CLIP_EPS: f64 = 1e-10;
 
 /// Consecutive polygon points closer than this are merged, for a solid of reach 1.
 pub(super) const MERGE_EPS: f64 = 1e-9;
+
+/// The clipping is repeated at the solid's own size while that size is under this fraction of
+/// the one the tolerances came from.
+const SETTLED_FRACTION: f64 = 0.25;
+
+/// The most clipping passes. Each one that does not settle shrinks the size by many orders of
+/// magnitude; a solid still unsettled after them is too small to resolve and reads as empty.
+const MAX_SIZE_PASSES: usize = 8;
 
 /// One half-space `normal·x <= offset` with a unit `normal`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -124,44 +134,86 @@ fn merge_close_points(polygon: Vec<[f64; 3]>, eps: f64) -> Vec<[f64; 3]> {
     if out.len() < 3 { Vec::new() } else { out }
 }
 
+/// Every half-space's square clipped by all the others, with tolerances for a solid of `size`.
+fn clipped_faces(
+    planes: &[HalfSpace],
+    size: f64,
+    observer: &mut impl WriteObserver,
+) -> Vec<Vec<[f64; 3]>> {
+    let (half, clip_eps) = (1e3 * size, CLIP_EPS * size);
+    planes
+        .iter()
+        .enumerate()
+        .map(|(k, &plane)| {
+            let mut polygon = start_square(plane, half);
+            for (j, &other) in planes.iter().enumerate() {
+                if polygon.is_empty() {
+                    break;
+                }
+                if j != k {
+                    observer.clip();
+                    polygon = clip_polygon(&polygon, other, clip_eps);
+                }
+            }
+            polygon
+        })
+        .collect()
+}
+
+/// The largest coordinate magnitude of any polygon point, `0` without points.
+fn farthest(faces: &[Vec<[f64; 3]>]) -> f64 {
+    faces
+        .iter()
+        .flatten()
+        .flatten()
+        .copied()
+        .map(f64::abs)
+        .fold(0.0_f64, f64::max)
+}
+
 /// The faces of `∩ {n_k·x <= d_k}`: one polygon per half-space, in input order,
 /// counter-clockwise about its outward normal. A half-space that does not touch the
 /// polytope (a redundant plane) gets an empty polygon.
 ///
-/// The starting square and both tolerances scale with the largest `|offset|` (at least
-/// 1), so a solid far from unit size is clipped and merged at its own resolution.
+/// The starting square and both tolerances scale with the solid's size: first the largest
+/// `|offset|` (at least 1), then, when the solid turns out much smaller than that, its own
+/// largest coordinate. So a solid far from unit size is clipped and merged at its own
+/// resolution, also when a redundant plane lies far outside it.
 ///
 /// # Errors
 ///
 /// [`PolytopeError::Unbounded`] when the half-spaces do not enclose a bounded
 /// solid, [`PolytopeError::Empty`] when they have an empty intersection.
 ///
-/// `Unbounded` means a face point lies beyond `0.5·half = 500·reach`: a bounded solid with
+/// `Unbounded` means a face point lies beyond `0.5·half = 500·size`: a bounded solid with
 /// a vertex farther out (nearly parallel planes) is reported `Unbounded` as well.
-pub(super) fn polytope_faces(planes: &[HalfSpace]) -> Result<Vec<Vec<[f64; 3]>>, PolytopeError> {
-    let reach = planes
+pub(super) fn polytope_faces(
+    planes: &[HalfSpace],
+    observer: &mut impl WriteObserver,
+) -> Result<Vec<Vec<[f64; 3]>>, PolytopeError> {
+    let mut size = planes
         .iter()
         .map(|p| p.offset.abs())
         .fold(1.0_f64, f64::max);
-    let half = 1e3 * reach;
-    let (clip_eps, merge_eps) = (CLIP_EPS * reach, MERGE_EPS * reach);
-    let mut faces = Vec::with_capacity(planes.len());
-    for (k, &plane) in planes.iter().enumerate() {
-        let mut polygon = start_square(plane, half);
-        for (j, &other) in planes.iter().enumerate() {
-            if j != k && !polygon.is_empty() {
-                polygon = clip_polygon(&polygon, other, clip_eps);
-            }
+    let mut clipped = clipped_faces(planes, size, observer);
+    for _ in 1..MAX_SIZE_PASSES {
+        let reach = farthest(&clipped);
+        if reach <= 0.0 || reach >= SETTLED_FRACTION * size {
+            break;
         }
-        let polygon = merge_close_points(polygon, merge_eps);
-        if polygon
-            .iter()
-            .any(|p| p.iter().any(|c| c.abs() > 0.5 * half))
-        {
-            return Err(PolytopeError::Unbounded);
-        }
-        faces.push(polygon);
+        size = reach;
+        clipped = clipped_faces(planes, size, observer);
     }
+    let (half, merge_eps) = (1e3 * size, MERGE_EPS * size);
+    // Judged before merging: an open solid never settles, so its tolerance is coarse enough
+    // to merge a narrow face away, and the set would read as empty.
+    if farthest(&clipped) > 0.5 * half {
+        return Err(PolytopeError::Unbounded);
+    }
+    let faces: Vec<_> = clipped
+        .into_iter()
+        .map(|polygon| merge_close_points(polygon, merge_eps))
+        .collect();
     if faces.iter().all(Vec::is_empty) {
         return Err(PolytopeError::Empty);
     }
@@ -202,7 +254,7 @@ mod tests {
         .iter()
         .map(|&n| half_space(n, 1.0))
         .collect();
-        let faces = polytope_faces(&planes).expect("a cube is bounded");
+        let faces = polytope_faces(&planes, &mut ()).expect("a cube is bounded");
         assert_eq!(faces.len(), 6);
         for (face, plane) in faces.iter().zip(&planes) {
             assert_eq!(face.len(), 4);
@@ -210,6 +262,39 @@ mod tests {
             for p in face {
                 assert!((dot(plane.normal, *p) - 1.0).abs() < 1e-9);
                 assert!(p.iter().all(|c| (c.abs() - 1.0).abs() < 1e-9));
+            }
+        }
+    }
+
+    /// A cube far below or above unit size has the six quadrilaterals of
+    /// the unit cube. Fails when the size is floored at 1 or the merge tolerance is
+    /// absolute: the faces of the `1e-10` cube collapse. A redundant plane far outside the
+    /// small cube must not bring the collapse back.
+    #[test]
+    fn a_cube_of_any_size_has_the_faces_of_the_unit_cube() {
+        let normals = [
+            [1.0, 0.0, 0.0],
+            [-1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, -1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, -1.0],
+        ];
+        for (d, redundant) in [(1.0, false), (1e-10, false), (1e5, false), (1e-10, true)] {
+            let mut planes: Vec<HalfSpace> = normals.iter().map(|&n| half_space(n, d)).collect();
+            if redundant {
+                planes.push(half_space([1.0, 1.0, 1.0], 1.0));
+            }
+            let faces = polytope_faces(&planes, &mut ()).expect("a cube is bounded");
+            assert_eq!(faces.len(), planes.len());
+            assert!(faces[6..].iter().all(Vec::is_empty), "half extent {d}");
+            for (face, plane) in faces.iter().take(6).zip(&planes) {
+                assert_eq!(face.len(), 4, "half extent {d}: {face:?}");
+                assert!(is_ccw(face, plane.normal), "half extent {d}");
+                for p in face {
+                    assert!((dot(plane.normal, *p) / d - 1.0).abs() < 1e-9);
+                    assert!(p.iter().all(|c| (c.abs() / d - 1.0).abs() < 1e-9), "{p:?}");
+                }
             }
         }
     }
@@ -224,7 +309,7 @@ mod tests {
                 }
             }
         }
-        let faces = polytope_faces(&planes).expect("an octahedron is bounded");
+        let faces = polytope_faces(&planes, &mut ()).expect("an octahedron is bounded");
         for (face, plane) in faces.iter().zip(&planes) {
             assert_eq!(face.len(), 3, "{face:?}");
             assert!(is_ccw(face, plane.normal));
@@ -237,20 +322,63 @@ mod tests {
         }
     }
 
+    /// The clip and merge tolerances scale with the solid's reach, so an octahedron
+    /// a million times larger than the unit one still has triangular faces (an absolute
+    /// `1e-10` is below the float resolution there and leaves rounding-size slivers).
+    #[test]
+    fn tolerances_scale_with_the_reach_of_the_solid() {
+        for reach in [1e3, 1e6, 1e8] {
+            let mut planes = Vec::new();
+            for sx in [1.0, -1.0] {
+                for sy in [1.0, -1.0] {
+                    for sz in [1.0, -1.0] {
+                        planes.push(half_space([sx, sy, sz], reach * 3.0_f64.sqrt().recip()));
+                    }
+                }
+            }
+            let faces = polytope_faces(&planes, &mut ()).expect("an octahedron is bounded");
+            for (face, plane) in faces.iter().zip(&planes) {
+                assert_eq!(face.len(), 3, "reach {reach}: {face:?}");
+                assert!(is_ccw(face, plane.normal), "reach {reach}");
+            }
+        }
+    }
+
     #[test]
     fn open_and_empty_sets_are_errors() {
         let open = [
             half_space([1.0, 0.0, 0.0], 1.0),
             half_space([0.0, 1.0, 0.0], 1.0),
         ];
-        assert_eq!(polytope_faces(&open), Err(PolytopeError::Unbounded));
+        assert_eq!(
+            polytope_faces(&open, &mut ()),
+            Err(PolytopeError::Unbounded)
+        );
         let empty = [
             half_space([1.0, 0.0, 0.0], -1.0),
             half_space([-1.0, 0.0, 0.0], -1.0),
         ];
-        assert_eq!(polytope_faces(&empty), Err(PolytopeError::Empty));
+        assert_eq!(polytope_faces(&empty, &mut ()), Err(PolytopeError::Empty));
     }
 
+    /// An open prism narrower than the merge tolerance of its starting size is open, not
+    /// empty. Fails when the reach is judged on the merged faces, which are all gone here.
+    #[test]
+    fn a_narrow_open_prism_is_unbounded() {
+        let sides = [
+            [1.0, 0.0, 0.0],
+            [-1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, -1.0, 0.0],
+        ]
+        .map(|n| half_space(n, 1e-10));
+        assert_eq!(
+            polytope_faces(&sides, &mut ()),
+            Err(PolytopeError::Unbounded)
+        );
+    }
+
+    /// A plane that does not touch the solid keeps its slot as an empty face.
     #[test]
     fn a_redundant_plane_gets_an_empty_face() {
         let mut planes: Vec<HalfSpace> = [
@@ -265,7 +393,9 @@ mod tests {
         .map(|&n| half_space(n, 1.0))
         .collect();
         planes.push(half_space([1.0, 1.0, 1.0], 5.0));
-        let faces = polytope_faces(&planes).expect("bounded");
+        let faces = polytope_faces(&planes, &mut ()).expect("bounded");
+        assert_eq!(faces.len(), planes.len(), "every plane keeps its slot");
         assert_eq!(faces[6].len(), 0);
+        assert!(faces[..6].iter().all(|face| face.len() == 4));
     }
 }

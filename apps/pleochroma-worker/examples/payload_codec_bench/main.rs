@@ -21,7 +21,7 @@ mod simulate;
 
 use data::{DataSet, generate, to_rgba8, zero_fraction};
 use link::{Model, Rank};
-use measure::{Candidate, Frame, Record, measure};
+use measure::{Candidate, Frame, Probe, Record, WallClock, measure};
 use pleochroma_net::messages::adaptive::TIERS_MBPS;
 use std::{error::Error, path::PathBuf};
 
@@ -60,9 +60,11 @@ FLAGS:
                             cores with the tracer (cpu threads shared), set F below 1 and
                             every compress/decompress time is divided by F
     --csv <path>            write every measurement to a CSV file (fixed column order)
-    --captures <dir>        legacy mode: report on capture_frame_payloads output instead
+    --captures <dir>        report on capture_frame_payloads output instead, through the same
+                            production encoder and decoder (--reps applies; default 5)
     --model <serial|pipelined>
-                            ranking model for --emit-matrix and --simulate (default
+                            ranking model for the recommendation block, --emit-matrix and
+                            --simulate (default
                             serial: compress + transfer + decompress summed, because the
                             coordinator traces concurrently and cannot overlap
                             compression for free)
@@ -89,11 +91,51 @@ LINK MODEL (per frame, per link):
     The 'comp ms' column is the CPU cost per frame; compare it with the tracing time per frame.
 ";
 
+/// What a run reports after the measurement table: the generated matrix source
+/// (`--emit-matrix`), the trace replay (`--simulate`), both or neither.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Report {
+    /// The table and the recommendations only.
+    Table,
+    /// Also the generated source of the adaptive encoding matrix.
+    Matrix,
+    /// Also the replay of bandwidth traces.
+    Simulation,
+    /// Both of the above, the matrix first.
+    MatrixAndSimulation,
+}
+
+impl Report {
+    /// Whether the matrix source is printed.
+    const fn emits_matrix(self) -> bool {
+        matches!(self, Self::Matrix | Self::MatrixAndSimulation)
+    }
+
+    /// Whether the traces are replayed.
+    const fn simulates(self) -> bool {
+        matches!(self, Self::Simulation | Self::MatrixAndSimulation)
+    }
+
+    /// This report with the matrix added.
+    const fn with_matrix(self) -> Self {
+        if self.simulates() {
+            Self::MatrixAndSimulation
+        } else {
+            Self::Matrix
+        }
+    }
+
+    /// This report with the trace replay added.
+    const fn with_simulation(self) -> Self {
+        if self.emits_matrix() {
+            Self::MatrixAndSimulation
+        } else {
+            Self::Simulation
+        }
+    }
+}
+
 /// Parsed command line.
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "mirrors the command-line flags; fields are independent switches"
-)]
 struct Args {
     quick: bool,
     large: bool,
@@ -106,10 +148,30 @@ struct Args {
     captures: Option<String>,
     rank: Rank,
     tiers: Vec<f64>,
-    emit_matrix: bool,
+    report: Report,
     matrix_out: Option<PathBuf>,
-    simulate: bool,
     traces: Vec<String>,
+}
+
+impl Args {
+    /// The link and CPU assumptions of the flags.
+    fn model(&self) -> Model {
+        Model {
+            links: self.links.clone(),
+            min_compress_mbs: self.min_compress_mbs,
+            cpu_share: self.cpu_share,
+        }
+    }
+}
+
+/// Writes the recommendation block of `records`, under the link, CPU and `--model` flags of
+/// `args`.
+fn write_recommendations(
+    args: &Args,
+    records: &[Record],
+    out: &mut dyn std::io::Write,
+) -> std::io::Result<()> {
+    report::print_recommendations(out, records, &args.model(), args.rank)
 }
 
 /// Parses a comma-separated list with `parse`.
@@ -125,6 +187,11 @@ fn list<T: std::str::FromStr>(text: &str, what: &str) -> Result<Vec<T>, Box<dyn 
 
 /// Parses the command line; `Ok(None)` after printing help.
 fn parse_args() -> Result<Option<Args>, Box<dyn Error>> {
+    parse_from(std::env::args().skip(1))
+}
+
+/// Parses `flags` (the command line without the program name); `Ok(None)` after printing help.
+fn parse_from(flags: impl Iterator<Item = String>) -> Result<Option<Args>, Box<dyn Error>> {
     let mut a = Args {
         quick: false,
         large: false,
@@ -137,12 +204,11 @@ fn parse_args() -> Result<Option<Args>, Box<dyn Error>> {
         captures: None,
         rank: Rank::Serial,
         tiers: TIERS_MBPS.to_vec(),
-        emit_matrix: false,
+        report: Report::Table,
         matrix_out: None,
-        simulate: false,
         traces: Vec::new(),
     };
-    let mut it = std::env::args().skip(1);
+    let mut it = flags;
     while let Some(flag) = it.next() {
         if flag == "-h" || flag == "--help" {
             print!("{HELP}");
@@ -161,9 +227,9 @@ fn parse_args() -> Result<Option<Args>, Box<dyn Error>> {
             "--captures" => a.captures = Some(value("--captures")?),
             "--model" => a.rank = parse_model(&value("--model")?)?,
             "--tiers" => a.tiers = list(&value("--tiers")?, "tier")?,
-            "--emit-matrix" => a.emit_matrix = true,
+            "--emit-matrix" => a.report = a.report.with_matrix(),
             "--matrix-out" => a.matrix_out = Some(PathBuf::from(value("--matrix-out")?)),
-            "--simulate" => a.simulate = true,
+            "--simulate" => a.report = a.report.with_simulation(),
             "--trace" => a.traces.push(value("--trace")?),
             other => return Err(format!("unknown flag '{other}' (see --help)").into()),
         }
@@ -190,10 +256,10 @@ fn validate_matrix_flags(a: &Args) -> Result<(), Box<dyn Error>> {
     if a.tiers.is_empty() || !ascending || a.tiers.iter().any(|t| !t.is_finite() || *t <= 0.0) {
         return Err("--tiers must be a non-empty ascending list of positive Mbit/s".into());
     }
-    if a.matrix_out.is_some() && !a.emit_matrix {
+    if a.matrix_out.is_some() && !a.report.emits_matrix() {
         return Err("--matrix-out needs --emit-matrix".into());
     }
-    if !a.traces.is_empty() && !a.simulate {
+    if !a.traces.is_empty() && !a.report.simulates() {
         return Err("--trace needs --simulate".into());
     }
     Ok(())
@@ -218,12 +284,13 @@ fn validate(a: &Args) -> Result<(), Box<dyn Error>> {
 }
 
 /// Measures every candidate on one generated frame and prints its table.
-fn run_case(
+fn run_case<P: Probe>(
     set: DataSet,
     (width, height): (usize, usize),
     candidates: &[Candidate],
     reps: usize,
     model: &Model,
+    probe: &mut P,
 ) -> Result<Vec<Record>, Box<dyn Error>> {
     eprintln!("measuring {} {width}x{height} ...", set.name());
     let raw = generate(set, width, height);
@@ -235,7 +302,7 @@ fn run_case(
         raw: &raw,
     };
     for &c in candidates {
-        records.push(measure(c, frame, reps)?);
+        records.push(measure(c, frame, reps, probe)?);
     }
     let rgba = to_rgba8(&raw);
     let display = Frame {
@@ -243,7 +310,7 @@ fn run_case(
         ..frame
     };
     for c in Candidate::DISPLAY {
-        records.push(measure(c, display, reps)?);
+        records.push(measure(c, display, reps, probe)?);
     }
     report::print_case(
         set.name(),
@@ -261,11 +328,11 @@ fn main() -> Result<(), Box<dyn Error>> {
     let Some(args) = parse_args()? else {
         return Ok(());
     };
-    if let Some(dir) = &args.captures {
-        return captures::run(dir);
-    }
     let reps = args.reps.unwrap_or(if args.quick { 2 } else { 5 });
-    let mut sizes = match (args.quick, args.emit_matrix) {
+    if let Some(dir) = &args.captures {
+        return captures::run(dir, reps);
+    }
+    let mut sizes = match (args.quick, args.report.emits_matrix()) {
         (true, false) => vec![(256, 256), (512, 512)],
         (false, false) => vec![(256, 256), (1024, 1024)],
         (true, true) => vec![(128, 128), (256, 256), (512, 512)],
@@ -274,11 +341,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     if args.large {
         sizes.push((3840, 2160));
     }
-    let model = Model {
-        links: args.links.clone(),
-        min_compress_mbs: args.min_compress_mbs,
-        cpu_share: args.cpu_share,
-    };
+    let model = args.model();
     println!(
         "MB = 10^6 bytes of raw input, one thread, median of {reps} reps after a warm-up; \
          links {:?} Mbit/s; cpu share {}; min compress {} MB/s",
@@ -286,18 +349,20 @@ fn main() -> Result<(), Box<dyn Error>> {
     );
     let candidates = Candidate::payload_sweep(&args.levels);
     let mut all = Vec::new();
+    let mut clock = WallClock::start();
     for size in sizes {
         for set in DataSet::ALL {
-            all.extend(run_case(set, size, &candidates, reps, &model)?);
+            let case = run_case(set, size, &candidates, reps, &model, &mut clock)?;
+            all.extend(case);
         }
     }
-    report::print_recommendations(&all, &model);
+    write_recommendations(&args, &all, &mut std::io::stdout().lock())?;
     if let Some(path) = &args.csv {
         report::write_csv(path, &all, &model)?;
         println!("\nwrote {} measurements to {}", all.len(), path.display());
     }
     println!("all round trips were bit-identical");
-    if args.emit_matrix {
+    if args.report.emits_matrix() {
         let spec = matrix_gen::Spec {
             tiers: &args.tiers,
             rank: args.rank,
@@ -306,7 +371,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         };
         matrix_gen::emit(&all, &spec, args.matrix_out.as_deref())?;
     }
-    if args.simulate {
+    if args.report.simulates() {
         simulate::run(&all, &model, args.rank, &args.traces)?;
     }
     Ok(())
@@ -319,4 +384,121 @@ fn command_line() -> String {
         "cargo run -p pleochroma-worker --release --example payload_codec_bench -- {}",
         flags.join(" ")
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::measure::{Kind, scripted::Scripted};
+    use pleochroma_net::messages::PayloadEncoding;
+
+    fn parse(flags: &[&str]) -> Result<Option<Args>, Box<dyn Error>> {
+        parse_from(flags.iter().map(|flag| (*flag).to_owned()))
+    }
+
+    fn report_of(flags: &[&str]) -> Report {
+        parse(flags)
+            .expect("the flags parse")
+            .expect("not a help request")
+            .report
+    }
+
+    /// The run mode comes from the two flags, each alone, both in either order, and
+    /// neither.
+    #[test]
+    fn the_report_follows_the_emit_matrix_and_simulate_flags() {
+        assert_eq!(report_of(&[]), Report::Table);
+        assert_eq!(report_of(&["--emit-matrix"]), Report::Matrix);
+        assert_eq!(report_of(&["--simulate"]), Report::Simulation);
+        let both = Report::MatrixAndSimulation;
+        assert_eq!(report_of(&["--emit-matrix", "--simulate"]), both);
+        assert_eq!(report_of(&["--simulate", "--emit-matrix"]), both);
+        assert!(both.emits_matrix() && both.simulates());
+        assert!(!Report::Matrix.simulates() && !Report::Simulation.emits_matrix());
+    }
+
+    /// The flags that only make sense with a mode are refused without it.
+    #[test]
+    fn matrix_out_needs_emit_matrix_and_trace_needs_simulate() {
+        assert!(parse(&["--matrix-out", "m.rs"]).is_err());
+        assert!(parse(&["--emit-matrix", "--matrix-out", "m.rs"]).is_ok());
+        assert!(parse(&["--trace", "1000:20"]).is_err());
+        assert!(parse(&["--simulate", "--trace", "1000:20"]).is_ok());
+    }
+
+    /// A generated case is measured through the shared path, with the production
+    /// encoder and decoder, and the warm-up run is not timed.
+    #[test]
+    fn a_generated_case_times_two_runs_after_an_untimed_warm_up() {
+        let target = Candidate::Payload(PayloadEncoding::ShuffleLz4);
+        let mut probe = Scripted::new(target);
+        let model = parse(&[]).expect("no flags").expect("no help").model();
+        let records = run_case(DataSet::Dense, (40, 25), &[target], 2, &model, &mut probe)
+            .expect("the case round-trips");
+
+        let raw = generate(DataSet::Dense, 40, 25);
+        probe.assert_one_warm_up_and_two_timed_runs(40, 25, &raw);
+        let record = &records[0];
+        assert_eq!(record.kind, Kind::Payload);
+        assert!((record.compress_s - 0.004).abs() < 1e-12, "{record:?}");
+        assert!((record.decompress_s - 0.004).abs() < 1e-12, "{record:?}");
+        assert_eq!(record.raw_bytes, 12_000);
+        assert_eq!(record.wire_bytes, probe.wires[0].2.len());
+        assert_eq!(record.sent_as, format!("{:?}", probe.wires[0].0));
+    }
+
+    /// A measured 1 MB frame of one 256x256 case.
+    fn record(family: &'static str, wire_bytes: usize, compress_s: f64) -> Record {
+        Record {
+            set: "case",
+            width: 256,
+            height: 256,
+            kind: Kind::Payload,
+            family,
+            level: 0,
+            sent_as: family.to_owned(),
+            raw_bytes: 1_000_000,
+            wire_bytes,
+            compress_s,
+            decompress_s: 0.0001,
+            reps: 1,
+        }
+    }
+
+    /// The `--model` flag decides both the header and the order of the
+    /// recommendation block. At 1000 Mbit/s `Raw` takes 8 ms on the wire and 0.2 ms in the
+    /// codec, `ShuffleLz4` 2 ms and 7.6 ms: summed 8.2 against 9.6 ms, overlapped 8 against
+    /// 7.5 ms.
+    #[test]
+    fn the_model_flag_reaches_the_recommendation_block() {
+        let records = [
+            record("Raw", 1_000_000, 0.0001),
+            record("ShuffleLz4", 250_000, 0.0075),
+        ];
+        let cases: [(&[&str], &str, &str, &str); 3] = [
+            (&[], "serial", "Raw", "ShuffleLz4"),
+            (&["--model", "serial"], "serial", "Raw", "ShuffleLz4"),
+            (&["--model", "pipelined"], "pipelined", "ShuffleLz4", "Raw"),
+        ];
+        for (model_flags, name, first, second) in cases {
+            let mut flags = vec!["--link-mbps", "1000"];
+            flags.extend_from_slice(model_flags);
+            let args = parse(&flags).expect("the flags parse").expect("no help");
+            let mut out = Vec::new();
+            write_recommendations(&args, &records, &mut out).expect("writing to a buffer");
+            let text = String::from_utf8(out).expect("UTF-8 output");
+
+            let headers: Vec<&str> = text
+                .lines()
+                .filter(|l| l.starts_with("=== recommendation"))
+                .collect();
+            assert_eq!(headers.len(), 1, "{text}");
+            let ranked_by = format!("geometric mean of {name} frame time");
+            assert!(headers[0].contains(&ranked_by), "{flags:?}: {text}");
+            let links: Vec<&str> = text.lines().filter(|l| l.starts_with("link ")).collect();
+            let expected =
+                format!("link 1000 Mbit/s: [PayloadEncoding::{first}, PayloadEncoding::{second}]");
+            assert_eq!(links, [expected], "{flags:?}");
+        }
+    }
 }

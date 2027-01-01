@@ -11,14 +11,17 @@ use crate::{
     load::Loaded,
     materials::{Scoring, label_of},
 };
-use pleochroma_cut_core::{Design, critical_angle_deg};
+use pleochroma::color::metrics::FIGURE_MODEL_VERSION;
+use pleochroma_cut_core::{CANONICAL_LIGHTING_PRESET, Design, critical_angle_deg};
 use pleochroma_editor::retarget::{
     CrownShift, RetargetPlan,
     metrics::{MetricColumn, RetargetMetrics},
     plan::tier_display_names,
+    search::StartPoint,
     validity::ValidityStatus,
 };
 use serde_json::{Value, json};
+use std::fmt::Write as _;
 
 /// What the report is about.
 pub(super) struct Report<'a> {
@@ -82,6 +85,8 @@ fn mode_text(args: &RetargetArgs, search: Option<&SearchFacts>) -> String {
             facts.seed,
             if facts.look_fallback {
                 ", no valid option keeps the look"
+            } else if facts.start == StartPoint::Whole {
+                ", from a second start at the whole change of the critical angle"
             } else if facts.look_start {
                 ", keeping the look from a second start, the part of the Shift change that keeps it"
             } else if facts.keep_look {
@@ -175,7 +180,7 @@ fn header_rows(report: &Report<'_>) -> Vec<(&'static str, String)> {
             "Material",
             format!(
                 "{} -> {}",
-                from_label(&report.loaded.design, plan.n_from),
+                from_label(&report.loaded.design, plan.n_from()),
                 report.target.label
             ),
         ),
@@ -183,16 +188,16 @@ fn header_rows(report: &Report<'_>) -> Vec<(&'static str, String)> {
             "Index",
             format!(
                 "{} -> {}",
-                fixed(plan.n_from, INDEX_DECIMALS),
-                fixed(plan.n_to, INDEX_DECIMALS)
+                fixed(plan.n_from(), INDEX_DECIMALS),
+                fixed(plan.n_to(), INDEX_DECIMALS)
             ),
         ),
         (
             "Critical",
             format!(
                 "{} -> {} degrees",
-                fixed(critical_angle_deg(plan.n_from), PERCENT_DECIMALS),
-                fixed(critical_angle_deg(plan.n_to), PERCENT_DECIMALS)
+                fixed(critical_angle_deg(plan.n_from()), PERCENT_DECIMALS),
+                fixed(critical_angle_deg(plan.n_to()), PERCENT_DECIMALS)
             ),
         ),
         ("Mode", mode_text(report.args, decision.search.as_ref())),
@@ -223,6 +228,7 @@ fn header_rows(report: &Report<'_>) -> Vec<(&'static str, String)> {
 pub(super) fn text_report(report: &Report<'_>) -> String {
     let decision = report.decision;
     let mut text = key_values(&header_rows(report));
+    let _ = writeln!(text, "Figure model {FIGURE_MODEL_VERSION}");
     let mut blocks = vec![list_block("Details", &decision.validity.detail_lines())];
     if let Some(after) = report.after {
         let changed = change_rows(&report.loaded.design, after);
@@ -244,7 +250,7 @@ pub(super) fn text_report(report: &Report<'_>) -> String {
         if decision.metrics.any() {
             blocks.push(format!(
                 "Optical figures (table up, light {}):\n{}",
-                lighting_name(report.args.lighting),
+                lighting_name(CANONICAL_LIGHTING_PRESET),
                 metrics_table(&decision.metrics)
             ));
         }
@@ -310,6 +316,7 @@ fn search_json(search: Option<&SearchFacts>) -> Value {
             "keep_look": facts.keep_look,
             "look_fallback": facts.look_fallback,
             "look_start": facts.look_start,
+            "whole_start": facts.start == StartPoint::Whole,
             "evaluations": facts.evaluations,
             "free_tiers": facts.free_tiers,
             "options": facts.options,
@@ -329,15 +336,16 @@ pub(super) fn json_report(report: &Report<'_>) -> String {
     json_text(&json!({
         "design": report.loaded.name,
         "file": report.loaded.file_name,
-        "from": end_json(&from_label(&report.loaded.design, plan.n_from), plan.n_from),
-        "to": end_json(&report.target.label, plan.n_to),
+        "from": end_json(&from_label(&report.loaded.design, plan.n_from()), plan.n_from()),
+        "to": end_json(&report.target.label, plan.n_to()),
         "mode": mode,
         "crown": {
             "fraction": json_number(plan.crown.fraction, 4),
             "scale_by_ratio": plan.crown.scale_by_ratio,
             "follow_pavilion": plan.crown.follow_pavilion,
         },
-        "lighting": lighting_name(report.args.lighting),
+        "lighting": lighting_name(CANONICAL_LIGHTING_PRESET),
+        "figure_model": FIGURE_MODEL_VERSION,
         "applied": report.after.is_some(),
         "verdict": {
             "status": status_word(decision.validity.status),

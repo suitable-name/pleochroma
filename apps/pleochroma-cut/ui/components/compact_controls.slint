@@ -1,5 +1,7 @@
 import { Button } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
+import { KitPress } from "@pleochroma-kit/components/kit/press.slint";
 
 // Three small controls for the dense parts of the editor: the tier table's toolbar and rows, the
 // Tier form's facet chips and the Inspector's button rows. All give every user the same things: a
@@ -10,7 +12,7 @@ import { Theme } from "../theme.slint";
 //                        look of a toggle (Select, Steps / Mirror); `checkable` tells a screen
 //                        reader it is one.
 //   * `CompactIcon`   -- a 20 px square icon button (move up, duplicate, remove).
-//   * `TipButton`     -- the standard button (Save Tier, Keep Draft, Set, Clear) with a tooltip
+//   * `TipButton`     -- the standard button (Keep Draft, Use Solved, Clear) with a tooltip
 //                        and a screen-reader description. The standard button has no tooltip of
 //                        its own.
 //
@@ -27,6 +29,8 @@ export component CompactButton inherits Rectangle {
     in property <string> text;
     // One plain sentence: what the button does. Shown as the tooltip.
     in property <string> hint;
+    // Why the button is greyed out; shown instead of the hint.
+    in property <string> reason;
     in property <color> ink: Theme.accent-cyan;
     in property <bool> lit: false;
     in property <bool> checkable: false;
@@ -35,38 +39,27 @@ export component CompactButton inherits Rectangle {
     // 10 px text; the 24 px height fits it.
     in property <length> font_size: 10px;
     callback clicked();
+    // Whether the button holds the keyboard.
+    out property <bool> held: press.held;
 
     height: 24px;
     border-radius: 3px;
     opacity: root.enabled ? 1.0 : 0.4;
     background: root.lit
         ? Theme.primary
-        : ((compact_touch.has-hover && root.enabled) ? Theme.primary-glow : Theme.bg-card-hover);
-    border-width: compact_focus.has-focus ? 2px : 0px;
+        : (press.has_hover ? Theme.primary-glow : Theme.bg-card-hover);
+    border-width: press.held ? 2px : 0px;
     border-color: Theme.accent-cyan-hover;
 
     accessible-role: AccessibleRole.button;
     accessible-label: root.text;
-    accessible-description: root.hint;
+    accessible-description: press.said;
     accessible-checkable: root.checkable;
     accessible-checked: root.lit;
     accessible-enabled: root.enabled;
     accessible-action-default => {
         if root.enabled {
             root.clicked();
-        }
-    }
-
-    Tooltip { text: @markdown("\{root.hint}"); }
-
-    compact_focus := FocusScope {
-        enabled: root.enabled && root.reachable;
-        key-pressed(event) => {
-            if event.text == Key.Space || event.text == Key.Return {
-                root.clicked();
-                return accept;
-            }
-            return reject;
         }
     }
 
@@ -80,18 +73,24 @@ export component CompactButton inherits Rectangle {
         overflow: elide;
     }
 
-    compact_touch := TouchArea {
+    press := KitPress {
         enabled: root.enabled;
-        mouse-cursor: root.enabled ? MouseCursor.pointer : MouseCursor.default;
-        clicked => { root.clicked(); }
+        reachable: root.reachable;
+        hint: root.hint;
+        reason: root.reason;
+        pressed => { root.clicked(); }
     }
 }
 
 // A 20 px square button that shows only an icon.
 export component CompactIcon inherits Rectangle {
     in property <image> icon;
-    // What the button does, in a few plain words. Tooltip and screen-reader label.
+    // What the button does. Shown as the tooltip and read after its name.
     in property <string> hint;
+    // A short name for the icon. When empty, the hint also supplies its name.
+    in property <string> reader_label;
+    // Why the button is greyed out; shown instead of the hint.
+    in property <string> reason;
     in property <color> tint: Theme.text-secondary;
     in property <color> hover_tint: Theme.accent-cyan;
     in property <bool> enabled: true;
@@ -104,12 +103,13 @@ export component CompactIcon inherits Rectangle {
     height: 20px;
     border-radius: Theme.radius-sm;
     opacity: root.enabled ? 1.0 : 0.4;
-    background: (icon_touch.has-hover && root.enabled) ? Theme.overlay-hover : transparent;
-    border-width: icon_focus.has-focus ? 2px : 0px;
+    background: press.has_hover ? Theme.overlay-hover : transparent;
+    border-width: press.held ? 2px : 0px;
     border-color: Theme.accent-cyan-hover;
 
     accessible-role: AccessibleRole.button;
-    accessible-label: root.hint;
+    accessible-label: root.reader_label != "" ? root.reader_label : root.hint;
+    accessible-description: press.said;
     accessible-enabled: root.enabled;
     accessible-action-default => {
         if root.enabled {
@@ -117,22 +117,9 @@ export component CompactIcon inherits Rectangle {
         }
     }
 
-    Tooltip { text: @markdown("\{root.hint}"); }
-
-    icon_focus := FocusScope {
-        enabled: root.enabled && root.reachable;
-        key-pressed(event) => {
-            if event.text == Key.Space || event.text == Key.Return {
-                root.clicked();
-                return accept;
-            }
-            return reject;
-        }
-    }
-
     Image {
         source: root.icon;
-        colorize: icon_touch.has-hover && root.enabled ? root.hover_tint : root.tint;
+        colorize: press.has_hover ? root.hover_tint : root.tint;
         width: root.glyph;
         height: root.glyph;
         x: (parent.width - self.width) / 2;
@@ -140,10 +127,12 @@ export component CompactIcon inherits Rectangle {
         image-fit: contain;
     }
 
-    icon_touch := TouchArea {
+    press := KitPress {
         enabled: root.enabled;
-        mouse-cursor: root.enabled ? MouseCursor.pointer : MouseCursor.default;
-        clicked => { root.clicked(); }
+        reachable: root.reachable;
+        hint: root.hint;
+        reason: root.reason;
+        pressed => { root.clicked(); }
     }
 }
 
@@ -153,6 +142,8 @@ export component TipButton inherits Rectangle {
     in property <string> text;
     // One plain sentence: what the button does. Shown as the tooltip and read after the label.
     in property <string> hint;
+    // Why the button is greyed out; shown instead of the hint while it is off.
+    in property <string> reason;
     // What a screen reader says when `text` alone would be ambiguous (two buttons both named
     // "Rotate"). Empty: the text.
     in property <string> reader_label;
@@ -164,13 +155,15 @@ export component TipButton inherits Rectangle {
     // one spot draw over each other).
     in property <bool> show_hint: true;
     callback clicked();
+    // Whether the button holds the keyboard.
+    out property <bool> held: tip_button.has-focus;
+    out property <string> said: !root.enabled && root.reason != "" ? root.reason : root.hint;
 
     min-width: tip_button.min-width;
     min-height: tip_button.min-height;
     preferred-width: tip_button.preferred-width;
     preferred-height: tip_button.preferred-height;
-
-    if root.show_hint: Tooltip { text: @markdown("\{root.hint}"); }
+    forward-focus: tip_button;
 
     tip_button := Button {
         width: root.width;
@@ -181,7 +174,13 @@ export component TipButton inherits Rectangle {
         enabled: root.enabled;
         primary: root.primary;
         accessible-label: root.reader_label != "" ? root.reader_label : root.text;
-        accessible-description: root.hint;
-        clicked => { root.clicked(); }
+        accessible-description: root.said;
+        // The standard button still answers Space when it is switched off while it has the keyboard.
+        clicked => {
+            if root.enabled {
+                root.clicked();
+            }
+        }
     }
+    if root.show_hint && root.said != "": Tooltip { TooltipText { text: @markdown("\{root.said}"); } }
 }

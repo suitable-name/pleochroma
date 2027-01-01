@@ -1,0 +1,232 @@
+import { Theme } from "../components/theme.slint";
+import { RoughPlanModel } from "../models/rough_plan_model.slint";
+import { RoughPlannerHeader } from "rough_planner_header.slint";
+import { RoughPlannerLeft } from "rough_planner_left.slint";
+import { FitView } from "fit_view.slint";
+import { ResultsColumn } from "results_panel.slint";
+import { PlannerUi } from "state.slint";
+
+// The Rough Planner screen: a full-window component mounted by `app.slint` while
+// `RoughPlanModel.open` (over the editor, under Cutting Mode and the library). Its state and
+// callbacks live in `RoughPlanModel` (`ui/models/rough_plan_model.slint`) and the page module
+// `src/planner`. From left to right: the steps with Plan Settings and the Plan block, the 3D
+// view, and the layouts and saved plans; the view and the result cards are their own
+// components.
+export component RoughPlannerScreen inherits Rectangle {
+    background: Theme.bg-darkest;
+
+    // Below 1180 px the columns shrink. Read from the screen's own width through a mirror
+    // property, so a resize never shows a frame of the wide layout.
+    property <bool> narrow-watch: root.width > 0px && root.width < 1180px;
+    changed narrow-watch => { RoughPlanModel.narrow = root.narrow-watch; }
+    init => { RoughPlanModel.narrow = root.narrow-watch; }
+
+    // A dialog opened over the screen (from the menu bar) had the keyboard; `app.slint`
+    // bumps the pulse when the last one closes.
+    property <int> pulse: RoughPlanModel.focus-pulse;
+    changed pulse => { scope.focus(); }
+
+    // The name row of a save holds the keyboard; when it closes, its field is gone and the
+    // screen's shortcuts would reach nothing.
+    property <bool> naming: RoughPlanModel.save-name-open;
+    changed naming => { if !self.naming { scope.focus(); } }
+    // Reading a mesh file takes the File units box away, and the keyboard with it when the box
+    // held it.
+    property <bool> reading: RoughPlanModel.mesh-busy;
+    changed reading => { if self.reading { scope.focus(); } }
+    // The same for the name field and the delete question of a saved plan, but only when they
+    // had the keyboard: a name is also kept by a click into another field, and the keyboard
+    // belongs to that field then.
+    property <bool> editing-saved: PlannerUi.rename-id >= 0 || PlannerUi.delete-id >= 0;
+    changed editing-saved => {
+        if !self.editing-saved && PlannerUi.card-held {
+            PlannerUi.card-held = false;
+            scope.focus();
+        }
+    }
+    // Another tab takes the card, and the keyboard with it, away.
+    property <int> results-tab: RoughPlanModel.results-tab;
+    changed results-tab => {
+        if self.results-tab != 1 && PlannerUi.card-held {
+            PlannerUi.card-held = false;
+            scope.focus();
+        }
+    }
+
+    scope := FocusScope {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        init => { self.focus(); }
+
+        // Window-wide shortcuts. Ctrl+S, Ctrl+O and Ctrl+Enter are taken before any child
+        // sees them; Escape, Ctrl+Z and Ctrl+Y are only handled when the focused child
+        // (a text field, which keeps its own undo) leaves them unhandled, so typing is
+        // never interrupted.
+        capture-key-pressed(event) => {
+            if (event.modifiers.control || event.modifiers.meta) && !event.modifiers.shift && event.text == "s" {
+                if !RoughPlanModel.running {
+                    RoughPlanModel.results-tab = 0;
+                    RoughPlanModel.begin-save(RoughPlanModel.keep-count > 0);
+                }
+                return accept;
+            }
+            if (event.modifiers.control || event.modifiers.meta) && !event.modifiers.shift && event.text == "o" {
+                RoughPlanModel.results-tab = 1;
+                RoughPlanModel.show-saved-plans();
+                return accept;
+            }
+            if (event.modifiers.control || event.modifiers.meta) && event.text == Key.Return {
+                RoughPlanModel.plan();
+                return accept;
+            }
+            return reject;
+        }
+
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                if PlannerUi.delete-id >= 0 && RoughPlanModel.results-tab == 1 {
+                    PlannerUi.delete-id = -1;
+                    return accept;
+                }
+                if RoughPlanModel.confirm-replace-open {
+                    RoughPlanModel.confirm-replace(false);
+                    RoughPlanModel.confirm-replace-open = false;
+                    return accept;
+                }
+                if RoughPlanModel.confirm-overwrite-open {
+                    RoughPlanModel.confirm-overwrite(false);
+                    RoughPlanModel.confirm-overwrite-open = false;
+                    return accept;
+                }
+                if RoughPlanModel.save-name-open {
+                    RoughPlanModel.save-name-open = false;
+                    return accept;
+                }
+                if RoughPlanModel.face-from-view-armed {
+                    RoughPlanModel.face-from-view-armed = false;
+                    RoughPlanModel.view-toggles-changed();
+                    return accept;
+                }
+                if RoughPlanModel.axis-pick != 0 {
+                    RoughPlanModel.axis-pick-start(0);
+                    return accept;
+                }
+                if RoughPlanModel.running {
+                    RoughPlanModel.cancel();
+                    return accept;
+                }
+            }
+            if (event.modifiers.control || event.modifiers.meta) && !event.modifiers.shift && event.text == "z" {
+                if RoughPlanModel.can-undo && !RoughPlanModel.running {
+                    RoughPlanModel.undo-shape();
+                }
+                return accept;
+            }
+            if (event.modifiers.control || event.modifiers.meta)
+                && (event.text == "y" || (event.modifiers.shift && event.text == "Z")) {
+                if RoughPlanModel.can-redo && !RoughPlanModel.running {
+                    RoughPlanModel.redo-shape();
+                }
+                return accept;
+            }
+            // Arrow keys, plus and minus zoom and Home go to the 3D view.
+            if event.text == Key.LeftArrow {
+                RoughPlanModel.view-drag-begin();
+                RoughPlanModel.view-orbit(-20px, 0px);
+                RoughPlanModel.view-drag-end();
+                return accept;
+            }
+            if event.text == Key.RightArrow {
+                RoughPlanModel.view-drag-begin();
+                RoughPlanModel.view-orbit(20px, 0px);
+                RoughPlanModel.view-drag-end();
+                return accept;
+            }
+            if event.text == Key.UpArrow {
+                RoughPlanModel.view-drag-begin();
+                RoughPlanModel.view-orbit(0px, -20px);
+                RoughPlanModel.view-drag-end();
+                return accept;
+            }
+            if event.text == Key.DownArrow {
+                RoughPlanModel.view-drag-begin();
+                RoughPlanModel.view-orbit(0px, 20px);
+                RoughPlanModel.view-drag-end();
+                return accept;
+            }
+            if event.text == "+" || event.text == "=" {
+                RoughPlanModel.view-zoom(60);
+                return accept;
+            }
+            if event.text == "-" {
+                RoughPlanModel.view-zoom(-60);
+                return accept;
+            }
+            if event.text == Key.Home {
+                RoughPlanModel.view-preset(3);
+                return accept;
+            }
+            return reject;
+        }
+
+        // Takes every click and wheel turn over the empty parts of the screen, so none
+        // reaches the editor underneath.
+        TouchArea {
+            scroll-event(event) => { return accept; }
+        }
+
+        VerticalLayout {
+            RoughPlannerHeader {}
+
+            // Body: the steps, the view, the layouts.
+            HorizontalLayout {
+                padding: 12px;
+                spacing: 12px;
+                vertical-stretch: 1;
+
+                RoughPlannerLeft {
+                    activated => { scope.focus(); }
+                }
+
+                // Center: the 3D view of the rough and the selected layout. A click on the
+                // picture gives the screen's FocusScope the keyboard back, so the arrow, plus,
+                // minus and Home keys turn the view.
+                Rectangle {
+                    min-width: 340px;
+                    horizontal-stretch: 1;
+                    background: Theme.bg-input;
+                    border-radius: 14px;
+                    clip: true;
+                    FitView {
+                        x: 0px;
+                        y: 0px;
+                        width: parent.width;
+                        height: parent.height;
+                        activated => { scope.focus(); }
+                    }
+                }
+
+                // Right column: the Layouts and Saved Plans tabs and the results column.
+                Rectangle {
+                    width: RoughPlanModel.narrow ? 320px : 372px;
+                    background: Theme.bg-dark;
+                    border-radius: 14px;
+                    border-width: 1px;
+                    border-color: Theme.border-subtle;
+                    clip: true;
+
+                    VerticalLayout {
+                        padding: 10px;
+                        spacing: 8px;
+
+                        ResultsColumn {
+                            vertical-stretch: 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

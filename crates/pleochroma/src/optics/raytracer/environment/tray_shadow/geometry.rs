@@ -1,7 +1,7 @@
 //! Bounds and intersections for the shadow's source stone.
 use super::TrayShadowOff;
 use crate::{
-    geometry::tool::StoneGeometry,
+    geometry::tool::{PreparedTools, StoneGeometry},
     optics::raytracer::{
         camera::Ray,
         environment::tray_plane::{solid_frame, solid_vertices},
@@ -14,28 +14,82 @@ use glam::Vec3;
 
 /// Smallest half-extent of the map, in horizontal radii of the stone.
 const MIN_EXTENT_RADII: f32 = 3.0;
-/// Largest half-extent of the map, in horizontal radii of the stone.
-const MAX_EXTENT_RADII: f32 = 8.0;
-/// Margin over the shadow tip's reach.
-const REACH_MARGIN: f32 = 1.1;
+/// Margin over the shadow's reach: rounding and the bilinear splat.
+const REACH_MARGIN: f32 = 1.02;
 /// Largest growth of the map's resolution per side.
 const MAX_RESOLUTION_SCALE: f32 = 2.0;
-/// Range of light elevations the reach is evaluated at, in radians.
-const PITCH_RANGE: (f32, f32) = (1.0e-3, 1.5);
+/// Where the border fade of the map starts, as a share of the half-extent: the map holds the
+/// shadow only inside this share.
+pub(super) const FADE_START: f32 = 0.85;
+/// Width of the border fade, as a share of the half-extent.
+pub(super) const FADE_WIDTH: f32 = 0.15;
+/// The lowest light pitch, in radians, the map is built for: the lowest a front end offers
+/// (`apps/pleochroma-cut/src/gui/render/camera_lighting.rs` and
+/// `LIGHT_PITCH_RADIANS` in `crates/pleochroma-web-core/src/settings.rs`). A light below it is
+/// evaluated at this pitch.
+pub(super) const MIN_SHADOW_PITCH: f32 = 0.15;
 
-/// Half-extent of the map that holds the shadow of a stone `height` over the tray, with the
-/// horizontal radius `radius`, under a light `pitch` radians over the horizon: the reach of the
-/// shadow tip, `radius + height / tan(pitch)`, with a margin of 10 %, between three and eight
-/// radii. The pitch is held to `[0.001, 1.5]` rad, so a light at or under the horizon takes the
-/// upper bound.
-pub(super) fn shadow_half_extent(radius: f32, height: f32, pitch: f32) -> f32 {
-    let pitch = if pitch.is_finite() {
-        pitch.clamp(PITCH_RANGE.0, PITCH_RANGE.1)
+/// The direction toward a light as the map evaluates it: the direction itself, or, for a light
+/// lower than [`MIN_SHADOW_PITCH`], the direction of the same azimuth at that pitch. `None` for
+/// a direction that is not finite.
+pub(super) fn evaluated_light_dir(dir: Vec3) -> Option<Vec3> {
+    if !dir.is_finite() {
+        return None;
+    }
+    if dir.y.clamp(-1.0, 1.0).asin() >= MIN_SHADOW_PITCH {
+        return Some(dir);
+    }
+    let (sin, cos) = MIN_SHADOW_PITCH.sin_cos();
+    let horizontal = dir.x.hypot(dir.z);
+    if horizontal > 0.0 {
+        Some(Vec3::new(
+            cos * dir.x / horizontal,
+            sin,
+            cos * dir.z / horizontal,
+        ))
     } else {
-        PITCH_RANGE.0
-    };
-    let reach = REACH_MARGIN * (radius + height.max(0.0) / pitch.tan());
-    reach.clamp(MIN_EXTENT_RADII * radius, MAX_EXTENT_RADII * radius)
+        Some(Vec3::new(0.0, sin, 0.0))
+    }
+}
+
+/// Where the vertex `v` casts its shadow on the tray plane `plane_y` under the light whose
+/// direction toward it is `dir` (`dir.y > 0`), in world x and z.
+pub(super) fn shadow_point(v: Vec3, dir: Vec3, plane_y: f32) -> [f32; 2] {
+    let t = (v.y - plane_y) / dir.y;
+    let along_x = t * dir.x;
+    let along_z = t * dir.z;
+    [v.x - along_x, v.z - along_z]
+}
+
+/// The square box that holds the shadow of every vertex under every light, grown from the box
+/// `center +- unfaded` that holds the stone's surroundings; `None` when no shadow point leaves
+/// that box. Returns `(low, high)` corners in world x and z.
+fn shadow_box(
+    vertices: &[Vec3],
+    light_dirs: &[Vec3],
+    plane_y: f32,
+    center: [f32; 2],
+    unfaded: f32,
+) -> Option<([f32; 2], [f32; 2])> {
+    let start_low = [center[0] - unfaded, center[1] - unfaded];
+    let start_high = [center[0] + unfaded, center[1] + unfaded];
+    let (mut low, mut high) = (start_low, start_high);
+    let mut outside = false;
+    for dir in light_dirs.iter().filter_map(|&d| evaluated_light_dir(d)) {
+        for &v in vertices {
+            let p = shadow_point(v, dir, plane_y);
+            if !p.iter().all(|x| x.is_finite()) {
+                continue;
+            }
+            outside |= p[0] < start_low[0]
+                || p[0] > start_high[0]
+                || p[1] < start_low[1]
+                || p[1] > start_high[1];
+            low = [low[0].min(p[0]), low[1].min(p[1])];
+            high = [high[0].max(p[0]), high[1].max(p[1])];
+        }
+    }
+    outside.then_some((low, high))
 }
 
 /// Tray placement and conservative bounding sphere around the stone.
@@ -55,47 +109,54 @@ pub(super) struct StoneFrame {
     /// Offset used for rays launched from the tray or a surface.
     pub(super) lift: f32,
 }
-#[expect(
-    clippy::suboptimal_flops,
-    reason = "the precompute has no GPU twin and no bit pin; a plain multiply-add avoids a library fma call on targets without the instruction"
-)]
+// The arithmetic of this impl is plain (two roundings, no `mul_add`): the precompute has no GPU
+// twin and no bit pin, and a fused multiply-add is a library call on targets without the
+// instruction. Each product is bound before it is added so that the plain form is explicit.
 impl StoneFrame {
     /// Builds conservative bounds from the vertices of the true solid, with the minimum map
     /// extent of three horizontal radii.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the precompute builds its frame with `for_light`; the plane tests use the minimum extent"
-        )
-    )]
+    ///
+    /// Only the plane tests use the minimum extent; the precompute builds its frame with
+    /// `for_lights`.
+    #[cfg(test)]
     pub(super) fn new(geom: StoneGeometry<'_>) -> Result<Self, TrayShadowOff> {
-        Self::for_light(geom, None)
+        Self::for_lights(geom, &[])
     }
     /// Builds conservative bounds from the vertices of the true solid.
     ///
-    /// With the elevation of the lowest shadow-casting light, in radians, the map's half-extent
-    /// grows to hold the shadow's tip, between three and eight horizontal radii (see
-    /// [`shadow_half_extent`]); `None` keeps the minimum of three.
-    pub(super) fn for_light(
+    /// `light_dirs` are the directions toward every discrete shadow-casting light. The map is
+    /// the square box of the stone's surroundings (three horizontal radii, inside the border
+    /// fade) and the shadow every vertex casts under every light, evaluated no lower than
+    /// [`MIN_SHADOW_PITCH`]. Its centre is the middle of that box, so it is not the stone's
+    /// centre when the shadow lies on one side; with no light, or when every shadow fits the
+    /// minimum map, the frame is the minimum one.
+    pub(super) fn for_lights(
         geom: StoneGeometry<'_>,
-        lowest_pitch: Option<f32>,
+        light_dirs: &[Vec3],
     ) -> Result<Self, TrayShadowOff> {
         let vertices = solid_vertices(geom).ok_or(TrayShadowOff::DegenerateStone)?;
         // The bounds and the plane come from the helper the Tray Reflection shares, so the
         // two planes cannot drift apart.
         let frame = solid_frame(&vertices).ok_or(TrayShadowOff::DegenerateStone)?;
-        let top_y = vertices
-            .iter()
-            .map(|v| v.y)
-            .fold(f32::NEG_INFINITY, f32::max);
         let minimum = MIN_EXTENT_RADII * frame.radius_xz;
-        let half_extent = lowest_pitch.map_or(minimum, |pitch| {
-            shadow_half_extent(frame.radius_xz, top_y - frame.plane_y, pitch)
+        let grown = shadow_box(
+            &vertices,
+            light_dirs,
+            frame.plane_y,
+            frame.center,
+            FADE_START * minimum,
+        );
+        let (center, half_extent) = grown.map_or((frame.center, minimum), |(low, high)| {
+            let center = [
+                f32::midpoint(low[0], high[0]),
+                f32::midpoint(low[1], high[1]),
+            ];
+            let half = 0.5 * (high[0] - low[0]).max(high[1] - low[1]);
+            (center, REACH_MARGIN * half / FADE_START)
         });
         Ok(Self {
             plane_y: frame.plane_y,
-            center: frame.center,
+            center,
             half_extent,
             resolution_scale: (half_extent / minimum).clamp(1.0, MAX_RESOLUTION_SCALE),
             sphere_center: frame.sphere_center,
@@ -106,8 +167,10 @@ impl StoneFrame {
     /// World-space centre of a square map texel.
     pub(super) fn texel_center(&self, (i, j): (u32, u32), n: u32) -> Vec3 {
         let axis = |index: u32, center: f32| {
-            let offset = -1.0 + (2.0_f32 * index as f32 + 1.0) / n as f32;
-            self.half_extent * offset + center
+            let doubled = 2.0_f32 * index as f32;
+            let offset = -1.0 + (doubled + 1.0) / n as f32;
+            let scaled = self.half_extent * offset;
+            scaled + center
         };
         Vec3::new(
             axis(i, self.center[0]),
@@ -119,8 +182,10 @@ impl StoneFrame {
     pub(super) fn hits_sphere(&self, p: Vec3, d: Vec3) -> bool {
         let offset = p - self.sphere_center;
         let along = offset.dot(d);
-        let constant = offset.length_squared() - self.sphere_radius * self.sphere_radius;
-        let discriminant = along * along - constant;
+        let radius_squared = self.sphere_radius * self.sphere_radius;
+        let constant = offset.length_squared() - radius_squared;
+        let along_squared = along * along;
+        let discriminant = along_squared - constant;
         discriminant >= 0.0 && -along + discriminant.sqrt() > 0.0
     }
     /// Landing coordinates of a downward ray that starts above the tray.
@@ -129,7 +194,9 @@ impl StoneFrame {
             return None;
         }
         let t = (self.plane_y - p.y) / d.y;
-        Some([t * d.x + p.x, t * d.z + p.z])
+        let along_x = t * d.x;
+        let along_z = t * d.z;
+        Some([along_x + p.x, along_z + p.z])
     }
 }
 
@@ -137,12 +204,14 @@ impl StoneFrame {
 pub(super) struct StoneHit<'a> {
     geom: StoneGeometry<'a>,
     soa: PlanesSoA32,
+    tools: PreparedTools,
 }
 impl<'a> StoneHit<'a> {
-    /// Builds the shared plane acceleration structure.
+    /// Builds the shared plane acceleration structure and the prepared tools.
     pub(super) fn new(geom: StoneGeometry<'a>) -> Self {
         Self {
             soa: build_plane_soa(geom.planes),
+            tools: PreparedTools::new(geom.tools),
             geom,
         }
     }
@@ -152,21 +221,20 @@ impl<'a> StoneHit<'a> {
             Ray { origin: p, dir: d },
             &self.soa,
             self.geom.planes.len(),
-            self.geom.tools,
+            &self.tools,
         )?;
         Some((hit.t, p + d * hit.t, hit.normal))
     }
-    /// Next boundary distance, point, outward normal and entry flag for a ray believed inside.
+    /// Next boundary distance, point, outward normal and tool-aware entry flag.
     ///
-    /// The flag is true when the boundary is an entry: a thin gap put a previous exit inside the
-    /// intersection's `1e-4` self-hit floor, so the stretch was air and the caller must adopt
-    /// that state as the path tracer does.
-    pub(super) fn next_hit_inside(&self, p: Vec3, d: Vec3) -> Option<(f32, Vec3, Vec3, bool)> {
+    /// Convex rays use this after entering, so they can only find an exit. The tool-aware
+    /// intersection reports which side of the solid was reached, including across thin gaps.
+    pub(super) fn next_boundary(&self, p: Vec3, d: Vec3) -> Option<(f32, Vec3, Vec3, bool)> {
         let (hit, entering) = intersect_stone_soa_side(
             Ray { origin: p, dir: d },
             &self.soa,
             self.geom.planes.len(),
-            self.geom.tools,
+            &self.tools,
         )?;
         Some((hit.t, p + d * hit.t, hit.normal, entering == Some(true)))
     }

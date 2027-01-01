@@ -1,0 +1,137 @@
+import { ListView } from "std-widgets.slint";
+import { Theme } from "../../../theme.slint";
+import { KeyboardModel } from "@pleochroma-kit/components/kit/keyboard.slint";
+import { VariantsModel } from "../../../models/variants.slint";
+import { TipButton } from "../../compact_controls.slint";
+
+// The text comparison of two designs: the cutting instructions as lines, with the lines
+// only one of the two has marked. Escape goes back to the list.
+export component VariantDiffPage inherits Rectangle {
+    // The open form had the keyboard and goes with the list: the page may take it although a
+    // field seems to hold it.
+    in property <bool> from_form;
+    // Whether the page holds the keyboard. The section keeps the last answer: a page that goes
+    // reports nothing.
+    callback holding(bool);
+    property <bool> holds: page_keys.has-focus || back_button.held;
+    changed holds => { root.holding(self.holds); }
+    init => {
+        if root.from_form || !KeyboardModel.typing() {
+            page_keys.focus();
+        }
+        root.holding(root.holds);
+    }
+
+    page_keys := FocusScope {
+        width: 100%;
+        height: 100%;
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                VariantsModel.close_diff();
+                return accept;
+            }
+            reject
+        }
+
+        VerticalLayout {
+            spacing: 6px;
+
+            HorizontalLayout {
+                spacing: 8px;
+                back_button := TipButton {
+                    text: "Back to Variants";
+                    hint: "Close the comparison and go back to the list of variants. Escape does the same.";
+                    clicked => { VariantsModel.close_diff(); }
+                }
+                Text {
+                    horizontal-stretch: 1;
+                    text: VariantsModel.diff_title;
+                    font-size: 12px;
+                    font-weight: 700;
+                    color: Theme.text-primary;
+                    wrap: word-wrap;
+                    vertical-alignment: center;
+                }
+            }
+
+            Text {
+                text: VariantsModel.diff_busy ? "Working out the text..." : VariantsModel.diff_summary;
+                font-size: 10px;
+                color: Theme.text-secondary;
+                wrap: word-wrap;
+            }
+
+            Rectangle {
+                vertical-stretch: 1;
+                min-height: 80px;
+                background: Theme.bg-input;
+                border-radius: Theme.radius-sm;
+                border-width: 1px;
+                border-color: Theme.border-subtle;
+                clip: true;
+
+                ListView {
+                    for row in VariantsModel.diff_rows: diff_row := Rectangle {
+                        // A long line wraps (at any character, as a line of the instructions has
+                        // few spaces), so its whole last token can be read without scrolling
+                        // sideways; the row grows with it. The text's width is set from the row's
+                        // (the row less the paddings, two numbers, the bar and the gaps, 119px), not
+                        // from the layout the text sits in, so the height does not depend on a
+                        // width that depends on the height.
+                        height: max(18px, diff_text.preferred-height + 2px);
+                        accessible-role: AccessibleRole.list-item;
+                        accessible-label: (row.kind == 1 ? "Added: " : (row.kind == 2 ? "Removed: " : "")) + row.text;
+
+                        // The tint behind a changed line. Color is never the only cue: an added
+                        // line has only a new line number, a removed line only an old one.
+                        Rectangle {
+                            background: row.kind == 1 ? Theme.compare-added
+                                : (row.kind == 2 ? Theme.compare-removed : transparent);
+                            opacity: 0.18;
+                        }
+
+                        HorizontalLayout {
+                            padding-left: 6px;
+                            padding-right: 6px;
+                            spacing: 8px;
+
+                            Text {
+                                width: 36px;
+                                text: row.old_line;
+                                font-family: Theme.font-mono;
+                                font-size: 11px;
+                                color: Theme.text-muted;
+                                horizontal-alignment: right;
+                                vertical-alignment: center;
+                            }
+                            Text {
+                                width: 36px;
+                                text: row.new_line;
+                                font-family: Theme.font-mono;
+                                font-size: 11px;
+                                color: Theme.text-muted;
+                                horizontal-alignment: right;
+                                vertical-alignment: center;
+                            }
+                            Rectangle {
+                                width: 3px;
+                                background: row.kind == 1 ? Theme.compare-added
+                                    : (row.kind == 2 ? Theme.compare-removed : transparent);
+                            }
+                            diff_text := Text {
+                                width: max(40px, diff_row.width - 119px);
+                                text: row.text;
+                                wrap: char-wrap;
+                                font-family: Theme.font-mono;
+                                font-size: 12px;
+                                font-italic: row.kind == 3;
+                                color: row.kind == 3 ? Theme.text-muted : Theme.text-primary;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

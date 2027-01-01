@@ -41,8 +41,6 @@ fn a_fresh_database_has_the_full_seeded_shape_vocabulary() {
     let mut expected: Vec<String> = DEFAULT_SHAPES.iter().map(|s| (*s).to_string()).collect();
     expected.sort();
     assert_eq!(shapes, expected);
-
-    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
@@ -71,8 +69,6 @@ fn shape_vocabulary_migration_is_idempotent_across_two_opens() {
         count,
         i64::try_from(DEFAULT_SHAPES.len()).expect("a short seed list")
     );
-
-    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
@@ -119,8 +115,6 @@ fn shape_vocabulary_migration_never_overwrites_or_drops_existing_rows() {
         round_order, 12345,
         "re-seeding must not overwrite an existing row's data"
     );
-
-    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
@@ -165,8 +159,6 @@ fn a_fresh_database_already_has_the_ignored_column_and_the_two_new_side_tables()
             .unwrap(),
         "a fresh database must never have the obsolete first-draft per-radius columns"
     );
-
-    let _ = std::fs::remove_file(&path);
 }
 
 const SOLID_EXTENTS_COLUMNS: [&str; 10] = [
@@ -192,7 +184,6 @@ fn a_fresh_database_already_has_the_solid_extents_table() {
             "fresh diagram_solid_extents must already have column {column}"
         );
     }
-    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
@@ -207,11 +198,9 @@ fn migrating_an_old_database_creates_the_solid_extents_table_idempotently() {
             "migration must create diagram_solid_extents.{column}"
         );
     }
-    // Re-running the migration on an existing table is a no-op, not an error.
-    db.migrate_diagram_solid_extents_table()
-        .expect("re-run migration");
+    // A second open on the existing table is a no-op, not an error.
     drop(db);
-    let _ = std::fs::remove_file(&path);
+    Database::new(Some(path.to_str().unwrap())).expect("reopen");
 }
 
 const SOLID_HULL_COLUMNS: [&str; 5] = [
@@ -232,7 +221,6 @@ fn a_fresh_database_already_has_the_solid_hull_table() {
             "fresh diagram_solid_hull must already have column {column}"
         );
     }
-    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
@@ -247,11 +235,9 @@ fn migrating_an_old_database_creates_the_solid_hull_table_idempotently() {
             "migration must create diagram_solid_hull.{column}"
         );
     }
-    // Re-running the migration on an existing table is a no-op, not an error.
-    db.migrate_diagram_solid_hull_table()
-        .expect("re-run migration");
+    // A second open on the existing table is a no-op, not an error.
     drop(db);
-    let _ = std::fs::remove_file(&path);
+    Database::new(Some(path.to_str().unwrap())).expect("reopen");
 }
 
 const SAVED_ROUGH_PLANS_COLUMNS: [&str; 7] = [
@@ -274,7 +260,6 @@ fn a_fresh_database_already_has_the_saved_rough_plans_table() {
             "fresh saved_rough_plans must already have column {column}"
         );
     }
-    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
@@ -293,7 +278,6 @@ fn migrating_an_old_database_creates_the_saved_rough_plans_table_idempotently() 
     db.migrate_saved_rough_plans_table()
         .expect("re-run migration");
     drop(db);
-    let _ = std::fs::remove_file(&path);
 }
 
 const RI_RANGES_COLUMNS: [&str; 6] = [
@@ -320,7 +304,6 @@ fn a_fresh_database_already_has_the_ri_ranges_table() {
         "a fresh database has no stored range"
     );
     drop(db);
-    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
@@ -353,7 +336,6 @@ fn migrating_an_old_database_creates_the_ri_ranges_table_idempotently() {
     db.migrate_ri_ranges_table().expect("re-run migration");
     assert_eq!(db.ri_range(1).unwrap(), Some(range));
     drop(db);
-    let _ = std::fs::remove_file(&path);
 }
 
 /// A database whose `ri_ranges` table predates the `n0_e4` column gets the column, its rows
@@ -399,7 +381,6 @@ fn migrating_an_ri_ranges_table_without_the_index_column_adds_it() {
     db.migrate_ri_ranges_table().expect("re-run migration");
     assert_eq!(db.ri_range(1).unwrap(), Some(kept));
     drop(db);
-    let _ = std::fs::remove_file(&path);
 }
 
 const PLANNER_EXCLUSION_COLUMNS: [&str; 1] = ["entry_id"];
@@ -419,7 +400,6 @@ fn a_fresh_database_already_has_the_planner_exclusion_table() {
         "a fresh database excludes nothing"
     );
     drop(db);
-    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
@@ -439,22 +419,22 @@ fn migrating_an_old_database_creates_the_planner_exclusion_table_idempotently() 
         "every design that predates the table starts unexcluded"
     );
 
-    // The migrated table is live: a mark written now survives a re-run of the migration.
+    // The created table is live: a mark written now survives a reopen.
     db.set_planner_excluded(1, true).unwrap();
-    // Re-running the migration on an existing table is a no-op, not an error.
-    db.migrate_planner_exclusion_table()
-        .expect("re-run migration");
+    drop(db);
+    let db = Database::new(Some(path.to_str().unwrap())).expect("reopen");
     assert_eq!(
         db.planner_excluded_ids()
             .unwrap()
             .into_iter()
             .collect::<Vec<_>>(),
         vec![1],
-        "re-running the migration must keep an existing mark"
+        "reopening the library must keep an existing mark"
     );
     drop(db);
-    let _ = std::fs::remove_file(&path);
 }
+
+mod figure_model;
 
 /// Pins down `migrate_prune_tilt_curve_aggregate_columns` against the old 36-column
 /// `diagram_tilt_curves` shape, seeded by hand. Asserts the 30 obsolete columns are
@@ -557,11 +537,9 @@ fn tilt_curve_aggregate_pruning_drops_obsolete_columns_and_renames_the_survivors
             .flatten()
             .count()
     };
-    // entry_id, generated_at, params_fingerprint, + 6 global columns, curves,
-    // curve_image = 11.
-    assert_eq!(column_count, 11);
-
-    let _ = std::fs::remove_file(&path);
+    // entry_id, generated_at, params_fingerprint, figure_model, + 6 global columns, curves,
+    // curve_image = 12.
+    assert_eq!(column_count, 12);
 }
 
 /// [`sql_identifier`] must accept exactly the identifiers this crate actually formats
@@ -668,19 +646,20 @@ fn ignored_migration_backfills_not_ignored_and_is_idempotent_across_two_opens() 
         vec![
             "created_at",
             "derived_from_entry_id",
+            "derived_from_verified",
             "design_id",
             "file_fields",
             "hand_edits",
             "id",
             "ignored",
+            // `migrate_material_override_hash` runs on every open.
+            "material_override_hash",
             "source_id",
             "title",
             "updated_at",
             "url",
         ]
     );
-
-    let _ = std::fs::remove_file(&path);
 }
 
 /// The four concave-tier columns, as `(table, column)`.
@@ -703,7 +682,6 @@ fn fresh_database_has_the_concave_columns() {
             "a fresh database must already have {table}.{column}"
         );
     }
-    let _ = std::fs::remove_file(&path);
 }
 
 /// Old layout (blob-first `diagram_details`, no concave columns) -> migrated -> migrated
@@ -765,5 +743,4 @@ fn migrate_concave_columns_is_idempotent_on_an_old_layout() {
 
     let second = Database::new(Some(path.to_str().unwrap())).expect("second open is a no-op");
     assert_eq!(snapshot(&second), expected);
-    let _ = std::fs::remove_file(&path);
 }

@@ -1,18 +1,27 @@
-//! The body colour the material editor dialog is holding, beside [`super::physics_state`].
+//! The body color the material editor dialog is holding, beside [`super::physics_state`].
 //!
 //! The dialog's preset row is a three-value RGB triple; the path-aware L*C*h editor
-//! (`pleochroma_editor::lch_color`) solves a seven-band colour next to the nearest triple. This
+//! (`pleochroma_editor::lch_color`) solves a seven-band color next to the nearest triple. This
 //! module remembers the band rows of that solve until "Save" writes them to the vault row
-//! (`CustomMaterialRow::absorption_bands_json`): there is one dialog, so one slot. It is filled
-//! from the selected material when the dialog's pre-fill is pushed, replaced by an editor
-//! "Apply colour", and dropped when a preset swatch is chosen; Custom (keep) leaves it alone.
+//! (`CustomMaterialRow::absorption_bands_json`). The value is held by the window's
+//! [`super::draft_session::DraftSession`], one per main window. It is filled from the selected
+//! material when the dialog's pre-fill is pushed, replaced by an editor "Apply color" and by a
+//! preset swatch; Custom (keep) puts the kept color back, see `DraftSession::choose_keep`.
 //! Physics state is never touched.
 
-use std::sync::{Mutex, PoisonError};
-
 use pleochroma_cut_core::{MaterialSelection, material::RayBandRows};
+use pleochroma_editor::material_editor::KeptFrom;
 
-/// The colour of the dialog's material.
+/// The color behind the "Keep" swatch, and where it comes from.
+#[derive(Debug, Clone, PartialEq)]
+pub struct KeptColor {
+    /// The whole color: triple and rows.
+    pub color: DialogColor,
+    /// Where it comes from.
+    pub from: KeptFrom,
+}
+
+/// The color of the dialog's material.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct DialogColor {
     /// The seven-band rows `[centre_nm, width_nm, amplitude_per_mm]`, `None` for none.
@@ -26,46 +35,17 @@ pub struct DialogColor {
     pub rays: Option<RayBandRows>,
 }
 
-static SLOT: Mutex<DialogColor> = Mutex::new(DialogColor {
-    bands: None,
-    triple: None,
-    rays: None,
-});
-
-/// The colour the dialog holds now.
-#[must_use]
-pub fn current() -> DialogColor {
-    SLOT.lock().unwrap_or_else(PoisonError::into_inner).clone()
+impl DialogColor {
+    /// A preset swatch was chosen: the bands and per-direction rows go and the triple becomes
+    /// the preset's.
+    pub fn preset_chosen(&mut self, triple: [f32; 3]) {
+        self.bands = None;
+        self.rays = None;
+        self.triple = Some(triple);
+    }
 }
 
-/// Replaces the held colour (the dialog's pre-fill, or an editor "Apply colour").
-pub fn set(color: DialogColor) {
-    *SLOT.lock().unwrap_or_else(PoisonError::into_inner) = color;
-}
-
-/// A preset swatch was chosen: the bands go and the triple becomes the preset's. `None` is the
-/// "Custom (keep)" swatch, which keeps the held color whole: triple AND bands (a kept color is
-/// the stored one, and a re-save must write it back unchanged).
-pub fn preset_chosen(triple: Option<[f32; 3]>) {
-    let Some(triple) = triple else { return };
-    let mut slot = SLOT.lock().unwrap_or_else(PoisonError::into_inner);
-    slot.bands = None;
-    slot.rays = None;
-    slot.triple = Some(triple);
-}
-
-/// The per-direction color the dialog holds for a material of the given ray count (2 for a
-/// uniaxial material, 3 for a biaxial one): the held [`RayBandRows`] when they have that many
-/// directions, else `None` (an isotropic color, or rows of the other rank).
-#[must_use]
-pub fn rays_for(color: &DialogColor, directions: usize) -> Option<&RayBandRows> {
-    color
-        .rays
-        .as_ref()
-        .filter(|rays| rays.beta.is_some() == (directions == 3) && directions >= 2)
-}
-
-/// The held colour as a selection, which is what `lch_color::lch_from_material` seeds the
+/// The held color as a selection, which is what `lch_color::lch_from_material` seeds the
 /// editor's sliders from.
 #[must_use]
 pub fn as_selection(color: &DialogColor) -> MaterialSelection {
@@ -76,27 +56,16 @@ pub fn as_selection(color: &DialogColor) -> MaterialSelection {
 mod tests {
     use super::*;
 
-    // The slot is one process-wide value and tests run in parallel: this lock serialises the
-    // tests that touch it.
-    static SLOT_GUARD: Mutex<()> = Mutex::new(());
-
-    fn lock_slot() -> std::sync::MutexGuard<'static, ()> {
-        SLOT_GUARD.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
     #[test]
     fn a_preset_pick_drops_the_bands_and_sets_the_triple() {
-        let _guard = lock_slot();
-        set(DialogColor {
+        let mut held = DialogColor {
             bands: Some(vec![[460.0, 45.0, 0.25]]),
             triple: Some([0.1, 0.2, 0.3]),
             ..DialogColor::default()
-        });
-        preset_chosen(Some([0.4, 0.5, 0.6]));
-        assert_eq!(current().bands, None);
-        assert_eq!(current().triple, Some([0.4, 0.5, 0.6]));
-        set(DialogColor::default());
-        assert_eq!(current(), DialogColor::default());
+        };
+        held.preset_chosen([0.4, 0.5, 0.6]);
+        assert_eq!(held.bands, None);
+        assert_eq!(held.triple, Some([0.4, 0.5, 0.6]));
     }
 
     fn two_directions() -> RayBandRows {
@@ -108,78 +77,19 @@ mod tests {
     }
 
     #[test]
-    fn a_preset_pick_drops_the_per_direction_rows_and_keep_leaves_them() {
-        let _guard = lock_slot();
-        let held = DialogColor {
+    fn a_preset_pick_drops_the_per_direction_rows() {
+        let mut slot = DialogColor {
             triple: Some([0.1, 0.2, 0.3]),
             rays: Some(two_directions()),
             ..DialogColor::default()
         };
-        set(held.clone());
-        preset_chosen(None);
-        assert_eq!(current(), held);
-        preset_chosen(Some([0.4, 0.5, 0.6]));
-        assert_eq!(current().rays, None);
-        assert_eq!(current().triple, Some([0.4, 0.5, 0.6]));
-        set(DialogColor::default());
-    }
-
-    #[test]
-    fn held_rows_are_offered_only_to_a_material_with_that_many_directions() {
-        let held = DialogColor {
-            rays: Some(two_directions()),
-            ..DialogColor::default()
-        };
-        assert!(rays_for(&held, 2).is_some());
-        assert!(
-            rays_for(&held, 3).is_none(),
-            "two rows do not fit a biaxial one"
-        );
-        assert!(rays_for(&held, 1).is_none());
-        let three = DialogColor {
-            rays: Some(RayBandRows {
-                beta: Some(vec![[500.0, 2500.0, 0.2]]),
-                ..two_directions()
-            }),
-            ..DialogColor::default()
-        };
-        assert!(rays_for(&three, 3).is_some());
-        assert!(rays_for(&three, 2).is_none());
-        assert!(rays_for(&DialogColor::default(), 2).is_none());
-    }
-
-    #[test]
-    fn keep_keeps_bands_and_triple() {
-        let _guard = lock_slot();
-        let held = DialogColor {
-            bands: Some(vec![[460.0, 45.0, 0.25], [620.0, 30.0, 0.1]]),
-            triple: Some([0.1, 0.2, 0.3]),
-            ..DialogColor::default()
-        };
-        set(held.clone());
-        preset_chosen(None);
-        assert_eq!(current(), held);
-        set(DialogColor::default());
-    }
-
-    #[test]
-    fn keep_after_a_preset_still_has_no_bands() {
-        let _guard = lock_slot();
-        set(DialogColor {
-            bands: Some(vec![[460.0, 45.0, 0.25]]),
-            triple: Some([0.1, 0.2, 0.3]),
-            ..DialogColor::default()
-        });
-        preset_chosen(Some([0.4, 0.5, 0.6]));
-        preset_chosen(None);
-        assert_eq!(current().bands, None);
-        assert_eq!(current().triple, Some([0.4, 0.5, 0.6]));
-        set(DialogColor::default());
+        slot.preset_chosen([0.4, 0.5, 0.6]);
+        assert_eq!(slot.rays, None);
+        assert_eq!(slot.triple, Some([0.4, 0.5, 0.6]));
     }
 
     #[test]
     fn the_selection_carries_triple_and_bands() {
-        // Pure: `as_selection` does not touch the slot.
         let color = DialogColor {
             bands: Some(vec![[460.0, 45.0, 0.25]]),
             triple: Some([0.1, 0.2, 0.3]),

@@ -1,0 +1,356 @@
+import { ComboBox, LineEdit } from "std-widgets.slint";
+import { Theme } from "../../components/theme.slint";
+import { Pills } from "../../components/render_settings_panel.slint";
+import { GuideModel } from "../../models/guide_model.slint";
+import { AppModel } from "../../models/app_model.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
+
+// One coefficient field: its label, the number input and its own error line. Shared with the
+// Per-Axis Curves section (`per_axis_curves.slint`), which mirrors its value into its own model.
+export component CoefficientField inherits VerticalLayout {
+    in property <string> label;
+    in property <string> tooltip;
+    in property <string> placeholder;
+    // The message for this field, "" when it is fine.
+    in property <string> error;
+    in-out property <string> value;
+    in property <bool> enabled: true;
+    callback edited();
+
+    horizontal-stretch: 1;
+    min-width: 0px;
+    spacing: 2px;
+
+    Rectangle {
+        height: field-label.preferred-height;
+        if root.tooltip != "": Tooltip { TooltipText { text: @markdown("\{root.tooltip}"); } }
+        field-label := Text {
+            text: root.label;
+            font-size: 10px;
+            font-weight: 600;
+            color: Theme.text-secondary;
+        }
+    }
+    LineEdit {
+        min-width: 0px;
+        enabled: root.enabled;
+        text <=> root.value;
+        placeholder-text: root.placeholder;
+        accessible-label: "Coefficient " + root.label;
+        accessible-description: root.tooltip;
+        edited => { root.edited(); }
+        property <int> claim-probe: AppModel.focus-probe;
+        changed claim-probe => { if self.has-focus { AppModel.answer-text-focus(); } }
+        changed has-focus => { AppModel.report-text-focus(self.has-focus); }
+    }
+    if root.error != "": Text {
+        text: root.error;
+        font-size: 9px;
+        color: Theme.danger;
+        wrap: word-wrap;
+    }
+}
+
+// The Gem Material Editor's Refractive Index Curve section: a Simple | Coefficients switch for
+// the material's refractive-index curve, placed under the refractive-index sliders. In
+// Coefficients mode the curve is a Sellmeier (1 or 3 terms) or Cauchy fit typed as
+// coefficients, with a live readout (n_d, n_F, n_C, n_F - n_C, Abbe number), the curve over
+// 380-780 nm, plain-word errors and amber warnings. All numbers come from Rust
+// (`pleochroma_editor::material_editor::dispersion`), whose constants are the model labels
+// and the formula lines; this component owns only the controls.
+//
+// The Simple interface (`GuideModel.shows-advanced()` is false) hides the switch and keeps the
+// plain refractive-index and dispersion sliders. A material that already has coefficients
+// (`mode == 1`) keeps the switch and its editor in every interface, so it can always be left.
+//
+// The parent binds the state properties two-way to `MaterialEditorModel` and forwards the
+// callbacks: every edit, model choice, copy and mode choice is computed and pushed by Rust.
+export component RindexCurve inherits VerticalLayout {
+    spacing: 8px;
+
+    // 0 = Simple, 1 = Coefficients.
+    in-out property <int> mode: 0;
+    // The model combo: 0 = Sellmeier 1 term, 1 = Sellmeier 3 terms, 2 = Cauchy.
+    in-out property <int> kind: 2;
+    // The coefficient fields, in the order Rust lists them: Sellmeier 3 terms is
+    // B1, B2, B3, C1, C2, C3; Sellmeier 1 term is B1, C1; Cauchy is A, B, C.
+    in-out property <string> t0: "";
+    in-out property <string> t1: "";
+    in-out property <string> t2: "";
+    in-out property <string> t3: "";
+    in-out property <string> t4: "";
+    in-out property <string> t5: "";
+
+    // The model combo's entries (`KIND_LABELS`) and the chosen model's formula line.
+    in property <[string]> kind-options: [];
+    in property <string> formula: "";
+    // The "Copy From" entries (`copy_options(kind)`); empty hides the combo.
+    in property <[string]> copy-options: [];
+    // The live readout of the typed coefficients (`Readout::new`).
+    in property <[string]> labels: [];
+    in property <[string]> placeholders: [];
+    in property <[string]> field-errors: [];
+    in property <string> hint: "";
+    in property <string> model-error: "";
+    in property <[string]> warnings: [];
+    in property <bool> valid: false;
+    in property <string> n-d: "\u{2014}";
+    in property <string> n-f: "\u{2014}";
+    in property <string> n-c: "\u{2014}";
+    in property <string> delta: "\u{2014}";
+    in property <string> abbe: "\u{2014}";
+    in property <string> curve: "";
+    in property <string> curve-top: "";
+    in property <string> curve-bottom: "";
+
+    callback mode-chosen(int);
+    callback kind-chosen(int);
+    callback copied(string);
+    callback edited();
+
+    // Hover text of coefficient field `index`.
+    pure function tip(index: int) -> string {
+        return root.kind == 2
+            ? (index == 0 ? "A: the index far into the red, where the wavelength terms have died away."
+                : index == 1 ? "B, in \u{b5}m\u{b2}. Sets most of the dispersion."
+                : "C, in \u{b5}m\u{2074}. A small correction; 0 is common.")
+            : (index < (root.kind == 1 ? 3 : 1)
+                ? "B: how strong this resonance is. No unit."
+                : "C: the resonance wavelength squared, in \u{b5}m\u{b2}. 0.01 means a resonance at 100 nm.");
+    }
+
+    // The mode switch (Advanced mode, or a material that already has coefficients).
+    if GuideModel.shows-advanced() || root.mode == 1 : HorizontalLayout {
+        spacing: 10px;
+        alignment: start;
+        Text {
+            text: "Refractive Index Curve:";
+            font-size: 11px;
+            font-weight: 600;
+            color: Theme.text-secondary;
+            vertical-alignment: center;
+        }
+        Pills {
+            width: 170px;
+            enabled: GuideModel.allows-design-settings();
+            labels: ["Simple", "Coefficients"];
+            selected <=> root.mode;
+            chosen(index) => { root.mode-chosen(index); }
+        }
+    }
+
+    if root.mode == 1 : VerticalLayout {
+        spacing: 8px;
+
+        // Model kind. Each kind keeps its own numbers while the dialog is open: the same number means
+        // something else in each equation, so they are never shown under another kind.
+        HorizontalLayout {
+            spacing: 8px;
+            Text {
+                text: "Model";
+                width: 56px;
+                font-size: 10px;
+                font-weight: 600;
+                color: Theme.text-secondary;
+                vertical-alignment: center;
+            }
+            ComboBox {
+                horizontal-stretch: 1;
+                min-width: 0px;
+                enabled: GuideModel.allows-design-settings();
+                model: root.kind-options;
+                current-index <=> root.kind;
+                accessible-label: "Dispersion Model";
+                accessible-description: "Each model keeps its own numbers.";
+                selected => { root.kind-chosen(self.current-index); }
+            }
+        }
+
+        // Copy the coefficients of a built-in material of this kind as a starting point.
+        // Hidden when no built-in material uses this kind.
+        if root.copy-options.length > 0 : HorizontalLayout {
+            spacing: 8px;
+            Text {
+                text: "Copy From";
+                width: 56px;
+                font-size: 10px;
+                font-weight: 600;
+                color: Theme.text-secondary;
+                vertical-alignment: center;
+            }
+            ComboBox {
+                horizontal-stretch: 1;
+                min-width: 0px;
+                enabled: GuideModel.allows-design-settings();
+                model: root.copy-options;
+                current-index: 0;
+                accessible-label: "Copy Coefficients from a Built-In Material";
+                accessible-description: "Fill the fields with the coefficients of a built-in material, as a starting point.";
+                selected(name) => {
+                    if (self.current-index > 0) {
+                        root.copied(name);
+                    }
+                    self.current-index = 0;
+                }
+            }
+        }
+
+        Text {
+            text: root.formula;
+            font-size: 9px;
+            color: Theme.text-muted;
+            wrap: word-wrap;
+            accessible-role: AccessibleRole.text;
+        }
+
+        // The coefficient fields, paired B with its C for a Sellmeier fit.
+        if root.kind == 1 : VerticalLayout {
+            spacing: 4px;
+            HorizontalLayout {
+                spacing: 10px;
+                CoefficientField { value <=> root.t0; label: root.labels[0]; tooltip: root.tip(0); placeholder: root.placeholders[0]; error: root.field-errors[0]; enabled: GuideModel.allows-design-settings(); edited => { root.edited(); } }
+                CoefficientField { value <=> root.t3; label: root.labels[3]; tooltip: root.tip(3); placeholder: root.placeholders[3]; error: root.field-errors[3]; enabled: GuideModel.allows-design-settings(); edited => { root.edited(); } }
+            }
+            HorizontalLayout {
+                spacing: 10px;
+                CoefficientField { value <=> root.t1; label: root.labels[1]; tooltip: root.tip(1); placeholder: root.placeholders[1]; error: root.field-errors[1]; enabled: GuideModel.allows-design-settings(); edited => { root.edited(); } }
+                CoefficientField { value <=> root.t4; label: root.labels[4]; tooltip: root.tip(4); placeholder: root.placeholders[4]; error: root.field-errors[4]; enabled: GuideModel.allows-design-settings(); edited => { root.edited(); } }
+            }
+            HorizontalLayout {
+                spacing: 10px;
+                CoefficientField { value <=> root.t2; label: root.labels[2]; tooltip: root.tip(2); placeholder: root.placeholders[2]; error: root.field-errors[2]; enabled: GuideModel.allows-design-settings(); edited => { root.edited(); } }
+                CoefficientField { value <=> root.t5; label: root.labels[5]; tooltip: root.tip(5); placeholder: root.placeholders[5]; error: root.field-errors[5]; enabled: GuideModel.allows-design-settings(); edited => { root.edited(); } }
+            }
+        }
+        if root.kind == 0 : HorizontalLayout {
+            spacing: 10px;
+            CoefficientField { value <=> root.t0; label: root.labels[0]; tooltip: root.tip(0); placeholder: root.placeholders[0]; error: root.field-errors[0]; enabled: GuideModel.allows-design-settings(); edited => { root.edited(); } }
+            CoefficientField { value <=> root.t1; label: root.labels[1]; tooltip: root.tip(1); placeholder: root.placeholders[1]; error: root.field-errors[1]; enabled: GuideModel.allows-design-settings(); edited => { root.edited(); } }
+        }
+        if root.kind == 2 : VerticalLayout {
+            spacing: 4px;
+            HorizontalLayout {
+                spacing: 10px;
+                CoefficientField { value <=> root.t0; label: root.labels[0]; tooltip: root.tip(0); placeholder: root.placeholders[0]; error: root.field-errors[0]; enabled: GuideModel.allows-design-settings(); edited => { root.edited(); } }
+                CoefficientField { value <=> root.t1; label: root.labels[1]; tooltip: root.tip(1); placeholder: root.placeholders[1]; error: root.field-errors[1]; enabled: GuideModel.allows-design-settings(); edited => { root.edited(); } }
+            }
+            HorizontalLayout {
+                spacing: 10px;
+                CoefficientField { value <=> root.t2; label: root.labels[2]; tooltip: root.tip(2); placeholder: root.placeholders[2]; error: root.field-errors[2]; enabled: GuideModel.allows-design-settings(); edited => { root.edited(); } }
+                Rectangle { horizontal-stretch: 1; }
+            }
+        }
+
+        if root.hint != "" : Text {
+            text: root.hint;
+            font-size: 9px;
+            color: Theme.text-muted;
+            wrap: word-wrap;
+        }
+
+        // A problem with the curve as a whole; Save stays disabled until it is fixed.
+        if root.model-error != "" : Text {
+            text: root.model-error;
+            font-size: 10px;
+            font-weight: 600;
+            color: Theme.danger;
+            wrap: word-wrap;
+            accessible-role: AccessibleRole.text;
+        }
+
+        // The live readout: the five numbers a gem catalogue prints for a material.
+        HorizontalLayout {
+            spacing: 6px;
+            VerticalLayout {
+                horizontal-stretch: 1;
+                Text { text: "nd"; font-size: 9px; color: Theme.text-muted; }
+                Text { text: root.n-d; font-size: 11px; font-weight: 700; color: Theme.accent-cyan; }
+            }
+            VerticalLayout {
+                horizontal-stretch: 1;
+                Text { text: "nF"; font-size: 9px; color: Theme.text-muted; }
+                Text { text: root.n-f; font-size: 11px; font-weight: 700; color: Theme.text-primary; }
+            }
+            VerticalLayout {
+                horizontal-stretch: 1;
+                Text { text: "nC"; font-size: 9px; color: Theme.text-muted; }
+                Text { text: root.n-c; font-size: 11px; font-weight: 700; color: Theme.text-primary; }
+            }
+            VerticalLayout {
+                horizontal-stretch: 1;
+                Text { text: "\u{394}nF\u{2212}C"; font-size: 9px; color: Theme.text-muted; }
+                Text { text: root.delta; font-size: 11px; font-weight: 700; color: Theme.accent-purple; }
+            }
+            VerticalLayout {
+                horizontal-stretch: 1;
+                Text { text: "Abbe Number"; font-size: 9px; color: Theme.text-muted; overflow: elide; }
+                Text { text: root.abbe; font-size: 11px; font-weight: 700; color: Theme.accent-amber; }
+            }
+        }
+
+        // The curve n(wavelength) over the visible range, scaled to its own spread.
+        if root.valid : VerticalLayout {
+            spacing: 2px;
+            HorizontalLayout {
+                spacing: 4px;
+                Rectangle {
+                    width: 44px;
+                    height: 84px;
+                    Text {
+                        x: 0px;
+                        y: 0px;
+                        text: root.curve-top;
+                        font-size: 9px;
+                        color: Theme.text-muted;
+                    }
+                    Text {
+                        x: 0px;
+                        y: parent.height - self.height;
+                        text: root.curve-bottom;
+                        font-size: 9px;
+                        color: Theme.text-muted;
+                    }
+                }
+                Rectangle {
+                    height: 84px;
+                    horizontal-stretch: 1;
+                    background: Theme.surface-sunken;
+                    border-width: 1px;
+                    border-color: Theme.border-dialog;
+                    border-radius: Theme.radius-sm;
+                    accessible-role: AccessibleRole.image;
+                    accessible-label: "Refractive Index Against Wavelength, from " + root.curve-bottom + " to " + root.curve-top;
+                    Tooltip { TooltipText { text: @markdown("The refractive index over the visible wavelengths, scaled to its own spread: blue light bends most, red least."); } }
+                    Path {
+                        width: 100%;
+                        height: 100%;
+                        fit: fill;
+                        commands: root.curve;
+                        viewbox-width: 100;
+                        viewbox-height: 100;
+                        stroke: Theme.accent-cyan;
+                        stroke-width: 1.5px;
+                        fill: transparent;
+                    }
+                }
+            }
+            HorizontalLayout {
+                padding-left: 48px;
+                alignment: space-between;
+                Text { text: "380 nm"; font-size: 9px; color: Theme.text-muted; }
+                Text { text: "Wavelength"; font-size: 9px; color: Theme.text-muted; }
+                Text { text: "780 nm"; font-size: 9px; color: Theme.text-muted; }
+            }
+        }
+
+        // Warnings about a curve that is still usable.
+        for note in root.warnings : Text {
+            text: "\u{26A0} " + note;
+            font-size: 9px;
+            font-weight: 600;
+            color: Theme.accent-amber;
+            wrap: word-wrap;
+            accessible-role: AccessibleRole.text;
+        }
+    }
+}

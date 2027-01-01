@@ -1,8 +1,8 @@
-//! Regressions for unchanged-identity proposals and adaptive search scheduling.
+//! Regressions for unchanged-identity proposals and ordered scale search.
 
 use super::*;
 use crate::env::{teacher::DEFAULT_LINE_SEARCH, test_fixtures::fixture_env, traits::GemstoneRlEnv};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::Ordering::Relaxed;
 
 #[test]
 fn unchanged_valid_stone_pays_step_cost_and_reports_its_known_score() {
@@ -73,39 +73,83 @@ fn unchanged_diagnostic_describes_the_first_proposal_when_no_scale_is_accepted()
 }
 
 #[test]
-fn adaptive_search_never_speculates_even_with_spare_pool_capacity() {
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(2)
-        .build()
-        .expect("test pool");
-    for spare in [true, false] {
-        let mut sequential = fixture_env();
-        let mut adaptive = fixture_env();
-        let action = ContinuousTierAction::new(vec![0.0; sequential.base_design().tiers.len()]);
-        let expected = sequential.step_scaled(&action, &DEFAULT_LINE_SEARCH);
-        let checks = AtomicUsize::new(0);
-        let actual = pool.install(|| {
-            adaptive.step_scaled_adaptive(&action, &DEFAULT_LINE_SEARCH, &|| {
-                checks.fetch_add(1, Ordering::Relaxed);
-                spare
-            })
-        });
-        assert_eq!(actual, expected);
-        // Smaller scales run only after a rejection, never on spare capacity.
-        assert_eq!(checks.load(Ordering::Relaxed), 0);
+fn worker_count_does_not_change_first_acceptance_or_paid_rejection() {
+    let (mut serial, improving) = super::contract_tests::improving_env(2);
+    let before = serial.current_design().clone();
+    let mut pooled = crate::env::RetargetEnv::new(before.clone(), serial.config().clone()).unwrap();
+    let rejected = super::contract_tests::measured_rejection(&serial);
+    let early = [1.0, 0.5];
+    let late = [f64::NAN, f64::MIN_POSITIVE, 1.0, 1.0];
+    let cases = [
+        (&improving, &early[..], Some(1.0), 1, 1),
+        (&improving, &late[..], Some(1.0), 2, 1),
+        (&rejected, &late[..], None, 3, 2),
+    ];
+    for threads in [1, 2] {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .expect("test pool");
+        for (action, scales, acceptance, attempts, evaluations) in cases {
+            let _ = serial.reset(42);
+            let _ = pooled.reset(42);
+            serial.core.candidate_scorer_calls.store(0, Relaxed);
+            pooled.core.candidate_scorer_calls.store(0, Relaxed);
+            let expected = serial.step_scaled(action, scales);
+            let actual = pool.install(|| pooled.step_scaled(action, scales));
+            assert_eq!(actual, expected, "{threads} workers");
+            assert_eq!(actual.info.scale, acceptance);
+            assert_eq!(actual.info.attempted_scales, Some(attempts));
+            assert_eq!(actual.info.speculative_evaluations, Some(0));
+            assert_eq!(actual.info.evaluations, evaluations);
+            assert_eq!(
+                serial.core.candidate_scorer_calls.load(Relaxed),
+                evaluations
+            );
+            assert_eq!(
+                pooled.core.candidate_scorer_calls.load(Relaxed),
+                evaluations
+            );
+            assert_eq!(pooled.current_design(), serial.current_design());
+            assert_eq!(pooled.current_design() == &before, acceptance.is_none());
+            assert_eq!(pooled.last_components(), serial.last_components());
+        }
     }
 }
 
 #[test]
-fn adaptive_oracle_is_the_serial_search_without_consulting_capacity() {
+fn ordered_slope_oracle_matches_its_single_scale_prefix_with_spare_workers() {
     let env = fixture_env();
-    let slopes = vec![Some(0.0); env.base_design().tiers.len()];
-    let expected = env.oracle_outcome(&slopes, &DEFAULT_LINE_SEARCH);
-    let checks = AtomicUsize::new(0);
-    let actual = env.oracle_outcome_adaptive(&slopes, &DEFAULT_LINE_SEARCH, &|| {
-        checks.fetch_add(1, Ordering::Relaxed);
-        true
-    });
-    assert_eq!(actual, expected);
-    assert_eq!(checks.load(Ordering::Relaxed), 0);
+    let measured = env.score_gradient_fd(0.25);
+    let scales = [0.25, 1.0, 0.5];
+    let before = env.current_design().clone();
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(2)
+        .build()
+        .expect("test pool");
+    for slopes in [measured, vec![Some(0.0); before.tiers.len()]] {
+        let mut expected = crate::env::OracleOutcome {
+            gain: Some(0.0),
+            ..crate::env::OracleOutcome::default()
+        };
+        for scale in scales {
+            let single = env.oracle_outcome(&slopes, &[scale]);
+            expected.evaluations += single.evaluations;
+            if single.scale.is_some() {
+                expected.scale = single.scale;
+                expected.gain = single.gain;
+                break;
+            }
+        }
+        env.core.candidate_scorer_calls.store(0, Relaxed);
+        let actual = pool.install(|| env.oracle_outcome(&slopes, &scales));
+        assert_eq!(actual, expected);
+        assert_eq!(
+            env.core.candidate_scorer_calls.load(Relaxed),
+            expected.evaluations
+        );
+        assert_eq!(env.current_design(), &before);
+        assert_eq!(env.step_count(), 0);
+        assert!(env.last_components().is_none());
+    }
 }

@@ -25,12 +25,10 @@
 //! continues at `lambda_ex` in a new, isotropic direction, weighted by
 //! `lambda_ex / lambda_em`. See `optics::raytracer::transport` for the loop around it.
 //!
-//! `A_c` and the `lambda_ex` distribution come from a per-emitter table at 1 nm steps
-//! (300-780 nm), built lazily on first use and cached inside the [`Fluorescence`], so the
-//! per-ray cost is a handful of table lookups. The tabulated `alpha_c` is the bin-average
-//! of the analytic bands; the sampling and `A_c` use the same table, so the estimator
-//! is exactly unbiased against it (and within 1e-3 of the analytic bands for every
-//! band wider than a few nm).
+//! The lazy per-emitter CDF stores the integrated band mass at 1 nm boundaries.
+//! Partial cells and conditional draws use the same wavelength integral, including when
+//! the Stokes limit truncates a cell. The proposal therefore cancels the excitation spectrum
+//! in the vertex weight, leaving the photon-energy ratio.
 //!
 //! # Camera wavelength sampling
 //!
@@ -49,9 +47,16 @@
 //! - `lambda_ex < lambda_em` only (Stokes shift), at most one vertex per path, no delayed
 //!   emission.
 
-use crate::optics::absorption::AbsorptionBand;
+use crate::{
+    cast::{f32_to_usize, f64_to_f32},
+    optics::absorption::AbsorptionBand,
+};
 use serde::{Deserialize, Serialize};
 use std::sync::OnceLock;
+
+mod excitation;
+
+use excitation::Excitation;
 
 /// Shortest wavelength an excitation can have: the lower end of the table and of every
 /// spectral quantity a fluorescence path evaluates (D65 table, dispersion clamp).
@@ -67,23 +72,15 @@ pub const MAX_BANDS: usize = 8;
 
 /// `2 sqrt(2 ln 2)`: FWHM = this * sigma for a Gaussian.
 const FWHM_TO_SIGMA: f32 = 2.354_82;
-/// Number of 1 nm bins of the excitation table, `[300, 780]`.
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "const context; the difference of the two constants is the positive value 480"
-)]
-const BINS: usize = (EMISSION_MAX_NM - EXCITATION_MIN_NM) as usize;
+/// Number of 1 nm bins of the excitation table, `[300, 780]`: the span
+/// `EMISSION_MAX_NM - EXCITATION_MIN_NM`, written out because a `const` cannot call the
+/// cast helper (a unit test pins the two together).
+const BINS: usize = 480;
 
 /// `x` floored to a table bin index; a negative value or `NaN` gives 0 and a huge value
 /// saturates (callers clamp it into the table with `.min(..)`).
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "`as` saturates and maps NaN to 0; negative inputs mean bin 0 by design"
-)]
-const fn floor_to_bin(x: f32) -> usize {
-    x.floor() as usize
+fn floor_to_bin(x: f32) -> usize {
+    f32_to_usize(x.floor())
 }
 
 /// One Gaussian emission line or band.
@@ -174,9 +171,7 @@ impl Line {
 struct EmitterTable {
     quantum_yield: f32,
     lines: Vec<Line>,
-    /// `cumulative[i] = Int_{300}^{300+i nm} alpha_c`, piecewise linear between the
-    /// 1 nm nodes (so `alpha_c` is the bin average, constant inside each bin).
-    cumulative: Vec<f32>,
+    excitation: Excitation,
 }
 
 impl EmitterTable {
@@ -204,26 +199,11 @@ impl EmitterTable {
             .collect()
     }
 
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "f32 is the table precision; the running f64 integral is stored per bin"
-    )]
     fn build(emitter: &FluorescentEmitter) -> Self {
-        let alpha = |i: usize| emitter.excitation_absorption(EXCITATION_MIN_NM + i as f32);
-        let mut cumulative = Vec::with_capacity(BINS + 1);
-        cumulative.push(0.0f32);
-        let mut acc = 0.0f64;
-        let mut prev = alpha(0);
-        for i in 1..=BINS {
-            let next = alpha(i);
-            acc = 0.5f64.mul_add(f64::from(prev + next), acc);
-            cumulative.push(acc as f32);
-            prev = next;
-        }
         Self {
             quantum_yield: emitter.quantum_yield.clamp(0.0, 1.0),
             lines: Self::lines(&emitter.emission),
-            cumulative,
+            excitation: Excitation::new(&emitter.excitation),
         }
     }
 
@@ -232,33 +212,9 @@ impl EmitterTable {
         self.quantum_yield * self.lines.iter().map(|l| l.eval(lambda_nm)).sum::<f32>()
     }
 
-    /// `A_c(lambda) = Int_{300}^{lambda} alpha_c`, interpolating the table.
-    fn excitation_area(&self, lambda_nm: f32) -> f32 {
-        let pos = lambda_nm.clamp(EXCITATION_MIN_NM, EMISSION_MAX_NM) - EXCITATION_MIN_NM;
-        let i = floor_to_bin(pos).min(BINS - 1);
-        let frac = pos - i as f32;
-        frac.mul_add(
-            self.cumulative[i + 1] - self.cumulative[i],
-            self.cumulative[i],
-        )
-    }
-
-    /// The excitation wavelength at CDF fraction `u` of `[300, lambda_em)`.
-    fn sample_excitation(&self, lambda_em: f32, u: f32) -> f32 {
-        let area = self.excitation_area(lambda_em);
-        let target = u.clamp(0.0, 1.0) * area;
-        // First node whose cumulative exceeds the target; the bin is the one before.
-        let upper = self.cumulative.partition_point(|&c| c <= target);
-        let i = upper.saturating_sub(1).min(BINS - 1);
-        let span = self.cumulative[i + 1] - self.cumulative[i];
-        let frac = if span > 0.0 {
-            ((target - self.cumulative[i]) / span).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        let lambda = EXCITATION_MIN_NM + i as f32 + frac;
-        // Strictly below the emission wavelength (Stokes shift only).
-        lambda.min(lambda_em - 1e-3)
+    /// `A_c(lambda) = Int_{300}^{lambda} alpha_c`.
+    fn excitation_area(&self, lambda_nm: f32) -> f64 {
+        self.excitation.area(lambda_nm)
     }
 }
 
@@ -448,11 +404,11 @@ impl Fluorescence {
         self.tables.get_or_init(|| {
             let emitters: Vec<EmitterTable> =
                 self.emitters.iter().map(EmitterTable::build).collect();
-            let mu = |i: usize| -> f32 {
+            let mu = |i: usize| -> f64 {
                 let lambda = CAMERA_MIN_NM + i as f32;
                 emitters
                     .iter()
-                    .map(|t| t.yield_density(lambda) * t.excitation_area(lambda))
+                    .map(|t| f64::from(t.yield_density(lambda)) * t.excitation_area(lambda))
                     .sum()
             };
             let bins = floor_to_bin(CAMERA_SPAN_NM);
@@ -462,16 +418,13 @@ impl Fluorescence {
             for i in 1..=bins {
                 let next = mu(i);
                 let last = cdf[i - 1];
-                cdf.push(0.5f64.mul_add(f64::from(prev + next), last));
+                cdf.push(0.5f64.mul_add(prev + next, last));
                 prev = next;
             }
             let total = cdf[bins];
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "f32 is the table precision; the normalised CDF is within 0..=1"
-            )]
+            // f32 is the table precision; the normalised CDF is within 0..=1.
             let guide_cdf = if total > 0.0 && total.is_finite() {
-                cdf.iter().map(|&c| (c / total) as f32).collect()
+                cdf.iter().map(|&c| f64_to_f32(c / total)).collect()
             } else {
                 Vec::new()
             };
@@ -533,11 +486,13 @@ impl Fluorescence {
     /// a fluorescence vertex along a path at the camera wavelength `lambda_em`.
     #[must_use]
     pub fn pseudo_extinction(&self, lambda_em: f32) -> f32 {
-        self.tables()
-            .emitters
-            .iter()
-            .map(|t| t.yield_density(lambda_em) * t.excitation_area(lambda_em))
-            .sum()
+        f64_to_f32(
+            self.tables()
+                .emitters
+                .iter()
+                .map(|t| f64::from(t.yield_density(lambda_em)) * t.excitation_area(lambda_em))
+                .sum(),
+        )
     }
 
     /// Picks the emitter (proportional to `Phi_c f_c A_c`, from `u_emitter`) and its
@@ -546,12 +501,13 @@ impl Fluorescence {
     #[must_use]
     pub fn sample_excitation(&self, lambda_em: f32, u_emitter: f32, u_lambda: f32) -> Option<f32> {
         let tables = self.tables();
-        let weight = |t: &EmitterTable| t.yield_density(lambda_em) * t.excitation_area(lambda_em);
-        let total: f32 = tables.emitters.iter().map(weight).sum();
+        let weight =
+            |t: &EmitterTable| f64::from(t.yield_density(lambda_em)) * t.excitation_area(lambda_em);
+        let total: f64 = tables.emitters.iter().map(weight).sum();
         if total <= 0.0 || !total.is_finite() {
             return None;
         }
-        let mut target = u_emitter.clamp(0.0, 1.0) * total;
+        let mut target = f64::from(u_emitter.clamp(0.0, 1.0)) * total;
         let mut chosen = None;
         for t in &tables.emitters {
             let w = weight(t);
@@ -564,7 +520,7 @@ impl Fluorescence {
             }
             target -= w;
         }
-        chosen.map(|t| t.sample_excitation(lambda_em, u_lambda))
+        chosen.map(|t| t.excitation.sample(lambda_em, u_lambda))
     }
 }
 
@@ -636,284 +592,4 @@ pub(crate) fn sample_vertex(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A ruby-like emitter: excitation bands at 410 nm (3500 cm^-1) and 556 nm
-    /// (2800 cm^-1), the Cr3+ R-line at 694 nm (FWHM 2 nm), `Phi = 0.9`.
-    fn ruby_like(peak: f32) -> FluorescentEmitter {
-        FluorescentEmitter {
-            excitation: vec![
-                AbsorptionBand::energy(410.0, 3500.0, peak),
-                AbsorptionBand::energy(556.0, 2800.0, peak),
-            ],
-            emission: vec![EmissionBand::new(694.0, 2.0, 1.0)],
-            quantum_yield: 0.9,
-        }
-    }
-
-    #[test]
-    fn empty_fluorescence_is_inert() {
-        let none = Fluorescence::default();
-        assert!(none.is_empty());
-        assert_eq!(none.pseudo_extinction(694.0), 0.0);
-        assert_eq!(none.sample_excitation(694.0, 0.5, 0.5), None);
-        assert!(Fluorescence::none().is_empty());
-        assert_eq!(none, Fluorescence::new(Vec::new()));
-    }
-
-    #[test]
-    fn emission_density_integrates_to_one_even_for_a_widened_line() {
-        // A 0.2 nm line is widened to 1 nm; its area must stay 1.
-        let mut e = ruby_like(1.0);
-        e.emission = vec![
-            EmissionBand::new(692.9, 0.2, 1.0),
-            EmissionBand::new(694.3, 0.2, 2.0),
-        ];
-        let area: f32 = (600..800)
-            .flat_map(|i| (0..20).map(move |j| (j as f32).mul_add(0.05, i as f32)))
-            .map(|l| e.emission_density(l) * 0.05)
-            .sum();
-        assert!((area - 1.0).abs() < 2e-3, "area {area}");
-    }
-
-    #[test]
-    fn pseudo_extinction_matches_brute_force_quadrature() {
-        let e = ruby_like(0.8);
-        let fl = Fluorescence::new(vec![e.clone()]);
-        for lambda_em in [450.0f32, 560.0, 693.0, 694.0, 695.0] {
-            // Independent of the table: fine quadrature of the analytic bands.
-            let steps = (lambda_em - EXCITATION_MIN_NM) * 20.0;
-            #[expect(
-                clippy::cast_possible_truncation,
-                clippy::cast_sign_loss,
-                reason = "lambda_em is at least 450, so the step count is positive and small"
-            )]
-            let n = steps as usize;
-            let area: f64 = (0..n)
-                .map(|i| {
-                    let l = EXCITATION_MIN_NM + (i as f32 + 0.5) / 20.0;
-                    f64::from(e.excitation_absorption(l)) / 20.0
-                })
-                .sum();
-            let expected = 0.9 * f64::from(e.emission_density(lambda_em)) * area;
-            let got = f64::from(fl.pseudo_extinction(lambda_em));
-            let tol = 2e-3 * expected.max(1e-3);
-            assert!(
-                (got - expected).abs() < tol,
-                "{lambda_em}: {got} vs {expected}"
-            );
-        }
-    }
-
-    #[test]
-    fn excitation_samples_follow_the_absorption_bands_below_the_emission() {
-        let fl = Fluorescence::new(vec![ruby_like(1.0)]);
-        let mut near_410 = 0u32;
-        let mut near_556 = 0u32;
-        let n = 4000u32;
-        for k in 0..n {
-            let u = (k as f32 + 0.5) / n as f32;
-            let l = fl.sample_excitation(694.0, 0.5, u).unwrap();
-            assert!((EXCITATION_MIN_NM..694.0).contains(&l), "{l}");
-            if (l - 410.0).abs() < 60.0 {
-                near_410 += 1;
-            }
-            if (l - 556.0).abs() < 60.0 {
-                near_556 += 1;
-            }
-        }
-        // Both bands carry most of the weight; the 556 nm band is wider in nm.
-        assert!(near_410 + near_556 > n * 9 / 10);
-        assert!(near_556 > near_410, "{near_410} vs {near_556}");
-        // Emission below the first band's reach: no excitation window at all.
-        let blue = Fluorescence::new(vec![FluorescentEmitter {
-            emission: vec![EmissionBand::new(305.0, 2.0, 1.0)],
-            ..ruby_like(1.0)
-        }]);
-        assert!(blue.pseudo_extinction(450.0) < 1e-6);
-    }
-
-    /// Furnace energy test at the estimator level.
-    ///
-    /// Phi = 1, emission spectrum equal to the excitation spectrum. With unit incident
-    /// radiance at every wavelength and no transmittance loss, the emitted spectral
-    /// power at `lambda_em` is `mu_f(lambda_em) * E[energy_ratio]` per unit path (the
-    /// expectation over the vertex's own `lambda_ex` sampling). Integrated over
-    /// `lambda_em`, that must equal the brute-force double integral
-    /// `Int f(l_em) Int_{300}^{l_em} alpha(l) l / l_em dl dl_em` of the analytic
-    /// bands to 1 %: the absorbed energy `Int alpha` times the mean `lambda_ex /
-    /// lambda_em` factor, and never more than the absorbed energy. A weight that were
-    /// doubled (`2 * energy_ratio`) doubles the left side and fails both checks.
-    #[test]
-    fn furnace_emitted_energy_is_absorbed_energy_times_the_stokes_factor() {
-        let band = AbsorptionBand::new(450.0, 25.0, 0.3);
-        let emitter = FluorescentEmitter {
-            excitation: vec![band],
-            // Emission spectrum equal to the excitation spectrum (same centre, same
-            // width: FWHM = 2.35482 sigma).
-            emission: vec![EmissionBand::new(450.0, 25.0 * FWHM_TO_SIGMA, 1.0)],
-            quantum_yield: 1.0,
-        };
-        let fl = Fluorescence::new(vec![emitter.clone()]);
-
-        let draws = 2000u32;
-        let mut emitted_energy = 0.0f64;
-        for lambda_em in 380..=780 {
-            let lambda_em = lambda_em as f32;
-            let mu_f = f64::from(fl.pseudo_extinction(lambda_em));
-            if mu_f <= 0.0 {
-                continue;
-            }
-            let mut ratio = 0.0f64;
-            for k in 0..draws {
-                let u = (k as f32 + 0.5) / draws as f32;
-                if let Some(v) = sample_vertex(&fl, lambda_em, 0.5, u) {
-                    ratio += f64::from(v.energy_ratio);
-                }
-            }
-            emitted_energy += mu_f * ratio / f64::from(draws);
-        }
-
-        // Brute force from the analytic bands, no tables.
-        let mut expected = 0.0f64;
-        let mut absorbed = 0.0f64;
-        for i in 0..4800 {
-            let l = (i as f32 + 0.5).mul_add(0.1, 300.0);
-            absorbed = f64::from(emitter.excitation_absorption(l)).mul_add(0.1, absorbed);
-        }
-        for lambda_em in 380..=780 {
-            let lambda_em = lambda_em as f32;
-            let f = f64::from(emitter.emission_density(lambda_em));
-            let mut inner = 0.0f64;
-            #[expect(
-                clippy::cast_possible_truncation,
-                clippy::cast_sign_loss,
-                reason = "lambda_em is 380..=780, so the step count is a positive value below 5000"
-            )]
-            let inner_steps = ((lambda_em - 300.0) * 10.0) as usize;
-            for i in 0..inner_steps {
-                let l = (i as f32 + 0.5).mul_add(0.1, 300.0);
-                inner = (f64::from(emitter.excitation_absorption(l)) * 0.1)
-                    .mul_add(f64::from(l / lambda_em), inner);
-            }
-            expected = f.mul_add(inner, expected);
-        }
-        let rel = (emitted_energy - expected).abs() / expected;
-        assert!(
-            rel < 0.01,
-            "emitted {emitted_energy} vs expected {expected} ({rel})"
-        );
-        assert!(
-            emitted_energy < absorbed * 1.01,
-            "emitted {emitted_energy} exceeds the absorbed energy {absorbed}"
-        );
-        // And it is not trivially tiny: a real fraction of the absorbed energy.
-        assert!(
-            emitted_energy > 0.3 * absorbed,
-            "{emitted_energy} vs {absorbed}"
-        );
-    }
-
-    /// The camera-wavelength mixture is a proper density: with weight `1 / (400 p)`, the
-    /// weighted average of any integrand over the `hero_rand` stream is the plain
-    /// 380-780 nm average, for the flat integrand and a smooth one, and it puts about half
-    /// of the samples within a few nm of the emission line.
-    #[test]
-    fn camera_wavelength_mixture_is_unbiased_and_finds_the_line() {
-        let fl = Fluorescence::new(vec![ruby_like(1.0)]);
-        let n = 200_000u32;
-        let (mut mean_w, mut mean_g, mut near_line) = (0.0f64, 0.0f64, 0u32);
-        for k in 0..n {
-            let h = (k as f32 + 0.5) / n as f32;
-            let (lambda, w) = fl.camera_wavelength(h);
-            assert!((380.0..=780.0).contains(&lambda), "{lambda}");
-            mean_w += f64::from(w);
-            let g = (-0.5 * ((lambda - 550.0) / 40.0).powi(2)).exp();
-            mean_g = f64::from(w).mul_add(f64::from(g), mean_g);
-            near_line += u32::from((lambda - 694.0).abs() < 4.0);
-        }
-        mean_w /= f64::from(n);
-        mean_g /= f64::from(n);
-        let exact_g: f64 = (380..780)
-            .map(|i| (-0.5 * ((f64::from(i) + 0.5 - 550.0) / 40.0).powi(2)).exp())
-            .sum::<f64>()
-            / 400.0;
-        assert!((mean_w - 1.0).abs() < 2e-3, "E[w] = {mean_w}");
-        assert!(
-            (mean_g - exact_g).abs() < 3e-3 * exact_g,
-            "{mean_g} vs {exact_g}"
-        );
-        assert!(near_line > n * 4 / 10, "{near_line}");
-        // No emitter: uniform, weight exactly 1.
-        let none = Fluorescence::default();
-        assert_eq!(none.camera_wavelength(0.25), (480.0, 1.0));
-    }
-
-    /// With `u_emitter = 1` the draw lands on the last emitter that can fire, and its
-    /// excitation wavelength does not depend on the other emitters.
-    #[test]
-    fn the_last_emitter_is_chosen_at_the_top_of_the_emitter_draw() {
-        let first = ruby_like(1.0);
-        let mut last = ruby_like(0.5);
-        last.excitation = vec![AbsorptionBand::energy(480.0, 3000.0, 0.5)];
-        let both = Fluorescence::new(vec![first, last.clone()]);
-        let only_last = Fluorescence::new(vec![last]);
-        let from_both = both.sample_excitation(694.0, 1.0, 0.5);
-        assert!(from_both.is_some());
-        assert_eq!(from_both, only_last.sample_excitation(694.0, 1.0, 0.5));
-    }
-
-    /// Emission centres outside the camera range keep the camera wavelength finite and in
-    /// range, and their density over 380-780 nm is far below one.
-    #[test]
-    fn emission_outside_the_camera_range_stays_bounded() {
-        let mut e = ruby_like(1.0);
-        e.emission = vec![
-            EmissionBand::new(300.0, 2.0, 1.0),
-            EmissionBand::new(850.0, 2.0, 1.0),
-        ];
-        let fl = Fluorescence::new(vec![e.clone()]);
-        let (lambda, weight) = fl.camera_wavelength(0.75);
-        assert!(
-            lambda.is_finite() && (380.0..=780.0).contains(&lambda),
-            "{lambda}"
-        );
-        assert!(weight.is_finite() && weight > 0.0, "{weight}");
-        let area: f32 = (380..780).map(|i| e.emission_density(i as f32 + 0.5)).sum();
-        assert!(area < 1.0, "area {area}");
-    }
-
-    /// The hoisted density function gives the same bits as the one-shot method.
-    #[test]
-    fn the_emission_density_function_matches_the_method() {
-        let e = ruby_like(1.0);
-        let density = e.emission_density_fn();
-        for i in 0..=400u16 {
-            let lambda = f32::from(i) + 380.0;
-            assert_eq!(
-                density(lambda).to_bits(),
-                e.emission_density(lambda).to_bits()
-            );
-        }
-    }
-
-    #[test]
-    fn validate_rejects_bad_values() {
-        assert!(Fluorescence::new(vec![ruby_like(1.0)]).validate().is_ok());
-        let mut bad = ruby_like(1.0);
-        bad.quantum_yield = 1.5;
-        assert!(Fluorescence::new(vec![bad]).validate().is_err());
-        let mut nan = ruby_like(1.0);
-        nan.emission[0].centre_nm = f32::NAN;
-        assert!(Fluorescence::new(vec![nan]).validate().is_err());
-        assert!(
-            Fluorescence::new(vec![ruby_like(1.0); 17])
-                .validate()
-                .is_err()
-        );
-        let mut many = ruby_like(1.0);
-        many.excitation = vec![AbsorptionBand::new(450.0, 20.0, 1.0); 9];
-        assert!(Fluorescence::new(vec![many]).validate().is_err());
-    }
-}
+mod tests;

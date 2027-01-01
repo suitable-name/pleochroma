@@ -1,10 +1,11 @@
 import { Theme } from "../../theme.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
 
 // The name of one setting in the Design panel, with the tooltip that says what the
 // setting does. Hovering the name shows `hint`; a screen reader reads the name, then `note`,
 // then `hint`.
 //
-//     SettingLabel { text: "Girdle Diameter"; note: "(saved in the design)"; hint: "Width."; }
+//     SettingLabel { text: "Girdle Width"; note: "(saved in the design)"; hint: "Width."; }
 //
 // `note` is a short remark after the name ("(not used with an HDR map)"), drawn dimmer. `icon`
 // is optional. The label takes the room a row has left over (`horizontal-stretch`), so a value
@@ -28,7 +29,7 @@ export component SettingLabel inherits Rectangle {
     accessible-label: root.note == "" ? root.text : root.text + " " + root.note;
     accessible-description: root.hint;
 
-    Tooltip { text: @markdown("\{root.hint}"); }
+    Tooltip { TooltipText { text: @markdown("\{root.hint}"); } }
 
     label_row := HorizontalLayout {
         alignment: start;

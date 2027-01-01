@@ -52,23 +52,32 @@
 
 pub(super) mod assignment;
 mod cpu_pass;
+#[cfg(test)]
+mod decline_notice_tests;
 mod remote_lane;
 mod resident_run;
 #[cfg(test)]
 mod resident_tests;
 mod split_pass;
+mod sweep_lane;
 #[cfg(test)]
 mod tests;
+
+pub(in crate::bridge::export_thread::worker) use sweep_lane::SweepLane;
 
 use super::{
     super::{
         taps::{LinearImageKind, RenderTaps, SnapshotSchedule},
-        types::{Accumulation, AccumulationOutcome, AdaptiveStats},
+        types::{Accumulation, AccumulationCarry, AccumulationOutcome, AdaptiveStats},
     },
     lanes::RenderJob,
+    notes::send_lost_light,
 };
 use crate::{
-    bridge::export_thread::{ExportProgress, batch::ExportCtx},
+    bridge::{
+        export_thread::{ExportProgress, TracingTick, batch::ExportCtx},
+        progress_note::ProgressNote,
+    },
     settings::LocalComputeTarget,
 };
 use glam::Vec3;
@@ -88,28 +97,34 @@ const CHECK_SCALE: f32 = 1.0;
 /// one, a remote worker.
 ///
 /// `requested` are the settings asked for. The job's samples per pixel (`job.samples_per_pixel`)
-/// is the cap, so `requested.max_spp` is replaced by it. `taps` supplies the sinks for
-/// `--raw-out` and `--progress-raw`; the absolute sample offset is `job.sample_offset`.
+/// is the cap, so `requested.max_spp` is replaced by it. `carry.taps` supplies the sinks for
+/// `--raw-out` and `--progress-raw`, and `carry` keeps the coordinator's connection for the
+/// next frame; the absolute sample offset is `job.sample_offset`.
 ///
-/// `Err` is an early end: cancelled, or failed (settings that break a rule, the Ray Traced
+/// `Err` is an early end: cancelled, or failed (settings that break a rule, the Ray-Traced
 /// engine, or a `RemoteOnly` render whose worker is missing or fails).
 pub(super) fn render_adaptive_on_ctx(
     ctx: &ExportCtx<'_>,
     job: &RenderJob<'_>,
     local_compute: LocalComputeTarget,
     requested: AdaptiveSettings,
-    taps: &RenderTaps,
+    carry: &mut AccumulationCarry,
     report_progress: impl FnMut(ExportProgress),
 ) -> Result<Accumulation, AccumulationOutcome> {
     refuse_unsupported(ctx)?;
+    let taps = carry.taps.clone();
     // A worker builds a path cache only for a kept cache; neither side uses a one-shot cache.
-    let lane = remote_lane::open(job, taps.path_cache.is_some_and(|cache| cache.persist))?;
+    let lane = remote_lane::open(
+        job,
+        taps.path_cache.is_some_and(|cache| cache.persist),
+        carry,
+    )?;
     render_adaptive_with_lane(
         ctx,
         job,
         local_compute,
         requested,
-        taps,
+        &taps,
         lane,
         report_progress,
     )
@@ -137,22 +152,23 @@ fn render_adaptive_with_lane(
         .with_sample_offset(job.sample_offset)
         .with_growing_passes();
 
-    // The opt-in GPU-resident path (`--gpu-convergence`). If it declines, the frame is rendered
-    // again below from sample zero.
-    let mut resident_note = None;
-    if resident_wanted(ctx, taps, local_compute, &lane) {
-        match resident_run::render_resident(ctx, job, settings, &mut report_progress) {
-            ResidentOutcome::Done(image) => return Ok(image),
-            ResidentOutcome::Cancelled => return Err(AccumulationOutcome::Cancelled),
-            ResidentOutcome::Declined(why) => resident_note = Some(why.to_owned()),
-        }
-    }
+    let use_resident = resident_wanted(ctx, taps, local_compute, &lane);
+    let attempt = after_opening_note(
+        (ctx.take_cache_note(), lane.note.take().map(ProgressNote::new)),
+        &mut report_progress,
+        |report| use_resident.then(|| resident_run::render_resident(ctx, job, settings, report)),
+    );
+    let resident_note = match attempt {
+        Some(ResidentOutcome::Done(image)) => return Ok(image),
+        Some(ResidentOutcome::Cancelled) => return Err(AccumulationOutcome::Cancelled),
+        Some(ResidentOutcome::Declined(why)) => Some(why),
+        None => None,
+    };
 
     let pixels = width as usize * height as usize;
     let mut sum = vec![Vec3::ZERO; pixels];
     let mut half_b = vec![Vec3::ZERO; pixels];
     let mut snapshots = SnapshotSchedule::new();
-    let first_note = opening_note(ctx.take_cache_note(), lane.note.take(), resident_note);
     // `Cpu` never offers the GPU a pass; otherwise the first decline ends the offers.
     let mut engines = PassEngines::new(
         ctx,
@@ -161,17 +177,7 @@ fn render_adaptive_with_lane(
         lane,
         run.map().states().len(),
     );
-    if first_note.is_some() {
-        report_progress(ExportProgress {
-            fraction: 0.0,
-            samples_done: 0,
-            samples_total: max_spp,
-            preview: None,
-            note: first_note,
-            #[cfg(feature = "beam")]
-            beam: None,
-        });
-    }
+    say(&mut report_progress, resident_note.map(ProgressNote::new));
 
     let (mut trace_time, mut check_time, mut passes) = (Duration::ZERO, Duration::ZERO, 0_u32);
     while let Some(pass) = run.next_pass() {
@@ -187,17 +193,17 @@ fn render_adaptive_with_lane(
         trace_time += checked - traced;
         check_time += checked.elapsed();
         passes += 1;
+        if let Some(cache) = &ctx.path_cache {
+            cache.note_limit(ctx);
+        }
 
         let done = run.samples_done();
-        report_progress(ExportProgress {
-            fraction: done as f32 / max_spp as f32,
-            samples_done: done,
-            samples_total: max_spp,
-            preview: None,
-            note: lost_worker,
-            #[cfg(feature = "beam")]
-            beam: None,
-        });
+        say(
+            &mut report_progress,
+            ProgressNote::joined(ctx.take_cache_note(), lost_worker),
+        );
+        send_lost_light(ctx, &mut report_progress);
+        report_progress(adaptive_tick(done as f32 / max_spp as f32, done, max_spp));
         // A snapshot after the pass that reaches each power of two of `samples_done`; the
         // counts of tiles that stopped stay at their final value.
         if taps.wants_snapshots() && snapshots.due(done) {
@@ -222,15 +228,15 @@ fn render_adaptive_with_lane(
     );
 
     let stats = stats_of(&run, max_spp);
-    report_progress(ExportProgress {
-        fraction: 1.0,
-        samples_done: stats.samples_done,
-        samples_total: max_spp,
-        preview: None,
-        note: Some(stats.note(width, height)),
-        #[cfg(feature = "beam")]
-        beam: None,
-    });
+    send_lost_light(ctx, &mut report_progress);
+    report_progress(adaptive_tick(1.0, stats.samples_done, max_spp));
+    say(
+        &mut report_progress,
+        ProgressNote::joined(
+            Some(ProgressNote::new(stats.note(width, height))),
+            ctx.take_cache_note(),
+        ),
+    );
     Ok(Accumulation {
         accum: run.resolve(&sum),
         // The buffer holds means: the tone map divides by one.
@@ -239,16 +245,30 @@ fn render_adaptive_with_lane(
     })
 }
 
-/// The note shown before the first pass: the path cache's line, why there is no remote lane
-/// although one was asked for, and why the resident path was declined. Parts are joined with
-/// spaces. `None` when there is none of the three.
-fn opening_note(
-    cache: Option<String>,
-    lane: Option<String>,
-    resident: Option<String>,
-) -> Option<String> {
-    let parts: Vec<String> = [cache, lane, resident].into_iter().flatten().collect();
-    (!parts.is_empty()).then(|| parts.join(" "))
+fn after_opening_note<T, R: FnMut(ExportProgress)>(
+    (cache, lane): (Option<ProgressNote>, Option<ProgressNote>),
+    report: &mut R,
+    select_execution: impl FnOnce(&mut R) -> T,
+) -> T {
+    say(report, ProgressNote::joined(cache, lane));
+    select_execution(report)
+}
+
+/// Sends `note` as a message of its own, when there is one.
+fn say(report: &mut impl FnMut(ExportProgress), note: Option<ProgressNote>) {
+    if let Some(note) = note {
+        report(ExportProgress::Note(note.into_text()));
+    }
+}
+
+/// A progress tick of the adaptive render: no preview.
+const fn adaptive_tick(fraction: f32, samples_done: u32, samples_total: u32) -> ExportProgress {
+    ExportProgress::Tracing(TracingTick {
+        fraction,
+        samples_done,
+        samples_total,
+        preview: None,
+    })
 }
 
 /// Whether the GPU-resident convergence path is asked for and possible for this render.
@@ -271,12 +291,12 @@ fn resident_wanted(
         && !ctx.gpu_retired.load(Ordering::Relaxed)
 }
 
-/// Why this render cannot be adaptive, if it cannot: the Ray Traced engine has no noise to
+/// Why this render cannot be adaptive, if it cannot: the Ray-Traced engine has no noise to
 /// converge.
 fn refuse_unsupported(ctx: &ExportCtx<'_>) -> Result<(), AccumulationOutcome> {
     if ctx.scene.engine.is_ray() {
         return Err(AccumulationOutcome::Failed(
-            "Adaptive sampling is for the path-traced renderer: the Ray Traced engine's taps are \
+            "Adaptive sampling is for the Path-Traced renderer: the Ray-Traced engine's taps are \
              a fixed set, with no noise to converge."
                 .to_string(),
         ));

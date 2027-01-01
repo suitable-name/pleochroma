@@ -13,10 +13,36 @@ pub mod remote_admin;
 #[cfg(feature = "gui")]
 pub mod remotes;
 mod store;
+#[cfg(test)]
+mod structure_tests;
 
-pub use model::{CoordinatorSettings, Listen, LoadOutcome, RenderChoice, RunMode, computer_name};
-pub use store::{
-    StorageOverrides, apply_patch, current, data_dir, default_data_dir, init, init_read_only,
-    last_change_summary, reload, set_change_hook, set_data_dir, settings_file, storage_overrides,
-    update,
+/// `YYYYMMDD-HHMMSS` in UTC: the stamp in the names of the files the settings code sets aside
+/// (`*.broken-<stamp>`, `*.before-restore-<stamp>`).
+#[must_use]
+pub(crate) fn utc_stamp() -> String {
+    let now = time::OffsetDateTime::now_utc();
+    format!(
+        "{:04}{:02}{:02}-{:02}{:02}{:02}",
+        now.year(),
+        u8::from(now.month()),
+        now.day(),
+        now.hour(),
+        now.minute(),
+        now.second()
+    )
+}
+
+pub use model::{
+    CoordinatorSettings, GeneralSwitches, Listen, LoadOutcome, RenderChoice, RunMode,
+    SecuritySwitches, SharingSwitches, WizardSwitches, computer_name,
 };
+pub use store::{
+    StorageOverrides, apply_patch, apply_patch_then, create_from_wizard, current, data_dir,
+    default_data_dir, init, init_read_only, reload, replace, set_change_hook, set_data_dir,
+    settings_file, storage_overrides, update, with_current,
+};
+#[cfg(test)]
+pub(crate) use store::{empty_for_test, init_for_test};
+// Only the server fixtures and the serve tests, which a `worker` build has.
+#[cfg(all(test, feature = "worker"))]
+pub(crate) use store::{LoadedForTest, absent_for_test};

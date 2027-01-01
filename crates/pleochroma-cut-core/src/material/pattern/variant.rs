@@ -31,6 +31,7 @@ use pleochroma::{
             variants::{
                 ColorVariant, MATERIAL_DEFAULT_REFERENCE_PATH_MM, MAX_VARIANT_BANDS, TensorRank,
                 VariantBandRow, VariantProblem, VariantProvenance, VariantTensorRows, host_rank,
+                material_slug,
             },
         },
         zoning::ZoneAbsorption,
@@ -149,12 +150,7 @@ pub fn per_mm_rows(variant: &ColorVariant) -> PatternTensorRows {
         let factor = per_mm_factor(AbsorptionUnit::ModelUnit);
         let scale = |set: &mut Vec<VariantBandRow>| {
             for row in set {
-                #[expect(
-                    clippy::cast_possible_truncation,
-                    reason = "f32 is the band precision; a scaled peak is in the normal float range"
-                )]
-                let peak = (f64::from(row.peak) * factor) as f32;
-                row.peak = peak;
+                row.peak = pleochroma::cast::f64_to_f32(f64::from(row.peak) * factor);
             }
         };
         scale(&mut rows.o_ray);
@@ -209,6 +205,20 @@ const fn order(rank: TensorRank) -> u8 {
     }
 }
 
+/// The provenance of a variant `key` on the host named `host_name`: it is the host's
+/// own Material Default exactly when the key is `{slug(host)}.default`. The Material Default of
+/// another material, a saved user color and a data-file variant are all [`VariantProvenance::User`]
+/// here, so they are checked against the band limits and the rank rule like any user color. A
+/// band that ships with the program outside the limits passes them (`ColorVariant::validate_for`).
+#[must_use]
+pub(super) fn provenance_of(key: &str, host_name: &str) -> VariantProvenance {
+    if key == format!("{}.default", material_slug(host_name)) {
+        VariantProvenance::MaterialDefault
+    } else {
+        VariantProvenance::User
+    }
+}
+
 /// How `color` fits `host` (the rule of the zone color picker: Single on an isotropic host,
 /// Along and Across on a uniaxial one, Alpha, Beta and Gamma on a biaxial one).
 ///
@@ -230,11 +240,7 @@ pub fn zone_rank_fit(color: &PatternColor, host: &GemMaterial, allowed: TensorRa
             unit: AbsorptionUnit::PerMm,
             // The reference path the rows are checked at: the built-ins' own 7 mm.
             reference_path_mm: MATERIAL_DEFAULT_REFERENCE_PATH_MM,
-            provenance: if key.ends_with(".default") {
-                VariantProvenance::MaterialDefault
-            } else {
-                VariantProvenance::User
-            },
+            provenance: provenance_of(key, &host.name),
         };
         return match variant.validate_for(host) {
             Ok(()) => ZoneRankFit::Fits,

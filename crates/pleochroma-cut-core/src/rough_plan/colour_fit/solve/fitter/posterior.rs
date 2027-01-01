@@ -14,18 +14,26 @@ use crate::rough_plan::colour_fit::solve::{
     predict::{face_up_path_mm, zone_lab},
 };
 
-/// The face-up colour difference (CIEDE2000) from which the refit of the exported spectrum is
+/// The face-up color difference (CIEDE2000) from which the refit of the exported spectrum is
 /// reported as a warning.
 pub(super) const EXPORT_DELTA_E_NOTICE: f64 = 0.5;
 
 /// `erf(x)` for `x >= 0` (Abramowitz and Stegun 7.1.26, absolute error below 1.5e-7).
 fn erf(x: f64) -> f64 {
-    let t = 1.0 / (1.0 + 0.327_591_1 * x);
-    let poly = t
-        * (0.254_829_592
-            + t * (-0.284_496_736
-                + t * (1.421_413_741 + t * (-1.453_152_027 + t * 1.061_405_429))));
-    1.0 - poly * (-x * x).exp()
+    // Horner scheme with every product rounded before the sum (no fused multiply-add).
+    let scaled = 0.327_591_1 * x;
+    let t = 1.0 / (1.0 + scaled);
+    let fifth = t * 1.061_405_429;
+    let fourth_sum = -1.453_152_027 + fifth;
+    let fourth = t * fourth_sum;
+    let third_sum = 1.421_413_741 + fourth;
+    let third = t * third_sum;
+    let second_sum = -0.284_496_736 + third;
+    let second = t * second_sum;
+    let first_sum = 0.254_829_592 + second;
+    let poly = t * first_sum;
+    let decay = poly * (-x * x).exp();
+    1.0 - decay
 }
 
 /// The expectation of the Huber-weighted square `min(u^2, k |u|)` of a standard normal `u`:
@@ -48,7 +56,8 @@ pub(super) fn export_misfit(
     for (zone, tensor) in tensors.iter().enumerate() {
         let exported = ZoneAbsorption::per_mm(tensor.clone());
         for i in 0..=60 {
-            let lambda = 400.0 + 5.0 * f64::from(i);
+            let step = 5.0 * f64::from(i);
+            let lambda = 400.0 + step;
             let difference =
                 (model.alpha(zone, lambda, params) - exported.alpha(lambda, None)).abs();
             worst_alpha = worst_alpha.max(difference);
@@ -150,4 +159,73 @@ pub(super) fn posterior(
         threshold,
         warnings,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rough_plan::colour_fit::{
+        forward::SpectralModel,
+        solve::{
+            SmoothBasisModel,
+            lm::LmStop,
+            problem::{Normal, PriorTerms},
+        },
+    };
+
+    /// A converged fit of the one-zone basis model over two views with the Gauss-Newton matrix `h`.
+    fn fitted_with(model: &SmoothBasisModel, h: Vec<f64>) -> Fitted {
+        let n = model.n_params() + 2;
+        Fitted {
+            x: vec![0.0; n],
+            normal: Normal {
+                h,
+                h_prior: vec![0.0; n * n],
+                g: vec![0.0; n],
+                cost: 1.0,
+                data_cost: 1.0,
+                prior: PriorTerms::default(),
+                chi2: 1.0,
+                chi2_robust: 1.0,
+                n_data: 100,
+            },
+            iterations: 1,
+            iterations_per_stage: vec![1],
+            converged: true,
+            stop: LmStop::Tolerance,
+            seed_costs: vec![1.0],
+            l1: Vec::new(),
+        }
+    }
+
+    /// A ridge that had to be added to invert the Gauss-Newton matrix is a
+    /// `CovarianceRegularised` warning (not discarded), and a matrix that cannot be inverted
+    /// even with a ridge is `Numerical`, not zero variances printed as zero uncertainty.
+    #[test]
+    fn a_ridged_covariance_warns_and_an_uninvertible_one_fails() {
+        let model = SmoothBasisModel::new(1);
+        let n = model.n_params() + 2;
+        let config = FitConfig::default();
+        let singular = fitted_with(&model, vec![0.0; n * n]);
+        let post = posterior(&model, &singular, &config, 2).expect("a ridge makes it invertible");
+        assert!(
+            post.warnings
+                .iter()
+                .any(|w| w.kind == WarningKind::CovarianceRegularised),
+            "{:?}",
+            post.warnings
+        );
+        let mut identity = vec![0.0; n * n];
+        for i in 0..n {
+            identity[i * n + i] = 1.0;
+        }
+        let clean = fitted_with(&model, identity);
+        let post = posterior(&model, &clean, &config, 2).expect("an identity inverts");
+        assert!(post.warnings.is_empty(), "{:?}", post.warnings);
+        let broken = fitted_with(&model, vec![f64::NAN; n * n]);
+        assert!(matches!(
+            posterior(&model, &broken, &config, 2).err(),
+            Some(FitError::Numerical(_))
+        ));
+    }
 }

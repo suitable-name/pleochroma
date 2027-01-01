@@ -35,11 +35,16 @@
 # centre in the entry's unit. At most 8 bands per ray (the GPU material buffer). A band centre lies
 # in 250 to 1300 nm and its sigma is below the energy of its centre (energy bands, in cm^-1) or below
 # its centre wavelength (wavelength bands). A band that stands in for a broad pedestal or an edge and
-# breaks those bounds carries `stand_in = true` in its row (default false), which exempts it. A colorless
+# breaks those bounds, or is the UV edge of a ray that no spectrum in the repository determines
+# carries `stand_in = true` in its row (default false), which exempts it. A colorless
 # variant is stored with empty o_ray and e_ray and pleochroic = false: an all-empty tensor has no
 # pleochroism to lose and is valid on any host (the earlier `pleochroic = true` trick is no longer needed).
 # Every entry is validated against its material at load (rank, finite, nonnegative, band count,
 # band bounds).
+# Saved copies of a shipped color carry its bands. A band that breaks the bounds (the `stand_in` row
+# of rutile.orange, one band of the own tensor of Chrysoberyl (Yellow)) is therefore accepted in a
+# saved color too while its centre, width and shape are unchanged: do not change or remove such a
+# band, or the copies stop being usable.
 #
 # The entries live in one file per material group, `data/color_variants/<group>.toml`; this file
 # carries the schema only. (The two estimated seed entries sapphire.pink and sapphire.yellow were

@@ -31,32 +31,54 @@
 //! `CANTOPEN`/`READONLY`. Only then, and only when no `-wal` file holds un-checkpointed frames,
 //! does it retry with the `immutable=1` URI option, which skips the WAL machinery. Such a
 //! connection never sees later commits, so the retry is refused whenever a `-wal` file has
-//! pending frames: a stale read would otherwise go unnoticed.
+//! pending frames: a stale read would otherwise go unnoticed. A caller that keeps a connection
+//! asks [`Database::is_immutable`] and opens an immutable one again before the next read.
 
 use anyhow::{Context, Result};
-use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior};
-use tracing::{debug, info, warn};
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use tracing::{debug, info};
 
 mod base_schema;
+mod catalogue_identity;
 mod color_variant_store;
 mod cut_progress;
+mod design_file_storage;
 mod design_lighting;
 mod entries;
 mod frosting;
 mod inclusion_effects;
+#[cfg(any(test, feature = "test-legacy-rows"))]
+pub mod legacy_library;
+mod material_override;
 mod materials;
 mod migrations;
 mod mirror_state;
+mod name_index;
+#[cfg(test)]
+mod open_order_tests;
+mod own_writes;
 mod pattern_store;
+/// The tables a user saved for himself, emptied in a copy of a library.
+#[cfg(any(test, feature = "library-copy"))]
+pub mod personal_rows;
 mod planner_exclusions;
+mod prepared;
 mod preview_axis;
 mod preview_material;
 mod previews;
+mod probe;
 mod read_access;
 mod render_jobs;
+mod repairs;
 mod ri_ranges;
 mod saved_rough_plans;
 mod search;
+#[cfg(test)]
+mod render_jobs_table_tests;
+#[cfg(test)]
+mod open_library_tests;
+#[cfg(test)]
+mod hand_edit_tests;
 mod solid_extents;
 mod solid_hull;
 mod stone_choice_store;
@@ -64,15 +86,33 @@ mod store_clock;
 mod surface_finish;
 mod tags;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 mod tilt_curves;
+#[cfg(test)]
+mod undecodable_rows_tests;
 mod variants;
+mod write_group;
 mod zoning_store;
 
-pub use entries::EntryNotFound;
-pub use materials::CustomMaterialParams;
-pub use render_jobs::{ExpectedRow, RenderJobClaim, RenderJobKind, RenderJobState, UpdatedJob};
-pub use search::{DisplayFilters, SEARCH_RESULT_CAP, SortOrder, filter_text};
+pub use catalogue_identity::ProvenanceOutcome;
+pub use color_variant_store::{ColorVariantListing, ColorVariantRows};
+pub use entries::{
+    ConcaveRows, DesignSnapshot, DetailRowNotFound, EntryNotFound, FamilyGuard, FamilyRow, ImportEffect,
+    ImportWrite, StoredImport,
+};
+pub use materials::{CustomMaterialParams, CustomMaterialsRead, MaterialsRevision};
+pub use own_writes::OwnWrites;
+pub use read_access::QueryStop;
+pub use migrations::TILT_FIGURE_MODEL_TRIGGER_SQL;
+pub use render_jobs::{
+    ExpectedRow, RenderJobClaim, RenderJobEnd, RenderJobKind, RenderJobState, UpdatedJob,
+};
+pub use ri_ranges::{RangeMatches, RangeQuery};
+pub use search::{
+    DisplayFilters, KeysetPage, SEARCH_RESULT_CAP, SortOrder, filter_text, register_sql_functions,
+};
+pub use solid_extents::SolidExtentsRevision;
+pub use tags::TagNotFound;
 
 // Test-only imports, so the `tests` module can `use super::*;`. Production code reaches these
 // names through the submodules, so they are unused in non-test builds and gated out of them.
@@ -125,6 +165,9 @@ pub use crate::model::DEFAULT_SHAPES;
 /// its migrations, and a file whose stored value is higher is refused.
 pub const WRITER_GENERATION: i64 = 1;
 
+/// How long a connection to a library waits for another one that writes, before a statement fails with "database is locked".
+pub const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// The error [`Database::new`] returns for a library file written by a newer build.
 ///
 /// The file records a generation above [`WRITER_GENERATION`]. A caller finds it with
@@ -150,60 +193,6 @@ impl std::fmt::Display for LibraryTooNew {
 }
 
 impl std::error::Error for LibraryTooNew {}
-
-/// Whether `path` names SQLite's special in-memory database, for which
-/// `journal_mode=WAL` is meaningless (SQLite always reports `journal_mode` back as
-/// `memory` there and refuses to change it). Only the exact literal SQLite itself
-/// recognizes. A URI form such as `file::memory:` is parsed as a URI (rusqlite's default open
-/// flags include `SQLITE_OPEN_URI`) and opens a memory database too, but this check does not
-/// match it, so it would be given the WAL attempt (which SQLite answers with `memory`, logged
-/// at warn); no caller in this workspace passes one (see `Database::new`'s callers).
-fn is_memory_db(path: &str) -> bool {
-    path == ":memory:"
-}
-
-/// Enables WAL journal mode and, only when WAL was actually obtained,
-/// `synchronous=NORMAL` on `conn`, opened at `path`. Never fails `Database::new` on its
-/// own -- a WAL attempt can fail for reasons outside this database's control (a network
-/// filesystem SQLite's WAL doesn't support, a read-only parent directory that can't hold
-/// the new `-wal`/`-shm` files), and falling back to SQLite's default rollback-journal
-/// mode is a safe, correct degradation, just a slower one under concurrent access. A
-/// missing WAL is logged at warn, and `synchronous` is then left at SQLite's default
-/// (`FULL`): `NORMAL` is only crash-safe under WAL.
-fn enable_wal(conn: &Connection, path: &str) {
-    match conn.pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get::<_, String>(0)) {
-        Ok(mode) if mode.eq_ignore_ascii_case("wal") => {
-            debug!("{path}: journal_mode=WAL enabled");
-        }
-        Ok(mode) => {
-            warn!(
-                "{path}: requested journal_mode=WAL but SQLite reports {mode:?} -- continuing with it \
-                 and leaving synchronous at its default (common cause: the database file lives on a \
-                 filesystem WAL doesn't support, e.g. a network share)"
-            );
-            return;
-        }
-        Err(e) => {
-            warn!(
-                "{path}: failed to set journal_mode=WAL ({e}); continuing with the existing journal \
-                 mode and leaving synchronous at its default"
-            );
-            return;
-        }
-    }
-
-    // Safe under WAL specifically (the early returns above guarantee it): a commit is
-    // still durable across an application crash (the WAL frame is on disk before
-    // `COMMIT` returns), and only an OS crash or power loss between that commit and its
-    // later checkpoint could lose it -- an acceptable trade here, not a system of
-    // record. Best-effort: leaving `synchronous` at its previous value if this fails
-    // costs nothing this database relies on.
-    if let Err(e) = conn.pragma_update(None, "synchronous", "NORMAL") {
-        debug!(
-            "{path}: failed to set synchronous=NORMAL ({e}); continuing with the existing setting"
-        );
-    }
-}
 
 /// Whether `err` is the SQLite result code [`Database::open_read_only`]'s
 /// `immutable=1` fallback is actually meant for: `CANTOPEN` or `READONLY` -- see this
@@ -264,8 +253,18 @@ pub struct Database {
     /// Counts the invalidations of cached solid extents and hulls (see
     /// [`Database::solid_extents_epoch`]); bumped only by `delete_solid_extents`.
     extents_epoch: std::sync::atomic::AtomicU64,
+    /// Counts the writes of custom materials (see [`Database::materials_revision`]).
+    materials_revision: std::sync::atomic::AtomicU64,
+    /// The row writes this handle's owner recorded as its own (see
+    /// [`Database::note_own_write`]). In memory only.
+    own_writes: own_writes::OwnWrites,
     /// The file this handle opened, `None` for an in-memory database (see [`Database::path`]).
     path: Option<String>,
+    /// Whether the file is read through `immutable=1` (see [`Database::is_immutable`]).
+    immutable: bool,
+    /// Set once the tilt-curve table was seen to have its `figure_model` column (see
+    /// [`Database::curve_stamp`]).
+    curve_stamp_column: std::sync::atomic::AtomicBool,
 }
 
 /// The file `conn`'s main database lives in, or `None` for an in-memory or temporary database
@@ -314,53 +313,31 @@ impl Database {
     pub fn new(db_path: Option<&str>) -> Result<Self> {
         let path = db_path.unwrap_or(DEFAULT_DB_FILE);
         info!("Connecting to database: {}", path);
-        let mut conn =
-            Connection::open(path).with_context(|| format!("Failed to open database at {path}"))?;
-        // Every transaction this handle starts takes the write lock at once, so one that reads
-        // before it writes waits for the busy timeout instead of failing at its first write.
-        conn.set_transaction_behavior(TransactionBehavior::Immediate);
+        Self::initialize(prepared::prepare(path)?)
+    }
 
-        // Enforce foreign keys: the `ON DELETE CASCADE` clauses depend on it.
-        conn.execute("PRAGMA foreign_keys = ON;", [])
-            .context("Failed to enable foreign keys")?;
-
-        // Set before the generation check and the WAL switch below: both issue statements on
-        // this connection that can hit SQLITE_BUSY while another process holds the write lock.
-        // Retry a locked statement for up to 5 s instead of failing at once.
-        conn.busy_timeout(std::time::Duration::from_secs(5))
-            .context("Failed to set busy timeout")?;
-
-        // Before the WAL switch and before any schema statement: a library from a newer build
-        // is left exactly as it is, not even converted to WAL.
-        if let Some(file_generation) = Self::stored_writer_generation(&conn)?
-            && file_generation > WRITER_GENERATION
-        {
-            return Err(anyhow::Error::new(LibraryTooNew {
-                file_generation,
-                own_generation: WRITER_GENERATION,
-            }));
-        }
-
-        // WAL lets this connection's writes proceed without blocking readers, including
-        // readers in other processes, which the rollback journal's every-writer-blocks-
-        // every-reader behavior would not allow. `:memory:` has no journal to change, so it
-        // is skipped.
-        if is_memory_db(path) {
-            debug!("journal_mode=WAL skipped: {path} is an in-memory database");
-        } else {
-            enable_wal(&conn, path);
-        }
-
+    /// The schema step of [`Database::new`]: creates the tables, runs the migrations and
+    /// records the writer generation. It takes the [`prepared::PreparedConnection`], whose
+    /// `fold()`, `sort_key()` and `name_key()` functions are registered, so a migration (or an
+    /// index of the schema) may use them: no other connection reaches the schema.
+    fn initialize(prepared: prepared::PreparedConnection) -> Result<Self> {
+        debug!(
+            "journal setup of the new connection: {:?}",
+            prepared.journal()
+        );
+        let conn = prepared.into_connection();
         let db = Self {
             path: opened_path(&conn),
             conn,
             extents_epoch: std::sync::atomic::AtomicU64::new(0),
+            materials_revision: std::sync::atomic::AtomicU64::new(0),
+            own_writes: own_writes::OwnWrites::default(),
+            immutable: false,
+            curve_stamp_column: std::sync::atomic::AtomicBool::new(false),
         };
         db.create_tables_if_not_exist()?;
         Self::run_migrations(&db)?;
         db.stamp_writer_generation()?;
-        search::register_fold_function(&db.conn)
-            .context("Failed to register the fold() SQL function")?;
         Ok(db)
     }
 
@@ -439,17 +416,15 @@ impl Database {
         db.migrate_ignored_column()?;
         db.migrate_diagram_entries_timestamps()?;
         db.migrate_diagram_entries_provenance()?;
+        // A stored `.psdd` holds no payload its attached-file rows hold (see
+        // `design_file_storage`); once per library, recorded in `library_repairs`.
+        db.migrate_stored_design_files()?;
         db.migrate_diagram_previews_table()?;
         db.migrate_diagram_tilt_curves_table()?;
         // After both cache tables exist: it also marks the cached results of designs that
         // carry a design file outdated, in both.
         db.migrate_preview_material_provenance()?;
-        db.migrate_diagram_solid_extents_table()?;
-        db.migrate_diagram_solid_hull_table()?;
         db.migrate_saved_rough_plans_table()?;
-        db.migrate_planner_exclusion_table()?;
-        // The frosting of a library design (see `frosting`); it cascades off `diagram_entries`.
-        db.migrate_diagram_frosting_table()?;
         // The crystal axis a design's own file sets, for the cached-render fingerprints (see
         // `preview_axis`); it cascades off `diagram_entries` too.
         db.migrate_preview_axis_table()?;
@@ -459,12 +434,13 @@ impl Database {
         // The inclusion and play-of-color choice a design's own file states (see
         // `inclusion_effects`); it cascades off `diagram_entries` too.
         db.migrate_inclusion_effects_table()?;
-        db.migrate_design_variants_table()?;
-        db.migrate_design_cut_progress_table()?;
-        db.migrate_design_lighting_table()?;
+        // Rows an older build stored as the `Debug` form become the canonical text.
+        db.migrate_inclusion_effects_text()?;
+        // Facets a file names by the gear twin of an index (see `surface_finish`).
+        db.migrate_gear_twin_facets()?;
         db.migrate_render_jobs_table()?;
         db.migrate_ri_ranges_table()?;
-        // The rough-colour side tables (see `zoning_store`).
+        // The rough-color side tables (see `zoning_store`).
         db.migrate_zoning_tables()?;
         // The Color Pattern side tables (see `pattern_store`).
         db.migrate_pattern_tables()?;
@@ -478,13 +454,22 @@ impl Database {
         // The two bit-set columns of a re-import (hand edits and the fields the file supplied)
         // on `diagram_entries`; also before the rebuild, like every column-add.
         db.migrate_import_identity_columns()?;
+        // The catalogue's own stable identity, for the provenance stamp (see
+        // `catalogue_identity`).
+        db.migrate_catalogue_identity()?;
+        // The index over the local file name keys; its edition is recorded in `library_meta`.
+        db.migrate_name_key_index()?;
+        // Whether a "derived from" link was proved by that identity; before the rebuild below.
+        db.migrate_derived_from_verified()?;
+        // The hash of the material overrides a design's own file states, for the cached-preview
+        // fingerprints (see `material_override`).
+        db.migrate_material_override_hash()?;
         // After every diagram_details/diagram_tilt_curves column-add migration above, so it
         // rebuilds each table's FINAL column set exactly once. A new column on one of those
         // tables is added by a migration ABOVE this line (and the new column is added to the
         // table definition in `base_schema`/`migrations::schema`).
+        db.stand_in_preview_materials()?;
         db.migrate_blob_columns_last()?;
-        db.migrate_tag_tables()?;
-        db.migrate_search_indexes()?;
         Ok(())
     }
 
@@ -511,11 +496,50 @@ impl Database {
         debug!("Connecting to database (read-only): {}", db_path);
         let read_only_flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
 
-        let conn = match Self::open_probed(db_path, read_only_flags) {
-            Ok(conn) => conn,
-            Err(primary_err) => Self::open_immutable(db_path, read_only_flags, &primary_err)?,
+        let (conn, immutable) = match Self::open_probed(db_path, read_only_flags) {
+            Ok(conn) => (conn, false),
+            Err(primary_err) => (
+                Self::open_immutable(db_path, read_only_flags, &primary_err)?,
+                true,
+            ),
         };
+        Self::finish_read_only(conn, immutable)
+    }
 
+    /// Opens `db_path` read-only through the `immutable=1` URI option, the way
+    /// [`Self::open_read_only`] reads a library in a folder it cannot write to.
+    ///
+    /// Such a connection takes the file as unchanging: it never sees a later commit
+    /// ([`Self::is_immutable`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a `-wal` file holds un-checkpointed writes (they would be missed) or
+    /// the file cannot be opened and read.
+    pub fn open_read_only_immutable(db_path: &str) -> Result<Self> {
+        if has_pending_wal_file(db_path) {
+            anyhow::bail!(
+                "Failed to open {db_path} as immutable: a `-wal` file holds un-checkpointed \
+                 writes"
+            );
+        }
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_URI;
+        let conn = Self::open_probed(&to_sqlite_immutable_uri(db_path), flags)
+            .with_context(|| format!("Failed to open {db_path} as immutable"))?;
+        Self::finish_read_only(conn, true)
+    }
+
+    /// Whether this handle reads its file through `immutable=1`: it keeps what it read and
+    /// never sees a later commit, so a long-lived holder opens it again instead.
+    #[must_use]
+    pub const fn is_immutable(&self) -> bool {
+        self.immutable
+    }
+
+    /// The setup both read-only opens share.
+    fn finish_read_only(conn: Connection, immutable: bool) -> Result<Self> {
         conn.execute("PRAGMA foreign_keys = ON;", [])
             .context("Failed to enable foreign keys")?;
 
@@ -524,16 +548,19 @@ impl Database {
         // away. WAL (enabled by the read-write connection in `Self::new`) already lets
         // this reader proceed alongside that writer in the common case; this remains
         // as a second line of defense.
-        conn.busy_timeout(std::time::Duration::from_secs(5))
+        conn.busy_timeout(BUSY_TIMEOUT)
             .context("Failed to set busy timeout")?;
 
-        search::register_fold_function(&conn)
-            .context("Failed to register the fold() SQL function")?;
+        search::register_sql_functions(&conn).context("Failed to register the SQL functions")?;
 
         Ok(Self {
             path: opened_path(&conn),
             conn,
             extents_epoch: std::sync::atomic::AtomicU64::new(0),
+            materials_revision: std::sync::atomic::AtomicU64::new(0),
+            own_writes: own_writes::OwnWrites::default(),
+            immutable,
+            curve_stamp_column: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -610,23 +637,19 @@ impl Database {
             // diagram_details re-sync; see migrate_diagram_previews_table.
             migrations::DIAGRAM_PREVIEWS_TABLE_SQL,
             &diagram_tilt_curves_sql,
-            // Cached finished-solid extents for the Rough Planner; see
-            // migrate_diagram_solid_extents_table's own doc comment.
+            // Cached finished-solid extents for the Rough Planner. These tables have no
+            // migration: this is their one CREATE, and it runs on every open.
             migrations::DIAGRAM_SOLID_EXTENTS_TABLE_SQL,
-            // Cached finished-solid convex hull for the Rough Planner; see
-            // migrate_diagram_solid_hull_table's own doc comment.
+            // Cached finished-solid convex hull for the Rough Planner.
             migrations::DIAGRAM_SOLID_HULL_TABLE_SQL,
             // Saved rough plans; see migrate_saved_rough_plans_table's own doc comment.
             migrations::SAVED_ROUGH_PLANS_TABLE_SQL,
-            // Designs the Rough Planner leaves out of its candidate set; see
-            // migrate_planner_exclusion_table's own doc comment.
+            // Designs the Rough Planner leaves out of its candidate set.
             migrations::DIAGRAM_PLANNER_EXCLUSIONS_TABLE_SQL,
-            // The frosted tiers and facets of a library design; see
-            // migrate_diagram_frosting_table's own doc comment.
+            // The frosted tiers and facets of a library design.
             migrations::DIAGRAM_FROSTING_TABLE_SQL,
             // Per-design side data keyed by the design's UUID rather than by entry_id:
-            // saved variants, cutting progress and the lighting choice; see
-            // migrate_design_variants_table's own doc comment.
+            // saved variants, cutting progress and the lighting choice.
             migrations::DESIGN_VARIANTS_TABLE_SQL,
             migrations::DESIGN_CUT_PROGRESS_TABLE_SQL,
             migrations::DESIGN_LIGHTING_TABLE_SQL,
@@ -634,9 +657,8 @@ impl Database {
             migrations::RENDER_JOBS_TABLE_SQL,
             // The traced RI range per library design; see migrate_ri_ranges_table.
             migrations::RI_RANGES_TABLE_SQL,
-            // Flat tag set plus its many-to-many join table; see migrate_tag_tables's
-            // own doc comment for why this is a side table pair, not a column on
-            // diagram_entries.
+            // Flat tag set plus its many-to-many join table: a side table pair, not a column
+            // on diagram_entries.
             migrations::TAG_TABLES_SQL,
             // The library search predicate's supporting indexes; see SEARCH_INDEXES_SQL for
             // why each is needed. Last, because one of them is on a table the block above creates.

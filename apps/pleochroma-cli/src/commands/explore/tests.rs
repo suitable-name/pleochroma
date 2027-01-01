@@ -25,7 +25,10 @@ use pleochroma_cut_core::{
 };
 use serde_json::Value;
 use std::collections::BTreeMap;
-
+mod json_csv;
+mod observations;
+mod threads;
+mod weight;
 /// The parsed `explore` command of the words `parts`.
 fn args_from(parts: &[&str]) -> ExploreArgs {
     let words: Vec<String> = parts.iter().map(|part| (*part).to_string()).collect();
@@ -47,6 +50,7 @@ fn figures(shift: f32, rated_deg: u16, facets: usize) -> PathFigures {
             doubling_arcmin: 0.0,
             aset: None,
             fire_and_scintillation_measured: true,
+            measured: true,
         },
         pattern: PatternFigures::default(),
         pattern_second_grid: PatternFigures::default(),
@@ -187,6 +191,7 @@ fn short_summary(tried: usize, shown: usize) -> TriedSummary {
 fn result_of(paths: Vec<Path>, rated_deg: u16, tried: TriedSummary) -> ExploreResult {
     let base = figures(0.0, rated_deg, 57);
     ExploreResult {
+        observations: observations::measured_base(),
         base: BaseSummary {
             figures: base,
             floating: Vec::new(),
@@ -259,82 +264,6 @@ fn two_step_path(number: u32) -> Path {
 }
 
 #[test]
-fn a_json_path_lists_one_object_per_step() {
-    let args = args_from(&["explore", "a.psdd"]);
-    let result = result_of(
-        vec![two_step_path(1), path(2, MoveFamily::Split, Vec::new(), 30)],
-        30,
-        tried_summary(),
-    );
-    let value: Value =
-        serde_json::from_str(&json::report(&run_of(&args, &result))).expect("valid JSON");
-    let two = value["paths"][0]["steps"].as_array().expect("steps");
-    assert_eq!(two.len(), 2);
-    assert_eq!(two[0]["family"], "culet");
-    assert_eq!(two[0]["utility"], 0.42);
-    assert_eq!(two[0]["params"]["tier_codes"][0], "P3");
-    assert_eq!(two[0]["figures"]["table_up_brilliance_pct"], 91.0);
-    assert_eq!(two[1]["family"], "table");
-    assert_eq!(two[1]["utility"], 0.61);
-    assert_eq!(two[1]["params"]["amount"], 0.9);
-    assert_eq!(two[1]["figures"]["table_up_brilliance_pct"], 92.0);
-    let one = value["paths"][1]["steps"].as_array().expect("steps");
-    assert_eq!(one.len(), 1);
-    assert_eq!(one[0]["family"], "split");
-    assert_eq!(one[0]["utility"], 0.42);
-}
-
-#[test]
-fn a_step_without_figures_has_no_figures_key() {
-    let args = args_from(&["explore", "a.psdd"]);
-    let mut bare = path(1, MoveFamily::Culet, Vec::new(), 30);
-    bare.steps[0].figures = None;
-    let result = result_of(vec![bare], 30, tried_summary());
-    let value: Value =
-        serde_json::from_str(&json::report(&run_of(&args, &result))).expect("valid JSON");
-    let step = &value["paths"][0]["steps"][0];
-    assert!(step.get("figures").is_none(), "{step}");
-    assert_eq!(step["family"], "culet");
-}
-
-#[test]
-fn the_json_header_gives_the_depth_of_the_run() {
-    let quick = args_from(&["explore", "a.psdd", "--budget", "quick"]);
-    let result = three_paths(30);
-    let value: Value =
-        serde_json::from_str(&json::report(&run_of(&quick, &result))).expect("valid JSON");
-    let budget = ExploreBudget::quick();
-    assert_eq!(value["steps"], 1);
-    assert_eq!(value["carry"].as_array().map(Vec::len), Some(0));
-    assert_eq!(value["probe_per_family"], budget.probe_per_family);
-    assert_eq!(value["probe_evaluations"], budget.probe_evaluations);
-    assert_eq!(value["refine_scope"], "seed");
-    assert_eq!(
-        value["later_seeds_per_family"],
-        budget.later_seeds_per_family
-    );
-    assert_eq!(
-        value["later_probe_per_design"],
-        budget.later_probe_per_design
-    );
-    assert_eq!(value["later_keep_per_design"], budget.later_keep_per_design);
-
-    let deep = args_from(&["explore", "a.psdd", "--budget", "quick", "--steps", "3"]);
-    let value: Value =
-        serde_json::from_str(&json::report(&run_of(&deep, &result))).expect("valid JSON");
-    let wanted = ExploreBudget::quick().with_steps(3);
-    assert_eq!(value["steps"], 3);
-    let carry: Vec<usize> = value["carry"]
-        .as_array()
-        .expect("carry")
-        .iter()
-        .filter_map(|entry| entry.as_u64().and_then(|count| usize::try_from(count).ok()))
-        .collect();
-    assert_eq!(carry, wanted.carry[..2].to_vec());
-    assert!(carry.iter().all(|&count| count > 0), "{carry:?}");
-}
-
-#[test]
 fn the_tried_summary_counts_the_designs_that_were_the_same_as_earlier() {
     let args = args_from(&["explore", "a.psdd"]);
     let mut tried = tried_summary();
@@ -344,12 +273,12 @@ fn the_tried_summary_counts_the_designs_that_were_the_same_as_earlier() {
     assert_eq!(
         super::facts::tried_line(&totals),
         "2 move types, 15 designs tried: 4 could not be cut to meet points, 1 too sensitive to \
-         cutting error, 2 same as an earlier design, 7 worse than your design, 3 shown."
+         cutting error, 2 same as an earlier design, 7 other designs without a path, 3 shown."
     );
     let result = result_of(vec![two_step_path(1)], 30, tried);
     let report = text::report(&run_of(&args, &result));
     assert!(
-        report.contains("2 same as an earlier design, 7 worse than your design, 3 shown."),
+        report.contains("2 same as an earlier design, 7 other designs without a path, 3 shown."),
         "{report}"
     );
     let value: Value =
@@ -513,9 +442,9 @@ fn the_text_report_says_what_was_run_and_by_which_models() {
     assert_eq!(field(&report, "Utility"), "0.42");
     for phrase in [
         "Weaknesses (1):",
-        "S1  Viewer's reflection in the center (center), severity 0.62",
+        "S1  Viewer's reflection (center), severity 0.62",
         "center_observer_pct 27.00",
-        "Path 1: Culet facets (M1), addresses S1 Viewer's reflection in the center",
+        "Path 1: Culet facets (M1), addresses S1 Viewer's reflection",
         "Path 3: Table size (M3)",
         "Parameters:",
         "tiers P3; angle 38.5000; count +10",
@@ -523,7 +452,7 @@ fn the_text_report_says_what_was_run_and_by_which_models() {
         "What was tried:",
         "not tried, Keep the Outline is on",
         "2 move types, 15 designs tried: 4 could not be cut to meet points, 1 too sensitive to \
-         cutting error, 7 worse than your design, 3 shown.",
+         cutting error, 7 other designs without a path, 3 shown.",
         "step 3, more tiers without a meet point: 3",
         "Notes (1):",
     ] {
@@ -593,20 +522,14 @@ fn the_result_sentence_follows_the_number_of_paths() {
         super::facts::result_sentence(&result)
     };
     let one = |number| path(number, MoveFamily::Culet, Vec::new(), 30);
-    assert_eq!(
-        sentence(Vec::new(), short_summary(11, 0)),
-        "No path found. Every move type that was tried made the design worse than yours, could \
-         not be cut to meet points, or was too sensitive to cutting error."
-    );
+    assert_eq!(sentence(Vec::new(), short_summary(11, 0)), "No path found.");
     assert_eq!(
         sentence(vec![one(1)], short_summary(11, 1)),
-        "One path found. The other 10 of the 11 move types tried made the design worse or could \
-         not be cut to meet points."
+        "One path found. The other 10 of the 11 move types tried yielded no paths."
     );
     assert_eq!(
         sentence(vec![one(1), one(2)], short_summary(11, 2)),
-        "Two paths found. The other 9 of the 11 move types tried made the design worse or could \
-         not be cut to meet points."
+        "Two paths found. The other 9 of the 11 move types tried yielded no paths."
     );
     assert_eq!(
         sentence(vec![one(1), one(2), one(3)], short_summary(11, 3)),
@@ -633,140 +556,7 @@ fn the_what_was_tried_line_adds_up() {
     assert_eq!(
         super::facts::tried_line(&totals),
         "2 move types, 15 designs tried: 4 could not be cut to meet points, 1 too sensitive to \
-         cutting error, 7 worse than your design, 3 shown."
-    );
-}
-
-#[test]
-fn the_json_has_sorted_keys_the_versions_and_the_rating_range() {
-    let args = args_from(&["explore", "a.psdd", "--rate-tilt", "90"]);
-    let result = three_paths(90);
-    let text = json::report(&run_of(&args, &result));
-    let keys: Vec<&str> = text
-        .lines()
-        .filter(|line| line.starts_with("  \"") && !line.starts_with("   "))
-        .filter_map(|line| line.split('"').nth(1))
-        .collect();
-    let mut sorted = keys.clone();
-    sorted.sort_unstable();
-    assert_eq!(keys, sorted, "the top-level keys are sorted");
-    assert!(keys.len() > 15, "{keys:?}");
-
-    let value: Value = serde_json::from_str(&text).expect("valid JSON");
-    assert_eq!(value["model_version"], EXPLORE_MODEL_VERSION);
-    assert_eq!(value["pattern_model_version"], PATTERN_MODEL_VERSION);
-    assert_eq!(value["tilt_rating_range_deg"], 90);
-    assert_eq!(value["design"], "Round");
-    assert_eq!(value["file"], "round.psdd");
-    assert_eq!(value["lighting"], lighting_name(CANONICAL_LIGHTING_PRESET));
-    assert_eq!(value["scored_on"], "this_computer");
-    assert_eq!(value["stopped_early"], false);
-    assert_eq!(value["status"], "3 paths found.");
-    assert_eq!(value["notes"][0], "an assumption");
-    assert_eq!(value["options"]["keep_outline"], true);
-    assert!(value["options"]["moves"].is_null());
-    assert_eq!(value["weaknesses"][0]["code"], "S1");
-    assert_eq!(
-        value["weaknesses"][0]["values"][0]["name"],
-        "center_observer_pct"
-    );
-    assert_eq!(value["tried"]["designs_tried"], 15);
-    assert_eq!(
-        value["tried"]["families"].as_array().map(Vec::len),
-        Some(12)
-    );
-    assert_eq!(
-        value["tried"]["families"][0]["gate_failures"]["more_floating_tiers"],
-        3
-    );
-    assert_eq!(value["tried"]["families"][7]["not_tried"], "option_off");
-}
-
-#[test]
-fn a_json_path_carries_its_figures_changes_gate_and_costs() {
-    let args = args_from(&["explore", "a.psdd"]);
-    let result = three_paths(30);
-    let value: Value =
-        serde_json::from_str(&json::report(&run_of(&args, &result))).expect("valid JSON");
-    let paths = value["paths"].as_array().expect("paths");
-    assert_eq!(paths.len(), 3);
-    let first = &paths[0];
-    assert_eq!(first["number"], 1);
-    assert_eq!(first["id"], 1);
-    assert_eq!(first["move"], "culet");
-    assert_eq!(first["move_id"], "M1");
-    assert_eq!(first["label"], "Culet facets");
-    assert_eq!(first["addresses"], "S1");
-    assert_eq!(first["params"]["tier_codes"][0], "P3");
-    assert_eq!(first["params"]["angle_deg"], 38.5);
-    assert_eq!(first["params"]["count_change"], 10);
-    assert_eq!(first["figures"]["rated_tilt_brilliance_pct"], 80.0);
-    assert_eq!(first["figures"]["table_up_brilliance_pct"], 91.0);
-    assert_eq!(first["changes"]["table_up_brilliance_pct"], 1.0);
-    assert_eq!(first["changes"]["facet_count"], 10.0);
-    assert_eq!(first["figures"]["pattern_window_tilt_10_pct"], 2.0);
-    assert!(first["figures"]["table_up_contrast"].is_null());
-    assert_eq!(first["gate"]["meet_point"], true);
-    assert_eq!(first["gate"]["badges"][0], "Meet-point");
-    assert_eq!(first["costs"][0]["figure"], "table_up_brilliance");
-    assert_eq!(first["costs"][0]["worsening"], 1.2);
-    assert_eq!(paths[2]["move"], "table");
-    // The same keys in every path and in the base.
-    let base: Vec<&String> = value["base"]["figures"]
-        .as_object()
-        .expect("base")
-        .keys()
-        .collect();
-    let own: Vec<&String> = first["figures"]
-        .as_object()
-        .expect("figures")
-        .keys()
-        .collect();
-    assert_eq!(base, own);
-}
-
-#[test]
-fn the_csv_has_a_header_a_row_for_the_design_and_a_row_for_each_path() {
-    let args = args_from(&["explore", "a.psdd", "--csv"]);
-    let result = three_paths(30);
-    let report = json::csv(&run_of(&args, &result));
-    let lines: Vec<&str> = report.lines().collect();
-    assert_eq!(lines.len(), 5, "{report}");
-    let header: Vec<&str> = lines[0].split(',').collect();
-    assert_eq!(header[0], "path");
-    for row in &lines[1..] {
-        assert_eq!(row.split(',').count(), header.len(), "{row}");
-    }
-    let column = |name: &str| {
-        header
-            .iter()
-            .position(|known| *known == name)
-            .unwrap_or_else(|| panic!("no column {name}: {header:?}"))
-    };
-    let base: Vec<&str> = lines[1].split(',').collect();
-    let first: Vec<&str> = lines[2].split(',').collect();
-    assert_eq!(base[0], "0");
-    assert_eq!(first[0], "1");
-    assert_eq!(first[1], "culet");
-    assert_eq!(first[column("move_id")], "M1");
-    assert_eq!(
-        first[column("model_version")],
-        EXPLORE_MODEL_VERSION.to_string()
-    );
-    assert_eq!(
-        first[column("pattern_model_version")],
-        PATTERN_MODEL_VERSION.to_string()
-    );
-    assert_eq!(first[column("tilt_rating_range_deg")], "30");
-    assert_eq!(first[column("table_up_brilliance_pct")], "91.00");
-    assert_eq!(first[column("table_up_brilliance_pct_change")], "1.00");
-    assert_eq!(base[column("table_up_brilliance_pct")], "90.00");
-    assert_eq!(base[column("table_up_brilliance_pct_change")], "");
-    assert_eq!(first[column("facet_count_change")], "10");
-    assert_eq!(
-        base[column("table_up_contrast")],
-        "",
-        "a figure that was not measured is empty"
+         cutting error, 7 other designs without a path, 3 shown."
     );
 }
 

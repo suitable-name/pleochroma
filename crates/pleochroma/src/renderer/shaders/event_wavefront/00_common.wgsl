@@ -37,13 +37,14 @@ struct EwParams {            // 32 bytes
 }
 
 struct EwRayCore {           // 128 bytes
-    origin: vec4<f32>,               // w unused (0)
+    origin: vec4<f32>,               // w = `CRYSTAL_LOST` as a number
     dir: vec4<f32>,                  // w unused (0)
     k: vec4<f32>,                    // w unused (0)
     prev_plane_normal: vec4<f32>,    // w unused (0)
     pending_mis_dir: vec4<f32>,      // w = pending_light_mis
     nee_xyz: vec4<f32>,              // w unused (0)
-    observer: vec4<f32>,             // w unused (0)
+    observer: vec3<f32>,
+    dispatch_workgroups: atomic<u32>, // used only in the trailing dispatch records
     ray_meta: vec4<u32>,             // x flags, y seed0, z event tag, w tuple (pixel*spp+sample)
 }
 
@@ -72,48 +73,41 @@ struct EwHit {               // 240 bytes
 @group(0) @binding(42) var<storage, read_write> ray_chan: array<EwRayChan>;
 @group(0) @binding(43) var<storage, read_write> ray_hit: array<EwHit>;
 
-// Hands ray `i` to the kernel of `tag` and marks that kernel as having work in this round or the
-// next: the host dispatches a kernel with the count of its flag record, so a kernel no ray waits
-// for runs over nothing (`chunk.rs`, `dispatch_chunk_rounds`). Every invocation that sets a flag
-// stores the same value.
-//
-// The flag store is a same-value write race by design: the stored value depends only on the
-// uniform `ew` (never on the ray or the tag), so every writer stores identical bits. No atomic is
-// used because `ray_meta` is a `vec4<u32>` field and a separate atomic buffer would cost one more
-// storage binding against the 8-buffer limit. The host clears the flag records before each
-// dispatch (`chunk.rs`, `write_flag_records` and `clear_buffer`).
+// Each invocation owns its ray tag. Writers of the same destination share only the trailing
+// record's atomic workgroup count. Between compute passes the host copies the count and clears
+// it before dispatching that destination, so re-enqueues can publish work for the next round.
 fn ew_set_tag(i: u32, tag: u32) {
     ray_core[i].ray_meta.z = tag;
-    ray_core[ew.chunk_rays + tag].ray_meta.x = (ew.chunk_rays + 63u) / 64u;
+    atomicStore(&ray_core[ew.chunk_rays + tag].dispatch_workgroups, (ew.chunk_rays + 63u) / 64u);
 }
 
 fn ew_load(i: u32) -> BounceRay {
     var s: BounceRay = BounceRay();
-    let core = ray_core[i];
+    let core = &ray_core[i];
     // The estimator of this ray (exit collection when bit 2 of `params.write_debug_buffers` is
     // set).
     collect_bind(params.write_debug_buffers);
-    s.origin = core.origin.xyz;
-    s.dir = core.dir.xyz;
-    s.k = core.k.xyz;
-    s.prev_plane_normal = core.prev_plane_normal.xyz;
-    s.pending_light_mis_dir = core.pending_mis_dir.xyz;
-    s.pending_light_mis = core.pending_mis_dir.w;
-    s.nee_xyz = core.nee_xyz.xyz;
-    let flags = core.ray_meta.x;
+    s.origin = (*core).origin.xyz;
+    CRYSTAL_LOST = u32((*core).origin.w);
+    s.dir = (*core).dir.xyz;
+    s.k = (*core).k.xyz;
+    s.prev_plane_normal = (*core).prev_plane_normal.xyz;
+    s.pending_light_mis_dir = (*core).pending_mis_dir.xyz;
+    s.pending_light_mis = (*core).pending_mis_dir.w;
+    s.nee_xyz = (*core).nee_xyz.xyz;
+    let flags = (*core).ray_meta.x;
     s.inside_gem = (flags & RAY_FLAG_INSIDE_GEM) != 0u;
     s.is_extraordinary = (flags & RAY_FLAG_IS_EXTRAORDINARY) != 0u;
     s.have_prev_plane_normal = (flags & RAY_FLAG_HAVE_PREV_PLANE_NORMAL) != 0u;
     s.path_escaped = (flags & RAY_FLAG_PATH_ESCAPED) != 0u;
 
-    let chan = ray_chan[i];
     for (var k: u32 = 0u; k < NUM_CHANNELS; k = k + 1u) {
-        s.lambdas[k] = chan.lambdas[k];
-        s.stokes[k] = chan.stokes[k];
-        s.radiance[k] = chan.radiance[k];
-        s.path_pdf[k] = chan.path_pdf[k];
-        s.split_radiance[k] = chan.split_radiance[k];
-        s.compat[k] = chan.compat[k];
+        RAY_LAMBDAS[k] = ray_chan[i].lambdas[k];
+        RAY_STOKES[k] = ray_chan[i].stokes[k];
+        RAY_RADIANCE[k] = ray_chan[i].radiance[k];
+        RAY_PATH_PDF[k] = ray_chan[i].path_pdf[k];
+        RAY_SPLIT_RADIANCE[k] = ray_chan[i].split_radiance[k];
+        RAY_COMPAT[k] = ray_chan[i].compat[k];
     }
     return s;
 }
@@ -125,7 +119,7 @@ fn ew_store(i: u32, s: BounceRay) {
     if (s.have_prev_plane_normal) { flags = flags | RAY_FLAG_HAVE_PREV_PLANE_NORMAL; }
     if (s.path_escaped) { flags = flags | RAY_FLAG_PATH_ESCAPED; }
 
-    ray_core[i].origin = vec4<f32>(s.origin, 0.0);
+    ray_core[i].origin = vec4<f32>(s.origin, f32(CRYSTAL_LOST));
     ray_core[i].dir = vec4<f32>(s.dir, 0.0);
     ray_core[i].k = vec4<f32>(s.k, 0.0);
     ray_core[i].prev_plane_normal = vec4<f32>(s.prev_plane_normal, 0.0);
@@ -134,37 +128,40 @@ fn ew_store(i: u32, s: BounceRay) {
     ray_core[i].ray_meta.x = flags;
 
     for (var k: u32 = 0u; k < NUM_CHANNELS; k = k + 1u) {
-        ray_chan[i].lambdas[k] = s.lambdas[k];
-        ray_chan[i].stokes[k] = s.stokes[k];
-        ray_chan[i].radiance[k] = s.radiance[k];
-        ray_chan[i].path_pdf[k] = s.path_pdf[k];
-        ray_chan[i].split_radiance[k] = s.split_radiance[k];
-        ray_chan[i].compat[k] = s.compat[k];
+        ray_chan[i].lambdas[k] = RAY_LAMBDAS[k];
+        ray_chan[i].stokes[k] = RAY_STOKES[k];
+        ray_chan[i].radiance[k] = RAY_RADIANCE[k];
+        ray_chan[i].path_pdf[k] = RAY_PATH_PDF[k];
+        ray_chan[i].split_radiance[k] = RAY_SPLIT_RADIANCE[k];
+        ray_chan[i].compat[k] = RAY_COMPAT[k];
     }
 }
 
 fn ew_hit_load(i: u32) -> BounceHit {
     var h = bounce_hit_blank();
-    let raw = ray_hit[i];
-    h.hit.hit = (raw.misc.x != 0u);
-    h.hit.t = raw.hit_point.w;
-    h.hit.normal = raw.hit_normal.xyz;
-    h.hit.facet_idx = raw.split.z;
+    let hit_point = ray_hit[i].hit_point;
+    let phase = ray_hit[i].phase_dir_this_check;
+    let misc = ray_hit[i].misc;
+    let split = ray_hit[i].split;
+    h.hit.hit = (misc.x != 0u);
+    h.hit.t = hit_point.w;
+    h.hit.normal = ray_hit[i].hit_normal.xyz;
+    h.hit.facet_idx = split.z;
 
-    h.hit_point = raw.hit_point.xyz;
-    h.shading_normal = raw.shading_normal.xyz;
-    h.wave_dir_at_bounce = raw.wave_dir_at_bounce.xyz;
-    h.phase_dir_this_check = raw.phase_dir_this_check.xyz;
-    h.phase_pdf_this_check = raw.phase_dir_this_check.w;
+    h.hit_point = hit_point.xyz;
+    h.shading_normal = ray_hit[i].shading_normal.xyz;
+    h.wave_dir_at_bounce = ray_hit[i].wave_dir_at_bounce.xyz;
+    h.phase_dir_this_check = phase.xyz;
+    h.phase_pdf_this_check = phase.w;
 
-    h.pre_bounce_inside_gem = (raw.misc.y != 0u);
-    h.finish = raw.misc.z;
-    h.arm = raw.misc.w;
+    h.pre_bounce_inside_gem = (misc.y != 0u);
+    h.finish = misc.z;
+    h.arm = misc.w;
 
-    h.split_mask = raw.split.x;
-    h.split_mis_weight = bitcast<f32>(raw.split.y);
+    h.split_mask = split.x;
+    h.split_mis_weight = bitcast<f32>(split.y);
     for (var k: u32 = 0u; k < NUM_CHANNELS; k = k + 1u) {
-        h.split_dir[k] = raw.split_dir[k];
+        HIT_SPLIT_DIR[k] = ray_hit[i].split_dir[k];
     }
     return h;
 }
@@ -188,7 +185,7 @@ fn ew_hit_store(i: u32, h: BounceHit) {
         0u,
     );
     for (var k: u32 = 0u; k < NUM_CHANNELS; k = k + 1u) {
-        ray_hit[i].split_dir[k] = h.split_dir[k];
+        ray_hit[i].split_dir[k] = HIT_SPLIT_DIR[k];
     }
 }
 

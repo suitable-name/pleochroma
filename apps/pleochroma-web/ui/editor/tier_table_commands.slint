@@ -5,6 +5,180 @@ import { GuideModel } from "../models/guide_model.slint";
 import { TableStyle, ToolButton } from "tier_table_style.slint";
 import { TierTableModel } from "tier_table_model.slint";
 import { InspectorModel } from "inspector_model.slint";
+import { BaselineModel } from "../models/baseline_model.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
+
+// One row of the Baseline menu: its title, an optional muted detail line and its hint tooltip.
+component BaselineMenuItem inherits Rectangle {
+    in property <string> text;
+    // The accessible name; the visible text when empty.
+    in property <string> label;
+    in property <string> detail;
+    in property <string> hint;
+    in property <bool> enabled: true;
+    in property <bool> highlighted: false;
+    callback activated();
+    callback dismissed();
+
+    public function take-focus() {
+        item_focus.focus();
+    }
+
+    height: root.detail != "" ? 36px : 26px;
+    border-radius: 4px;
+    opacity: root.enabled ? 1.0 : 0.45;
+    background: root.enabled && (item_touch.has-hover || item_focus.has-focus) ? Theme.bg-card-hover : transparent;
+    border-width: root.highlighted ? 2px : 0px;
+    border-color: Theme.accent-cyan;
+    accessible-role: AccessibleRole.button;
+    accessible-label: root.label != "" ? root.label : root.text;
+    accessible-description: root.hint != "" ? root.hint : root.detail;
+    accessible-enabled: root.enabled;
+    accessible-action-default => {
+        if root.enabled {
+            root.activated();
+        }
+    }
+
+    item_focus := FocusScope {
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if (event.text == Key.Space || event.text == Key.Return) && root.enabled {
+                root.activated();
+                return accept;
+            } else if event.text == Key.Escape {
+                root.dismissed();
+                return accept;
+            }
+            return reject;
+        }
+    }
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 10px;
+        spacing: 8px;
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 1px;
+            Text { text: root.text; font-size: 11px; color: Theme.text-primary; overflow: elide; }
+            if root.detail != "": Text { text: root.detail; font-size: 9px; color: Theme.text-muted; overflow: elide; }
+        }
+    }
+    item_touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? MouseCursor.pointer : MouseCursor.default;
+        clicked => { root.activated(); }
+    }
+    if root.hint != "": Tooltip { TooltipText { text: @markdown("\{root.hint}"); } }
+}
+
+// The Baseline menu: what the figures are read against. "Set as Baseline" keeps the design as it
+// is now; "Compare..." and "Measure Tilt" work on it and stay disabled until a Baseline exists
+// (Compare... says "Press Set as Baseline first."). Set as Baseline and Compare... are also the
+// guide's targets. Compare... is read out as "Compare to Baseline", as on the desktop, because
+// many controls are called Compare. A button
+// with a chevron that opens a menu, so it reads as a menu and not as a status. Advanced only
+// (the Simple interface shows the figures without changes).
+component BaselineGroup inherits HorizontalLayout {
+    height: 22px;
+
+    anchor := Rectangle {
+        // Read from the popup, so a dismissal by the framework (a click outside) is never missed.
+        property <bool> menu-open: baseline_menu.is-open;
+        width: btn.min-width;
+        height: 22px;
+
+        function close-menu() {
+            baseline_menu.close();
+        }
+        function toggle-menu() {
+            if (self.menu-open) {
+                self.close-menu();
+            } else {
+                baseline_menu.show();
+            }
+        }
+
+        btn := ToolButton {
+            text: "Baseline";
+            chevron: true;
+            hint: (BaselineModel.has-baseline ? BaselineModel.label + ". " : "No Baseline yet. ") + "Keep the design as it is now as the Baseline, so the figures show every change from here.";
+            enabled: GuideModel.allows-advanced();
+            locked: !GuideModel.allows-advanced();
+            clicked => { anchor.toggle-menu(); }
+        }
+
+        baseline_menu := PopupWindow {
+            // Right-aligned with the button: the button sits near the dock's right edge, where a
+            // menu hanging from its left edge is cut off.
+            x: anchor.width - self.width;
+            y: anchor.height + 2px;
+            width: 276px;
+            height: menu_col.preferred-height;
+            close-policy: PopupClosePolicy.close-on-click-outside;
+
+            Rectangle {
+                background: Theme.surface-dialog;
+                border-radius: Theme.radius-md;
+                border-width: 1px;
+                border-color: Theme.border-dialog;
+                drop-shadow-blur: 24px;
+                drop-shadow-color: Theme.toast-shadow;
+                accessible-role: AccessibleRole.list;
+                accessible-label: "Baseline Menu";
+            }
+
+            // Opening the menu from the keyboard leaves the focus in it.
+            init => { set_item.take-focus(); }
+
+            menu_col := VerticalLayout {
+                padding: 6px;
+                spacing: 1px;
+                Text {
+                    text: BaselineModel.has-baseline ? BaselineModel.label : "No Baseline yet";
+                    height: 22px;
+                    font-size: 10px;
+                    font-weight: 700;
+                    letter-spacing: 0.7px;
+                    color: Theme.text-muted;
+                    vertical-alignment: center;
+                    accessible-role: AccessibleRole.text;
+                }
+                set_item := BaselineMenuItem {
+                    text: "Set as Baseline";
+                    hint: "Keep the design as it is now as the Baseline. The figures then show every change from here. The Baseline lives only in this session and is not saved to disk.";
+                    highlighted: GuideModel.highlight-target == "snapshot_button";
+                    activated => { anchor.close-menu(); BaselineModel.set-baseline(); }
+                    dismissed => { anchor.close-menu(); }
+                }
+                BaselineMenuItem {
+                    text: "Compare...";
+                    label: "Compare to Baseline";
+                    hint: BaselineModel.has-baseline
+                        ? "Compare the design now with the Baseline, tier by tier."
+                        : "Press Set as Baseline first.";
+                    enabled: BaselineModel.has-baseline;
+                    highlighted: GuideModel.highlight-target == "compare_button";
+                    activated => { anchor.close-menu(); BaselineModel.compare(); }
+                    dismissed => { anchor.close-menu(); }
+                }
+                BaselineMenuItem {
+                    text: BaselineModel.measuring-tilt ? "Stop Measuring" : "Measure Tilt";
+                    detail: BaselineModel.measuring-tilt ? "" : "Tilt average " + BaselineModel.tilt-range + ", four axes";
+                    hint: !BaselineModel.has-baseline
+                        ? "Press Set as Baseline first."
+                        : BaselineModel.measuring-tilt
+                        ? "Stop measuring the tilt averages."
+                        : "Measure the tilt averages of the Baseline and of the design now: four axes, tilted up " + BaselineModel.tilt-range-plain + " each way. Takes a few seconds.";
+                    enabled: BaselineModel.has-baseline;
+                    activated => { anchor.close-menu(); BaselineModel.measure-tilt(); }
+                    dismissed => { anchor.close-menu(); }
+                }
+            }
+        }
+    }
+}
 
 // The dock's command bar, modelled on the desktop's `editor_command_bar.slint` and cut down
 // to three rows that fit a 340px dock:
@@ -12,11 +186,13 @@ import { InspectorModel } from "inspector_model.slint";
 //   row 2: + Add Tier (the inspector's Tier tab in Add mode), Quick add (the compact
 //          panel below), Delete
 //   row 3: Complete orbit, Mirror, + Add Concave Tier (the inspector's concave form in Add
-//          mode)
+//          mode), the Advanced Baseline menu
 // Undo / Redo / Solve act on the whole design; Complete orbit, Mirror (the selected tier's
 // index positions mirrored to the other side of the symmetry axis) and Delete act on the
 // selected tier (Delete also on a Ctrl/Shift multi-selection, and on a selected concave
 // tier; Complete orbit and Mirror show a "flat tiers only" message for a concave one).
+// Simple (`GuideModel.shows-advanced()`) hides the Baseline menu and Complete Orbit, as the
+// desktop does.
 //
 // Each button's tooltip is its hint; Undo and Redo name what they would undo or redo. While
 // the guided walkthrough runs, each control ANDs its `GuideModel.allows-*()` group into its
@@ -70,6 +246,7 @@ export component CommandBar inherits VerticalLayout {
                 }
                 ComboBox {
                     width: 84px;
+                    accessible-label: "Auto:";
                     enabled: AppModel.has-design && GuideModel.allows-solve();
                     model: ["Off", "150 ms", "300 ms", "1 s", "3 s"];
                     current-index: TierTableModel.auto-solve-budget-ms <= 0 ? 0
@@ -93,7 +270,7 @@ export component CommandBar inherits VerticalLayout {
                 border-color: Theme.accent-cyan;
                 border-radius: Theme.radius-sm;
             }
-            Tooltip { text: GuideModel.allows-solve() ? @markdown("Auto-solve: after an edit, re-solve automatically (debounced) once this design's own last solve took less than the selected budget. Off only marks the design stale until you press Solve.") : @markdown("\{GuideModel.locked-hint}"); }
+            Tooltip { TooltipText { text: GuideModel.allows-solve() ? @markdown("Auto-solve: after an edit, re-solve automatically (debounced) once this design's own last solve took less than the selected budget. Off only marks an edited design stale until you press Solve; opening a design still solves it once.") : @markdown("\{GuideModel.locked-hint}"); } }
         }
         Rectangle { horizontal-stretch: 1; }
     }
@@ -134,7 +311,7 @@ export component CommandBar inherits VerticalLayout {
 
     HorizontalLayout {
         spacing: 6px;
-        ToolButton {
+        if GuideModel.shows-advanced(): ToolButton {
             text: "Complete Orbit";
             enabled: root.has-selection;
             locked: !GuideModel.allows-tier-table();
@@ -161,5 +338,6 @@ export component CommandBar inherits VerticalLayout {
             }
         }
         Rectangle { horizontal-stretch: 1; }
+        if GuideModel.shows-advanced(): BaselineGroup {}
     }
 }

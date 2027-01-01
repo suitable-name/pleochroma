@@ -1,14 +1,11 @@
 //! `AppSettings::tray_reflection`: the "Tray Reflection" slider's head-on reflectance of the
 //! glossy tray under the stone, its slider mapping and the one rule every loaded or edited
 //! value passes through.
+//!
+//! The rule's one definition is `pleochroma_vault::model::design_lighting::values`'s
+//! [`clamp_tray_reflection`], shared with the browser app; this module re-exports it.
 
-/// `value` limited to `0.0..=1.0`. Anything that is not above zero (NaN, `-0.0`, negatives)
-/// is off and reads as `+0.0`, so an off value is always the same bits; `+inf` is `1.0`, like
-/// the core tray mirror's own limit.
-#[must_use]
-pub const fn clamp_tray_reflection(value: f32) -> f32 {
-    if value > 0.0 { value.min(1.0) } else { 0.0 }
-}
+pub use pleochroma_vault::model::design_lighting::values::clamp_tray_reflection;
 
 /// The Tray Reflection slider's percent (`0..=100`) as a head-on reflectance, snapped to whole
 /// percents and limited to `0.0..=1.0` (NaN means off).
@@ -21,17 +18,6 @@ pub fn tray_reflection_from_percent(percent: f32) -> f32 {
 #[must_use]
 pub fn percent_from_tray_reflection(reflection: f32) -> f32 {
     clamp_tray_reflection(reflection) * 100.0
-}
-
-/// Serde helper: a stored settings file, preset or lighting row leaves out a tray reflection
-/// that is off, so the text of a lighting without it stays byte-identical to the earlier
-/// format.
-#[expect(
-    clippy::trivially_copy_pass_by_ref,
-    reason = "serde's skip_serializing_if passes a reference"
-)]
-pub(super) const fn is_zero_reflection(value: &f32) -> bool {
-    value.to_bits() == 0.0f32.to_bits()
 }
 
 #[cfg(test)]
@@ -72,11 +58,14 @@ mod tests {
         );
     }
 
-    /// Only the positive-zero bit pattern counts as off for the serde skip.
+    /// A lighting leaves an off tray reflection out of the stored text (a stored lighting
+    /// without the key stays byte-identical to the earlier format), and writes a reflection
+    /// that is on; the same helper skips the unturned environment map yaw.
     #[test]
-    fn the_skip_helper_matches_positive_zero_only() {
-        assert!(is_zero_reflection(&0.0));
-        assert!(!is_zero_reflection(&-0.0));
-        assert!(!is_zero_reflection(&0.01));
+    fn the_skip_helper_leaves_out_an_off_value_only() {
+        assert!(super::super::is_default_value(&0.0f32));
+        assert!(super::super::is_default_value(&-0.0f32));
+        assert!(!super::super::is_default_value(&0.01f32));
+        assert!(!super::super::is_default_value(&90.0f32));
     }
 }

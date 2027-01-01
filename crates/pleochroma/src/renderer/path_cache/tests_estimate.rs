@@ -34,14 +34,30 @@ fn cube_out_of_view() -> Rig {
     Rig::new(
         planes,
         glass(),
-        Camera::new(0.0, std::f32::consts::FRAC_PI_2, 8.0, 24.0),
+        Camera::new(0.0, std::f32::consts::FRAC_PI_2, 8.0, 24.0)
+            .expect("a fixed pose is a valid camera"),
     )
 }
 
 fn estimate_of(rig: &Rig, size: u32) -> SizeEstimate {
     let scene = rig.scene(size, 8);
     let prepared = PreparedMaterial::new(&rig.material);
-    estimate_size(&scene, &prepared, &rig.soa, &BuildSettings::default())
+    estimate_size(&scene, &prepared, &rig.soa, &BuildSettings::default()).expect("traceable")
+}
+
+#[test]
+fn a_refused_helper_changes_no_result() {
+    let rig = cube_out_of_view();
+    let scene = rig.scene(64, 8);
+    let prepared = PreparedMaterial::new(&rig.material);
+    let run = || {
+        measure_prepass(&scene, &prepared, &rig.soa, &BuildSettings::default()).expect("traceable")
+    };
+    let expected = run();
+    let refused = crate::share_out::refuse_helpers(0);
+    assert_eq!(run(), expected);
+    let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    assert_eq!(refused.refused(), usize::from(cores >= 2));
 }
 
 #[test]
@@ -124,7 +140,8 @@ fn a_frame_without_stone_is_zero() {
         &PreparedMaterial::new(&rig.material),
         &rig.soa,
         &BuildSettings::default(),
-    );
+    )
+    .expect("traceable");
     assert_eq!(measured.stone_pixels, 0);
     assert_eq!(measured.pixels, 1024);
     let scene_estimate = estimate_of(&rig, 32);
@@ -184,7 +201,8 @@ fn the_prepass_probes_a_lattice_of_at_most_1024_pixels() {
             &PreparedMaterial::new(&rig.material),
             &rig.soa,
             &BuildSettings::default(),
-        );
+        )
+        .expect("traceable");
         assert_eq!(measured.pixels, 1024, "size {size}");
         // First level only: every stone pixel has exactly K0 positions.
         assert_eq!(measured.positions, measured.stone_pixels * u64::from(K0));
@@ -198,7 +216,8 @@ fn the_prepass_probes_a_lattice_of_at_most_1024_pixels() {
         &PreparedMaterial::new(&rig.material),
         &rig.soa,
         &BuildSettings::default(),
-    );
+    )
+    .expect("traceable");
     assert!(all.edge_pixels > 0);
 }
 
@@ -259,9 +278,9 @@ fn estimate_against_the_built_cube_prints_the_ratios() {
     let scene = rig.scene(SIZE, 8);
     let prepared = PreparedMaterial::new(&rig.material);
     let settings = BuildSettings::default();
-    let estimate = estimate_size(&scene, &prepared, &rig.soa, &settings);
+    let estimate = estimate_size(&scene, &prepared, &rig.soa, &settings).expect("traceable");
 
-    let builder = TileBuilder::new(&scene, &prepared, &rig.soa, settings);
+    let builder = TileBuilder::new(&scene, &prepared, &rig.soa, settings).expect("traceable");
     let (mut built_bytes, mut compressed_bytes) = (0_usize, 0_usize);
     for index in 0..builder.tile_count() {
         let tile = builder.build_tile(index);

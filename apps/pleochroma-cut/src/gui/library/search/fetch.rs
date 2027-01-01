@@ -3,16 +3,24 @@
 
 use crate::{
     DiagramItem, LibraryModel, MainWindow,
-    gui::library::{detail::clear_current_detail_display, read_access::with_read_db},
+    gui::{
+        library::{
+            detail::clear_current_detail_display, diagram_list::choices::FilterChoices,
+            list_cursor::after_refresh, read_access::with_read_db,
+        },
+        messages::MessageKind,
+        model_sync::{RowSync, push_rows, sync_rows},
+        show_toast,
+    },
 };
+use super::filters::{FilterSnapshot, resolve_tag_filter};
 use anyhow::Result;
+use pleochroma_library_mirror::browse;
 use pleochroma_net::library::DesignSummary;
 use pleochroma_vault::{
     db::sqlite::{Database, DisplayFilters, SortOrder, filter_text},
-    model::{
-        entry::DiagramListItem,
-        filter::{AttributeRanges, RangeFilter},
-    },
+    local::is_local_url,
+    model::{entry::DiagramListItem, filter::PerformanceSearchResult},
 };
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use std::{
@@ -21,24 +29,14 @@ use std::{
 };
 use tracing::warn;
 
-/// Whether `url` is the synthetic `local://` URL of a locally imported design.
-///
-/// Shared by [`to_diagram_item`] and [`row_to_item`], so the "Mine" badge is decided the same
-/// way for local and remote rows.
-fn is_local_url(url: &str) -> bool {
-    url.starts_with("local://")
-}
-
-/// Converts a database id to the `i32` a Slint `DiagramItem.id` holds. Ids are
-/// auto-increment row ids far below `i32::MAX`; saturating keeps the conversion total
-/// and identical for the row-to-item and the row-matches-item comparison.
+/// Maps an out-of-range database id to the disabled selection sentinel.
 pub(super) fn slint_id(id: i64) -> i32 {
-    i32::try_from(id).unwrap_or(i32::MAX)
+    i32::try_from(id).ok().filter(|id| *id >= 0).unwrap_or(-1)
 }
 
 /// Converts a result count to the `i32` a Slint count property holds (saturating; the
 /// counts are capped by the query and nowhere near `i32::MAX`).
-pub(super) fn slint_count(count: usize) -> i32 {
+pub(in crate::gui::library) fn slint_count(count: usize) -> i32 {
     i32::try_from(count).unwrap_or(i32::MAX)
 }
 
@@ -47,6 +45,8 @@ pub(super) fn slint_count(count: usize) -> i32 {
 pub(super) fn to_diagram_item(item: &DesignSummary) -> DiagramItem {
     DiagramItem {
         id: slint_id(item.entry_id),
+        row_url: item.url.clone().into(),
+        row_revision: super::super::detail::target::remote_revision(&item.design_version).into(),
         title: item.title.clone().into(),
         shape: item.shape.clone().unwrap_or_default().into(),
         gear: item.index_gear.clone().unwrap_or_default().into(),
@@ -63,7 +63,7 @@ pub(super) fn to_diagram_item(item: &DesignSummary) -> DiagramItem {
     }
 }
 
-/// One row [`fetch_diagram_list`] returns: the plain catalogue row plus whether it is
+/// One row `fetch_diagram_list_from_db` returns: the plain catalogue row plus whether it is
 /// currently marked ignored.
 pub struct DiagramListRow {
     pub item: DiagramListItem,
@@ -76,187 +76,163 @@ pub struct DiagramListRow {
     /// (`Database::planner_excluded_among`). Independent of `ignored`: an excluded
     /// design is listed and searchable like any other.
     pub planner_excluded: bool,
-    /// This row's tag names. [`fetch_diagram_list_with_options`] fetches them for all rows in
-    /// one query (`Database::tags_for_entries`).
+    /// This row's tag names. `fetch_diagram_list_from_db` fetches them for all
+    /// rows in one query (`Database::tags_for_entries`).
     pub tags: Vec<String>,
 }
 
-/// [`fetch_diagram_list`]'s full result.
+/// The full result of `fetch_diagram_list_from_db`.
 ///
-/// The rows, the catalogue's total design count (unrelated to how many matched), the
-/// real match count for the active search/filters (see
+/// The rows, the real match count for the active search/filters (see
 /// [`pleochroma_vault::db::sqlite::Database::count_matching_diagrams`], distinct from
-/// both `total` and `rows.len()`, which is capped), and how many otherwise-matching
-/// designs a currently-active tilt-performance filter excluded for having no computed
-/// curves at all -- see
+/// `rows.len()`, which is capped), and how many otherwise-matching designs a
+/// currently-active tilt-performance filter excluded for having no computed curves at
+/// all -- see
 /// `pleochroma_vault::model::filter::PerformanceSearchResult::excluded_for_missing_curves`'s
 /// doc comment for what that count does and doesn't include.
 pub struct FetchedDiagramList {
     pub rows: Vec<DiagramListRow>,
-    pub total: usize,
     pub matched_count: usize,
     pub excluded_for_missing_curves: usize,
-    /// `true` when `total` and/or `matched_count` above is a FALLBACK value because
-    /// the real `COUNT(*)` query behind it failed, rather than being swallowed
-    /// silently via `unwrap_or(result.items.len())`, which would make a broken count
-    /// query look exactly like "every matching design fit on this page" instead of an
-    /// error.
-    /// [`apply_diagram_list_to_ui`] turns this into a `status_message` note; the rows
-    /// that DID come back are still rendered regardless.
-    pub count_unavailable: bool,
+    /// The tags or the planner marks of the rows could not be read.
+    pub marks_lost: bool,
 }
 
-/// The `Database` read half of `super::dispatch::refresh_diagram_list`, with no
-/// sort/"My designs" preference.
-///
-/// [`fetch_diagram_list_with_options`] at [`SortOrder::CatalogueOrder`] and
-/// `local_only: false`. Used by the post-write refresh in `gui::library::local::helpers`.
+/// What one list request found, as the list shows it.
+pub(in crate::gui::library) struct ListPage {
+    pub rows: Vec<DiagramItem>,
+    /// Every design that matches, also those the row limit left out.
+    pub matched: usize,
+    /// Matching designs a tilt filter left out because they have no current curves.
+    pub excluded: usize,
+}
+
+/// The page of a local fetch. It is built on the window thread: a `DiagramItem` holds a
+/// Slint model.
+pub(super) fn local_page(fetched: FetchedDiagramList) -> ListPage {
+    ListPage {
+        rows: fetched.rows.into_iter().map(row_to_item).collect(),
+        matched: fetched.matched_count,
+        excluded: fetched.excluded_for_missing_curves,
+    }
+}
+
+/// The page of an answer of a remote library, built on the window thread like
+/// [`local_page`].
+pub(super) fn remote_page(found: &browse::SearchResults) -> ListPage {
+    ListPage {
+        rows: found.items.iter().map(to_diagram_item).collect(),
+        matched: found.matched,
+        excluded: found.excluded_for_missing_curves,
+    }
+}
+
+/// Reads one list from an already-open connection, with no locking of its own, so a caller
+/// that holds its OWN dedicated connection never touches the shared `Mutex<Database>` at all.
+/// Every query of the answer reads the same state of the library.
 ///
 /// # Errors
 ///
-/// Returns an error under the same conditions as [`fetch_diagram_list_with_options`].
-pub fn fetch_diagram_list(
-    db_mutex: &Arc<Mutex<Database>>,
-    search: &str,
-    shape_filter: &str,
-    gear_filter: &str,
-    range: &RangeFilter,
-) -> Result<FetchedDiagramList> {
-    fetch_diagram_list_with_options(
-        db_mutex,
-        search,
-        shape_filter,
-        gear_filter,
-        range,
-        DisplaySearchOptions::default(),
-    )
-}
-
-/// [`fetch_diagram_list_with_options`]'s sort and restriction options. They are bundled to
-/// keep that function within clippy's `too_many_arguments` limit.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct DisplaySearchOptions<'a> {
-    pub order: SortOrder,
-    pub local_only: bool,
-    /// The tag chip filter's NAME -- see `super::filters::read_tag_filter`'s
-    /// own doc comment for why this stays a name this far down, resolved to an id
-    /// only once the `Database` lock is already held below.
-    pub tag_filter: Option<&'a str>,
-    /// "Show these N" restriction to an explicit id set -- see
-    /// `super::filters::read_id_filter`'s own doc comment.
-    pub id_filter: Option<&'a [i64]>,
-}
-
-/// [`fetch_diagram_list`] with a caller-chosen sort and restrictions.
-///
-/// What `super::dispatch::refresh_diagram_list` calls, with the options read off the UI via
-/// `super::filters`.
-///
-/// It takes no `ui`, so it can run on a background thread. Only the cheap
-/// [`apply_diagram_list_to_ui`] step needs the UI thread.
-///
-/// # Errors
-///
-/// Returns an error if `Database::search_diagrams_display_with_count` fails (a bad
-/// filter combination, or the connection itself). `get_total_count`'s own failure is
-/// tolerated instead (see [`FetchedDiagramList::count_unavailable`]).
-pub fn fetch_diagram_list_with_options(
-    db_mutex: &Arc<Mutex<Database>>,
-    search: &str,
-    shape_filter: &str,
-    gear_filter: &str,
-    range: &RangeFilter,
-    options: DisplaySearchOptions<'_>,
-) -> Result<FetchedDiagramList> {
-    // Holds the lock only for the query: a UI-thread callback may be waiting on it.
-    let db = db_mutex
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let result = fetch_diagram_list_from_db(&db, search, shape_filter, gear_filter, range, options);
-    drop(db);
-    result
-}
-
-/// The pure `Database` half of [`fetch_diagram_list_with_options`] -- operates on an
-/// already-open connection directly, with no locking of its own, so a caller that
-/// holds its OWN dedicated connection (see [`fetch_diagram_list_with_own_connection`])
-/// never touches the shared `Mutex<Database>` at all.
-fn fetch_diagram_list_from_db(
+/// Returns an error if the read cannot be started or
+/// `Database::search_diagrams_display_with_count` fails (a bad filter combination, or the
+/// connection itself).
+pub(super) fn fetch_diagram_list_from_db(
     db: &Database,
-    search: &str,
-    shape_filter: &str,
-    gear_filter: &str,
-    range: &RangeFilter,
-    options: DisplaySearchOptions<'_>,
+    filters: &FilterSnapshot,
+    order: SortOrder,
 ) -> Result<FetchedDiagramList> {
-    let clean_shape = if shape_filter == "All Shapes" {
-        "All"
-    } else {
-        shape_filter
-    };
-    let clean_gear = if gear_filter == "All Gears" {
-        "All"
-    } else {
-        gear_filter
-    };
+    fetch_in_snapshot(db, filters, order, || ())
+}
 
-    // A tag name that no longer resolves (deleted between the UI reading its
-    // chip and this call) is treated as no restriction rather than an error --
-    // consistent with `shape_filter`/`gear_filter`'s own "not found = All"
-    // tolerance a few lines up.
-    let tag_filter_id = options
-        .tag_filter
-        .and_then(|name| db.tag_id_by_name(name).ok().flatten());
-    let filters = DisplayFilters {
-        order: options.order,
-        local_only: options.local_only,
-        tag_filter: tag_filter_id,
-        id_filter: options.id_filter,
+/// [`fetch_diagram_list_from_db`], running `between` after the page is read and before its
+/// marks are.
+fn fetch_in_snapshot(
+    db: &Database,
+    filters: &FilterSnapshot,
+    order: SortOrder,
+    between: impl FnOnce(),
+) -> Result<FetchedDiagramList> {
+    db.in_read_snapshot(|db| {
+        let (result, matched_count) = read_page(db, filters, order)?;
+        between();
+        let ids: Vec<i64> = result.items.iter().map(|item| item.id).collect();
+        Ok(with_marks(result, matched_count, read_marks(db, &ids)))
+    })?
+}
+
+/// The page of the list and the number of all matches.
+fn read_page(
+    db: &Database,
+    filters: &FilterSnapshot,
+    order: SortOrder,
+) -> Result<(PerformanceSearchResult, usize)> {
+    // A tag name that no longer resolves (deleted between the UI reading its chip and this
+    // call) is an error, not "no restriction".
+    let tag_filter = resolve_tag_filter(db, filters.tag_filter_name.as_deref())?;
+    let display = DisplayFilters {
+        order,
+        local_only: filters.local_only,
+        tag_filter,
+        id_filter: filters.id_filter.as_deref(),
     };
     // One candidate walk gives both the page and the match count. Decoding the tilt
     // curves twice would cost time (see `Database::search_diagrams_display_with_count`).
-    let (result, matched_count) = db.search_diagrams_display_with_count(
-        search,
-        filter_text(clean_shape),
-        filter_text(clean_gear),
-        range,
-        filters,
-    )?;
+    db.search_diagrams_display_with_count(
+        &filters.search,
+        filter_text(&filters.clean_shape),
+        filter_text(&filters.clean_gear),
+        &filters.range,
+        display,
+    )
+}
 
-    // `get_total_count` is a separate, whole-catalogue query (unrelated to
-    // the search/filter above) whose own failure is handled explicitly rather than
-    // swallowed into `result.items.len()` with nothing on screen saying so -- see
-    // `FetchedDiagramList::count_unavailable`'s own doc comment.
-    let mut count_unavailable = false;
-    let total = db.get_total_count().unwrap_or_else(|e| {
-        warn!("get_total_count failed: {e}");
-        count_unavailable = true;
-        result.items.len()
-    });
+/// The tags and planner marks of some designs.
+#[derive(Default)]
+struct Marks {
+    tags: HashMap<i64, Vec<String>>,
+    planner_excluded: BTreeSet<i64>,
+    /// One of the two could not be read.
+    lost: bool,
+}
 
-    // One query for all rows' tags. A failed lookup shows no tags rather than failing the
-    // whole fetch. An empty result skips the query.
-    let ids: Vec<i64> = result.items.iter().map(|item| item.id).collect();
-    let mut tags_by_entry = if ids.is_empty() {
+/// The marks of the designs `ids`, in one query each. A failed lookup is logged and gives
+/// none of its kind, so the list stays usable; [`Marks::lost`] says so.
+fn read_marks(db: &Database, ids: &[i64]) -> Marks {
+    if ids.is_empty() {
+        return Marks::default();
+    }
+    let mut lost = false;
+    let tags = db.tags_for_entries(ids).unwrap_or_else(|e| {
+        warn!("tags_for_entries failed: {e}");
+        lost = true;
         HashMap::new()
-    } else {
-        db.tags_for_entries(&ids).unwrap_or_default()
-    };
-    // The planner-exclusion marks of the same ids, in one query. This runs on the
-    // read-only connection too; a failure degrades to "none excluded" like the tags do.
-    let planner_excluded_ids = db.planner_excluded_among(&ids).unwrap_or_else(|e| {
+    });
+    let planner_excluded = db.planner_excluded_among(ids).unwrap_or_else(|e| {
         warn!("planner_excluded_among failed: {e}");
+        lost = true;
         BTreeSet::new()
     });
+    Marks {
+        tags,
+        planner_excluded,
+        lost,
+    }
+}
 
+/// The fetched list of a page and its marks.
+fn with_marks(
+    result: PerformanceSearchResult,
+    matched_count: usize,
+    mut marks: Marks,
+) -> FetchedDiagramList {
     // `ignored` is read straight off the row (`DiagramListItem::ignored`).
     let rows: Vec<DiagramListRow> = result
         .items
         .into_iter()
         .map(|item| {
             let ignored = item.ignored;
-            let planner_excluded = planner_excluded_ids.contains(&item.id);
-            let tags = tags_by_entry.remove(&item.id).unwrap_or_default();
+            let planner_excluded = marks.planner_excluded.contains(&item.id);
+            let tags = marks.tags.remove(&item.id).unwrap_or_default();
             DiagramListRow {
                 item,
                 ignored,
@@ -266,60 +242,47 @@ fn fetch_diagram_list_from_db(
         })
         .collect();
 
-    Ok(FetchedDiagramList {
+    FetchedDiagramList {
         rows,
-        total,
         matched_count,
         excluded_for_missing_curves: result.excluded_for_missing_curves,
-        count_unavailable,
-    })
+        marks_lost: marks.lost,
+    }
 }
 
-/// Runs [`fetch_diagram_list_from_db`] on a fresh, dedicated read-only connection.
-///
-/// A slow performance-filtered query holds the shared `db_mutex` for its whole run, which would
-/// block UI-thread reads too. WAL lets a second connection read alongside the writer.
-///
-/// Falls back to the shared handle (see [`with_read_db`]) when no second connection can be
-/// opened. That is the case for the `:memory:` fallback database of `gui::run_gui`, which
-/// exists only inside the open connection.
-pub(super) fn fetch_diagram_list_with_own_connection(
+/// What a refresh after a library write reads, over one read-only connection: what the panel can
+/// offer, then the list for `filters`.
+pub(in crate::gui::library) fn fetch_list_and_choices(
     db_mutex: &Arc<Mutex<Database>>,
-    search: &str,
-    shape_filter: &str,
-    gear_filter: &str,
-    range: &RangeFilter,
-    options: DisplaySearchOptions<'_>,
-) -> Result<FetchedDiagramList> {
-    with_read_db(db_mutex, |db| {
-        fetch_diagram_list_from_db(db, search, shape_filter, gear_filter, range, options)
-    })
+    filters: &FilterSnapshot,
+    order: SortOrder,
+) -> (FilterChoices, Result<FetchedDiagramList>) {
+    with_read_db(db_mutex, |db| choices_and_list(db, filters, order, || ()))
 }
 
-/// [`fetch_diagram_list_with_own_connection`] plus the attribute ranges, on one connection.
-///
-/// Used by the post-write refresh (`gui::library::local::helpers`), so that it does not hold
-/// the shared `Mutex<Database>`.
-pub(in crate::gui) fn fetch_list_and_ranges_with_own_connection(
-    db_mutex: &Arc<Mutex<Database>>,
-    search: &str,
-    shape_filter: &str,
-    gear_filter: &str,
-    range: &RangeFilter,
-    options: DisplaySearchOptions<'_>,
-) -> (Option<AttributeRanges>, Result<FetchedDiagramList>) {
-    with_read_db(db_mutex, |db| {
-        let ranges = db.get_attribute_ranges().ok();
-        let list =
-            fetch_diagram_list_from_db(db, search, shape_filter, gear_filter, range, options);
-        (ranges, list)
+/// The choices and the list of one state of the library, running `between` after the choices
+/// are read. When the read cannot be started, the controls keep what they show and the list's
+/// line says why.
+fn choices_and_list(
+    db: &Database,
+    filters: &FilterSnapshot,
+    order: SortOrder,
+    between: impl FnOnce(),
+) -> (FilterChoices, Result<FetchedDiagramList>) {
+    db.in_read_snapshot(|db| {
+        let choices = FilterChoices::read(db);
+        between();
+        (choices, fetch_diagram_list_from_db(db, filters, order))
     })
+    .unwrap_or_else(|error| (FilterChoices::default(), Err(error)))
 }
 
 /// The Slint-facing row for one fetched catalogue row.
 fn row_to_item(row: DiagramListRow) -> DiagramItem {
     DiagramItem {
         id: slint_id(row.item.id),
+        row_revision: super::super::detail::target::local_revision(row.item.updated_at).into(),
+        row_url: row.item.url.clone().into(),
         title: row.item.title.into(),
         shape: row.item.shape.unwrap_or_default().into(),
         gear: row.item.index_gear.unwrap_or_default().into(),
@@ -340,94 +303,161 @@ fn row_to_item(row: DiagramListRow) -> DiagramItem {
     }
 }
 
-/// Whether `model` already shows exactly `rows`: the same designs in the same order,
-/// with every displayed field (not only the id) equal -- a rename or a tag change keeps
-/// the id but must still replace the list.
-fn list_unchanged(model: &ModelRc<DiagramItem>, rows: &[DiagramListRow]) -> bool {
-    model.row_count() == rows.len()
-        && model
-            .iter()
-            .zip(rows)
-            .all(|(shown, row)| row_matches_item(row, &shown))
+/// Gives each of `rows` the tag model of the shown row of the same design, brought up to
+/// date in place. Two models are equal only as the same object, so a row with a model of
+/// its own would count as changed at every refresh.
+fn keep_tag_models(shown: &ModelRc<DiagramItem>, rows: &mut [DiagramItem]) {
+    let mut old: HashMap<(i32, SharedString), ModelRc<SharedString>> = shown
+        .iter()
+        .map(|row| ((row.id, row.row_url), row.tags))
+        .collect();
+    for row in rows {
+        let Some(kept) = old.remove(&(row.id, row.row_url.clone())) else {
+            continue;
+        };
+        let wanted: Vec<SharedString> = row.tags.iter().collect();
+        let mut tags = kept.clone();
+        push_rows(&kept, wanted, |model| tags = model);
+        row.tags = tags;
+    }
 }
 
-/// Whether `shown` is what [`row_to_item`] would build from `row`.
-fn row_matches_item(row: &DiagramListRow, shown: &DiagramItem) -> bool {
-    let item = &row.item;
-    shown.id == slint_id(item.id)
-        && shown.title.as_str() == item.title
-        && text_matches(&shown.shape, item.shape.as_deref())
-        && text_matches(&shown.gear, item.index_gear.as_deref())
-        && text_matches(&shown.facets, item.facets_count.as_deref())
-        && text_matches(&shown.designer, item.designer_info.as_deref())
-        && text_matches(&shown.lw_ratio, item.lw_ratio.as_deref())
-        && text_matches(&shown.ri, item.refractive_index.as_deref())
-        && shown.ignored == row.ignored
-        && shown.planner_excluded == row.planner_excluded
-        && shown.is_local == is_local_url(&item.url)
-        && shown.tags.row_count() == row.tags.len()
-        && shown
-            .tags
-            .iter()
-            .zip(&row.tags)
-            .all(|(shown_tag, tag)| shown_tag.as_str() == tag.as_str())
+/// Brings the shown list to `rows` in place: a design that stays keeps its row, and a row
+/// that shows the same is not touched. `set` is reached only when `shown` cannot be changed.
+pub(in crate::gui::library) fn show_rows(
+    shown: &ModelRc<DiagramItem>,
+    mut rows: Vec<DiagramItem>,
+    set: impl FnOnce(ModelRc<DiagramItem>),
+) -> RowSync {
+    keep_tag_models(shown, &mut rows);
+    sync_rows(shown, rows, |row| (row.id, row.row_url.clone()), set)
 }
 
-/// Whether the displayed `shown` text equals `value`, an absent value reading as empty.
-fn text_matches(shown: &SharedString, value: Option<&str>) -> bool {
-    shown.as_str() == value.unwrap_or_default()
+/// What happens to an open tag prompt when the list was refreshed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TagPrompt {
+    Stays,
+    Closes,
+    ClosesAndTells,
 }
 
-/// Applies a fetched list to the window, on the UI thread.
+/// The prompt for the design `entry` (negative for none) holding `text`, over the designs
+/// `listed`.
+fn tag_prompt_after(entry: i32, text: &str, listed: &[i32]) -> TagPrompt {
+    if entry < 0 || listed.contains(&entry) {
+        TagPrompt::Stays
+    } else if text.trim().is_empty() {
+        TagPrompt::Closes
+    } else {
+        TagPrompt::ClosesAndTells
+    }
+}
+
+/// Drops an open tag prompt whose design is not among `listed`.
+fn settle_tag_prompt(ui: &MainWindow, listed: &[i32]) {
+    let model = ui.global::<LibraryModel>();
+    let after = tag_prompt_after(model.get_tag_entry_id(), &model.get_tag_text(), listed);
+    if after == TagPrompt::Stays {
+        return;
+    }
+    model.set_tag_entry_id(-1);
+    model.set_tag_text(SharedString::new());
+    if after == TagPrompt::ClosesAndTells {
+        show_toast(
+            ui,
+            "The tag was not added: the design is no longer in the list.",
+            MessageKind::Warning,
+        );
+    }
+}
+
+/// Whether the detail pane shows an older state of the selected design than its row in `rows`.
 ///
-/// A selected design that the new result no longer contains is deselected, and its detail
-/// pane is cleared. The design still exists, so nothing else on screen should show it.
-///
-/// The list model is replaced only when `fetched` differs from what is shown (see
-/// [`list_unchanged`]). The counts and the other properties are always updated.
-pub fn apply_diagram_list_to_ui(ui: &MainWindow, fetched: FetchedDiagramList) {
-    let selected_id = ui.global::<LibraryModel>().get_selected_entry_id();
-    if selected_id >= 0
-        && !fetched
-            .rows
+/// `selected` is the design whose detail is shown (negative for none), `requested` the one
+/// asked for last (different while another design loads) and `detail_revision` the stamp of
+/// the detail, empty while no record is in the pane (also while the same design loads again).
+fn detail_is_behind(
+    selected: i32,
+    requested: i32,
+    detail_revision: &str,
+    rows: &[DiagramItem],
+) -> bool {
+    selected >= 0
+        && selected == requested
+        && !detail_revision.is_empty()
+        && rows
             .iter()
-            .any(|row| row.item.id == i64::from(selected_id))
-    {
+            .any(|row| row.id == selected && row.row_revision.as_str() != detail_revision)
+}
+
+/// Shows a page of the list, of a local or of a remote library, on the UI thread.
+///
+/// A selected design whose row is newer than its detail pane is selected again, which reloads
+/// the pane.
+///
+/// A selected design that the page does not contain is deselected, and its detail pane is
+/// cleared. The design still exists, so nothing else on screen should show it.
+///
+/// The rows are brought up to date in place (see [`show_rows`]), and the keyboard's cursor
+/// stays on its design (see [`after_refresh`]). The match count and the excluded count are
+/// always updated.
+pub(in crate::gui::library) fn show_page(ui: &MainWindow, page: ListPage) {
+    let selected_id = ui.global::<LibraryModel>().get_requested_entry_id();
+    if selected_id >= 0 && !page.rows.iter().any(|row| row.id == selected_id) {
         clear_current_detail_display(ui);
     }
-    let count_unavailable = fetched.count_unavailable;
+    // Answered before the rows move into the model.
+    let model = ui.global::<LibraryModel>();
+    let selected = model.get_selected_entry_id();
+    let behind = detail_is_behind(
+        selected,
+        model.get_requested_entry_id(),
+        &model.get_detail_revision(),
+        &page.rows,
+    );
 
-    // A refresh that returns the very rows already on screen (a filter tick that changed
-    // nothing, a keystroke that did not narrow the result) keeps the shown model: a new
-    // one would make the list re-create every visible card and reset the keyboard focus
-    // for no visible change.
-    if !list_unchanged(
-        &ui.global::<LibraryModel>().get_diagram_list(),
-        &fetched.rows,
-    ) {
-        let slint_items: Vec<DiagramItem> = fetched.rows.into_iter().map(row_to_item).collect();
-        ui.global::<LibraryModel>()
-            .set_diagram_list(ModelRc::new(VecModel::from(slint_items)));
-    }
+    // The cursor's row is read before the rows change.
+    let shown = model.get_diagram_list();
+    let held = model.get_cursor_id();
+    let old_row = shown.iter().position(|row| row.id == held);
+    let ids: Vec<i32> = page.rows.iter().map(|row| row.id).collect();
+    let sync = show_rows(&shown, page.rows, |new| model.set_diagram_list(new));
+    model.set_cursor_id(after_refresh(held, old_row, &ids, sync.refilled));
+    settle_tag_prompt(ui, &ids);
     ui.global::<LibraryModel>()
-        .set_total_count(slint_count(fetched.total));
+        .set_matched_count(slint_count(page.matched));
     ui.global::<LibraryModel>()
-        .set_matched_count(slint_count(fetched.matched_count));
-    // Counts designs in one query's result set, which the query caps.
-    ui.global::<LibraryModel>()
-        .set_performance_excluded_count(slint_count(fetched.excluded_for_missing_curves));
-
-    // Shown in plain text, so a fallback total is not mistaken for the real one. The rows
-    // are still rendered.
-    if count_unavailable {
-        ui.global::<LibraryModel>()
-            .set_status_message("Count unavailable.".into());
+        .set_performance_excluded_count(slint_count(page.excluded));
+    if behind {
+        ui.global::<LibraryModel>().invoke_select_diagram(selected);
     }
 }
+
+/// Applies a locally fetched list to the window, on the UI thread: the page (see
+/// [`show_page`]). The Rough Planner is told, so its count of the current filter follows.
+pub fn apply_diagram_list_to_ui(ui: &MainWindow, fetched: FetchedDiagramList) {
+    show_page(ui, local_page(fetched));
+    crate::gui::rough_plan::library_list_changed();
+    #[cfg(feature = "ui-harness")]
+    crate::harness_support::note_search_landed(
+        ui.global::<LibraryModel>().get_local_search_request(),
+    );
+}
+
+#[cfg(test)]
+mod detail_tests;
+
+#[cfg(test)]
+mod rows_tests;
+
+#[cfg(test)]
+mod snapshot_tests;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{DiagramDetailData, gui::window_local};
+    use pleochroma_cut_ui_units::on_ui_thread;
 
     fn row(id: i64, title: &str, tags: &[&str]) -> DiagramListRow {
         DiagramListRow {
@@ -445,6 +475,8 @@ mod tests {
                 volume: None,
                 competition_diagram: None,
                 ignored: false,
+                updated_at: None,
+                concave_tiers: 0,
             },
             ignored: false,
             planner_excluded: false,
@@ -452,61 +484,158 @@ mod tests {
         }
     }
 
-    fn shown(rows: Vec<DiagramListRow>) -> ModelRc<DiagramItem> {
-        let items: Vec<DiagramItem> = rows.into_iter().map(row_to_item).collect();
-        ModelRc::new(VecModel::from(items))
+    fn summary(id: i64, title: &str) -> DesignSummary {
+        DesignSummary {
+            entry_id: id,
+            title: title.to_string(),
+            url: "local://7".to_string(),
+            design_id: None,
+            shape: None,
+            index_gear: None,
+            facets_count: None,
+            designer_info: None,
+            lw_ratio: None,
+            refractive_index: None,
+            volume: None,
+            competition_diagram: None,
+            ignored: false,
+            version: [0; 32],
+            design_version: [0; 32],
+            concave_tiers: 0,
+        }
     }
 
-    fn catalogue() -> Vec<DiagramListRow> {
-        vec![row(1, "Alpha", &[]), row(2, "Beta", &["keep"])]
+    /// The "Mine" badge is decided by the vault's own `is_local_url` (the
+    /// `local://` prefix, case-sensitive), for a local row and for a remote summary alike; the app
+    /// holds no copy of the rule. A mixed-case URL is not a local design's.
+    #[test]
+    fn the_mine_badge_follows_the_vaults_case_sensitive_local_url_rule() {
+        for (url, local) in [
+            ("local://7", true),
+            ("Local://7", false),
+            ("LOCAL://7", false),
+            ("https://example.test/7", false),
+        ] {
+            assert_eq!(is_local_url(url), local, "{url}");
+            let mut with_url = row(7, "Seven", &[]);
+            with_url.item.url = url.to_string();
+            assert_eq!(row_to_item(with_url).is_local, local, "row {url}");
+            let summary = DesignSummary {
+                url: url.to_string(),
+                ..summary(7, "Seven")
+            };
+            assert_eq!(to_diagram_item(&summary).is_local, local, "summary {url}");
+        }
     }
 
     #[test]
-    fn the_rows_a_model_was_built_from_are_unchanged() {
-        assert!(list_unchanged(&shown(catalogue()), &catalogue()));
+    fn an_open_tag_prompt_after_a_refresh() {
+        for (entry, text, listed, expected) in [
+            (-1, "", &[1, 2][..], TagPrompt::Stays),
+            (2, "opal", &[1, 2][..], TagPrompt::Stays),
+            (3, "opal", &[1, 2][..], TagPrompt::ClosesAndTells),
+            (3, "", &[1, 2][..], TagPrompt::Closes),
+            (3, "opal", &[][..], TagPrompt::ClosesAndTells),
+            (3, "  ", &[1][..], TagPrompt::Closes),
+        ] {
+            assert_eq!(
+                tag_prompt_after(entry, text, listed),
+                expected,
+                "{entry} {text:?} {listed:?}"
+            );
+        }
     }
 
     #[test]
-    fn a_renamed_design_with_the_same_id_is_a_change() {
-        let mut rows = catalogue();
-        rows[1].item.title = "Beta II".to_string();
-        assert!(!list_unchanged(&shown(catalogue()), &rows));
+    fn a_remote_page_counts_every_match_and_not_only_its_rows() {
+        let remote = remote_page(&browse::SearchResults {
+            items: vec![summary(7, "Seven"), summary(8, "Eight")],
+            matched: 12_000,
+            excluded_for_missing_curves: 7,
+            capped: true,
+        });
+        let local = local_page(FetchedDiagramList {
+            rows: vec![row(1, "Alpha", &[])],
+            matched_count: 12_000,
+            excluded_for_missing_curves: 3,
+            marks_lost: false,
+        });
+        let seen = |page: &ListPage| {
+            let ids: Vec<i32> = page.rows.iter().map(|item| item.id).collect();
+            let titles: Vec<String> = page
+                .rows
+                .iter()
+                .map(|item| item.title.to_string())
+                .collect();
+            (ids, titles, page.matched, page.excluded)
+        };
+        assert_eq!(
+            seen(&remote),
+            (
+                vec![7, 8],
+                vec!["Seven".to_string(), "Eight".to_string()],
+                12_000,
+                7
+            )
+        );
+        assert_eq!(
+            seen(&local),
+            (vec![1], vec!["Alpha".to_string()], 12_000, 3)
+        );
     }
 
     #[test]
-    fn a_changed_tag_list_is_a_change() {
-        let mut rows = catalogue();
-        rows[0].tags.push("new".to_string());
-        assert!(!list_unchanged(&shown(catalogue()), &rows));
-        let mut retagged = catalogue();
-        retagged[1].tags = vec!["other".to_string()];
-        assert!(!list_unchanged(&shown(catalogue()), &retagged));
-    }
+    fn a_selected_design_outside_the_page_is_let_go() {
+        fn page(ids: &[i64], matched: usize) -> ListPage {
+            ListPage {
+                rows: ids.iter().map(|&id| row_to_item(row(id, "T", &[]))).collect(),
+                matched,
+                excluded: 0,
+            }
+        }
+        fn select_seven(ui: &MainWindow) {
+            let model = ui.global::<LibraryModel>();
+            model.set_requested_entry_id(7);
+            model.set_current_detail(DiagramDetailData {
+                id: 7,
+                title: "Seven".into(),
+                ..DiagramDetailData::default()
+            });
+        }
+        fn listed(ui: &MainWindow) -> Vec<i32> {
+            let model = ui.global::<LibraryModel>();
+            model.get_diagram_list().iter().map(|item| item.id).collect()
+        }
 
-    #[test]
-    fn a_flipped_ignored_flag_is_a_change() {
-        let mut rows = catalogue();
-        rows[0].ignored = true;
-        assert!(!list_unchanged(&shown(catalogue()), &rows));
-    }
+        on_ui_thread(|| {
+            let ui = MainWindow::new().expect("the window is built");
+            let model = ui.global::<LibraryModel>();
 
-    #[test]
-    fn a_flipped_planner_flag_is_a_change() {
-        let mut rows = catalogue();
-        rows[0].planner_excluded = true;
-        assert!(!list_unchanged(&shown(catalogue()), &rows));
-        // Un-excluding a shown excluded row is a change as well.
-        assert!(!list_unchanged(&shown(rows), &catalogue()));
-    }
+            select_seven(&ui);
+            show_page(&ui, page(&[1, 2], 2));
+            assert_eq!(model.get_requested_entry_id(), -1);
+            assert_eq!(model.get_current_detail().id, -1);
 
-    #[test]
-    fn a_different_order_or_length_is_a_change() {
-        let mut reordered = catalogue();
-        reordered.reverse();
-        assert!(!list_unchanged(&shown(catalogue()), &reordered));
-        let mut shorter = catalogue();
-        shorter.pop();
-        assert!(!list_unchanged(&shown(catalogue()), &shorter));
-        assert!(!list_unchanged(&shown(shorter), &catalogue()));
+            select_seven(&ui);
+            show_page(&ui, page(&[7, 8], 2));
+            assert_eq!(model.get_requested_entry_id(), 7);
+            assert_eq!(model.get_current_detail().id, 7);
+            assert_eq!(listed(&ui), [7, 8]);
+
+            select_seven(&ui);
+            model.set_requested_entry_id(-1);
+            show_page(&ui, page(&[], 0));
+            assert_eq!(model.get_current_detail().id, 7);
+            assert_eq!(listed(&ui), [] as [i32; 0]);
+            assert_eq!(model.get_matched_count(), 0);
+
+            show_page(&ui, page(&[7, 8], 2));
+            select_seven(&ui);
+            let before = model.get_diagram_list();
+            show_page(&ui, page(&[7, 8], 9));
+            assert!(model.get_diagram_list() == before, "the model stays");
+            assert_eq!(model.get_matched_count(), 9);
+            window_local::release_all();
+        });
     }
 }

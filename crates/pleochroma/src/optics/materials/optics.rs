@@ -77,10 +77,10 @@ impl GemMaterial {
     /// `theta_c` fixed-point iteration, the 50/50 ordinary/extraordinary eigenmode split,
     /// `extraordinary_poynting_dir` walk-off) are GPU-capable, and so are biaxial ones
     /// (`biaxial_delta_beta_alpha.is_some()`). That relies on two well-conditioned helpers
-    /// near mode degeneracy: `BiaxialIndicatrix::eigenvector_world` (the null vector of
-    /// `Gamma = P.B.P`, a sign-aligned sum of row-pair cross products) and the discriminant
-    /// in `wave_indices` (`BiaxialIndicatrix::precise_root_near`, which avoids the `B^2-4C`
-    /// cancellation). See both doc comments in `optics::birefringence`.
+    /// near mode degeneracy: the shifted symmetric transverse 2×2 displacement tensor gives
+    /// both indices and a complementary pair of eigenvectors. At a repeated root, the
+    /// projected crystal beta direction fixes the choice of basis, with alpha as the fallback
+    /// when beta is almost longitudinal.
     ///
     /// Checks only material data, never the machine (GPU availability, VRAM, load). The
     /// viewer and a remote render worker each decide independently whether to send a scene
@@ -102,5 +102,92 @@ impl GemMaterial {
     #[must_use]
     pub fn gpu_supported(&self) -> bool {
         crate::renderer::buffers::gpu_material_decline(self).is_none()
+    }
+
+    /// Whether any principal axis in the active absorption has at least one band.
+    ///
+    /// The one definition the pattern scoring (`pleochroma-cut-core`'s `MaterialFacts`, the
+    /// worker's `PATTERN_SCORE`, the CLI pattern report) reads, so they cannot disagree on which
+    /// stones get the region-lightness stage. Colorless built-ins (Diamond, Moissanite, Cubic
+    /// Zirconia) have no bands. A band with a zero peak still counts: this asks whether bands
+    /// exist, not whether they absorb at some wavelength.
+    #[must_use]
+    pub fn absorbs(&self) -> bool {
+        let Some(zoning) = &self.zoning else {
+            return self.absorption.has_bands();
+        };
+        zoning.base.tensor.has_bands()
+            || zoning.zones.iter().enumerate().any(|(index, zone)| {
+                zone.absorption.tensor.has_bands()
+                    && (zoning.boundary_softness_mm > 0.0
+                        || !zoning.zones[index + 1..]
+                            .iter()
+                            .any(|later| later.shape == zone.shape))
+            })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::GemMaterial;
+    use crate::optics::absorption::{AbsorptionBand, AbsorptionTensor};
+
+    fn band() -> AbsorptionBand {
+        AbsorptionBand::new(550.0, 40.0, 1.0)
+    }
+
+    /// Which materials absorb: no bands on either ray does not; bands on the ordinary ray, the
+    /// extraordinary ray, or both do; the colorless built-ins do not and a colored one does.
+    #[test]
+    fn absorbs_is_true_exactly_when_a_ray_has_bands() {
+        let mut material = GemMaterial::diamond();
+        material.absorption = AbsorptionTensor::isotropic(Vec::new());
+        assert!(!material.absorbs(), "no bands on either ray");
+
+        material.absorption = AbsorptionTensor::uniaxial(vec![band()], Vec::new());
+        assert!(material.absorbs(), "bands on the ordinary ray only");
+
+        material.absorption = AbsorptionTensor::uniaxial(Vec::new(), vec![band()]);
+        assert!(material.absorbs(), "bands on the extraordinary ray only");
+
+        material.absorption = AbsorptionTensor::isotropic(vec![band()]);
+        assert!(material.absorbs(), "bands on both rays");
+    }
+
+    #[test]
+    fn absorbs_reads_beta_and_only_the_applicable_zones() {
+        use crate::optics::zoning::{Zone, ZoneAbsorption, ZoneShape, ZonedAbsorption};
+        use glam::DVec3;
+
+        let mut host = GemMaterial::by_name("Tanzanite").unwrap();
+        let clear = || ZoneAbsorption::per_mm(AbsorptionTensor::isotropic(Vec::new()));
+        let mut zero_peak = band();
+        zero_peak.peak = 0.0;
+        let beta = AbsorptionTensor::biaxial(Vec::new(), vec![zero_peak], Vec::new());
+        host.absorption = beta.clone();
+        assert!(host.absorbs());
+        let mut zoning = ZonedAbsorption::new(clear());
+        let shape = ZoneShape::HalfSpace {
+            normal: DVec3::Z,
+            offset: 0.0,
+        };
+        zoning.zones.push(Zone {
+            shape: shape.clone(),
+            absorption: ZoneAbsorption::per_mm(beta),
+        });
+        assert!(host.clone().with_zoning(zoning.clone()).absorbs());
+        zoning.zones.push(Zone {
+            shape,
+            absorption: clear(),
+        });
+        assert!(!host.clone().with_zoning(zoning.clone()).absorbs());
+        zoning.boundary_softness_mm = 0.1;
+        assert!(host.with_zoning(zoning).absorbs());
+    }
+
+    #[test]
+    fn the_colorless_builtins_do_not_absorb_and_a_ruby_does() {
+        assert!(!GemMaterial::diamond().absorbs());
+        assert!(GemMaterial::ruby().absorbs());
     }
 }

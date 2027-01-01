@@ -1,0 +1,153 @@
+// The tilt dialog's Advanced additions: the four switches under the channel pills, the legend
+// of the curves they add, and the short line sample the legend and the hover card share. The
+// curves themselves, their names and colors are `TiltOverlayModel.curves`.
+import { CheckBox } from "std-widgets.slint";
+import { Theme } from "../../theme.slint";
+import { TiltOverlayModel } from "../../models/tilt.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
+
+// A piece of a curve's line, in its color and style (`TiltExtraCurve.dash`).
+export component LineSample inherits Rectangle {
+    in property <color> ink;
+    in property <int> dash;
+
+    property <[{ x: length, w: length }]> pieces:
+        root.dash == 1 ? [{ x: 0px, w: 6px }, { x: 10px, w: 6px }, { x: 20px, w: 4px }]
+        : root.dash == 2 ? [{ x: 0px, w: 14px }, { x: 19px, w: 5px }]
+        : root.dash == 3 ? [{ x: 0px, w: 9px }, { x: 15px, w: 9px }]
+        : root.dash == 4 ? [{ x: 0px, w: 3px }, { x: 6px, w: 3px }, { x: 12px, w: 3px }, { x: 18px, w: 3px }]
+        : root.dash == 5 ? [{ x: 1px, w: 3px }, { x: 8px, w: 3px }, { x: 15px, w: 3px }, { x: 22px, w: 2px }]
+        : [{ x: 0px, w: 24px }];
+
+    width: 24px;
+    height: 8px;
+    for piece in root.pieces: Rectangle {
+        x: piece.x;
+        y: (root.height - self.height) / 2;
+        width: piece.w;
+        height: root.dash == 5 ? 3px : 2px;
+        border-radius: root.dash == 5 ? 1.5px : 0px;
+        background: root.ink;
+    }
+}
+
+// One switch with its sentence, shown as the tooltip and read after the label.
+component OverlayBox inherits Rectangle {
+    in property <string> text;
+    in property <string> hint;
+    in property <bool> enabled;
+    in-out property <bool> checked <=> box.checked;
+
+    HorizontalLayout {
+        box := CheckBox {
+            text: root.text;
+            enabled: root.enabled;
+            accessible-description: root.hint;
+        }
+    }
+    Tooltip { TooltipText { text: @markdown("\{root.hint}"); } }
+}
+
+// The four switches, the reason while they cannot act, and the line saying what feeds a score.
+export component TiltOverlayControls inherits VerticalLayout {
+    in property <bool> loading;
+    in property <bool> ready;
+    in property <bool> stale;
+
+    spacing: 4px;
+
+    HorizontalLayout {
+        alignment: start;
+        spacing: 16px;
+        OverlayBox {
+            text: "Head Shadow %";
+            hint: "Where this curve is high, the stone mirrors your head.";
+            enabled: TiltOverlayModel.available;
+            checked <=> TiltOverlayModel.head_shadow_on;
+        }
+        OverlayBox {
+            text: "Compare Motions";
+            hint: "The same three curves for a stone that keeps its light while you walk around it, as a set stone in an evenly lit room does.";
+            enabled: TiltOverlayModel.available;
+            checked <=> TiltOverlayModel.motions_on;
+        }
+    }
+    HorizontalLayout {
+        alignment: start;
+        spacing: 16px;
+        OverlayBox {
+            text: "Compare Skies";
+            hint: "Brightness is Brilliance plus Glare. These two skies have a hard-edged head; they are for comparing with curves from elsewhere.";
+            enabled: TiltOverlayModel.available;
+            checked <=> TiltOverlayModel.skies_on;
+        }
+        OverlayBox {
+            text: "Table Only";
+            hint: "The same curve for the table facet alone. A window or your head shows here first.";
+            enabled: TiltOverlayModel.available;
+            checked <=> TiltOverlayModel.table_on;
+        }
+    }
+    if !TiltOverlayModel.available: Text {
+        text: root.stale && !root.loading
+            ? "The curves shown belong to an earlier stone. Recompute to get these."
+            : root.loading || !root.ready
+                ? "Available once the sweep of the current stone has finished."
+                : "This sweep has no further curves.";
+        font-size: 11px;
+        color: Theme.text-muted;
+        wrap: word-wrap;
+    }
+    if TiltOverlayModel.drawing: Text {
+        text: "Only the Brilliance, Windowing and Extinction curves feed scores, filters and the verdict.";
+        font-size: 11px;
+        color: Theme.text-secondary;
+        wrap: word-wrap;
+    }
+}
+
+// The names of the added curves on the chart, each with its line, in two columns.
+export component TiltOverlayLegend inherits VerticalLayout {
+    in property <bool> show_brilliance;
+    in property <bool> show_windowing;
+    in property <bool> show_extinction;
+
+    spacing: 3px;
+
+    if TiltOverlayModel.motions_drawn && (root.show_brilliance || root.show_windowing || root.show_extinction): Text {
+        text: "Dashed: you move around a stone whose light stays with it.";
+        font-size: 10px;
+        color: Theme.text-muted;
+        wrap: word-wrap;
+    }
+    HorizontalLayout {
+        spacing: 12px;
+        for column in [0, 1]: VerticalLayout {
+            horizontal-stretch: 1;
+            preferred-width: 0px;
+            min-width: 0px;
+            alignment: start;
+            for series in TiltOverlayModel.curves: entry := Rectangle {
+                property <bool> listed: series.column == column && series.shown
+                    && TiltOverlayModel.channel_on(series.channel, root.show_brilliance, root.show_windowing, root.show_extinction);
+                height: self.listed ? 15px : 0px;
+                if entry.listed: HorizontalLayout {
+                    spacing: 6px;
+                    VerticalLayout {
+                        alignment: center;
+                        LineSample { ink: series.ink; dash: series.curve.dash; }
+                    }
+                    Text {
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+                        text: series.name;
+                        font-size: 10px;
+                        color: Theme.text-secondary;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,4 +1,4 @@
-//! The final scoring of a Design Paths run on a render server (blueprint 7.4).
+//! The final scoring of a Design Paths run on a render server.
 //!
 //! A finalist of a run is already solved when it is scored, so a render server can measure it from its
 //! planes: [`RemoteScorer`] sends one `PatternScoreRequest` per finalist and turns the reply back into

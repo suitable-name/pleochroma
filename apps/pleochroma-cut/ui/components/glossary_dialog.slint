@@ -1,5 +1,7 @@
+import { ModalScope, Shield } from "@pleochroma-kit/components/kit/modal.slint";
 import { ScrollView } from "std-widgets.slint";
-import { SearchInput } from "search_input.slint";
+import { SearchBox } from "search_box.slint";
+import { ScrollKeys } from "scroll_keys.slint";
 import { Theme } from "../theme.slint";
 import { HelpModel, HelpTopics } from "../models/help.slint";
 import { HelpToolButton, HelpButton } from "help_button.slint";
@@ -7,17 +9,21 @@ import { IconButton } from "icon_button.slint";
 
 // The glossary dialog (Help > Glossary, and "More in the glossary" from a tooltip): every
 // term of Appendix A of the manual, with a search box that narrows the list as you type.
-// Mounted by `app/window_dialogs.slint` inside an Escape-handling `FocusScope`, like the other
-// modal dialogs. The terms come from `gui::help::glossary`; this dialog only shows
-// `HelpModel.glossary_rows`.
-export component GlossaryDialog inherits Rectangle {
-    background: Theme.overlay-backdrop;
+// The terms come from `gui::help::glossary_dialog`; this dialog only shows `HelpModel.glossary_rows`.
+export component GlossaryDialog inherits ModalScope {
+    title: "Glossary";
+    focus_on_open: false;
+    came_home => { glossary_search.focus-input(); }
+    dismissed => { HelpModel.glossary_open = false; }
+    // Keys that reach the dialog while a button or the dialog itself has the keyboard.
+    other_key(event) => {
+        if ScrollKeys.moves(event) {
+            root.scroll(event);
+        }
+    }
 
-    // The search box takes the keyboard as soon as the dialog opens.
-    init => { glossary_search.focus-input(); }
-
-    TouchArea {
-        clicked => { HelpModel.glossary_open = false; }
+    function scroll(event: KeyEvent) {
+        term_list.content-y = ScrollKeys.target(event, term_list.content-y, term_list.content-height, term_list.visible-height);
     }
 
     Rectangle {
@@ -31,7 +37,7 @@ export component GlossaryDialog inherits Rectangle {
         drop-shadow-color: Theme.modal-shadow;
         clip: true;
 
-        TouchArea {} // Isolates clicks inside the dialog from the backdrop above.
+        Shield {}
 
         VerticalLayout {
             padding: 16px;
@@ -50,9 +56,7 @@ export component GlossaryDialog inherits Rectangle {
                 }
 
                 Text {
-                    text: HelpModel.glossary_rows.length == HelpModel.glossary_total
-                        ? HelpModel.glossary_total + " terms"
-                        : HelpModel.glossary_rows.length + " of " + HelpModel.glossary_total + " terms";
+                    text: HelpModel.glossary_count();
                     font-size: 11px;
                     color: Theme.text-muted;
                     vertical-alignment: center;
@@ -72,101 +76,40 @@ export component GlossaryDialog inherits Rectangle {
             }
 
             Text {
-                text: "The words this manual and the program use for cutting and for optics.";
+                text: "The words that the manual and the program use for cutting and for optics.";
                 font-size: 11px;
                 color: Theme.text-secondary;
                 wrap: word-wrap;
             }
 
-            Rectangle {
-                height: 28px;
-                background: Theme.bg-input;
-                border-radius: Theme.radius-sm;
-                border-width: 1px;
-                border-color: Theme.border-subtle;
-
-                HorizontalLayout {
-                    padding-left: 8px;
-                    padding-right: 8px;
-                    spacing: 6px;
-                    alignment: stretch;
-
-                    // Centred by a layout of its own: a fixed-size Image in the row sits at the
-                    // top of its cell.
-                    VerticalLayout {
-                        alignment: center;
-                        Image {
-                            source: @image-url("../icons/search.svg");
-                            colorize: Theme.text-muted;
-                            width: 12px;
-                            height: 12px;
-                        }
+            glossary_search := SearchBox {
+                init => { self.focus-input(); }
+                text <=> HelpModel.glossary_query;
+                placeholder: "Search the terms";
+                label: "Search the Terms";
+                clear_hint: "Clear the search and list every term again.";
+                edited(text) => {
+                    term_list.content-y = 0px;
+                    HelpModel.glossary_search(text);
+                }
+                key_pressed(event) => {
+                    if ScrollKeys.moves_beside_text(event) {
+                        root.scroll(event);
+                        return accept;
                     }
-
-                    glossary_search := SearchInput {
-                        horizontal-stretch: 1;
-                        text <=> HelpModel.glossary_query;
-                        placeholder-text: "Search the terms";
-                        accessible-label: "Search the Terms";
-                        edited => { HelpModel.glossary_search(self.text); }
-                    }
-
-                    if HelpModel.glossary_query != "": Rectangle {
-                        width: 20px;
-                        height: 20px;
-                        border-radius: 10px;
-                        background: clear_touch.has-hover ? Theme.surface-control-hover : Theme.bg-elevated;
-                        border-width: clear_focus.has-focus ? 2px : 0px;
-                        border-color: Theme.accent-cyan-hover;
-
-                        accessible-role: AccessibleRole.button;
-                        accessible-label: "Clear the Search";
-                        accessible-action-default => {
-                            HelpModel.glossary_query = "";
-                            HelpModel.glossary_search("");
-                        }
-
-                        Tooltip { text: @markdown("Clear the search and list every term again."); }
-
-                        clear_focus := FocusScope {
-                            key-pressed(event) => {
-                                if event.text == Key.Space || event.text == Key.Return {
-                                    HelpModel.glossary_query = "";
-                                    HelpModel.glossary_search("");
-                                    return accept;
-                                }
-                                return reject;
-                            }
-                        }
-
-                        Text {
-                            text: "\u{00D7}";
-                            font-size: 14px;
-                            color: Theme.text-secondary;
-                            horizontal-alignment: center;
-                            vertical-alignment: center;
-                        }
-
-                        clear_touch := TouchArea {
-                            mouse-cursor: pointer;
-                            clicked => {
-                                HelpModel.glossary_query = "";
-                                HelpModel.glossary_search("");
-                            }
-                        }
-                    }
+                    return reject;
                 }
             }
 
-            ScrollView {
+            term_list := ScrollView {
                 vertical-stretch: 1;
 
                 VerticalLayout {
                     spacing: 12px;
                     alignment: start;
 
-                    if HelpModel.glossary_rows.length == 0: Text {
-                        text: "No term matches \"" + HelpModel.glossary_query + "\".";
+                    if HelpModel.glossary_line() != "": Text {
+                        text: HelpModel.glossary_line();
                         font-size: 12px;
                         color: Theme.text-secondary;
                         wrap: word-wrap;
@@ -188,6 +131,8 @@ export component GlossaryDialog inherits Rectangle {
                             default-color: Theme.text-secondary;
                             default-font-size: 12px;
                             link-color: Theme.accent-cyan;
+                            accessible-role: text;
+                            accessible-label: entry.words;
                         }
                     }
                 }

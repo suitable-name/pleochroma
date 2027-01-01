@@ -23,9 +23,12 @@ pidfile="/run/${RC_SVCNAME}.pid"
 output_log="/var/log/pleochroma/coordinator.log"
 error_log="/var/log/pleochroma/coordinator.err"
 
-# Restart after a crash, five seconds apart, without a limit.
+# Restart after a crash, five seconds apart, at most ten times within 120 seconds: a permanent
+# error (a mistyped flag, a missing certificate) then stops the service instead of filling the
+# log with usage pages for ever.
 respawn_delay=5
-respawn_max=0
+respawn_max=10
+respawn_period=120
 
 # serve shuts down cleanly on SIGTERM and needs up to 10 seconds for it.
 retry="SIGTERM/20/SIGKILL/5"

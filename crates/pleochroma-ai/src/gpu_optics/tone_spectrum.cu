@@ -11,7 +11,7 @@ extern "C" __global__ void tone_band_alphas(const float* bands,const unsigned* o
   for(unsigned i=0;i<d[1];i++){const float* b=bands+4*(d[0]+i);float t;
    if(b[3]==0)t=(lambda-b[0])/b[1];else {float delta=b[0]-lambda,nu=1.0e7f*delta/(lambda*b[0]);t=nu/b[1];}
    sum+=b[2]*expf(-0.5f*t*t);}
-  alpha[(candidate*wavelengths+wave)*3+axis]=(double)fmaxf(sum,0.0f);
+  alpha[(candidate*wavelengths+wave)*3+axis]=(double)sum;
  }
 }
 extern "C" __global__ void tone_exponentials(

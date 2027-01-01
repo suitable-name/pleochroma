@@ -1,4 +1,6 @@
 import { Theme } from "theme.slint";
+import { AppModel } from "../models/app_model.slint";
+import { KitIconButton, KitIcons } from "@pleochroma-kit/components/kit/kit.slint";
 
 // A transient message card (text glyphs instead of the desktop's SVG icons). `kind` is "info",
 // "success", "warning" or "error"; `src/app/push.rs::show_message` decides whether it
@@ -49,23 +51,16 @@ export component Toast inherits Rectangle {
             wrap: word-wrap;
         }
 
-        Rectangle {
-            width: 22px;
-            height: 22px;
-            border-radius: Theme.radius-sm;
-            background: close-touch.has-hover ? Theme.overlay-hover : transparent;
-            accessible-role: button;
-            accessible-label: "Dismiss the message";
-            close-touch := TouchArea {
-                clicked => { root.dismiss(); }
-            }
-            Tooltip { text: @markdown("Dismiss (Esc)."); }
-            Text {
-                text: "\u{00D7}";
-                font-size: 15px;
-                color: Theme.text-secondary;
-                horizontal-alignment: center;
-                vertical-alignment: center;
+        KitIconButton {
+            d: KitIcons.close;
+            size: 22px;
+            icon-size: 12px;
+            label: "Dismiss the message";
+            hint: "Dismiss (Esc).";
+            clicked => {
+                // The cross goes with the message; the window keeps its keys.
+                if self.held { AppModel.restore-focus-pulse += 1; }
+                root.dismiss();
             }
         }
     }

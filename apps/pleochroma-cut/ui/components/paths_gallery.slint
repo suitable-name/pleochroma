@@ -1,23 +1,29 @@
-import { ScrollView } from "std-widgets.slint";
+import { ListView } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { GuideModel } from "../models/guide.slint";
-import { PathsModel } from "../models/paths.slint";
+import { PathsModel, PathsAlone, PathsRowKind, PathsSection } from "../models/paths.slint";
 import { WrapNote } from "editor_inspector/wrap_note.slint";
-import { ColumnHead } from "editor_inspector/candidate_row.slint";
 import { R3Link } from "kit/r3c.slint";
 import { KitIcon, KitIcons, KitCard, KitBadge } from "kit/kit.slint";
 import { ActionButton } from "chip_toggle.slint";
 import { PathCard } from "path_card.slint";
 import { PathDetail } from "path_detail.slint";
+import { StaleBadge } from "stale_badge.slint";
+import { HelpButton } from "help_button.slint";
+import { HelpTopics } from "../models/help.slint";
 
-// The numbers of the gallery's layout rules (blueprint 6.1). The viewport's floor is the app's own.
+// The numbers of the gallery's layout. The viewport's floor is the app's own.
 export global PathsMetrics {
     // The narrowest card.
     out property <length> card_min: 340px;
     // Between columns, and between the viewport and the gallery in split mode.
     out property <length> gap: 12px;
-    // The gallery's padding on each side and the room of its scroll bar.
-    out property <length> chrome: 32px;
+    // The gallery's padding on each side.
+    out property <length> frame_padding: 12px;
+    // The room of its scroll bar.
+    out property <length> scroll_bar: 14px;
+    // Both together: what the cards cannot use.
+    out property <length> chrome: 2 * root.frame_padding + root.scroll_bar;
     // The viewport's floor and ceiling beside the gallery.
     out property <length> view_min: 380px;
     out property <length> view_max: 560px;
@@ -25,8 +31,11 @@ export global PathsMetrics {
     out property <length> bar_height: 44px;
     // From this card width on, a single column uses the card's row form.
     out property <length> row_card_min: 560px;
-    // `view_min + gap + chrome + 2 * card_min + gap`: the viewport and two columns.
-    out property <length> split_min: 1116px;
+    // The card's fixed height: stacked, and in the row form (a single wide column).
+    out property <length> card_h: 540px;
+    out property <length> card_h_row: 350px;
+    // From this width on the viewport and two columns fit side by side.
+    out property <length> split_min: root.view_min + root.gap + root.chrome + 2 * root.card_min + root.gap;
 }
 
 // A card of the grid, by the index of the grid's item: the "Your design now" tile when the base
@@ -36,41 +45,42 @@ component GridCard inherits PathCard {
     // The grid item's position, and 1 when the first item is the base tile.
     in property <int> k;
     in property <int> off;
+    // The path to return to after detail closes. Its delegate consumes the request, even
+    // when it is only mounted after scrolling.
+    in property <int> returning_to: -1;
+    callback choose_path(int);
+    callback returned_to(int);
 
     property <int> i: root.k - root.off;
+
+    function restore_more() {
+        if root.advanced && root.selected && root.returning_to == root.i {
+            root.returned_to(root.i);
+            root.focus_more();
+        }
+    }
+
+    init => { root.restore_more(); }
+    changed returning_to => { root.restore_more(); }
 
     is_base: root.off == 1 && root.k == 0;
     d: root.is_base ? PathsModel.base_card : PathsModel.cards[root.i];
     pictures: root.is_base ? PathsModel.base_pictures : PathsModel.card_pictures[root.i];
     selected: !root.is_base && PathsModel.selected == root.i;
     previewed: !root.is_base && PathsModel.previewed == root.i;
+    preview_shown: root.previewed && PathsModel.preview_shown;
     hover_label: PathsModel.hover_label;
+    refusal: PathsModel.refusal;
 
-    clicked => {
-        if !root.is_base {
-            PathsModel.selected = root.i;
-            PathsModel.select(root.i);
-        }
-    }
+    // The card and the persistent keyboard scope select through the same gallery action.
+    clicked => { root.choose_path(root.i); }
     preview => {
-        PathsModel.selected = root.i;
-        PathsModel.select(root.i);
+        root.choose_path(root.i);
         PathsModel.preview(root.i);
-        // Where the gallery hides the viewport, starting a preview puts the viewport back alone.
-        // `preview` writes `previewed` before it returns: it equals this card exactly when the
-        // preview started (it is -1 after an end, unchanged after a refusal).
-        if PathsModel.previewed == root.i && PathsModel.mode != 3 && PathsModel.mode != 4 {
-            PathsModel.preview_alone = true;
-        }
     }
     compare => { PathsModel.compare(root.i); }
     apply => { PathsModel.apply(root.i); }
-    more => {
-        PathsModel.selected = root.i;
-        PathsModel.select(root.i);
-        PathsModel.open_detail(root.i);
-        PathsModel.detail_open = true;
-    }
+    more => { PathsModel.open_detail(root.i); }
     save_as_variant => { PathsModel.save_as_variant(root.i); }
     keep_as_trial => { PathsModel.keep_as_trial(root.i); }
     explore_further => { PathsModel.explore_further(root.i); }
@@ -95,7 +105,7 @@ component TriedLine inherits Rectangle {
     }
 }
 
-// The frame every gallery view shares (blueprint 6.1, rule 8): the header with "Design Paths", the
+// The frame every gallery view shares: the header with "Design Paths", the
 // breadcrumb, "Pop Out" (or "Dock" in the window) and "Close"; under it the summary line, or while a
 // run is active the run line (the stage text, the bar, "Cancel"); the body; the pinned footer.
 component GalleryFrame inherits Rectangle {
@@ -113,12 +123,12 @@ component GalleryFrame inherits Rectangle {
     accessible-description: PathsModel.summary;
 
     VerticalLayout {
-        padding: 12px;
+        padding: PathsMetrics.frame_padding;
         spacing: 8px;
         HorizontalLayout {
             spacing: 8px;
             height: 28px;
-            Text { text: "Design Paths"; font-size: 13px; font-weight: 700; color: Theme.text-primary; vertical-alignment: center; }
+            Text { text: "Design Paths"; min-width: 0px; font-size: 13px; font-weight: 700; color: Theme.text-primary; vertical-alignment: center; overflow: elide; }
             if PathsModel.breadcrumb != "": HorizontalLayout {
                 spacing: 4px;
                 alignment: start;
@@ -132,14 +142,21 @@ component GalleryFrame inherits Rectangle {
                     }
                 }
                 VerticalLayout { alignment: center; KitIcon { d: KitIcons.chevron-right; size: 11px; ink: Theme.text-muted; } }
-                Text { text: PathsModel.breadcrumb; font-size: 11px; font-weight: 600; color: Theme.text-primary; vertical-alignment: center; overflow: elide; }
+                Text { text: PathsModel.breadcrumb; min-width: 0px; font-size: 11px; font-weight: 600; color: Theme.text-primary; vertical-alignment: center; overflow: elide; }
             }
             Rectangle { horizontal-stretch: 1; }
+            VerticalLayout {
+                alignment: center;
+                HelpButton {
+                    topic: HelpTopics.design-paths;
+                    hint: "Open the manual page on Design Paths";
+                }
+            }
             if !root.window_mode: ActionButton {
                 width: max(84px, self.natural_width);
                 height: 28px;
                 text: "Pop Out";
-                hint: "Move the gallery into its own window. The 3D view shows the stone again.";
+                hint: "Move the gallery into its own window. The picture shows the stone again.";
                 clicked => { PathsModel.pop_out(); }
             }
             if root.window_mode: ActionButton {
@@ -170,6 +187,7 @@ component GalleryFrame inherits Rectangle {
                 accessible-role: AccessibleRole.text;
             }
             if PathsModel.stopped_early: KitBadge { text: "Stopped early"; fill: Theme.badge-amber-bg; ink: Theme.accent-amber; }
+            if PathsModel.stale: StaleBadge { show_recompute: false; }
         }
         if PathsModel.running: VerticalLayout {
             spacing: 4px;
@@ -210,7 +228,7 @@ component GalleryFrame inherits Rectangle {
                     ActionButton {
                         width: max(92px, self.natural_width);
                         height: 28px;
-                        text: PathsModel.cancelling ? "Cancelling…" : "Cancel";
+                        text: PathsModel.cancelling ? "Cancelling..." : "Cancel";
                         hint: "Stop the run. Every path that is finished is kept.";
                         enabled: PathsModel.can_stop && !PathsModel.cancelling;
                         clicked => { PathsModel.stop(); }
@@ -242,10 +260,17 @@ component GalleryFrame inherits Rectangle {
                 accessible-role: AccessibleRole.text;
             }
         }
-        if (root.advanced && PathsModel.scored_on != "") || PathsModel.can_refresh_pictures: HorizontalLayout {
+        if PathsModel.rated_tilt != "" || (root.advanced && PathsModel.scored_on != "") || PathsModel.can_refresh_pictures: HorizontalLayout {
             spacing: 8px;
             height: 22px;
             padding-left: 18px;
+            if PathsModel.rated_tilt != "": Text {
+                text: PathsModel.rated_tilt;
+                font-size: 11px;
+                color: Theme.text-muted;
+                vertical-alignment: center;
+                accessible-role: AccessibleRole.text;
+            }
             if root.advanced && PathsModel.scored_on != "": Text {
                 text: PathsModel.scored_on;
                 font-size: 11px;
@@ -256,14 +281,15 @@ component GalleryFrame inherits Rectangle {
             Rectangle { horizontal-stretch: 1; }
             if PathsModel.can_refresh_pictures: R3Link {
                 text: "Refresh Pictures";
-                hint: "Render the pictures again under the light the 3D view has now. The figures and the run are not touched.";
+                hint: "Render the pictures again under the light the picture has now. The figures and the run are not touched.";
                 clicked => { PathsModel.refresh_pictures(); }
             }
         }
     }
 }
 
-// The bar of the preview that shows the viewport alone (whole-slot and cover modes, rule 5).
+// The bar over the viewport shown alone (whole-slot and cover modes), for a preview or a
+// layer of Optical Diagnostics.
 component PreviewBar inherits Rectangle {
     height: PathsMetrics.bar_height;
     background: Theme.surface-raised;
@@ -272,7 +298,7 @@ component PreviewBar inherits Rectangle {
     border-color: Theme.accent-cyan;
     accessible-role: AccessibleRole.groupbox;
     accessible-label: "Preview Bar";
-    accessible-description: "Previewing " + PathsModel.previewed_title;
+    accessible-description: PathsModel.alone_text;
     HorizontalLayout {
         padding-left: 12px;
         padding-right: 8px;
@@ -280,7 +306,7 @@ component PreviewBar inherits Rectangle {
         Text {
             horizontal-stretch: 1;
             min-width: 0px;
-            text: "Previewing: " + PathsModel.previewed_title;
+            text: PathsModel.alone_text;
             font-size: 12px;
             font-weight: 700;
             color: Theme.text-primary;
@@ -293,11 +319,11 @@ component PreviewBar inherits Rectangle {
                 width: max(104px, self.natural_width);
                 height: 28px;
                 text: "Back to Paths";
-                hint: "Back to the gallery. The preview stays on.";
-                clicked => { PathsModel.preview_alone = false; }
+                hint: "Back to the gallery. The picture stays as it is.";
+                clicked => { PathsModel.back_to_paths(); }
             }
         }
-        VerticalLayout {
+        if PathsModel.alone == PathsAlone.preview: VerticalLayout {
             alignment: center;
             ActionButton {
                 width: max(76px, self.natural_width);
@@ -309,14 +335,15 @@ component PreviewBar inherits Rectangle {
                 ink: Theme.text-on-accent;
                 edge: Theme.accent-cyan;
                 weight: 700;
-                enabled: PathsModel.previewed >= 0;
+                enabled: PathsModel.previewed >= 0 && PathsModel.refusal == "";
+                reason: PathsModel.refusal;
                 clicked => { PathsModel.apply(PathsModel.previewed); }
             }
         }
     }
 }
 
-// The gallery of Design Paths (blueprint 6.1 and 6.3): a grid of cards, the first tile "Your design
+// The gallery of Design Paths: a grid of cards, the first tile "Your design
 // now", "Show dismissed", and the what-was-tried item as the grid's last item; the detail page in
 // its place after "More".
 //
@@ -325,8 +352,8 @@ component PreviewBar inherits Rectangle {
 // least `split_min` makes the split mode (the viewport stays visible on the left, so the mount keeps
 // the viewport under this element and this element draws only the right part, and passes input
 // through on the left), and a smaller slot the whole-slot mode (it covers the viewport). In the
-// window (`window_mode`) it fills the window. While `PathsModel.preview_alone` is set (cover and
-// whole-slot modes) it draws only the preview bar, at the top, and the viewport is live under it.
+// window (`window_mode`) it fills the window. While `PathsModel.viewport_alone` is set (cover and
+// whole-slot modes) it draws only the bar, at the top, and the viewport is live under it.
 // The gallery draws nothing while `gallery_open` is off or the gallery is popped out.
 //
 // The mount reads `covers` (hide what is mounted under the gallery: it keeps its state but leaves
@@ -336,6 +363,10 @@ export component PathsGallery inherits Rectangle {
     // The pop-out window sets this: the gallery fills the window and takes the window's own interface
     // level from `PathsModel.window_advanced`.
     in property <bool> window_mode: false;
+
+    // The selected path whose More link should regain focus after this gallery's detail page.
+    // The other window must not move this gallery's keyboard.
+    property <int> returning_to: -1;
 
     property <bool> advanced: root.window_mode ? PathsModel.window_advanced : GuideModel.shows_advanced();
     property <bool> shown: root.window_mode || (PathsModel.gallery_open && !PathsModel.popped_out);
@@ -347,7 +378,7 @@ export component PathsGallery inherits Rectangle {
     property <length> pane_x: root.split ? root.view_w + PathsMetrics.gap : 0px;
     property <length> pane_w: root.width - root.pane_x;
     // The viewport alone under the bar (the gallery hides it in these modes).
-    property <bool> alone: root.shown && !root.window_mode && !root.split && PathsModel.preview_alone && PathsModel.previewed >= 0;
+    property <bool> alone: root.shown && !root.window_mode && !root.split && PathsModel.viewport_alone;
     // What the mount leaves free. `covers`: the gallery fills the slot (or the stack) and what is
     // mounted under it is hidden. `beside`: split mode, the viewport stands on the left, `view_w`
     // wide. `bar_h`: the room the preview bar takes at the top while the viewport is shown alone.
@@ -356,10 +387,12 @@ export component PathsGallery inherits Rectangle {
     out property <length> bar_h: root.alone ? PathsMetrics.bar_height + PathsMetrics.gap : 0px;
     // 0 not shown, 1 cover, 2 whole-slot, 3 split, 4 window.
     out property <int> mode: !root.shown ? 0 : (root.window_mode ? 4 : (root.cover ? 1 : (root.split ? 3 : 2)));
-    // Rule 4: columns and card width.
+    // The columns that fit and the width of a card.
     out property <int> cols: Math.max(1, Math.floor((root.pane_w - PathsMetrics.chrome + PathsMetrics.gap) / (PathsMetrics.card_min + PathsMetrics.gap)));
     out property <length> card_w: (root.pane_w - PathsMetrics.chrome - (root.cols - 1) * PathsMetrics.gap) / root.cols;
     out property <bool> row_form: root.cols == 1 && root.card_w >= PathsMetrics.row_card_min;
+    // Every card has one height.
+    property <length> card_h: root.row_form ? PathsMetrics.card_h_row : PathsMetrics.card_h;
     // The first grid item is the base tile.
     property <int> off: PathsModel.has_base ? 1 : 0;
     property <int> items: root.off + PathsModel.cards.length;
@@ -367,8 +400,19 @@ export component PathsGallery inherits Rectangle {
     // The tried fold shows its rows (Advanced).
     property <bool> tried_rows_open: root.advanced && PathsModel.tried_open;
 
+    // What decides the rows of the grid: Rust builds them again when it changes.
+    property <string> shape_key: root.cols + "/" + root.items + "/" + PathsModel.dismissed_count + "/" + (PathsModel.has_result ? 1 : 0) + "/" + (PathsModel.tried_line != "" ? 1 : 0);
+    changed shape_key => {
+        PathsModel.grid_cols = root.cols;
+        PathsModel.grid_shape_changed(root.cols);
+    }
+
     changed mode => { PathsModel.mode = root.mode; }
-    init => { PathsModel.mode = root.mode; }
+    init => {
+        PathsModel.mode = root.mode;
+        PathsModel.grid_cols = root.cols;
+        PathsModel.grid_shape_changed(root.cols);
+    }
 
     // The preview bar alone.
     if root.alone: PreviewBar {
@@ -409,51 +453,111 @@ export component PathsGallery inherits Rectangle {
                 min-height: 0px;
                 preferred-height: 0px;
                 clip: true;
+                changed width => { if grid_focus.has-focus { grid_scroll.show_selected(); } }
+                changed height => { if grid_focus.has-focus { grid_scroll.show_selected(); } }
+
+                function select_path(index: int) {
+                    if index >= 0 && index < PathsModel.cards.length {
+                        root.returning_to = -1;
+                        PathsModel.select(index);
+                        grid_scroll.show_selected();
+                    }
+                }
+
+                function step_path(delta: int) {
+                    let current = PathsModel.selected;
+                    let count = PathsModel.cards.length;
+                    area.select_path(current < 0 || current >= count
+                        ? 0 : Math.clamp(current + delta, 0, count - 1));
+                }
+
+                // One Tab stop for selection. It remains as ListView replaces scrolled delegates.
+                grid_focus := FocusScope {
+                    enabled: !root.detail && PathsModel.cards.length > 0;
+                    focus-on-click: false;
+                    accessible-role: AccessibleRole.groupbox;
+                    accessible-label: "Path Selection";
+                    accessible-enabled: self.enabled;
+                    accessible-description: "Use the arrow keys to select a path. Home and End select the first and last paths.";
+                    changed has-focus => { if self.has-focus { grid_scroll.show_selected(); } }
+                    key-pressed(event) => {
+                        if !self.enabled || !self.has-focus { return reject; }
+                        if event.text == Key.Home {
+                            area.select_path(0);
+                        } else if event.text == Key.End {
+                            area.select_path(PathsModel.cards.length - 1);
+                        } else if event.text == Key.LeftArrow {
+                            area.step_path(-1);
+                        } else if event.text == Key.RightArrow {
+                            area.step_path(1);
+                        } else if event.text == Key.UpArrow {
+                            area.step_path(-root.cols);
+                        } else if event.text == Key.DownArrow {
+                            area.step_path(root.cols);
+                        } else if event.text == Key.Space || event.text == Key.Return {
+                            area.step_path(0);
+                        } else {
+                            return reject;
+                        }
+                        return accept;
+                    }
+                }
 
                 // The grid stays mounted behind the detail page, so its scroll position is kept.
-                grid_scroll := ScrollView {
+                // A virtualized list: only the rows in view exist. The rows of cards have one height,
+                // the last row is as tall as its text. The rows are `PathsModel.grid_rows`, built in
+                // Rust, and the selection scrolls to its row by the row's number.
+                grid_scroll := ListView {
                     visible: !root.detail;
                     x: 0px;
                     y: 0px;
                     width: area.width;
                     height: area.height;
-                    content-width: area.width;
-                    content-height: grid.preferred-height + 8px;
-                    init => { self.content-y = PathsModel.grid_scroll; }
+                    property <int> selected_row: PathsModel.selected >= 0 ? Math.floor((PathsModel.selected + root.off) / root.cols) : -1;
+                    property <int> rows_now: PathsModel.grid_rows.length;
+                    // The column count for which the selected row was shown last.
+                    property <int> shown_cols: 1;
+                    function show_selected() {
+                        if self.selected_row >= 0 { self.ensure-row-visible(self.selected_row, ScrollBehavior.instant); }
+                    }
+                    init => { self.content-y = PathsModel.grid_scroll; self.shown_cols = root.cols; }
                     changed content-y => { PathsModel.grid_scroll = self.content-y; }
+                    changed selected_row => { self.show_selected(); }
+                    // Another column count: Rust builds the rows anew, maybe after `selected_row` has
+                    // changed. Show the selected card again once the new rows are there. Rows that
+                    // come for another reason move nothing.
+                    changed rows_now => {
+                        if self.shown_cols != root.cols { self.shown_cols = root.cols; self.show_selected(); }
+                    }
 
-                    grid := VerticalLayout {
-                        x: 0px;
-                        y: 0px;
-                        width: area.width - 8px;
-                        spacing: 12px;
+                    for row in PathsModel.grid_rows: VerticalLayout {
+                        padding-right: PathsMetrics.scroll_bar;
+                        padding-bottom: PathsMetrics.gap;
                         alignment: start;
-
-                        VerticalLayout {
+                        if row.kind == PathsRowKind.Cards: HorizontalLayout {
+                            height: root.card_h;
                             spacing: PathsMetrics.gap;
-                            for r in Math.ceil(root.items / root.cols): HorizontalLayout {
-                                property <bool> holds: PathsModel.selected >= 0 && Math.floor((PathsModel.selected + root.off) / root.cols) == r;
-                                spacing: PathsMetrics.gap;
-                                alignment: start;
-                                changed holds => {
-                                    if self.holds {
-                                        if self.y < -grid_scroll.content-y {
-                                            grid_scroll.content-y = -self.y;
-                                        } else if self.y + self.height > -grid_scroll.content-y + grid_scroll.visible-height {
-                                            grid_scroll.content-y = grid_scroll.visible-height - self.y - self.height;
-                                        }
-                                    }
-                                }
-                                for c in Math.min(root.cols, root.items - r * root.cols): GridCard {
-                                    k: r * root.cols + c;
-                                    off: root.off;
-                                    card_w: root.card_w;
-                                    row_form: root.row_form;
-                                    advanced: root.advanced;
+                            alignment: start;
+                            for c in row.count: GridCard {
+                                k: row.first + c;
+                                off: root.off;
+                                card_w: root.card_w;
+                                card_h: root.card_h;
+                                row_form: root.row_form;
+                                advanced: root.advanced;
+                                returning_to: root.returning_to;
+                                keyboard_selected: self.selected && grid_focus.has-focus;
+                                focus_selection => { grid_focus.focus(); }
+                                choose_path(index) => { area.select_path(index); }
+                                returned_to(index) => {
+                                    if root.returning_to == index { root.returning_to = -1; }
                                 }
                             }
                         }
-                        if PathsModel.dismissed_count > 0 && PathsModel.has_result: HorizontalLayout {
+                        if row.kind == PathsRowKind.Tail: VerticalLayout {
+                            spacing: 12px;
+                            alignment: start;
+                        if row.dismissed: HorizontalLayout {
                             R3Link {
                                 text: "Show dismissed (" + PathsModel.dismissed_count + ")";
                                 hint: "Bring back the paths you dismissed from this result.";
@@ -462,7 +566,7 @@ export component PathsGallery inherits Rectangle {
                             Rectangle { horizontal-stretch: 1; }
                         }
                         // What was tried: the grid's last item, not part of the pinned footer.
-                        if PathsModel.has_result && PathsModel.tried_line != "": KitCard {
+                        if row.tried: KitCard {
                             height: tried_col.preferred-height;
                             accessible-role: AccessibleRole.groupbox;
                             accessible-label: "What Was Tried";
@@ -493,7 +597,7 @@ export component PathsGallery inherits Rectangle {
                                     R3Link {
                                         text: PathsModel.tried_open ? "Hide the Move Types" : "Show the Move Types";
                                         hint: "How many designs each move type tried, and the move types that were not tried.";
-                                        clicked => { PathsModel.tried_open = !PathsModel.tried_open; }
+                                        clicked => { PathsModel.toggle_section(PathsSection.tried); }
                                     }
                                     Rectangle { horizontal-stretch: 1; }
                                 }
@@ -503,7 +607,17 @@ export component PathsGallery inherits Rectangle {
                                 }
                             }
                         }
+                        }
                     }
+                }
+
+                // Keep the focus visible even when the pointer scrolls the active card away.
+                if !root.detail && grid_focus.has-focus: Rectangle {
+                    width: area.width;
+                    height: area.height;
+                    border-width: 2px;
+                    border-color: Theme.accent-cyan-hover;
+                    border-radius: Theme.radius-sm;
                 }
 
                 if root.detail: PathDetail {
@@ -513,7 +627,11 @@ export component PathsGallery inherits Rectangle {
                     height: area.height;
                     gallery_w: root.pane_w;
                     gallery_h: root.height;
-                    advanced: root.advanced;
+                    left => {
+                        grid_focus.focus();
+                        root.returning_to = PathsModel.selected;
+                        grid_scroll.show_selected();
+                    }
                 }
             }
         }

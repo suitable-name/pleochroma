@@ -1,28 +1,32 @@
 //! Reading the verdict's inputs off a design and the solve that goes with it.
 //!
 //! [`gather`] does no solve of its own: the caller hands in the mast list it already has
-//! (or `None` when the design did not solve). What it does build is geometry -- the planes,
-//! the solid mesh, the manufacturability checks, and the stone cut so far at every tier for the
-//! meet points (`Design::cut_meets`) -- which takes a few milliseconds, so a desktop caller runs
-//! it on a worker thread with a clone of the design.
+//! (or `None` when the design did not solve). It builds a stone walk for the meet facts.
+//! Callers that also need the Meet Point rows can give [`gather_with`] the same walk.
 
 use super::{
     ProportionFact, SolveFacts, TierWindowing, VerdictInputs,
     fix::{has_table, live_planes, steep_target_deg, vanished_positions_in},
     meets::{girdle_fact, meet_facts},
 };
-use crate::view_model::{
-    girdle_reading::GirdleReading, row_format::representative_crown_and_pavilion_angles_deg,
-    yield_report::proportion_verdicts_with_girdle,
+use crate::{
+    solve_policy::{SolvedWalk, mast_failure, usable_geometry},
+    view_model::{
+        girdle_reading::GirdleReading, row_format::representative_crown_and_pavilion_angles_deg,
+        yield_report::proportion_verdicts_with_girdle,
+    },
 };
-use pleochroma::geometry::{
-    meet_solver::{Block, SolvedTier, classify_blocks},
-    stone_metrics::{SolidStatus, StoneProportions, build_solid_mesh, measure_solid},
+use pleochroma::{
+    geometry::{
+        meet_solver::{Block, MeetConstraint, MeetTierInput, SolvedTier, classify_blocks},
+        stone_metrics::{SolidMesh, SolidStatus, StoneProportions, build_solid_mesh_and_measure},
+    },
+    render_setup::anchor_width_of,
 };
 use pleochroma_cut_core::{
     DEFAULT_MIN_FACET_AREA_FRACTION_OF_W2, Design, ManufacturabilityWarning, Risk,
     critical_angle_deg, crown_window_margin_deg, crown_windowing_risk,
-    design::hinge::tier_plane_ranges, is_horizontal_angle,
+    design::tier_plane_ranges_aligned, is_horizontal_angle,
     manufacturability::check_manufacturability_available, mm_per_unit,
     optics_hints::MAX_RETARGET_ANGLE_DEG, tier_margin_deg, windowing_risk,
 };
@@ -37,7 +41,8 @@ const OUT_OF_DATE: &str = "the design changed while it was being checked.";
 ///
 /// `solved` is the mast list of `design`'s solve, or `None` when it did not solve (then
 /// `failure` is the solver's sentence, if the caller has one). `n_d` is the design's
-/// effective refractive index (the value the tier table's margins use). The optical figures
+/// effective refractive index (`Design::effective_refractive_index_with`; the value the tier
+/// table's margins use). The optical figures
 /// are left out ([`VerdictInputs::optics`] is `None`); a caller measures them separately and
 /// adds them with [`VerdictInputs::with_optics`].
 #[must_use]
@@ -47,17 +52,72 @@ pub fn gather(
     n_d: f64,
     failure: Option<&str>,
 ) -> VerdictInputs {
+    let walk = solved.and_then(|list| SolvedWalk::new(design, list));
+    gather_with(design, solved, n_d, failure, walk.as_ref())
+}
+
+/// Validate the solve before any mesh or measurement. A caller's specific
+/// error takes precedence over a failed tier's detail.
+fn checked_solve<'a>(
+    design: &Design,
+    solved: Option<&'a [SolvedTier]>,
+    failure: Option<&'a str>,
+) -> (Option<&'a [SolvedTier]>, Option<&'a str>) {
+    let Some(list) = solved else {
+        return (None, failure);
+    };
+    if list.len() != design.tiers.len() {
+        return (None, Some(OUT_OF_DATE));
+    }
+    if usable_geometry(design, list) {
+        return (Some(list), failure);
+    }
+    let reason = failure.or_else(|| {
+        let over_cap = design.exceeds_plane_cap();
+        list.iter()
+            .enumerate()
+            .find_map(|(index, tier)| mast_failure(design, index, tier, over_cap))
+    });
+    (None, reason)
+}
+
+/// Which block each tier of `design` belongs to: crown, pavilion or girdle.
+///
+/// [`classify_blocks`] reads nothing but each tier's angle, so the inputs carry the angles and
+/// nothing else; [`Design::meet_tier_inputs`] would resolve every tier's indices, names and
+/// picked corner only to be dropped again.
+pub(super) fn blocks_of(design: &Design) -> Vec<Block> {
+    let angles: Vec<MeetTierInput> = design
+        .tiers
+        .iter()
+        .map(|tier| MeetTierInput {
+            angle_deg: tier.angle_deg,
+            indices: Vec::new(),
+            constraint: MeetConstraint::MeetExisting,
+            names: Vec::new(),
+            pick: None,
+        })
+        .collect();
+    classify_blocks(&angles)
+}
+
+/// [`gather`] with the walk over the design's stone given by the caller.
+///
+/// A refresh can use [`SolvedWalk::new`] once for the verdict and the Meet Point rows.
+/// An absent walk or one built with different inputs supplies no meet facts.
+#[must_use]
+pub fn gather_with(
+    design: &Design,
+    solved: Option<&[SolvedTier]>,
+    n_d: f64,
+    failure: Option<&str>,
+    walk: Option<&SolvedWalk<'_>>,
+) -> VerdictInputs {
     if design.tiers.is_empty() {
         return VerdictInputs::default();
     }
-    // `planes_from_solved` panics on a list that is not one entry per tier; a stale list is
-    // treated as no solve.
-    let (solved, failure) = match solved {
-        Some(list) if list.len() == design.tiers.len() => (Some(list), failure),
-        Some(_) => (None, Some(OUT_OF_DATE)),
-        None => (None, failure),
-    };
-    let blocks = classify_blocks(&design.meet_tier_inputs());
+    let (solved, failure) = checked_solve(design, solved, failure);
+    let blocks = blocks_of(design);
     let mut inputs = VerdictInputs {
         warnings: check_manufacturability_available(
             design,
@@ -69,30 +129,35 @@ pub fn gather(
         tier_names: crate::retarget::plan::tier_display_names(design),
         ..VerdictInputs::default()
     };
+    if let Some(reason) = inputs
+        .warnings
+        .iter()
+        .find_map(ManufacturabilityWarning::incomplete_geometry_reason)
+    {
+        inputs.solve = SolveFacts::Incomplete(reason);
+        return inputs;
+    }
     let Some(solved) = solved else {
         inputs.solve = SolveFacts::DoesNotSolve(failure.unwrap_or(GENERIC_FAILURE).to_string());
         return inputs;
     };
 
-    let planes = design.planes_from_solved(solved);
-    let mesh = match build_solid_mesh(&planes) {
-        SolidStatus::Closed(mesh) => mesh,
-        SolidStatus::Unbounded { escaping } => {
-            inputs.solve = SolveFacts::NotClosed(format!(
-                "{} of the facets run off without closing the stone.",
-                escaping.len()
-            ));
-            return inputs;
-        }
-        SolidStatus::Degenerate { .. } => {
-            inputs.solve =
-                SolveFacts::NotClosed("the facets enclose no usable volume.".to_string());
+    let Some(masts) = pleochroma_cut_core::AlignedMasts::new(design, solved) else {
+        inputs.solve = SolveFacts::DoesNotSolve(OUT_OF_DATE.to_string());
+        return inputs;
+    };
+    let planes = design.planes_from_aligned(&masts);
+    let (status, metrics) = build_solid_mesh_and_measure(&planes);
+    let mesh = match checked_mesh(status) {
+        Ok(mesh) => mesh,
+        Err(fact) => {
+            inputs.solve = fact;
             return inputs;
         }
     };
     inputs.solve = SolveFacts::Closed;
 
-    let ranges = tier_plane_ranges(design, solved);
+    let ranges = tier_plane_ranges_aligned(design, &masts);
     let live = live_planes(&mesh);
     for warning in &inputs.warnings {
         if let ManufacturabilityWarning::VanishingFacet {
@@ -108,17 +173,17 @@ pub fn gather(
         }
     }
 
-    let metrics = measure_solid(&planes);
-    // Millimetres as the yield report has them: the girdle diameter over the solid's width.
+    // Millimetres as the yield report has them: the stated girdle width over the caliper width.
     inputs.mm_per_unit = design
         .girdle_diameter_mm
-        .zip(metrics.as_ref())
-        .and_then(|(girdle_mm, measured)| mm_per_unit(girdle_mm, measured.width_axis));
+        .zip(metrics.as_ref().and_then(anchor_width_of))
+        .and_then(|(girdle_mm, width)| mm_per_unit(girdle_mm, width));
     // The cutting checks the finished stone does not show: a tier with no point to cut to when
     // it is cut, and a girdle that tiers cut into.
-    inputs.meets = design
-        .cut_meets(solved)
-        .map(|meets| meet_facts(design, &meets, solved));
+    let meets = walk
+        .and_then(|walk| walk.for_solve(design, solved))
+        .map(|walk| meet_facts(design, &walk.cut_meets(), Some(walk), &inputs.tier_names));
+    inputs.meets = meets;
     let girdle_level = design.girdle_level(solved);
     inputs.girdle_level = girdle_level
         .as_ref()
@@ -144,6 +209,28 @@ pub fn gather(
         .collect();
     }
     inputs
+}
+
+fn checked_mesh(status: SolidStatus) -> Result<SolidMesh, SolveFacts> {
+    match status {
+        SolidStatus::Closed(mesh) => Ok(mesh),
+        SolidStatus::Incomplete { reason } => Err(SolveFacts::Incomplete(reason)),
+        SolidStatus::Unbounded { escaping } => {
+            Err(SolveFacts::NotClosed(escaping_text(escaping.len())))
+        }
+        SolidStatus::Degenerate { .. } => Err(SolveFacts::NotClosed(
+            "the facets enclose no usable volume.".to_string(),
+        )),
+    }
+}
+
+/// How the reason words the facets that run off: one facet reads singular.
+pub(super) fn escaping_text(count: usize) -> String {
+    if count == 1 {
+        "1 of the facets runs off without closing the stone.".to_string()
+    } else {
+        format!("{count} of the facets run off without closing the stone.")
+    }
 }
 
 /// The tiers that let light out, for a material of index `n_d`.
@@ -206,4 +293,47 @@ fn missing_table(design: &Design, blocks: &[Block]) -> bool {
         .zip(blocks)
         .any(|(tier, block)| *block == Block::Crown && !is_horizontal_angle(tier.angle_deg));
     has_crown && !has_table(design)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::verdict::{Level, ReasonKind, evaluate};
+    use pleochroma::geometry::stone_metrics::SolidIncompleteReason;
+
+    #[test]
+    fn incomplete_geometry_yields_its_own_problem_reason() {
+        let why = SolidIncompleteReason::ResourceLimit;
+        let solve =
+            checked_mesh(SolidStatus::Incomplete { reason: why }).expect_err("no usable mesh");
+        assert_eq!(solve, SolveFacts::Incomplete(why));
+
+        let verdict = evaluate(&VerdictInputs {
+            solve,
+            warnings: vec![ManufacturabilityWarning::GeometryIncomplete { reason: why }],
+            ..VerdictInputs::default()
+        });
+        assert_eq!(verdict.level, Level::Problem);
+        assert_eq!(verdict.reasons.len(), 1);
+        assert_eq!(verdict.reasons[0].kind, ReasonKind::IncompleteSolid);
+        assert!(
+            verdict.headline.contains(&why.to_string()),
+            "{}",
+            verdict.headline
+        );
+    }
+
+    /// The angle-only inputs give the same blocks as the full meet inputs of the same design.
+    #[test]
+    fn blocks_from_the_angles_match_the_full_classification() {
+        let design = Design::new(
+            pleochroma_cut_core::PreformSpec::block(2.0, 1.0, 4.0),
+            pleochroma_cut_core::ScheduleMeta::standard_round_brilliant(),
+            pleochroma_cut_core::ConstraintTier::standard_round_brilliant(),
+        );
+        assert_eq!(
+            blocks_of(&design),
+            classify_blocks(&design.meet_tier_inputs())
+        );
+    }
 }

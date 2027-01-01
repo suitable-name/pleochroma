@@ -4,42 +4,9 @@ use super::*;
 use std::io::Cursor;
 
 #[cfg(feature = "render")]
+/// the shared message-test scene, 2 x 2 pixels.
 fn tiny_scene() -> crate::SceneState {
-    use pleochroma::{
-        geometry::cuts::StandardGemCuts,
-        optics::{materials::GemMaterial, raytracer::LightingPreset},
-    };
-    crate::SceneState {
-        engine: pleochroma::renderer::engine::EngineSpec::default(),
-        width: 2,
-        height: 2,
-        yaw: 0.4,
-        camera_roll: 0.0,
-        stone_shadow: false,
-        tray_reflection: 0.0,
-        hdr_orientation: pleochroma::renderer::env_map::HdrOrientation::default(),
-        estimator: pleochroma::optics::raytracer::Estimator::Branching,
-        pitch: 0.3,
-        distance: 3.0,
-        light_yaw: 0.85,
-        light_pitch: 0.95,
-        exposure: 1.0,
-        max_bounces: 4,
-        lighting_preset: LightingPreset::Daylight,
-        material: GemMaterial::diamond(),
-        planes: StandardGemCuts::standard_round_brilliant(),
-        girdle_frosted: false,
-        backdrop: 0.0,
-        environment: crate::scene::SceneEnvironment::Studio,
-        surface_glare: 1.0,
-        tools: Vec::new(),
-        fluorescence: pleochroma::optics::fluorescence::Fluorescence::default(),
-        head_shadow_deg: 16.0,
-        frosted_planes: Vec::new(),
-        effects: crate::scene::effects::SceneEffects::default(),
-        camera_pan: [0.0, 0.0],
-        stone_pose: [0.0, 0.0, 0.0],
-    }
+    crate::messages::test_scene::scene(2, 2)
 }
 
 #[cfg(feature = "render")]
@@ -69,6 +36,7 @@ fn pattern_score_request(request_id: u32) -> crate::messages::PatternScoreReques
         request_id,
         scene: tiny_scene(),
         model_version: PATTERN_MODEL_VERSION,
+        figure_model_version: pleochroma::color::metrics::FIGURE_MODEL_VERSION,
         tilt_rating_range_deg: 30,
         rock: PatternRequest::rock(),
         second: PatternRequest::second_grid(),
@@ -106,6 +74,10 @@ fn pattern_score_result(request_id: u32) -> crate::messages::PatternScoreResult 
             aset: None,
             measured: true,
             fire_and_scintillation_measured: true,
+            active_energy: None,
+            budget: None,
+            appearance: None,
+            ladder: None,
         },
         tilt: TiltWindowEntries {
             max_tilt_deg: 0,
@@ -134,6 +106,56 @@ fn the_borrowed_writers_write_the_boxed_envelope_byte_for_byte() {
     );
 }
 
+/// `send_cancel` (and `send_ping`) write through the control writer, so a
+/// frame is held to the same bound the control readers apply; the bytes are the plain
+/// writer's, and the control reader reads the message back.
+#[test]
+fn cancel_and_ping_are_written_as_bounded_control_frames() {
+    let frames = messages::control_seam::count();
+    let mut written = Vec::new();
+    send_cancel(&mut written, 5).unwrap();
+    assert_eq!(
+        messages::control_seam::count(),
+        frames + 1,
+        "send_cancel did not go through the bounded control writer"
+    );
+    let plain = bytes_of(&ClientMessage::Cancel(Cancel { request_id: 1 }));
+    assert_eq!(
+        messages::control_seam::count(),
+        frames + 1,
+        "the plain writer is not a control write ({} bytes)",
+        plain.len()
+    );
+    let message = ClientMessage::Cancel(Cancel { request_id: 5 });
+    assert_eq!(written, bytes_of(&message));
+    let mut control = Vec::new();
+    messages::write_control_message(&mut control, &message).unwrap();
+    assert_eq!(written, control);
+    assert!(written.len() <= crate::framing::MAX_CONTROL_FRAME_LEN as usize);
+    let read: ClientMessage = messages::read_control_message(&mut Cursor::new(written)).unwrap();
+    assert!(matches!(
+        read,
+        ClientMessage::Cancel(Cancel { request_id: 5 })
+    ));
+
+    #[cfg(feature = "render")]
+    {
+        let frames = messages::control_seam::count();
+        let mut ping = Vec::new();
+        send_ping(&mut ping, 77).unwrap();
+        assert_eq!(
+            messages::control_seam::count(),
+            frames + 1,
+            "send_ping did not go through the bounded control writer"
+        );
+        assert_eq!(ping, bytes_of(&ClientMessage::Ping { nonce: 77 }));
+        let read: ClientMessage = messages::read_control_message(&mut Cursor::new(ping)).unwrap();
+        assert!(matches!(read, ClientMessage::Ping { nonce: 77 }));
+    }
+}
+
+/// The writers' hand-written variant indices equal the `ClientMessage` indices: `RiRangeRequest`
+/// 12, `PatternScore` 13.
 #[cfg(feature = "render")]
 #[test]
 fn the_render_writers_write_the_boxed_envelope_byte_for_byte() {
@@ -148,9 +170,10 @@ fn the_render_writers_write_the_boxed_envelope_byte_for_byte() {
     let tilt = crate::messages::TiltCurvesRequest {
         request_id: 3,
         scene: tiny_scene(),
+        model_version: pleochroma::color::metrics::FIGURE_MODEL_VERSION,
     };
     let mut written = Vec::new();
-    send_tilt_curves_request(&mut written, &tilt).unwrap();
+    send_tilt_curves_request_for_peer(&mut written, &tilt, true).unwrap();
     assert_eq!(
         written,
         bytes_of(&ClientMessage::TiltCurvesRequest(Box::new(tilt)))
@@ -162,7 +185,7 @@ fn the_render_writers_write_the_boxed_envelope_byte_for_byte() {
         threshold_version: 1,
     };
     let mut written = Vec::new();
-    send_ri_range_request(&mut written, &ri).unwrap();
+    send_ri_range_request_for_peer(&mut written, &ri, true).unwrap();
     assert_eq!(
         written,
         bytes_of(&ClientMessage::RiRangeRequest(Box::new(ri)))
@@ -170,7 +193,7 @@ fn the_render_writers_write_the_boxed_envelope_byte_for_byte() {
 
     let pattern = pattern_score_request(5);
     let mut written = Vec::new();
-    send_pattern_score_request(&mut written, &pattern).unwrap();
+    send_pattern_score_request_for_peer(&mut written, &pattern, true).unwrap();
     assert_eq!(
         written,
         bytes_of(&ClientMessage::PatternScore(Box::new(pattern)))
@@ -232,7 +255,7 @@ fn a_zoned_request_is_preceded_by_its_zoning_payload() {
     );
 }
 
-/// A zoned scene for a peer that did not advertise zoning is refused before a byte is
+/// a zoned scene for a peer that did not advertise zoning is refused before a byte is
 /// written, instead of sending a message that peer cannot decode.
 #[cfg(feature = "render")]
 #[test]
@@ -273,15 +296,144 @@ fn a_zoned_request_for_a_peer_without_zoning_is_refused_unsent() {
     );
 }
 
+/// a Ray-Traced request of a zoned material is sent like any zoned request:
+/// refused unsent for a peer without zoning, and preceded by its zones for one that has it.
+#[cfg(feature = "render")]
+#[test]
+fn a_ray_traced_zoned_request_is_sent_with_its_zones_or_refused_unsent() {
+    use pleochroma::renderer::engine::{EngineSpec, RayOptions, RenderEngine};
+    let mut request = render_request(15);
+    request.scene = zoned_scene();
+    request.scene.engine = EngineSpec {
+        engine: RenderEngine::RayTraced,
+        ray: RayOptions {
+            aa_taps: 4,
+            fire: false,
+        },
+    };
+    let mut refused = Vec::new();
+    let err = send_render_request_for_peer(&mut refused, &request, false).unwrap_err();
+    assert!(matches!(err, ClientError::PeerLacksZoning), "{err:?}");
+    assert!(refused.is_empty(), "a refused request writes nothing");
+
+    let mut sent = Vec::new();
+    send_render_request_for_peer(&mut sent, &request, true).unwrap();
+    let mut cursor = Cursor::new(sent);
+    let first: ClientMessage = messages::read_message(&mut cursor).unwrap();
+    assert!(matches!(
+        first,
+        ClientMessage::ZoningPayload(p) if p.request_id == 15
+    ));
+    let second: ClientMessage = messages::read_message(&mut cursor).unwrap();
+    assert!(matches!(
+        second,
+        ClientMessage::RenderRequest(r) if r.request_id == 15
+    ));
+}
+
+/// The tiny scene with a zoned material (an analysis request must carry its zones).
+#[cfg(feature = "render")]
+fn zoned_scene() -> crate::SceneState {
+    use pleochroma::optics::{
+        absorption::AbsorptionTensor,
+        zoning::{ZoneAbsorption, ZonedAbsorption},
+    };
+    let mut scene = tiny_scene();
+    scene.material = scene
+        .material
+        .with_zoning(ZonedAbsorption::new(ZoneAbsorption::per_mm(
+            AbsorptionTensor::isotropic(vec![]),
+        )));
+    scene
+}
+
+/// A tilt, RI range or pattern score request of a zoned material is preceded by its
+/// `ZoningPayload` under the request's id (the worker measured the base material).
+#[cfg(feature = "render")]
+#[test]
+fn an_analysis_request_of_a_zoned_material_is_preceded_by_its_zoning_payload() {
+    let tilt = crate::messages::TiltCurvesRequest {
+        request_id: 21,
+        scene: zoned_scene(),
+        model_version: pleochroma::color::metrics::FIGURE_MODEL_VERSION,
+    };
+    let ri = crate::messages::RiRangeRequest {
+        request_id: 22,
+        scene: zoned_scene(),
+        threshold_version: 1,
+    };
+    let mut pattern = pattern_score_request(23);
+    pattern.scene = zoned_scene();
+
+    let mut written = [Vec::new(), Vec::new(), Vec::new()];
+    send_tilt_curves_request_for_peer(&mut written[0], &tilt, true).unwrap();
+    send_ri_range_request_for_peer(&mut written[1], &ri, true).unwrap();
+    send_pattern_score_request_for_peer(&mut written[2], &pattern, true).unwrap();
+    for (buf, id) in written.into_iter().zip([21, 22, 23]) {
+        let mut cursor = Cursor::new(buf);
+        let first: ClientMessage = messages::read_message(&mut cursor).unwrap();
+        assert!(
+            matches!(&first, ClientMessage::ZoningPayload(p) if p.request_id == id),
+            "the zones of request {id} go first: {first:?}"
+        );
+        let second: ClientMessage = messages::read_message(&mut cursor).unwrap();
+        assert!(
+            matches!(
+                second,
+                ClientMessage::TiltCurvesRequest(_)
+                    | ClientMessage::RiRangeRequest(_)
+                    | ClientMessage::PatternScore(_)
+            ),
+            "the request follows its zones"
+        );
+        assert_eq!(
+            usize::try_from(cursor.position()).unwrap(),
+            cursor.get_ref().len(),
+            "nothing else is written"
+        );
+    }
+}
+
+/// A zoned analysis request for a peer without the zoning capability is refused unsent.
+#[cfg(feature = "render")]
+#[test]
+fn an_analysis_request_of_a_zoned_material_for_a_peer_without_zoning_is_refused_unsent() {
+    let tilt = crate::messages::TiltCurvesRequest {
+        request_id: 24,
+        scene: zoned_scene(),
+        model_version: pleochroma::color::metrics::FIGURE_MODEL_VERSION,
+    };
+    let ri = crate::messages::RiRangeRequest {
+        request_id: 25,
+        scene: zoned_scene(),
+        threshold_version: 1,
+    };
+    let mut pattern = pattern_score_request(26);
+    pattern.scene = zoned_scene();
+    let mut buf = Vec::new();
+    for result in [
+        send_tilt_curves_request_for_peer(&mut buf, &tilt, false),
+        send_ri_range_request_for_peer(&mut buf, &ri, false),
+        send_pattern_score_request_for_peer(&mut buf, &pattern, false),
+    ] {
+        assert!(
+            matches!(result, Err(ClientError::PeerLacksZoning)),
+            "{result:?}"
+        );
+    }
+    assert!(buf.is_empty(), "a refused request writes nothing");
+}
+
 #[cfg(feature = "render")]
 #[test]
 fn send_tilt_curves_request_wraps_it_in_the_tagged_client_message_envelope() {
     let request = crate::messages::TiltCurvesRequest {
         request_id: 9,
         scene: tiny_scene(),
+        model_version: pleochroma::color::metrics::FIGURE_MODEL_VERSION,
     };
     let mut buf = Vec::new();
-    send_tilt_curves_request(&mut buf, &request).unwrap();
+    send_tilt_curves_request_for_peer(&mut buf, &request, true).unwrap();
     let mut cursor = Cursor::new(buf);
     let decoded: ClientMessage = messages::read_message(&mut cursor).unwrap();
     assert!(matches!(
@@ -313,7 +465,7 @@ fn recv_tilt_curves_response_reads_back_each_variant() {
         }),
     ] {
         let mut buf = Vec::new();
-        messages::write_message(&mut buf, &response).unwrap();
+        messages::write_single_reply(&mut buf, &response).unwrap();
         let mut cursor = Cursor::new(buf);
         let decoded = recv_tilt_curves_response(&mut cursor).unwrap();
         assert_eq!(decoded, response);
@@ -329,7 +481,7 @@ fn send_ri_range_request_wraps_it_in_the_tagged_client_message_envelope() {
         threshold_version: 1,
     };
     let mut buf = Vec::new();
-    send_ri_range_request(&mut buf, &request).unwrap();
+    send_ri_range_request_for_peer(&mut buf, &request, true).unwrap();
     let mut cursor = Cursor::new(buf);
     let decoded: ClientMessage = messages::read_message(&mut cursor).unwrap();
     assert!(matches!(
@@ -358,7 +510,7 @@ fn recv_ri_range_response_reads_back_each_variant() {
         }),
     ] {
         let mut buf = Vec::new();
-        messages::write_message(&mut buf, &response).unwrap();
+        messages::write_single_reply(&mut buf, &response).unwrap();
         let mut cursor = Cursor::new(buf);
         let decoded = recv_ri_range_response(&mut cursor).unwrap();
         assert_eq!(decoded, response);
@@ -370,7 +522,7 @@ fn recv_ri_range_response_reads_back_each_variant() {
 fn send_pattern_score_request_wraps_it_in_the_tagged_client_message_envelope() {
     let request = pattern_score_request(9);
     let mut buf = Vec::new();
-    send_pattern_score_request(&mut buf, &request).unwrap();
+    send_pattern_score_request_for_peer(&mut buf, &request, true).unwrap();
     let mut cursor = Cursor::new(buf);
     let decoded: ClientMessage = messages::read_message(&mut cursor).unwrap();
     assert_eq!(decoded, ClientMessage::PatternScore(Box::new(request)));
@@ -391,31 +543,97 @@ fn recv_pattern_score_response_reads_back_each_variant() {
         }),
     ] {
         let mut buf = Vec::new();
-        messages::write_message(&mut buf, &response).unwrap();
+        messages::write_single_reply(&mut buf, &response).unwrap();
         let mut cursor = Cursor::new(buf);
         let decoded = recv_pattern_score_response(&mut cursor).unwrap();
         assert_eq!(decoded, response);
     }
 }
 
-/// A stream event that arrives where a single-reply family is read is refused, not taken for
-/// one of the reply's variants. `TiltCurvesResponse`, `RiRangeResponse` and
-/// `PatternScoreResponse` have the postcard indices 0 to 2, and `Pong` (5), `Error` (4) and
-/// `CapabilityChanged` (8 and up) are above
-/// them, so each decodes as an unknown variant.
+/// A connection-level event (`CAPABILITY_CHANGED`, `PONG`) that a coordinator wrote to an idle
+/// connection ahead of a single reply is skipped by the single-reply readers, which then return
+/// the reply behind it (a connection may carry a stream request and a single-reply one).
+/// A scripted stream [`CapabilityChanged`, `Pong`, reply] yields the reply.
+#[cfg(feature = "render")]
+#[test]
+fn a_reply_reader_skips_connection_level_events_ahead_of_the_reply() {
+    use crate::messages::{StreamEvent, TiltCurvesResponse};
+    let mut buf = Vec::new();
+    messages::write_message(&mut buf, &StreamEvent::CapabilityChanged { render: None }).unwrap();
+    messages::write_message(&mut buf, &StreamEvent::Pong { nonce: 1 }).unwrap();
+    messages::write_single_reply(&mut buf, &TiltCurvesResponse::Cancelled { request_id: 9 })
+        .unwrap();
+    let decoded = recv_tilt_curves_response(&mut Cursor::new(buf)).unwrap();
+    assert_eq!(decoded, TiltCurvesResponse::Cancelled { request_id: 9 });
+}
+
+/// A stale `Progress` of an earlier stream request ahead of the reply is a stray stream event,
+/// never a failed analysis. Read as the reply type, its bytes `[2, 0, 0, 0]` would be
+/// `TiltCurvesResponse::Error` with code 0 and an `Ok`.
+#[cfg(feature = "render")]
+#[test]
+fn a_stale_progress_frame_is_a_stray_stream_event_not_a_failed_analysis() {
+    use crate::messages::{NetError, Progress, StreamEvent, TiltCurvesResponse};
+    let mut buf = Vec::new();
+    messages::write_message(
+        &mut buf,
+        &StreamEvent::Progress(Progress {
+            request_id: 0,
+            samples_done: 0,
+            rows_done: 0,
+        }),
+    )
+    .unwrap();
+    messages::write_single_reply(&mut buf, &TiltCurvesResponse::Cancelled { request_id: 9 })
+        .unwrap();
+    assert!(matches!(
+        recv_tilt_curves_response(&mut Cursor::new(buf)),
+        Err(ClientError::Net(NetError::StrayStreamEvent {
+            variant: "Progress"
+        }))
+    ));
+}
+
+/// A reply of another family is `WrongReplyFamily` for each reader.
+#[cfg(feature = "render")]
+#[test]
+fn a_reply_of_another_family_is_refused_by_the_session_readers() {
+    use crate::messages::{NetError, ReplyTag, RiRangeResponse, TiltCurvesResponse};
+    let mut buf = Vec::new();
+    messages::write_single_reply(&mut buf, &RiRangeResponse::Cancelled { request_id: 9 }).unwrap();
+    assert!(matches!(
+        recv_tilt_curves_response(&mut Cursor::new(buf)),
+        Err(ClientError::Net(NetError::WrongReplyFamily {
+            expected: ReplyTag::TiltCurves,
+            got: ReplyTag::RiRange
+        }))
+    ));
+    let mut buf = Vec::new();
+    messages::write_single_reply(&mut buf, &TiltCurvesResponse::Cancelled { request_id: 9 })
+        .unwrap();
+    assert!(matches!(
+        recv_pattern_score_response(&mut Cursor::new(buf)),
+        Err(ClientError::Net(NetError::WrongReplyFamily {
+            expected: ReplyTag::PatternScore,
+            got: ReplyTag::TiltCurves
+        }))
+    ));
+}
+
+/// A stream event that arrives where a single-reply family is read, and is not a
+/// connection-level one, is refused, not taken for one of the reply's variants.
+/// Every single reply starts with its family tag byte (0xA1 to 0xA4) and every stream event
+/// with a postcard index below 0x80, so the reader tells them apart by the first byte and
+/// refuses the event instead of decoding it as a reply variant.
 #[cfg(feature = "render")]
 #[test]
 fn a_reply_reader_refuses_a_stream_event_frame() {
     use crate::messages::{ErrorMsg, StreamEvent};
-    let events = [
-        StreamEvent::Pong { nonce: 1 },
-        StreamEvent::Error(ErrorMsg {
-            code: 1,
-            message: "x".to_string(),
-            request_id: None,
-        }),
-        StreamEvent::CapabilityChanged { render: None },
-    ];
+    let events = [StreamEvent::Error(ErrorMsg {
+        code: 1,
+        message: "x".to_string(),
+        request_id: None,
+    })];
     for event in &events {
         let mut buf = Vec::new();
         messages::write_message(&mut buf, event).unwrap();
@@ -441,6 +659,44 @@ fn a_reply_reader_refuses_a_stream_event_frame() {
             "pattern reader, {event:?}"
         );
     }
+}
+
+/// a stream event that is not connection-level is refused, never skipped: the valid
+/// reply written right behind it is not returned. A reader that skipped every stream event it
+/// could not decode as its own reply would return the `Cancelled` here and pass the test above.
+#[cfg(feature = "render")]
+#[test]
+fn a_reply_reader_does_not_skip_a_stream_error_to_reach_the_reply_behind_it() {
+    use crate::messages::{
+        ErrorMsg, PatternScoreResponse, RiRangeResponse, StreamEvent, TiltCurvesResponse,
+    };
+    let refused = || {
+        let mut buf = Vec::new();
+        messages::write_message(
+            &mut buf,
+            &StreamEvent::Error(ErrorMsg {
+                code: 1,
+                message: "x".to_string(),
+                request_id: None,
+            }),
+        )
+        .unwrap();
+        buf
+    };
+    let mut tilt = refused();
+    messages::write_single_reply(&mut tilt, &TiltCurvesResponse::Cancelled { request_id: 9 })
+        .unwrap();
+    assert!(recv_tilt_curves_response(&mut Cursor::new(tilt)).is_err());
+    let mut ri = refused();
+    messages::write_single_reply(&mut ri, &RiRangeResponse::Cancelled { request_id: 9 }).unwrap();
+    assert!(recv_ri_range_response(&mut Cursor::new(ri)).is_err());
+    let mut pattern = refused();
+    messages::write_single_reply(
+        &mut pattern,
+        &PatternScoreResponse::Cancelled { request_id: 9 },
+    )
+    .unwrap();
+    assert!(recv_pattern_score_response(&mut Cursor::new(pattern)).is_err());
 }
 
 /// The two asset writers put the same bytes on the wire: the hash a caller holds is the one the

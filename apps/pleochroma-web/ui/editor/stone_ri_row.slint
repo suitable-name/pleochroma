@@ -1,0 +1,90 @@
+import { LineEdit } from "std-widgets.slint";
+import { KeyboardModel } from "@pleochroma-kit/components/kit/keyboard.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
+import { Theme } from "../components/theme.slint";
+import { AppModel } from "../models/app_model.slint";
+import { GuideModel } from "../models/guide_model.slint";
+import { StoneModel } from "stone_model.slint";
+
+// A small muted field label with the hint as its tooltip (the desktop's SettingLabel).
+export component TipLabel inherits Rectangle {
+    in property <string> text;
+    in property <string> hint;
+
+    height: tip-text.preferred-height;
+    if root.hint != "": Tooltip { TooltipText { text: @markdown("\{root.hint}"); } }
+    tip-text := Text {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        text: root.text;
+        font-size: 10px;
+        color: Theme.text-muted;
+        vertical-alignment: center;
+    }
+}
+
+// The index field of the Stone tab: Enter or leaving it applies. While "Custom RI..." waits for
+// its index the field takes the keyboard, and Escape ends the question (`dismissed`).
+export component RiOverrideRow inherits VerticalLayout {
+    callback dismissed();
+
+    property <bool> pending: StoneModel.custom-ri-pending;
+    init => {
+        if StoneModel.custom-ri-pending {
+            field.focus();
+            AppModel.report-text-focus(field.has-focus);
+        }
+    }
+    changed pending => { if self.pending { field.focus(); } }
+
+    spacing: 3px;
+    TipLabel {
+        text: StoneModel.custom-ri ? "Custom RI" : "RI Override";
+        hint: "Refractive index (RI): how strongly the stone bends light.\nLeave this blank to use the material's own value, or type\nyour own (above 1, for example 1.76). It applies on Enter or when you leave the field.\nIt moves the critical angle. See the glossary.";
+    }
+    field := LineEdit {
+        enabled: GuideModel.allows-design-settings();
+        text <=> StoneModel.ri-text;
+        placeholder-text: "auto";
+        accessible-label: "Refractive Index Override";
+        accessible-description: StoneModel.ri-problem != "" ? StoneModel.ri-problem
+            : "Blank uses the material's own refractive index. It applies on Enter or when you leave the field.";
+        edited(text) => { StoneModel.ri-typed(text); }
+        accepted => { StoneModel.ri-accepted(); }
+        key-pressed(event) => {
+            if event.text == Key.Escape && StoneModel.custom-ri-pending {
+                StoneModel.ri-dismissed();
+                root.dismissed();
+                return accept;
+            }
+            if event.text == Key.Escape && (StoneModel.ri-problem != "" || StoneModel.ri-text != StoneModel.design-ri-text) {
+                StoneModel.ri-dismissed();
+                return accept;
+            }
+            return reject;
+        }
+        property <int> claim-probe: AppModel.focus-probe;
+        changed claim-probe => { if self.has-focus { AppModel.answer-text-focus(); } }
+        changed has-focus => {
+            AppModel.report-text-focus(self.has-focus);
+            // The field's own Paste menu takes the keyboard without the field being left.
+            if !self.has-focus && !KeyboardModel.context_menu() { StoneModel.ri-accepted(); }
+        }
+    }
+    if StoneModel.ri-problem != "": Text {
+        text: StoneModel.ri-problem;
+        color: Theme.danger;
+        font-size: 10px;
+        wrap: word-wrap;
+        accessible-role: text;
+    }
+    if StoneModel.custom-ri-pending && StoneModel.ri-problem == "": Text {
+        text: "Type an index above 1 and press Enter. Escape keeps the material.";
+        color: Theme.text-muted;
+        font-size: 10px;
+        wrap: word-wrap;
+        accessible-role: text;
+    }
+}

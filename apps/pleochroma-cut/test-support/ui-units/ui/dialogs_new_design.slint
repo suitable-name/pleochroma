@@ -1,0 +1,33 @@
+import { KeyboardSurface, KeyboardWatch } from "@pleochroma-kit/components/kit/keyboard.slint";
+import { ConfirmActionDialog } from "../../../ui/components/confirm_action_dialog.slint";
+import { NewDesignDialog } from "../../../ui/components/new_design_dialog.slint";
+import { EditorModel } from "../../../ui/models/editor.slint";
+
+// The New Design dialog alone, mounted while `EditorModel.new_dialog_open` is set. The window is
+// high enough that nothing lies below the fold.
+export component NewDesignDialogUnit inherits Window {
+    in property <length> unit_width: 900px;
+    in property <length> unit_height: 1600px;
+    width: root.unit_width;
+    height: root.unit_height;
+    default-font-family: "FixedTestFont";
+    base := KeyboardSurface { layer: 0; }
+    KeyboardWatch { at_rest: base.has-focus; }
+    if EditorModel.new_dialog_open: dialog := NewDesignDialog { width: 100%; height: 100%; layer: 400; }
+}
+
+// The same with a question of the app above it.
+export component NewDesignUnderQuestionUnit inherits Window {
+    in property <bool> asked;
+    callback answered();
+    width: 900px;
+    height: 1600px;
+    default-font-family: "FixedTestFont";
+    base := KeyboardSurface { layer: 0; }
+    KeyboardWatch { at_rest: base.has-focus; }
+    if EditorModel.new_dialog_open: dialog := NewDesignDialog { width: 100%; height: 100%; layer: 400; }
+    if root.asked: ConfirmActionDialog {
+        heading: "Unsaved Changes";
+        cancel => { root.answered(); }
+    }
+}

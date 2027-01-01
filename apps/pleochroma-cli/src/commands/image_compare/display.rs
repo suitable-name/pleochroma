@@ -10,6 +10,7 @@ use glam::Vec3;
 use pleochroma::{
     color::{ColorSpace, xyz_to_lab},
     renderer::tonemap::tonemap_accumulation,
+    share_out::share_out,
 };
 use std::num::NonZero;
 
@@ -68,12 +69,8 @@ impl DisplayImage {
 }
 
 /// `value` in single precision, which is all a display color needs.
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "display colors are stored in f32; L*a*b* and Y are small numbers"
-)]
-const fn narrow(value: f64) -> f32 {
-    value as f32
+fn narrow(value: f64) -> f32 {
+    pleochroma::cast::f64_to_f32(value)
 }
 
 /// Linear light of each 8-bit code of `space`'s transfer curve.
@@ -138,22 +135,47 @@ where
 {
     let threads = std::thread::available_parallelism().map_or(1, NonZero::get);
     let chunk = len.div_ceil(threads).max(1);
-    let mut out: Vec<T> = Vec::with_capacity(len);
-    std::thread::scope(|scope| {
-        let f = &f;
-        let workers: Vec<_> = (0..len)
-            .step_by(chunk)
-            .map(|start| {
-                let end = (start + chunk).min(len);
-                scope.spawn(move || (start..end).map(f).collect::<Vec<T>>())
-            })
-            .collect();
-        for worker in workers {
-            match worker.join() {
-                Ok(part) => out.extend(part),
-                Err(payload) => std::panic::resume_unwind(payload),
+    share_out((0..len).step_by(chunk).collect(), |start| {
+        (start..(start + chunk).min(len))
+            .map(&f)
+            .collect::<Vec<T>>()
+    })
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parallel_map;
+    use pleochroma::share_out::refuse_helpers;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    #[test]
+    fn a_picture_is_mapped_in_order_without_helpers() {
+        for granted in [None, Some(0)] {
+            let guard = granted.map(refuse_helpers);
+            for len in [0, 1, 7, 10_000] {
+                let expected: Vec<usize> = (0..len).map(|index| 3 * index).collect();
+                assert_eq!(
+                    parallel_map(len, |index| 3 * index),
+                    expected,
+                    "{len} pixels, {granted:?}"
+                );
             }
+            let threads = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+            if let Some(guard) = &guard {
+                assert_eq!(guard.refused() > 0, threads > 1);
+            }
+            let outcome = catch_unwind(AssertUnwindSafe(|| {
+                parallel_map(7, |index| assert!(index != 5, "pixel five"))
+            }));
+            let payload = outcome.expect_err("pixel five panics");
+            assert_eq!(
+                payload.downcast_ref::<&str>(),
+                Some(&"pixel five"),
+                "{granted:?}"
+            );
         }
-    });
-    out
+    }
 }

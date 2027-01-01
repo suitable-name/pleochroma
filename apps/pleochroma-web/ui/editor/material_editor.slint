@@ -1,0 +1,687 @@
+import { ComboBox, LineEdit, ScrollView } from "std-widgets.slint";
+import { Theme } from "../components/theme.slint";
+import { AppModel } from "../models/app_model.slint";
+import { GuideModel } from "../models/guide_model.slint";
+import { LchEditor } from "../components/lch_editor.slint";
+import { AdvancedNote } from "../components/advanced_note.slint";
+import { Caption, ColorSwatch, OpticsSlider, TipButton } from "material_editor/parts.slint";
+import { ConfirmDialog } from "../components/confirm_dialog.slint";
+import { RindexCurve } from "material_editor/rindex_curve.slint";
+import { PerAxisCurves } from "material_editor/per_axis_curves.slint";
+import { ColorPatternSection, ColorPatternSectionModel } from "material_editor/color_pattern_section.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
+
+// The Gem Material Editor's state, pushed from Rust (`src/editor/material_editor`) and edited
+// by `MaterialEditorDialog`. Every rule -- the preset templates, the validity sentences, the
+// Save rules, the toasts and the confirmation texts -- comes from
+// `pleochroma_editor::material_editor`. A global is only a Rust type if `app.slint`'s export
+// block names it.
+export global MaterialEditorModel {
+    // The dialog is open over the window.
+    in-out property <bool> open: false;
+
+    // Load Preset Template: the combo's entries (`template_labels()`) and the chosen index.
+    in property <[string]> template-options: [];
+    in property <string> templates-note: "";
+    in-out property <int> template-index: 0;
+    // Material Name.
+    in-out property <string> name-text: "";
+    // The optics sliders.
+    in-out property <float> refractive-index: 2.417;
+    in-out property <float> dispersion: 0.0256;
+    in-out property <float> birefringence: 0.0;
+    // The caption and the hint of the birefringence slider: they follow the optical character.
+    in property <string> birefringence-label: "";
+    in property <string> birefringence-hint: "";
+    // The crystal classification (Advanced).
+    in property <[string]> crystal-system-options: [
+        "Cubic", "Tetragonal", "Hexagonal", "Trigonal", "Orthorhombic", "Monoclinic", "Triclinic",
+        "Not recorded"
+    ];
+    in-out property <int> crystal-system-index: 7;
+    in property <[string]> optical-character-options: [
+        "Isotropic", "Uniaxial (+)", "Uniaxial (\u{2212})", "Biaxial (+)", "Biaxial (\u{2212})"
+    ];
+    in-out property <int> optical-character-index: 0;
+    in-out property <float> biaxial-delta: 0.0;
+    // The body-color swatch: 0 Clear through 8 Amber, 9 Keep.
+    in-out property <int> color-index: 0;
+    // The Keep swatch: drawn while the dialog holds a color that no swatch stands for.
+    in property <bool> keep-offered: false;
+    in property <string> keep-hint: "";
+    // Why Save and Save & Apply are disabled, in plain words; Save is enabled while empty.
+    in property <string> block-reason: "";
+    // What a save will change that the dialog does not draw; it blocks nothing.
+    in property <string> save-note: "";
+    in property <bool> can-save: false;
+    // Whether a setting Simple mode hides holds a value other than its default.
+    in property <bool> advanced-in-use: false;
+    // Whether the typed name is one the editor refuses as a material name (the built-in line).
+    in property <bool> name-collides: false;
+    // Delete is offered for the stored custom material the dialog opened on, while its name
+    // is unchanged.
+    in property <bool> can-delete: false;
+    // A save or delete is being written: the buttons that would write again wait for it.
+    in property <bool> saving: false;
+
+    // The confirmation card over this dialog (Delete, Overwrite, Discard).
+    in property <bool> confirm-open: false;
+    in property <string> confirm-heading: "";
+    in property <string> confirm-message: "";
+    in property <string> confirm-primary-label: "";
+    in property <string> confirm-secondary-label: "";
+
+    // The L*C*h editor "Pick..." opens inside the card.
+    in-out property <bool> picker-open: false;
+    in-out property <float> lch-tone: 55.0;
+    in-out property <float> lch-chroma: 40.0;
+    in-out property <float> lch-hue: 260.0;
+    in property <[color]> lch-swatches: [];
+    in property <[string]> lch-swatch-labels: [];
+    in property <string> lch-badge-text: "";
+    in property <bool> lch-reachable: true;
+    in property <bool> lch-has-solution: false;
+    in property <[string]> lch-axis-labels: [];
+    in property <[string]> lch-axis-captions: [];
+    in property <[string]> lch-axis-hints: [];
+    in property <[color]> lch-axis-colors: [];
+    in-out property <int> lch-axis-active: 0;
+    // The sliders' color on the screen: where the picker opens.
+    in property <color> lch-edited-color;
+
+    // The Refractive Index Curve section (the desktop's Dispersion section): 0 Simple (the
+    // refractive-index and dispersion sliders), 1 Coefficients (a Sellmeier or Cauchy fit).
+    // `disp-mode`, `disp-kind` (0 = Sellmeier 1 term, 1 = Sellmeier 3 terms, 2 = Cauchy) and
+    // the six field texts belong to the controls; the view below is pushed from Rust
+    // (`src/editor/material_editor/dispersion.rs`, from
+    // `pleochroma_editor::material_editor::dispersion`).
+    in-out property <int> disp-mode: 0;
+    in-out property <int> disp-kind: 2;
+    in-out property <string> disp-t0: "";
+    in-out property <string> disp-t1: "";
+    in-out property <string> disp-t2: "";
+    in-out property <string> disp-t3: "";
+    in-out property <string> disp-t4: "";
+    in-out property <string> disp-t5: "";
+    // The model combo's labels (`KIND_LABELS`) and the chosen model's formula line.
+    in property <[string]> disp-kind-options: [];
+    in property <string> disp-formula: "";
+    // The "Copy From" entries (`copy_options(kind)`); empty hides the combo.
+    in property <[string]> disp-copy-options: [];
+    // The live readout of the typed coefficients (`Readout::new`).
+    in property <[string]> disp-labels: [];
+    in property <[string]> disp-placeholders: [];
+    in property <[string]> disp-field-errors: [];
+    in property <string> disp-hint: "";
+    in property <string> disp-model-error: "";
+    in property <[string]> disp-warnings: [];
+    in property <bool> disp-valid: false;
+    in property <string> disp-n-d: "\u{2014}";
+    in property <string> disp-n-f: "\u{2014}";
+    in property <string> disp-n-c: "\u{2014}";
+    in property <string> disp-delta: "\u{2014}";
+    in property <string> disp-abbe: "\u{2014}";
+    in property <string> disp-curve: "";
+    in property <string> disp-curve-top: "";
+    in property <string> disp-curve-bottom: "";
+
+    // The Stone tab's Material Menu item opened the dialog on the material the Material list
+    // shows.
+    callback open-for-selection();
+    // Close was asked (the close button, Cancel, Escape or the backdrop): Rust asks before
+    // discarding unsaved edits.
+    callback close-requested();
+    // A preset template was picked in the combo.
+    callback template-chosen(int);
+    // Any field was edited: Rust re-reads the form and refreshes the checks and the red line.
+    callback edited();
+    // A body-color swatch was picked.
+    callback color-chosen(int);
+    callback save();
+    callback save-apply();
+    callback delete-requested();
+    // The confirmation card's buttons.
+    callback confirm-primary();
+    callback confirm-secondary();
+    callback confirm-cancel();
+    // The L*C*h editor's callbacks.
+    callback pick-open();
+    callback pick-edited(float, float, float);
+    callback pick-picked(color);
+    callback pick-axis-selected(int);
+    callback pick-apply();
+    callback pick-cancel();
+    // The Refractive Index Curve section's callbacks.
+    callback disp-edited();
+    callback disp-mode-chosen(int);
+    callback disp-kind-chosen(int);
+    callback disp-copied(string);
+}
+
+// The Gem Material Editor; mounted by `app.slint` while `MaterialEditorModel.open` and a design
+// is loaded. The desktop's dialog (`apps/pleochroma-cut/ui/components/material_editor_dialog.slint`)
+// in the browser's own components, with the same labels and rules.
+//
+// Simple and Advanced (`GuideModel.shows-advanced()`): the Simple interface keeps the
+// template, the name, the refractive index and dispersion sliders and the color; it hides the
+// birefringence slider, the crystal system, the optical character and the biaxial row. Their
+// values stay and still apply, and `AdvancedNote` says so when one is off its default.
+//
+// The Refractive Index Curve section (`RindexCurve`, under the sliders) switches between the
+// Simple sliders and a Sellmeier/Cauchy coefficient fit: its switch shows in Advanced mode or
+// while a material with coefficients is open, and the refractive index and dispersion sliders
+// are hidden while Coefficients is chosen.
+//
+// The Per-Axis Curves section (`PerAxisCurves`, under the classification) switches between the
+// main curve plus one constant birefringence and the curves of each ray typed as Sellmeier or
+// Cauchy coefficients; it shows for every non-isotropic material in Advanced mode or while a
+// material with curves is open.
+//
+// The Color Pattern section (`ColorPatternSection`) shows the material's zone strip with the
+// Add, Edit and Remove Pattern buttons, in every interface mode while the material has one.
+//
+// Keyboard: Escape asks before it discards edits, Return saves while Save is enabled, and Tab
+// walks every control.
+export component MaterialEditorDialog inherits Rectangle {
+    background: Theme.overlay-backdrop;
+
+    // A backdrop click asks before closing, like Cancel and Escape.
+    TouchArea {
+        clicked => {
+            key-scope.focus();
+            MaterialEditorModel.close-requested();
+        }
+    }
+
+    key-scope := FocusScope {
+        // Lies over the backdrop: a press must reach its TouchArea at the first click.
+        focus-on-click: false;
+        init => { self.focus(); }
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                MaterialEditorModel.close-requested();
+                return accept;
+            }
+            if event.text == Key.Return {
+                if MaterialEditorModel.can-save && !MaterialEditorModel.saving {
+                    MaterialEditorModel.save();
+                }
+                return accept;
+            }
+            if event.text == Key.Tab || event.text == Key.Backtab {
+                return reject;
+            }
+            accept
+        }
+
+        card := Rectangle {
+            width: min(440px, root.width - 16px);
+            height: min(content.preferred-height, root.height - 16px);
+            x: (root.width - self.width) / 2;
+            y: (root.height - self.height) / 2;
+            background: Theme.surface-dialog;
+            border-radius: Theme.radius-md;
+            border-width: 1px;
+            border-color: Theme.border-dialog;
+            drop-shadow-blur: 24px;
+            drop-shadow-color: Theme.modal-shadow;
+            clip: true;
+
+            // Swallows clicks so they never fall through to the backdrop.
+            TouchArea {}
+
+            content := VerticalLayout {
+                padding: 16px;
+                spacing: 12px;
+
+                // Header.
+                HorizontalLayout {
+                    spacing: 8px;
+                    Text {
+                        horizontal-stretch: 1;
+                        text: "Gem Material Editor";
+                        font-size: 14px;
+                        font-weight: 700;
+                        color: Theme.text-primary;
+                        vertical-alignment: center;
+                    }
+                    TipButton {
+                        text: "Close";
+                        hint: "Close the material editor. It asks first if there are unsaved edits.";
+                        enabled: GuideModel.allows-design-settings();
+                        clicked => { MaterialEditorModel.close-requested(); }
+                    }
+                }
+
+                Rectangle { height: 1px; background: Theme.border-subtle; }
+
+                // Scrollable body: the card is capped at the window height and whatever does
+                // not fit scrolls here, so the header and the buttons stay reachable.
+                body := ScrollView {
+                    vertical-stretch: 1;
+                    content-width: self.visible-width;
+                    preferred-height: body-col.preferred-height;
+
+                    body-col := VerticalLayout {
+                        spacing: 12px;
+                        // Clear of the scrollbar, which overlays the right edge of the content.
+                        padding-right: 16px;
+
+                        // Load Preset Template and Material Name.
+                        HorizontalLayout {
+                            spacing: 10px;
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                min-width: 0px;
+                                spacing: 4px;
+                                Caption {
+                                    text: "Load Preset Template:";
+                                    hint: "Fill in every optical value from a well-known gem, then change what you like. Pick Custom to start from the values as they are.";
+                                }
+                                ComboBox {
+                                    min-width: 0px;
+                                    enabled: GuideModel.allows-design-settings();
+                                    model: MaterialEditorModel.template-options;
+                                    current-index <=> MaterialEditorModel.template-index;
+                                    accessible-label: "Preset Template";
+                                    accessible-description: "Pick a gem to start from.";
+                                    selected => { MaterialEditorModel.template-chosen(self.current-index); }
+                                }
+                            }
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                min-width: 0px;
+                                spacing: 4px;
+                                Caption {
+                                    text: "Material Name:";
+                                    hint: "The name this material is saved under. It cannot be empty, and it cannot be the name of a built-in material.";
+                                }
+                                LineEdit {
+                                    min-width: 0px;
+                                    enabled: GuideModel.allows-design-settings();
+                                    text <=> MaterialEditorModel.name-text;
+                                    placeholder-text: "Enter a name";
+                                    accessible-label: "Material Name";
+                                    accessible-description: "Type the name to save the material under.";
+                                    edited => { MaterialEditorModel.edited(); }
+                                    accepted => { MaterialEditorModel.save(); }
+                                    property <int> claim-probe: AppModel.focus-probe;
+                                    changed claim-probe => { if self.has-focus { AppModel.answer-text-focus(); } }
+                                    changed has-focus => { AppModel.report-text-focus(self.has-focus); }
+                                }
+                            }
+                        }
+                        if MaterialEditorModel.template-index != 0: Text {
+                            text: MaterialEditorModel.templates-note;
+                            font-size: 10px;
+                            color: Theme.text-muted;
+                            wrap: word-wrap;
+                            accessible-role: AccessibleRole.text;
+                        }
+
+                        // The optics sliders. The refractive index and dispersion sliders are
+                        // hidden in the Coefficients mode of the Refractive Index Curve
+                        // section; their values then follow that section's readout.
+                        VerticalLayout {
+                            spacing: 10px;
+                            if MaterialEditorModel.disp-mode == 0 : OpticsSlider {
+                                label: "Refractive Index (nd):";
+                                hint: "Refractive index n_d: how strongly the stone bends light, measured for yellow light. Gems are typically 1.4 to 2.7; this editor allows up to 3.2 for rare high-index materials. See the glossary.";
+                                value-text: "" + Math.round(MaterialEditorModel.refractive-index * 1000.0) / 1000.0;
+                                minimum: 1.30;
+                                maximum: 3.20;
+                                step: 0.001;
+                                enabled: GuideModel.allows-design-settings();
+                                value <=> MaterialEditorModel.refractive-index;
+                                changed(value) => { MaterialEditorModel.edited(); }
+                            }
+                            if MaterialEditorModel.disp-mode == 0 : OpticsSlider {
+                                label: "Dispersion (Fire \u{394}nF-C):";
+                                hint: "Dispersion: how much the stone spreads white light into colors, which is its fire. Typically 0.005 to 0.03 (diamond 0.0256, moissanite 0.0635; rutile reaches 0.207). See the glossary.";
+                                value-text: "" + Math.round(MaterialEditorModel.dispersion * 10000.0) / 10000.0;
+                                minimum: 0.000;
+                                maximum: 0.210;
+                                step: 0.0005;
+                                enabled: GuideModel.allows-design-settings();
+                                value <=> MaterialEditorModel.dispersion;
+                                changed(value) => { MaterialEditorModel.edited(); }
+                            }
+                            if GuideModel.shows-advanced(): OpticsSlider {
+                                label: MaterialEditorModel.birefringence-label;
+                                hint: MaterialEditorModel.birefringence-hint;
+                                value-text: "" + Math.round(MaterialEditorModel.birefringence * 1000.0) / 1000.0;
+                                minimum: -0.050;
+                                maximum: 0.100;
+                                step: 0.001;
+                                enabled: GuideModel.allows-design-settings();
+                                value <=> MaterialEditorModel.birefringence;
+                                changed(value) => { MaterialEditorModel.edited(); }
+                            }
+                        }
+                        // The Refractive Index Curve section: the Simple sliders above, or a
+                        // Sellmeier/Cauchy coefficient fit with its live readout and curve.
+                        RindexCurve {
+                            mode <=> MaterialEditorModel.disp-mode;
+                            kind <=> MaterialEditorModel.disp-kind;
+                            t0 <=> MaterialEditorModel.disp-t0; t1 <=> MaterialEditorModel.disp-t1;
+                            t2 <=> MaterialEditorModel.disp-t2; t3 <=> MaterialEditorModel.disp-t3;
+                            t4 <=> MaterialEditorModel.disp-t4; t5 <=> MaterialEditorModel.disp-t5;
+                            kind-options: MaterialEditorModel.disp-kind-options;
+                            formula: MaterialEditorModel.disp-formula;
+                            copy-options: MaterialEditorModel.disp-copy-options;
+                            labels: MaterialEditorModel.disp-labels;
+                            placeholders: MaterialEditorModel.disp-placeholders;
+                            field-errors: MaterialEditorModel.disp-field-errors;
+                            hint: MaterialEditorModel.disp-hint;
+                            model-error: MaterialEditorModel.disp-model-error;
+                            warnings: MaterialEditorModel.disp-warnings;
+                            valid: MaterialEditorModel.disp-valid;
+                            n-d: MaterialEditorModel.disp-n-d; n-f: MaterialEditorModel.disp-n-f;
+                            n-c: MaterialEditorModel.disp-n-c; delta: MaterialEditorModel.disp-delta;
+                            abbe: MaterialEditorModel.disp-abbe; curve: MaterialEditorModel.disp-curve;
+                            curve-top: MaterialEditorModel.disp-curve-top;
+                            curve-bottom: MaterialEditorModel.disp-curve-bottom;
+                            mode-chosen(mode) => { MaterialEditorModel.disp-mode-chosen(mode); }
+                            kind-chosen(index) => { MaterialEditorModel.disp-kind-chosen(index); }
+                            copied(name) => { MaterialEditorModel.disp-copied(name); }
+                            edited => { MaterialEditorModel.disp-edited(); }
+                        }
+
+                        // The crystal classification (Advanced).
+                        if GuideModel.shows-advanced(): HorizontalLayout {
+                            spacing: 10px;
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                min-width: 0px;
+                                spacing: 4px;
+                                Caption {
+                                    text: "Crystal System:";
+                                    hint: "The crystal family of the stone, which decides how many directions it can split light in. Cubic stones are single refracting; the others are doubly refracting. See the glossary.";
+                                }
+                                ComboBox {
+                                    min-width: 0px;
+                                    enabled: GuideModel.allows-design-settings();
+                                    model: MaterialEditorModel.crystal-system-options;
+                                    current-index <=> MaterialEditorModel.crystal-system-index;
+                                    accessible-label: "Crystal System";
+                                    accessible-description: "Pick the crystal system of the material.";
+                                    selected => { MaterialEditorModel.edited(); }
+                                }
+                            }
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                min-width: 0px;
+                                spacing: 4px;
+                                Caption {
+                                    text: "Optical Character:";
+                                    hint: "How the stone splits light. Isotropic: it does not. Uniaxial: one special direction. Biaxial: two. The plus or minus sign says which of the two rays is slower. See the glossary.";
+                                }
+                                ComboBox {
+                                    min-width: 0px;
+                                    enabled: GuideModel.allows-design-settings();
+                                    model: MaterialEditorModel.optical-character-options;
+                                    current-index <=> MaterialEditorModel.optical-character-index;
+                                    accessible-label: "Optical Character";
+                                    accessible-description: "Pick the optical character of the material.";
+                                    selected => { MaterialEditorModel.edited(); }
+                                }
+                            }
+                        }
+                        if GuideModel.shows-advanced() && MaterialEditorModel.optical-character-index >= 3: OpticsSlider {
+                            label: "Biaxial n\u{03b2} \u{2212} n\u{03b1}:";
+                            hint: "For a biaxial stone: how far the middle refractive index sits above the lowest one. It must be above 0 and at most the birefringence.";
+                            value-text: "" + Math.round(MaterialEditorModel.biaxial-delta * 10000.0) / 10000.0;
+                            minimum: 0.0;
+                            maximum: Math.max(MaterialEditorModel.birefringence, 0.0001);
+                            step: 0.0005;
+                            enabled: GuideModel.allows-design-settings();
+                            value <=> MaterialEditorModel.biaxial-delta;
+                            changed(value) => { MaterialEditorModel.edited(); }
+                        }
+                        if MaterialEditorModel.name-collides: Text {
+                            text: "\"" + MaterialEditorModel.name-text + "\" is a built-in material name and cannot be used for a custom one.";
+                            font-size: 9px;
+                            font-weight: 600;
+                            color: Theme.accent-ruby;
+                            wrap: word-wrap;
+                            accessible-role: AccessibleRole.text;
+                        }
+                        // The Per-Axis Curves section: the Simple | Curves switch and the ray
+                        // curves of a non-isotropic material; isotropic materials hide it.
+                        PerAxisCurves {
+                            character-index: MaterialEditorModel.optical-character-index;
+                        }
+
+                        if !GuideModel.shows-advanced() && MaterialEditorModel.advanced-in-use: AdvancedNote {}
+
+                        // The Color Pattern section: the zone strip, the summary and the
+                        // buttons that open the Color Pattern window.
+                        if ColorPatternSectionModel.state != 4: ColorPatternSection {}
+
+                        // Color: the body-color swatches and the free color picker.
+                        VerticalLayout {
+                            spacing: 8px;
+                            VerticalLayout {
+                                spacing: 6px;
+                                Rectangle {
+                                    height: swatches-caption.preferred-height;
+                                    Tooltip { TooltipText { text: @markdown("The color of the stone body and how much light it lets through. Pick a swatch, or use Pick below for any color."); } }
+                                    swatches-caption := Text {
+                                        text: "Gem Body Color & Transmission:";
+                                        font-size: 11px;
+                                        font-weight: 600;
+                                        color: Theme.text-secondary;
+                                    }
+                                }
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    ColorSwatch {
+                                        label: "Clear";
+                                        hint: "No body color: a colorless stone.";
+                                        fill: MaterialEditorModel.color-index == 0 ? Theme.swatch-clear : Theme.swatch-clear-off;
+                                        ink: MaterialEditorModel.color-index == 0 ? Theme.text-on-accent : Theme.text-secondary;
+                                        chosen: MaterialEditorModel.color-index == 0;
+                                        enabled: GuideModel.allows-design-settings();
+                                        picked => { MaterialEditorModel.color-chosen(0); }
+                                    }
+                                    ColorSwatch {
+                                        label: "Blue";
+                                        hint: "A sapphire blue body color.";
+                                        fill: #1e40af;
+                                        edge: #1d4ed8;
+                                        chosen: MaterialEditorModel.color-index == 1;
+                                        enabled: GuideModel.allows-design-settings();
+                                        picked => { MaterialEditorModel.color-chosen(1); }
+                                    }
+                                    ColorSwatch {
+                                        label: "Red";
+                                        hint: "A ruby red body color.";
+                                        fill: #be123c;
+                                        edge: #e11d48;
+                                        chosen: MaterialEditorModel.color-index == 2;
+                                        enabled: GuideModel.allows-design-settings();
+                                        picked => { MaterialEditorModel.color-chosen(2); }
+                                    }
+                                    ColorSwatch {
+                                        label: "Green";
+                                        hint: "An emerald green body color.";
+                                        fill: #047857;
+                                        edge: #059669;
+                                        chosen: MaterialEditorModel.color-index == 3;
+                                        enabled: GuideModel.allows-design-settings();
+                                        picked => { MaterialEditorModel.color-chosen(3); }
+                                    }
+                                    ColorSwatch {
+                                        label: "Violet";
+                                        hint: "A tanzanite violet body color.";
+                                        fill: #6b21a8;
+                                        edge: #7c3aed;
+                                        chosen: MaterialEditorModel.color-index == 4;
+                                        enabled: GuideModel.allows-design-settings();
+                                        picked => { MaterialEditorModel.color-chosen(4); }
+                                    }
+                                    ColorSwatch {
+                                        label: "Yellow";
+                                        hint: "A canary yellow body color.";
+                                        fill: #b45309;
+                                        edge: #d97706;
+                                        chosen: MaterialEditorModel.color-index == 5;
+                                        enabled: GuideModel.allows-design-settings();
+                                        picked => { MaterialEditorModel.color-chosen(5); }
+                                    }
+                                    ColorSwatch {
+                                        label: "Pink";
+                                        hint: "A pink spinel body color.";
+                                        fill: #be185d;
+                                        edge: #db2777;
+                                        chosen: MaterialEditorModel.color-index == 6;
+                                        enabled: GuideModel.allows-design-settings();
+                                        picked => { MaterialEditorModel.color-chosen(6); }
+                                    }
+                                    ColorSwatch {
+                                        label: "Teal";
+                                        hint: "A teal body color, like blue zircon.";
+                                        fill: #0891b2;
+                                        edge: #06b6d4;
+                                        chosen: MaterialEditorModel.color-index == 7;
+                                        enabled: GuideModel.allows-design-settings();
+                                        picked => { MaterialEditorModel.color-chosen(7); }
+                                    }
+                                    ColorSwatch {
+                                        label: "Amber";
+                                        hint: "An amber topaz body color.";
+                                        fill: #d97706;
+                                        edge: #f59e0b;
+                                        chosen: MaterialEditorModel.color-index == 8;
+                                        enabled: GuideModel.allows-design-settings();
+                                        picked => { MaterialEditorModel.color-chosen(8); }
+                                    }
+                                    // "Keep", drawn while the dialog holds a color that no
+                                    // swatch stands for: the saved one or the picked one.
+                                    if MaterialEditorModel.keep-offered: ColorSwatch {
+                                        label: "Keep";
+                                        hint: MaterialEditorModel.keep-hint;
+                                        fill: Theme.swatch-keep;
+                                        ink: MaterialEditorModel.color-index == 9 ? Theme.text-primary : Theme.text-secondary;
+                                        chosen: MaterialEditorModel.color-index == 9;
+                                        enabled: GuideModel.allows-design-settings();
+                                        picked => { MaterialEditorModel.color-chosen(9); }
+                                    }
+                                }
+                            }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                alignment: start;
+                                TipButton {
+                                    text: "Pick...";
+                                    hint: "Open the color editor: choose the tone, saturation and hue of the body color for a stone of this size (of each direction, for a material that shows two or three colors). Saving keeps the full color, not just the closest swatch.";
+                                    enabled: GuideModel.allows-design-settings();
+                                    clicked => { MaterialEditorModel.pick-open(); }
+                                }
+                                Text {
+                                    horizontal-stretch: 1;
+                                    text: "Swatches and previews show the color at 7 mm; it deepens in a larger stone.";
+                                    font-size: 9px;
+                                    color: Theme.text-muted;
+                                    vertical-alignment: center;
+                                    wrap: word-wrap;
+                                    accessible-role: AccessibleRole.text;
+                                }
+                            }
+                        }
+                        if MaterialEditorModel.picker-open: LchEditor {
+                            enabled: GuideModel.allows-design-settings();
+                            apply-hint: "Use this color for the material. Save the material to keep it.";
+                            tone <=> MaterialEditorModel.lch-tone;
+                            chroma <=> MaterialEditorModel.lch-chroma;
+                            hue <=> MaterialEditorModel.lch-hue;
+                            swatches: MaterialEditorModel.lch-swatches;
+                            swatch-labels: MaterialEditorModel.lch-swatch-labels;
+                            badge-text: MaterialEditorModel.lch-badge-text;
+                            reachable: MaterialEditorModel.lch-reachable;
+                            has-solution: MaterialEditorModel.lch-has-solution;
+                            axis-labels: MaterialEditorModel.lch-axis-labels;
+                            axis-captions: MaterialEditorModel.lch-axis-captions;
+                            axis-hints: MaterialEditorModel.lch-axis-hints;
+                            axis-colors: MaterialEditorModel.lch-axis-colors;
+                            axis-active <=> MaterialEditorModel.lch-axis-active;
+                            edited-color: MaterialEditorModel.lch-edited-color;
+                            can-save-variant: false;
+                            axis-selected(row) => { MaterialEditorModel.pick-axis-selected(row); }
+                            edited(l, c, h) => { MaterialEditorModel.pick-edited(l, c, h); }
+                            picked(c) => { MaterialEditorModel.pick-picked(c); }
+                            applied => { MaterialEditorModel.pick-apply(); }
+                            cancelled => { MaterialEditorModel.pick-cancel(); }
+                        }
+                    }
+                }
+
+                // Why Save and Save & Apply are unavailable.
+                if MaterialEditorModel.block-reason != "": Text {
+                    text: MaterialEditorModel.block-reason;
+                    font-size: 10px;
+                    font-weight: 700;
+                    color: Theme.danger;
+                    wrap: word-wrap;
+                    accessible-role: AccessibleRole.text;
+                }
+                if MaterialEditorModel.save-note != "": Text {
+                    text: MaterialEditorModel.save-note;
+                    font-size: 10px;
+                    color: Theme.accent-amber;
+                    wrap: word-wrap;
+                    accessible-role: AccessibleRole.text;
+                }
+
+                Rectangle { height: 1px; background: Theme.border-subtle; }
+
+                // Action buttons.
+                HorizontalLayout {
+                    spacing: 8px;
+                    if MaterialEditorModel.can-delete: delete-button := TipButton {
+                        text: "Delete";
+                        hint: "Delete this custom material for good. You are asked to confirm first.";
+                        enabled: !MaterialEditorModel.saving && GuideModel.allows-design-settings();
+                        clicked => { MaterialEditorModel.delete-requested(); }
+                    }
+                    cancel-button := TipButton {
+                        text: "Cancel";
+                        hint: "Close the editor. It asks first if there are unsaved edits.";
+                        enabled: GuideModel.allows-design-settings();
+                        clicked => { MaterialEditorModel.close-requested(); }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                    save-button := TipButton {
+                        text: "Save";
+                        hint: MaterialEditorModel.can-save ? "Save this material without changing the material in the live render." : MaterialEditorModel.block-reason;
+                        enabled: MaterialEditorModel.can-save && !MaterialEditorModel.saving && GuideModel.allows-design-settings();
+                        clicked => { MaterialEditorModel.save(); }
+                    }
+                    apply-button := TipButton {
+                        text: "Save & Apply";
+                        hint: MaterialEditorModel.can-save ? "Save this material and use it in the live render." : MaterialEditorModel.block-reason;
+                        primary: true;
+                        enabled: MaterialEditorModel.can-save && !MaterialEditorModel.saving && GuideModel.allows-design-settings();
+                        clicked => { MaterialEditorModel.save-apply(); }
+                    }
+                }
+            }
+        }
+    }
+
+    // The confirmation card over this dialog: Delete Material, Overwrite Material, or Discard
+    // Changes? Its texts come from `pleochroma_editor::material_editor`'s text functions.
+    if MaterialEditorModel.confirm-open: ConfirmDialog {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+        heading: MaterialEditorModel.confirm-heading;
+        message: MaterialEditorModel.confirm-message;
+        primary-label: MaterialEditorModel.confirm-primary-label;
+        secondary-label: MaterialEditorModel.confirm-secondary-label;
+        primary => { MaterialEditorModel.confirm-primary(); }
+        secondary => { MaterialEditorModel.confirm-secondary(); }
+        cancel => { MaterialEditorModel.confirm-cancel(); }
+    }
+}

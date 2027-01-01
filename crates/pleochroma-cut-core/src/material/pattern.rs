@@ -36,6 +36,8 @@ mod typical;
 mod variant;
 
 #[cfg(test)]
+mod codec_tests;
+#[cfg(test)]
 mod test_support;
 #[cfg(test)]
 mod tests;
@@ -47,6 +49,7 @@ mod variant_tests;
 pub use apply::apply_color_pattern;
 pub use codec::{
     MAX_PATTERN_TEXT_BYTES, PatternCodecError, PatternInvalid, decode_pattern, encode_pattern,
+    known_keys,
 };
 pub(crate) use convert::usable_row;
 pub use convert::{

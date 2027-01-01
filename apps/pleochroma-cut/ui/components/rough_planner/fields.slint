@@ -1,6 +1,9 @@
 import { Theme } from "../../theme.slint";
 import { LineEdit } from "std-widgets.slint";
 import { TipBox } from "../tip_box.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
+import { KitPress } from "@pleochroma-kit/components/kit/press.slint";
+import { LiveText } from "../live_text.slint";
 
 // Caption above a form field, flush left (the shared `FieldCaption` centres its text). It
 // carries the field's tooltip.
@@ -11,7 +14,7 @@ export component FieldLabel inherits Rectangle {
 
     height: caption.preferred-height;
     min-width: 0px;
-    if root.hint != "": Tooltip { text: @markdown("\{root.hint}"); }
+    if root.hint != "": Tooltip { TooltipText { text: @markdown("\{root.hint}"); } }
     caption := Text {
         x: 0px;
         y: 0px;
@@ -25,85 +28,24 @@ export component FieldLabel inherits Rectangle {
     }
 }
 
-// A word-wrapped note sized to its own width. A wrapped `Text` in a layout reports only the
-// height of its first line, so this box computes the height the text needs.
-export component WrapText inherits Rectangle {
+// A wrapped note in the color of its level that a screen reader reads when it changes.
+export component NoteText inherits Rectangle {
     in property <string> text;
-    in property <length> font_size: 10px;
-    in property <int> font_weight: 400;
-    in property <color> text_color: Theme.text-secondary;
-    in property <TextHorizontalAlignment> alignment: TextHorizontalAlignment.left;
+    in property <int> level;   // 0 neutral, 1 good, 2 weak, 3 error
+    out property <color> ink: root.level == 3 ? Theme.danger
+        : (root.level == 2 ? Theme.accent-amber : (root.level == 1 ? Theme.success : Theme.text-secondary));
 
-    height: note.preferred-height;
+    height: level_note.preferred-height;
     min-width: 0px;
-    note := Text {
+    level_note := LiveText {
         x: 0px;
         y: 0px;
         width: parent.width;
         text: root.text;
-        font-size: root.font_size;
-        font-weight: root.font_weight;
-        color: root.text_color;
-        horizontal-alignment: root.alignment;
+        urgent: root.level == 3;
+        color: root.ink;
+        font-size: 11px;
         wrap: word-wrap;
-    }
-}
-
-// An expander chevron drawn with Path (never unicode glyphs).
-export component Chevron inherits Rectangle {
-    in property <bool> open: false;
-    in property <color> stroke_color: Theme.text-secondary;
-    width: 8px;
-    height: 8px;
-
-    if root.open: Path {
-        width: 100%;
-        height: 100%;
-        stroke: root.stroke_color;
-        stroke-width: 1.5px;
-        viewbox-x: 0;
-        viewbox-y: 0;
-        viewbox-width: 8;
-        viewbox-height: 8;
-        MoveTo { x: 1; y: 2; }
-        LineTo { x: 4; y: 6; }
-        LineTo { x: 7; y: 2; }
-    }
-
-    if !root.open: Path {
-        width: 100%;
-        height: 100%;
-        stroke: root.stroke_color;
-        stroke-width: 1.5px;
-        viewbox-x: 0;
-        viewbox-y: 0;
-        viewbox-width: 8;
-        viewbox-height: 8;
-        MoveTo { x: 2; y: 1; }
-        LineTo { x: 6; y: 4; }
-        LineTo { x: 2; y: 7; }
-    }
-}
-
-// The soft fade at the bottom edge of a scrolling area that has more below the fold: the cue
-// that a block cut off at the edge goes on. It takes no clicks. Put it over the scroll view
-// (the parent must be as large as the scroll view) and bind `more` to "content extends past
-// the bottom"; `tint` is the colour of the surface behind.
-export component ScrollFade inherits Rectangle {
-    in property <bool> more;
-    in property <color> tint: Theme.bg-dark;
-
-    height: 34px;
-    visible: root.more;
-    background: @linear-gradient(180deg, root.tint.transparentize(1.0) 0%, root.tint 70%);
-
-    // A down chevron on the fade: a row cut at the edge now reads as "scroll for more", not
-    // as a clipped control.
-    Chevron {
-        x: (parent.width - self.width) / 2;
-        y: parent.height - self.height - 4px;
-        open: true;
-        stroke_color: Theme.text-secondary;
     }
 }
 
@@ -117,6 +59,8 @@ export component RoughField inherits VerticalLayout {
     in property <string> hint;
     in property <string> placeholder;
     in property <bool> editable: true;
+    // Why the field is greyed out, one plain sentence; shown instead of `hint` while it is.
+    in property <string> reason;
     in-out property <string> value;
     callback committed();
 
@@ -131,13 +75,14 @@ export component RoughField inherits VerticalLayout {
     FieldLabel { text: root.label; hint: root.hint; font_size: 10px; }
     TipBox {
         hint: root.hint;
+        reason: root.editable ? "" : root.reason;
         LineEdit {
             min-width: 0px;
             text <=> root.value;
             placeholder-text: root.placeholder;
             enabled: root.editable;
             accessible-label: root.label;
-            accessible-description: root.hint;
+            accessible-description: !root.editable && root.reason != "" ? root.reason : root.hint;
             edited(t) => { root.dirty = true; }
             accepted => {
                 if root.dirty {
@@ -171,7 +116,7 @@ export component ElidedText inherits Rectangle {
     min-width: 0px;
     min-height: root.font_size + 5px;
 
-    if root.tip && root.text != "": Tooltip { text: @markdown("\{root.text}"); }
+    if root.tip && root.text != "": Tooltip { TooltipText { text: @markdown("\{root.text}"); } }
 
     Text {
         width: parent.width;
@@ -190,9 +135,12 @@ export component ElidedText inherits Rectangle {
 // takes keyboard focus (Tab) and Space or Enter presses it.
 export component RoughPill inherits Rectangle {
     in property <string> text;
-    // One plain sentence: what the pill does, or why it cannot be pressed right now. Shown as
-    // the tooltip and read after the label.
+    // One plain sentence: what the pill does. Shown as the tooltip and read after the label.
     in property <string> hint;
+    // Why the pill is greyed out, one plain sentence; shown instead of `hint` while it is.
+    in property <string> reason;
+    // The pill is one of several choices or a switch: a screen reader then says on or off.
+    in property <bool> choice: false;
     in property <bool> active;
     in property <bool> enabled: true;
     // A pill that sits beside a 32 px text field takes the field's height (and its corner).
@@ -201,34 +149,23 @@ export component RoughPill inherits Rectangle {
 
     height: root.field_height ? 32px : 20px;
     border-radius: root.field_height ? Theme.radius-sm : 10px;
-    border-width: pill_focus.has-focus ? 2px : 1px;
+    border-width: press.held ? 2px : 1px;
     border-color: !root.enabled ? Theme.border-subtle
-        : (pill_focus.has-focus ? Theme.accent-cyan-hover
+        : (press.held ? Theme.accent-cyan-hover
             : (root.active ? Theme.accent-cyan : Theme.border-control));
-    // A disabled pill keeps muted text: the shared disabled colour is too faint on its fill.
+    // A disabled pill keeps muted text: the shared disabled color is too faint on its fill.
     background: !root.enabled ? Theme.bg-input
-        : (ta.has-hover ? Theme.surface-control-hover : Theme.surface-control);
+        : (press.has_hover ? Theme.surface-control-hover : Theme.surface-control);
 
     accessible-role: AccessibleRole.button;
     accessible-label: root.text;
-    accessible-description: root.hint;
+    accessible-description: press.said;
     accessible-enabled: root.enabled;
+    accessible-checkable: root.choice;
+    accessible-checked: root.choice && root.active;
     accessible-action-default => {
         if root.enabled {
             root.clicked();
-        }
-    }
-
-    if root.hint != "": Tooltip { text: @markdown("\{root.hint}"); }
-
-    pill_focus := FocusScope {
-        enabled: root.enabled;
-        key-pressed(event) => {
-            if event.text == Key.Space || event.text == Key.Return {
-                root.clicked();
-                return accept;
-            }
-            return reject;
         }
     }
 
@@ -244,30 +181,13 @@ export component RoughPill inherits Rectangle {
             vertical-alignment: center;
         }
     }
-    ta := TouchArea {
+    // A choice takes the keyboard on a click, a plain button does not.
+    press := KitPress {
         enabled: root.enabled;
-        mouse-cursor: root.enabled ? pointer : default;
-        clicked => { root.clicked(); }
+        hint: root.hint;
+        reason: root.reason;
+        takes_click: root.choice;
+        pressed => { root.clicked(); }
     }
 }
 
-// A left-pointing chevron ("back"), drawn with Path.
-export component BackChevron inherits Rectangle {
-    in property <color> stroke_color: Theme.text-secondary;
-    width: 8px;
-    height: 8px;
-
-    Path {
-        width: 100%;
-        height: 100%;
-        stroke: root.stroke_color;
-        stroke-width: 1.5px;
-        viewbox-x: 0;
-        viewbox-y: 0;
-        viewbox-width: 8;
-        viewbox-height: 8;
-        MoveTo { x: 6; y: 1; }
-        LineTo { x: 2; y: 4; }
-        LineTo { x: 6; y: 7; }
-    }
-}

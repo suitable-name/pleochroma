@@ -8,7 +8,7 @@
 //! frame therefore gives 128x72 and 320x180; the default 4:3 frame gives 128x96 and 320x240.
 //!
 //! The channels are the optional extra traces: Fire (`want_fire`) and the scintillation
-//! temporal term (`want_scintillation`, which needs the orbit pose).
+//! layer (`want_scintillation`, which needs the orbit pose).
 //!
 //! Run: `cargo bench -p pleochroma --bench diagnostic_image`.
 
@@ -38,7 +38,8 @@ fn pass(
     let planes = StandardGemCuts::standard_round_brilliant();
     let material = GemMaterial::diamond();
     let pose = [0.60_f32, 0.45, 2.4];
-    let camera = Camera::new(pose[0], pose[1], pose[2], 42.0);
+    let camera =
+        Camera::new(pose[0], pose[1], pose[2], 42.0).expect("a fixed pose is a valid camera");
     let environment = LightingPreset::IsoHemisphere.studio(1.0, 0.85, 0.95);
     let evaluate = || {
         let request = OpticalImageRequest {

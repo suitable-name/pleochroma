@@ -1,20 +1,29 @@
-//! [`run_remote_batch`]: dispatching one `RenderRequest` to a remote worker, with the
+//! [`run_remote_batch`]: dispatching one `RenderRequest` to the coordinator, with the
 //! export-side liveness and cancellation timeouts.
 //!
 //! # Timeouts and liveness
 //!
-//! [`run_remote_batch`] polls its channel with the same two-tier deadline the connection thread
-//! applies to the socket. The lane does nothing else while it waits, so `last_update` is always
-//! fresh. The first wait gets the longer [`FIRST_EVENT_TIMEOUT`] because a coarse worker cadence
-//! can make it slower than later waits.
+//! The lane does nothing but wait, so a message is handled as soon as it arrives. The deadlines
+//! are those of [`ReplyWatch`]. Bytes of a picture or an upload that move are a sign of life
+//! (`ExportDispatch::last_transfer`), so a slow line is not silence.
 
-use super::super::{capability::RemoteCapability, rate::remote_request_rate};
-use crate::bridge::remote::remote_render::{self, RemoteRenderRequest, RemoteUpdate};
-use pleochroma_net::{SceneState, client::Accumulator};
+use super::super::{
+    capability::RemoteCapability,
+    rate::remote_request_rate,
+    reply_watch::{Overdue, ReplyWatch, is_sign_of_life},
+};
+use crate::{
+    bridge::{
+        export_thread::batch::LaneStop,
+        remote::remote_render::{self, ExportDispatch, RemoteRenderRequest, RemoteUpdate},
+    },
+    settings::WorkerSettings,
+};
+use pleochroma_net::{SceneState, client::Accumulator, messages::RenderCapability};
 use std::{
     sync::{
         Arc, Mutex, PoisonError,
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        atomic::{AtomicU32, Ordering},
         mpsc::{self, RecvTimeoutError},
     },
     time::{Duration, Instant},
@@ -23,53 +32,6 @@ use std::{
 /// The next request id. Consecutive chunks reuse one parked socket, so ids must differ to tell
 /// a late reply to the previous chunk from the current one.
 static NEXT_REQUEST_ID: AtomicU32 = AtomicU32::new(1);
-
-/// Idle limit once a dispatch has seen an update. Without it a worker that accepted a request
-/// and went silent would hang the whole remote lane. Kept separate from the connection's
-/// constant of the same value because this is a one-shot dispatch.
-///
-/// Applies after the first [`RemoteUpdate`]; see [`FIRST_EVENT_TIMEOUT`] before it.
-pub(super) const LIVENESS_TIMEOUT: Duration = Duration::from_secs(8);
-
-/// Idle limit before the first [`RemoteUpdate`] of a dispatch.
-///
-/// # Why the first wait needs a longer grace
-///
-/// A calibration probe at 4K can legitimately take longer than [`LIVENESS_TIMEOUT`] to report
-/// while still computing, so it must not be taken for a silent worker.
-pub(super) const FIRST_EVENT_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// The slowest link assumed when budgeting one full-resolution `FRAME`: 4 MiB/s (~34 Mbit/s).
-/// It only sizes the allowance; a dead worker is still detected, at most `frame_bytes / this`
-/// later.
-const MIN_ASSUMED_LINK_BYTES_PER_SEC: u64 = 4 * 1024 * 1024;
-
-/// Extra wait allowed while one `frame_bytes` payload is in flight.
-///
-/// The connection reports a `FRAME` only after the whole payload is read, so nothing reaches
-/// the channel during a large transfer. Without this allowance a slow 4K transfer would look
-/// like a silent worker.
-pub(super) const fn transfer_allowance(frame_bytes: u64) -> Duration {
-    Duration::from_secs(frame_bytes.div_ceil(MIN_ASSUMED_LINK_BYTES_PER_SEC))
-}
-
-/// The idle deadline for a wait on `rx`: the base deadline plus the [`transfer_allowance`] for
-/// one full-resolution `FRAME` of `frame_bytes`.
-pub(in crate::bridge::export_thread) const fn liveness_deadline(
-    seen_first_update: bool,
-    frame_bytes: u64,
-) -> Duration {
-    let base = if seen_first_update {
-        LIVENESS_TIMEOUT
-    } else {
-        FIRST_EVENT_TIMEOUT
-    };
-    base.saturating_add(transfer_allowance(frame_bytes))
-}
-
-/// How long to wait for the worker's `DONE { cancelled: true }` after a cancel is sent. A
-/// worker that never confirms must not hang the export.
-pub(in crate::bridge::export_thread) const CANCEL_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The first and latest progress reports of one dispatch, which bound a plain worker's rate
 /// (see [`remote_request_rate`]).
@@ -112,145 +74,496 @@ impl ProgressSpan {
     }
 }
 
-/// Runs one `RenderRequest` against `capability.worker` for samples `[first_sample,
-/// first_sample + samples)` at `width x height`, blocking until it finishes, fails, or `cancel`
-/// is observed. On cancel it sends the cancel and waits for the worker's confirmation.
-///
-/// `accumulator` is shared so the caller can read its progress from another thread while this
-/// call runs.
-///
-/// Returns `(samples_done, cancelled, error, rate)`. `samples_done` is the valid prefix the
-/// accumulator holds, however this ended. `error` is set only for an outright failure.
-///
-/// `rate` is the worker's measured throughput (see `super::super::rate::remote_request_rate`).
-/// A coordinator is measured over the whole request, setup included. A plain worker is measured
-/// between its first and last progress reports, or over the whole request if it reported once.
-/// `None` when there was no `DONE` or nothing was traced.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "every argument is a distinct piece of one RenderRequest's own identity \
-              (worker capability, scene, sample range, resolution, the shared \
-              accumulator, cancellation) -- bundling them into a struct would just move \
-              the same count into field access, not reduce it, and `RemoteRenderRequest` \
-              already plays that role one level down in `bridge::remote::remote_render`"
-)]
+/// An export request can end independently of either side's delivered sample count.
+#[derive(Debug, PartialEq, Eq)]
+pub(in crate::bridge::export_thread) enum BatchEnd {
+    Complete,
+    /// This side stopped the request: the user cancelled, or the other lane failed the render.
+    UserCancelled,
+    RemoteAborted,
+    Failed(String),
+    /// The coordinator cannot do this request, now or later.
+    Refused(String),
+    /// The coordinator is of another kind than the caller believed; nothing was sent.
+    BackendChanged(Box<RemoteCapability>),
+}
+
+pub(in crate::bridge::export_thread) struct RemoteBatchOutcome {
+    /// A verified prefix for a plain worker, or the whole acknowledged coordinator chunk.
+    pub(in crate::bridge::export_thread) accepted: u32,
+    pub(in crate::bridge::export_thread) end: BatchEnd,
+    pub(in crate::bridge::export_thread) rate: Option<f64>,
+}
+
+const UPDATE_POLL: Duration = Duration::from_millis(100);
+
+/// Runs one export chunk and seals its accumulator before the lane can merge or retry it.
 pub(in crate::bridge::export_thread) fn run_remote_batch(
     capability: &RemoteCapability,
     scene: SceneState,
-    first_sample: u32,
-    samples: u32,
-    width: u32,
-    height: u32,
+    (first_sample, samples): (u32, u32),
+    (width, height): (u32, u32),
     accumulator: &Arc<Mutex<Accumulator>>,
-    cancel: &AtomicBool,
-) -> (u32, bool, Option<String>, Option<f64>) {
+    stop: LaneStop<'_>,
+    on_running: &dyn Fn(u32),
+) -> RemoteBatchOutcome {
+    let dispatch = Arc::new(ExportDispatch::new(capability.coordinator));
     let (tx, rx) = mpsc::channel::<RemoteUpdate>();
-    // Start of the whole-request span that the coordinator rate is measured over.
-    let request_sent_at = Instant::now();
-    let handle = remote_render::spawn_remote_render(
+    let started = Instant::now();
+    let request_id = NEXT_REQUEST_ID.fetch_add(1, Ordering::Relaxed);
+    // A request that fails before it is sent must not find the picture of the one before.
+    accumulator
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .begin_request(request_id);
+    let handle = remote_render::spawn_export_render(
         RemoteRenderRequest {
             worker: capability.worker.clone(),
-            request_id: NEXT_REQUEST_ID.fetch_add(1, Ordering::Relaxed),
-            scene,
+            request_id,
+            scene: Arc::new(scene),
             first_sample,
             samples,
             width,
             height,
-            // Exports and tilt videos (the only callers) are throughput work.
             intent: pleochroma_net::messages::RequestIntent::Batch,
             display_only: false,
         },
         Arc::clone(accumulator),
+        Arc::clone(&dispatch),
         move |update| {
             let _ = tx.send(update);
         },
     );
 
-    let mut span = ProgressSpan::default();
-    let mut cancel_sent = false;
-    // Set when the cancel is sent; idle polls then use `CANCEL_WAIT_TIMEOUT`.
-    let mut cancel_sent_at: Option<Instant> = None;
-    let mut last_update = Instant::now();
-    // Selects `FIRST_EVENT_TIMEOUT` until the first update arrives.
-    let mut first_update_seen = false;
-    // Size of one full-resolution `FRAME` at this request's dimensions.
-    let frame_bytes =
-        u64::from(width) * u64::from(height) * pleochroma_net::radiance::BYTES_PER_PIXEL as u64;
-    loop {
-        if !cancel_sent && cancel.load(Ordering::Relaxed) {
+    let mut watch = BatchWatch::new(started);
+    let end = loop {
+        if stop.raised() && watch.reply.cancel_once(Instant::now()) {
             handle.cancel();
-            cancel_sent = true;
-            cancel_sent_at = Some(Instant::now());
         }
-        match rx.recv_timeout(Duration::from_millis(100)) {
+        let update = match rx.recv_timeout(UPDATE_POLL) {
             Ok(update) => {
-                let received_at = Instant::now();
-                last_update = received_at;
-                first_update_seen = true;
-                match update {
-                    RemoteUpdate::Done { cancelled, .. } => {
-                        let samples_done = accumulator
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .samples_done();
-                        let rate = remote_request_rate(
-                            capability.coordinator,
-                            samples_done,
-                            received_at.saturating_duration_since(request_sent_at),
-                            span.advance(),
-                        );
-                        return (samples_done, cancelled, None, rate);
+                if let Some(running) = running_samples(&update, samples) {
+                    on_running(running);
+                }
+                Some(update)
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                break BatchEnd::Failed(
+                    "the connection to the coordinator ended unexpectedly".to_string(),
+                );
+            }
+            Err(RecvTimeoutError::Timeout) => None,
+        };
+        let (sent, moved) = (dispatch.dispatched_at(), dispatch.last_transfer());
+        if let Some(end) = watch.step(update, sent, moved, Instant::now()) {
+            break end;
+        }
+    };
+    let found = dispatch.take_found();
+    let end = judged(end, dispatch.refused(), found, &capability.worker);
+    let outcome = dispatch.seal(accumulator, |acc| {
+        let cancelled = stop.raised() || watch.reply.cancelled();
+        let delivered = acc.samples_done();
+        let acknowledged = acc.done_stats().map(|stats| stats.samples_done);
+        let (end, accepted) = accepted_result(
+            end,
+            cancelled,
+            capability.coordinator,
+            samples,
+            delivered,
+            acknowledged,
+        );
+        let rate = (end == BatchEnd::Complete)
+            .then(|| {
+                remote_request_rate(
+                    capability.coordinator,
+                    accepted,
+                    started.elapsed(),
+                    watch.span.advance(),
+                )
+            })
+            .flatten();
+        RemoteBatchOutcome {
+            accepted,
+            end,
+            rate,
+        }
+    });
+    drop(handle);
+    outcome
+}
+
+/// What a failed request means: a greeting of another kind is a changed backend, and a failure
+/// the connection knows to be final is a refusal.
+fn judged(
+    end: BatchEnd,
+    refused: bool,
+    found: Option<(RenderCapability, bool)>,
+    worker: &WorkerSettings,
+) -> BatchEnd {
+    let BatchEnd::Failed(message) = end else {
+        return end;
+    };
+    if let Some((render, zoning)) = found {
+        let capability = RemoteCapability::from_render(worker.clone(), &render, zoning);
+        return BatchEnd::BackendChanged(Box::new(capability));
+    }
+    if refused {
+        BatchEnd::Refused(message)
+    } else {
+        BatchEnd::Failed(message)
+    }
+}
+
+/// What a heartbeat says about a chunk of `samples`: never more than the chunk has.
+fn running_samples(update: &RemoteUpdate, samples: u32) -> Option<u32> {
+    match update {
+        RemoteUpdate::Progress { samples_done, .. } => Some((*samples_done).min(samples)),
+        _ => None,
+    }
+}
+
+struct BatchWatch {
+    reply: ReplyWatch,
+    span: ProgressSpan,
+}
+
+impl BatchWatch {
+    fn new(started: Instant) -> Self {
+        Self {
+            reply: ReplyWatch::new(started),
+            span: ProgressSpan::default(),
+        }
+    }
+
+    /// One pass of the wait: the message first, then the deadlines. A message that arrives in
+    /// the slice in which a deadline ends still counts.
+    fn step(
+        &mut self,
+        update: Option<RemoteUpdate>,
+        dispatched_at: Option<Instant>,
+        last_transfer: Option<Instant>,
+        now: Instant,
+    ) -> Option<BatchEnd> {
+        if let Some(end) = update.and_then(|update| self.observe(update, now)) {
+            return Some(end);
+        }
+        self.expired(dispatched_at, last_transfer, now)
+    }
+
+    fn expired(
+        &self,
+        dispatched_at: Option<Instant>,
+        last_transfer: Option<Instant>,
+        now: Instant,
+    ) -> Option<BatchEnd> {
+        self.reply
+            .overdue(dispatched_at, last_transfer, now)
+            .map(|overdue| match overdue {
+                Overdue::CancelUnanswered => BatchEnd::UserCancelled,
+                Overdue::NotSent(waited) => BatchEnd::Failed(format!(
+                    "the request could not be sent within {waited:.0?}"
+                )),
+                Overdue::Silent(silent) => {
+                    BatchEnd::Failed(format!("no answer for {silent:.0?}"))
+                }
+            })
+    }
+
+    fn observe(&mut self, update: RemoteUpdate, now: Instant) -> Option<BatchEnd> {
+        if is_sign_of_life(&update) {
+            self.reply.sign_of_life(now);
+        }
+        match update {
+            RemoteUpdate::Done {
+                cancelled: true, ..
+            } => Some(BatchEnd::RemoteAborted),
+            RemoteUpdate::Done {
+                cancelled: false, ..
+            } => Some(BatchEnd::Complete),
+            RemoteUpdate::Failed { message, .. } => Some(BatchEnd::Failed(message)),
+            RemoteUpdate::Unsupported { message, .. } => Some(BatchEnd::Refused(message)),
+            RemoteUpdate::Frame { samples_done, .. }
+            | RemoteUpdate::Progress { samples_done, .. } => {
+                self.span.note(now, samples_done);
+                None
+            }
+            _ => None,
+        }
+    }
+}
+
+pub(super) fn accepted_result(
+    end: BatchEnd,
+    user_cancelled: bool,
+    coordinator: bool,
+    samples: u32,
+    delivered: u32,
+    acknowledged: Option<u32>,
+) -> (BatchEnd, u32) {
+    if user_cancelled {
+        return (BatchEnd::UserCancelled, 0);
+    }
+    if end == BatchEnd::Complete && delivered == samples && acknowledged == Some(samples) {
+        return (BatchEnd::Complete, samples);
+    }
+    let end = if end == BatchEnd::Complete {
+        BatchEnd::Failed(format!(
+            "it delivered {delivered} of {samples} samples and did not confirm them"
+        ))
+    } else {
+        end
+    };
+    // A part of a plain worker's chunk is a verified prefix and is kept. A full chunk without
+    // its confirmation is not: the confirmation is what says that it is complete.
+    let accepted = if coordinator || delivered >= samples {
+        0
+    } else {
+        delivered
+    };
+    (end, accepted)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        super::super::{reply_watch::liveness_deadline, test_updates},
+        *,
+    };
+    use pleochroma_dispatch::SampleRange;
+
+    #[test]
+    fn cancellation_owner_determines_outcome_at_every_delivery_count() {
+        let range = SampleRange::new(33, 8).unwrap();
+        for coordinator in [false, true] {
+            for delivered in [0, 4, 8] {
+                let (end, count) = accepted_result(
+                    BatchEnd::RemoteAborted,
+                    false,
+                    coordinator,
+                    8,
+                    delivered,
+                    Some(delivered),
+                );
+                assert_eq!(end, BatchEnd::RemoteAborted);
+                assert_eq!(
+                    count,
+                    if coordinator || delivered == 8 {
+                        0
+                    } else {
+                        delivered
                     }
-                    RemoteUpdate::Failed { message, .. }
-                    | RemoteUpdate::Unsupported { message, .. } => {
-                        let acc = accumulator.lock().unwrap_or_else(PoisonError::into_inner);
-                        return (acc.samples_done(), false, Some(message), None);
-                    }
-                    RemoteUpdate::Frame { samples_done, .. }
-                    | RemoteUpdate::Progress { samples_done, .. } => {
-                        span.note(received_at, samples_done);
-                    }
-                    // Not terminal. The accumulator already holds every applied `Frame`.
-                    _ => {}
+                );
+                let missing = range.after_prefix(count);
+                assert_eq!(missing.first_sample(), 33 + count);
+                assert_eq!(missing.samples(), 8 - count);
+
+                for terminal in [BatchEnd::RemoteAborted, BatchEnd::Complete] {
+                    let result =
+                        accepted_result(terminal, true, coordinator, 8, delivered, Some(delivered));
+                    assert_eq!(result, (BatchEnd::UserCancelled, 0));
                 }
             }
-            // Nothing arrived in this poll.
-            Err(RecvTimeoutError::Timeout) => match cancel_sent_at {
-                Some(sent_at) if sent_at.elapsed() > CANCEL_WAIT_TIMEOUT => {
-                    // No confirmation: report the cancel with the samples completed so far.
-                    tracing::warn!(
-                        "remote render: worker never confirmed cancellation within \
-                         {CANCEL_WAIT_TIMEOUT:?} -- returning with samples completed so \
-                         far"
-                    );
-                    let acc = accumulator.lock().unwrap_or_else(PoisonError::into_inner);
-                    return (acc.samples_done(), true, None, None);
-                }
-                None if last_update.elapsed()
-                    > liveness_deadline(first_update_seen, frame_bytes) =>
-                {
-                    // Silent past the applicable deadline with no cancel: presume it dead.
-                    let message = format!(
-                        "worker silent for {:.0?} -- treating as failed",
-                        last_update.elapsed()
-                    );
-                    tracing::warn!("remote render: {message}");
-                    let acc = accumulator.lock().unwrap_or_else(PoisonError::into_inner);
-                    return (acc.samples_done(), false, Some(message), None);
-                }
-                // Still within the deadline: keep polling.
-                Some(_) | None => {}
-            },
-            Err(RecvTimeoutError::Disconnected) => {
-                // The worker thread ended without a terminal update, likely from a panic.
-                let acc = accumulator.lock().unwrap_or_else(PoisonError::into_inner);
-                return (
-                    acc.samples_done(),
+        }
+    }
+
+    #[test]
+    fn a_full_chunk_requires_the_matching_successful_acknowledgement() {
+        for coordinator in [false, true] {
+            assert_eq!(
+                accepted_result(BatchEnd::Complete, false, coordinator, 8, 8, Some(8)),
+                (BatchEnd::Complete, 8),
+            );
+            for (delivered, acknowledged) in [(0, Some(8)), (4, Some(4)), (8, Some(4)), (8, None)] {
+                let (end, accepted) = accepted_result(
+                    BatchEnd::Complete,
                     false,
-                    Some("remote render worker thread ended unexpectedly".to_string()),
-                    None,
+                    coordinator,
+                    8,
+                    delivered,
+                    acknowledged,
+                );
+                assert!(matches!(end, BatchEnd::Failed(_)));
+                assert_eq!(
+                    accepted,
+                    if coordinator || delivered == 8 {
+                        0
+                    } else {
+                        delivered
+                    }
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_closing_message_beats_the_deadline_of_the_same_pass() {
+        let sent = Instant::now();
+        let late = sent + liveness_deadline(false);
+        let step = |update: Option<RemoteUpdate>, now: Instant| {
+            BatchWatch::new(sent).step(update, Some(sent), None, now)
+        };
+
+        let done = RemoteUpdate::Done {
+            request_id: 1,
+            cancelled: false,
+        };
+        assert_eq!(step(Some(done), late), Some(BatchEnd::Complete));
+        let progress = RemoteUpdate::Progress {
+            request_id: 1,
+            samples_done: 1,
+            rows_done: 0,
+        };
+        assert_eq!(step(Some(progress), late), None);
+        let changed = RemoteUpdate::CapabilityChanged {
+            request_id: 1,
+            render: None,
+        };
+        assert!(matches!(
+            step(Some(changed), late),
+            Some(BatchEnd::Failed(_))
+        ));
+        assert!(matches!(step(None, late), Some(BatchEnd::Failed(_))));
+        let just_before = late.checked_sub(Duration::from_millis(1)).unwrap();
+        assert_eq!(step(None, just_before), None);
+    }
+
+    #[test]
+    fn a_final_failure_is_a_refusal() {
+        let worker = WorkerSettings::default();
+        let failed = || BatchEnd::Failed("x".to_owned());
+        assert_eq!(
+            judged(failed(), true, None, &worker),
+            BatchEnd::Refused("x".to_owned())
+        );
+        assert_eq!(judged(failed(), false, None, &worker), failed());
+        assert_eq!(
+            judged(BatchEnd::Complete, true, None, &worker),
+            BatchEnd::Complete
+        );
+        assert_eq!(
+            judged(BatchEnd::UserCancelled, true, None, &worker),
+            BatchEnd::UserCancelled
+        );
+        let now = Instant::now();
+        let unsupported = RemoteUpdate::Unsupported {
+            request_id: 1,
+            message: "x".to_owned(),
+        };
+        assert_eq!(
+            BatchWatch::new(now).observe(unsupported, now),
+            Some(BatchEnd::Refused("x".to_owned()))
+        );
+    }
+
+    #[test]
+    fn a_mismatched_greeting_becomes_a_capability() {
+        let worker = WorkerSettings::default();
+        let found = || {
+            let render = RenderCapability {
+                backend: pleochroma_net::messages::Backend::Coordinator {
+                    workers: 1,
+                    threads: 8,
+                    gpus: 0,
+                },
+                max_pixels: 9,
+                min_cadence_ms: 100,
+                hdr: true,
+            };
+            Some((render, true))
+        };
+        for refused in [false, true] {
+            let end = judged(BatchEnd::Failed("x".to_owned()), refused, found(), &worker);
+            let BatchEnd::BackendChanged(changed) = end else {
+                panic!("a changed backend, got {end:?}");
+            };
+            assert!(changed.coordinator && changed.hdr && changed.zoning);
+            assert_eq!(changed.max_pixels, 9);
+        }
+        assert_eq!(
+            judged(BatchEnd::Complete, false, found(), &worker),
+            BatchEnd::Complete
+        );
+    }
+
+    #[test]
+    fn transport_setup_cannot_consume_the_render_response_grace() {
+        let start = Instant::now();
+        let mut watch = BatchWatch::new(start);
+        let connected = start + Duration::from_secs(10);
+        let sent = connected + Duration::from_secs(15);
+        assert!(watch.expired(None, None, sent).is_none());
+        watch.observe(test_updates::connected(1), connected);
+        let reply = sent + Duration::from_secs(10);
+        assert!(watch.expired(Some(sent), None, reply).is_none());
+        watch.observe(
+            RemoteUpdate::Progress {
+                request_id: 1,
+                samples_done: 0,
+                rows_done: 0,
+            },
+            reply,
+        );
+        assert!(matches!(
+            watch.expired(Some(sent), None, reply + liveness_deadline(true)),
+            Some(BatchEnd::Failed(_))
+        ));
+        assert!(watch.reply.cancel_once(reply));
+        assert_eq!(
+            watch.expired(Some(sent), None, reply + Duration::from_secs(10)),
+            Some(BatchEnd::UserCancelled)
+        );
+    }
+
+    #[test]
+    fn a_heartbeat_reaches_the_shown_count() {
+        let progress = |samples_done| RemoteUpdate::Progress {
+            request_id: 1,
+            samples_done,
+            rows_done: 0,
+        };
+        for (update, expected) in [
+            (progress(0), Some(0)),
+            (progress(4499), Some(4499)),
+            (progress(4500), Some(4500)),
+            (progress(5000), Some(4500)),
+            (
+                RemoteUpdate::Frame {
+                    request_id: 1,
+                    samples_done: 4500,
+                },
+                None,
+            ),
+            (
+                RemoteUpdate::Preparing {
+                    request_id: 1,
+                    done: 0,
+                    total: 0,
+                },
+                None,
+            ),
+        ] {
+            assert_eq!(running_samples(&update, 4500), expected, "{update:?}");
+        }
+    }
+
+    #[test]
+    fn the_reasons_of_a_failed_request_are_clauses() {
+        let start = Instant::now();
+        let failed = |text: &str| Some(BatchEnd::Failed(text.to_owned()));
+        let watch = BatchWatch::new(start);
+        assert_eq!(
+            watch.expired(None, None, start + Duration::from_secs(45)),
+            failed("the request could not be sent within 45s")
+        );
+        assert_eq!(
+            watch.expired(Some(start), None, start + Duration::from_secs(30)),
+            failed("no answer for 30s")
+        );
+        let (end, _) = accepted_result(BatchEnd::Complete, false, false, 8, 4, Some(4));
+        assert_eq!(
+            Some(end),
+            failed("it delivered 4 of 8 samples and did not confirm them")
+        );
     }
 }

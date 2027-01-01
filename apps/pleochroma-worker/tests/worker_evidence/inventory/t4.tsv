@@ -1,0 +1,176 @@
+a401c64c5984168d	T4.1-P2	WK-040	no-lint-attributes-in-job-store	required	The job store carries no allow or expect attribute; map change and file I/O share one method on Inner
+d381adb471935e27	T4.1-P2	WK-041	job-store-files-within-limit	required	The job store is split so that no file has more than 800 lines
+d381adb471935e27	T4.1-P2	WK-041	recovery-has-focused-tests	required	The start-up recovery rule has its own focused test file
+379def2543615ffa	T4.1-P2	WK-042	newer-state-format-refuses-store	required	A state file of a newer format refuses the store and nothing of it is deleted
+379def2543615ffa	T4.1-P2	WK-042	newer-job-format-refuses-store	required	A job file of a newer format refuses the store and nothing of it is deleted
+379def2543615ffa	T4.1-P2	WK-042	refused-store-is-reported-in-status	required	With a refused store the server starts without durable jobs and the status says why
+379def2543615ffa	T4.1-P2	WK-042	invalid-current-file-is-quarantined	required	An invalid file of the current format is moved to quarantine with a warning and the job is skipped
+379def2543615ffa	T4.1-P2	WK-042	read-error-never-deletes-job	required	A transient read error on a state or job file does not delete the job or its picture
+379def2543615ffa	T4.1-P2	WK-042	done-job-keeps-picture	required	A Done record keeps its picture when its job file no longer validates
+379def2543615ffa	T4.1-P2	WK-042	only-unfinished-submissions-deleted	required	Recovery deletes only unfinished submissions: a job file without a state file and temporary files
+5d7ed9b92f3b7035	T4.1-P2	WK-043	job-slots-are-per-owner	required	Stored jobs are counted per owner so one owner cannot fill the slots of all others
+5d7ed9b92f3b7035	T4.1-P2	WK-043	stored-bytes-are-per-owner	required	Stored result bytes are accounted per owner
+5d7ed9b92f3b7035	T4.1-P2	WK-043	submission-evicts-own-oldest-finished	required	A submission over quota evicts the same owner's oldest terminal jobs instead of being refused
+5d7ed9b92f3b7035	T4.1-P2	WK-043	owners-scheduled-round-robin	required	Waiting jobs are claimed round-robin over the owners, not in global arrival order
+5d7ed9b92f3b7035	T4.1-P2	WK-043	byte-budget-enforced-on-landing	required	The stored byte budget holds when a result lands; a job over it ends with a clear note
+83fd70f6866ae982	T4.1-P2	WK-044	job-owns-hdr-map	required	A waiting job keeps its HDR map (hard link or copy) through cache eviction and restart
+83fd70f6866ae982	T4.1-P2	WK-044	job-map-removed-with-job	required	The job's own map file is removed together with the job
+83fd70f6866ae982	T4.1-P2	WK-044	job-map-charged-to-job-budget	required	The job's map counts against the job store byte budget and not against the asset cache
+db5852dea31a4888	T4.1-P2	WK-045	executor-panic-fails-only-that-job	required	A panic anywhere in running a job marks that job Failed with a plain sentence and logs it
+db5852dea31a4888	T4.1-P2	WK-045	executor-survives-panic	required	After a panicking job the executor goes on to run later jobs
+754809693c67971c	T4.1-P2	WK-046	decoded-registry-prunes-dead	required	The decoded-map registry drops all dead entries on every registration and does not grow without bound
+754809693c67971c	T4.1-P2	WK-046	held-set-is-bounded	required	The held-hash set is bounded: a hash leaves it when its file is evicted
+754809693c67971c	T4.1-P2	WK-046	registry-docs-name-map-id	required	Registry docs and comments say the GPU keys on the map id, not on the address
+20e21e0b994b7e88	T4.1-P2	WK-047	decoded-bytes-have-process-budget	required	All decoded HDR maps of a process stay within one byte budget
+20e21e0b994b7e88	T4.1-P2	WK-047	one-hash-decodes-once	required	Two concurrent requests for the same new map decode it only once
+20e21e0b994b7e88	T4.1-P2	WK-047	recent-maps-are-released	required	Recently used maps are released by age or budget instead of being kept forever
+afac5da9cbcbbe29	T4.1-P2	WK-048	stop-wakes-idle-executor	required	A stop raised just before the executor waits still wakes it, so shutdown meets its deadline
+3f3226b87881c7a5	T4.1-P3	WK-212	stop-interrupts-running-job	required	A stop ends the slice loop at once as interrupted and the job stays Running on disk
+3f3226b87881c7a5	T4.1-P3	WK-212	checkpoint-written-atomically	required	The accumulation and its sample count are written atomically every few slices and at the stop
+3f3226b87881c7a5	T4.1-P3	WK-212	recovery-resumes-from-checkpoint	required	Recovery continues a job from the stored sample count instead of sample 0
+582b7cbde0f78c77	T4.1-P3	WK-213	failed-cancel-write-changes-nothing	required	A cancel whose state write fails leaves memory and queue unchanged
+582b7cbde0f78c77	T4.1-P3	WK-213	failed-finish-write-is-retried	required	A failed state write at finish is marked and retried by housekeeping until it is on disk
+8917ea9ac1a3fc3a	T4.1-P3	WK-214	job-rename-syncs-directory	required	On Unix the job store syncs the parent directory after an atomic rename
+1d10440a8c53c875	T4.1-P3	WK-215	failure-note-is-plain-sentence	required	A failed job's note is the error sentence, not the Debug form of the error
+1d10440a8c53c875	T4.1-P3	WK-215	store-io-has-own-error-code	required	A job store I/O failure answers with its own error code, not JOB_STATE
+fd64ea76a64cf293	T4.1-P3	WK-216	submit-purges-expired-first	required	A submission purges expired jobs before it checks the limits
+fd64ea76a64cf293	T4.1-P3	WK-216	finished-job-triggers-purge	required	Expired jobs are purged after every finished job, not only when the queue is idle
+97cd06774526c943	T4.1-P3	WK-217	limits-checked-before-asset	required	An owner over its limit is refused before the HDR map is asked for or decoded
+341fa51f324cf4d7	T4.1-P3	WK-218	missing-cached-bytes-answer-need-asset	required	A map that is indexed but gone or corrupt answers NeedAsset instead of ASSET_FAILED
+4b9cb160294ce070	T4.1-P3	WK-219	declared-size-checked-on-registry-hit	required	A wrong declared map size is refused also when the map is already decoded
+061f08f73135a43e	T4.1-P3	WK-220	held-asset-bytes-are-shared	required	A request reuses the asset bytes a live job already holds instead of reading and hashing again
+061f08f73135a43e	T4.1-P3	WK-220	ensure-held-doc-matches	required	The doc of ensure_held says what the code reads
+987f23db2700d0b7	T4.1-P3	WK-221	job-replies-have-write-timeout	required	serve_job replies arm a write timeout so a peer that stops reading is dropped
+a8eff1defa283278	T4.1-P3	WK-222	cache-deletes-only-on-hash-mismatch	required	The asset cache deletes a file only on a verified hash mismatch, not on a read error
+a8eff1defa283278	T4.1-P3	WK-222	late-reader-keeps-fresh-file	required	A late reader does not remove a file or index entry that was written again meanwhile
+a8eff1defa283278	T4.1-P3	WK-222	cache-directory-single-process	required	A second process is refused a cache directory in use and leaves its temporary files alone
+a8eff1defa283278	T4.1-P3	WK-222	only-lowercase-names-indexed	required	Only lower-case asset names are indexed; other spellings are removed as foreign
+dd191bb2e1df46b8	T4.1-P3	WK-223	asset-wait-limit-holds-under-traffic	required	The asset wait deadline fires although the client keeps sending messages
+dd191bb2e1df46b8	T4.1-P3	WK-223	asset-heartbeat-holds-under-traffic	required	Heartbeats are written while waiting for an asset although the client keeps sending messages
+cad2278341e0c6cf	T4.1-P3	WK-224	held-asset-has-no-dead-fallback	required	HeldAsset holds its bytes directly and the unreachable cache fallback and answer are gone
+0c178008ed677c8f	T4.1-P3	WK-225	one-verified-asset-read	required	Assets and jobs read and map an uploaded payload through one function
+0c178008ed677c8f	T4.1-P3	WK-225	one-configured-location-rule	required	The asset and job folder settings resolve through one shared rule
+0c178008ed677c8f	T4.1-P3	WK-225	shared-test-support-fixtures	required	Scene fixture, unique HDR and temp-dir guard come from one test support module
+d0d97974182c73f0	T4.1-P3	WK-226	decoded-doc-names-map-id	required	The decoded-map docs say the GPU recognizes a map by its id
+d0d97974182c73f0	T4.1-P3	WK-226	fetch-doc-says-bytes-read	required	The fetch doc says the cached bytes are read
+d0d97974182c73f0	T4.1-P3	WK-226	config-docs-name-settings-tier	required	Both Configuration doc sections name the settings-file tier of the window build
+d0d97974182c73f0	T4.1-P3	WK-226	slice-doc-says-equal-up-to-rounding	required	The job run doc says the sliced render equals the one-shot render only up to rounding
+d0d97974182c73f0	T4.1-P3	WK-226	unparsable-env-value-is-logged	required	A set retention or cache size environment value that does not parse logs a warning
+7bfca13bbba901c3	T4.1-P3	WK-227	one-slice-buffer-per-job	required	A job allocates one slice buffer and reuses it for every slice
+4953ded21858e041	T4.1-P3	WK-228	two-slice-render-matches-one-shot	required	A render over at least two slices matches the one-shot render within tolerance
+4953ded21858e041	T4.1-P3	WK-228	stored-bytes-limit-tested	required	A test covers the max_stored_bytes refusal
+4953ded21858e041	T4.1-P3	WK-228	oversize-result-tested	required	A test covers finish_done with a result over the size limit
+4953ded21858e041	T4.1-P3	WK-228	persist-failure-tested	required	A test covers a failing state write
+4953ded21858e041	T4.1-P3	WK-228	newer-format-open-tested	required	A test covers opening a store with a newer state format
+4953ded21858e041	T4.1-P3	WK-228	evicted-asset-job-tested	required	A test covers a job whose asset left the cache
+4953ded21858e041	T4.1-P3	WK-228	test-temp-dirs-removed	required	Job tests remove their temporary directories through a drop guard
+4953ded21858e041	T4.1-P3	WK-228	second-claim-is-refused	required	claim_next refuses a second claim while a job is running
+4953ded21858e041	T4.1-P3	WK-228	unique-hdr-never-repeats	required	The unique test HDR tag is a counter that does not repeat
+37327942e3d923d4	T4.1-P3	WK-229	tray-code-has-own-module	required	Stone Shadow and Tray Reflection resolution live outside the decoded-map registry
+37327942e3d923d4	T4.1-P3	WK-229	render-job-is-private	required	render_job is private to the jobs module
+37327942e3d923d4	T4.1-P3	WK-229	dead-zoning-merge-removed	required	The dead zoning merge is gone and server jobs for zoned materials stay refused
+4edca93e292b26f9	T4.2-P2	WK-049	cancelled-cpu-share-discards-subbatch	required	A sub-batch whose CPU share never ran is discarded whole and not counted
+4edca93e292b26f9	T4.2-P2	WK-049	cancelled-cpu-share-leaves-split-ratio	required	A cancelled CPU share does not blend its wait time into the split ratio
+4edca93e292b26f9	T4.2-P2	WK-049	declined-gpu-with-cancelled-cpu-discards	required	When the GPU declines and the CPU share was cancelled, the batch is not reported complete
+88f4c58a99229fe0	T4.2-P2	WK-050	cancelled-probe-counts-two-samples	required	A cancelled third calibration probe returns Cancelled with only two samples consumed
+88f4c58a99229fe0	T4.2-P2	WK-050	cancelled-probe-caches-nothing	required	A cancelled calibration probe stores no split decision
+f24bd533ec52d5c2	T4.2-P2	WK-051	no-lint-attributes-in-render-core	required	render_core has no allow or expect attribute
+f24bd533ec52d5c2	T4.2-P2	WK-051	test-only-hybrid-trace-in-tests	required	The test-only hybrid_trace lives in the test module
+f24bd533ec52d5c2	T4.2-P2	WK-051	whitted-trace-private-to-render-core	superseded	whitted::trace is visible only inside render_core (withdrawn: other modules call it)
+7f3848ae6281c255	T4.2-P2	WK-052	thread-permits-have-own-module	required	The thread permit pool lives in render_core/permits.rs and mod.rs is within 800 lines
+7f3848ae6281c255	T4.2-P2	WK-052	render-core-tests-in-own-file	required	The inline render_core tests live in their own tests file
+7ce8ff17df5f30c5	T4.2-P2	WK-053	reword-fluorescence-comments	superseded	Reword the six code and doc comments that name fluorescence or UV lamps (withdrawn: comments are exempt)
+7ce8ff17df5f30c5	T4.2-P2	WK-053	bicolor-spelling-in-zoning-test	required	The test comment in serve/tests/zoning.rs spells bicolor
+6a98caaae1fdb8d1	T4.2-P3	WK-230	threads-limit-documented-per-process	required	The usage text says that --threads is per process
+6a98caaae1fdb8d1	T4.2-P3	WK-230	calibration-times-tracing-only	required	Calibration and split timing exclude the wait for CPU permits
+6a98caaae1fdb8d1	T4.2-P3	WK-230	gpu-only-decision-expires	required	A cached GPU-only decision is checked again at the first job after five minutes
+6a98caaae1fdb8d1	T4.2-P3	WK-230	calibration-is-single-flight	required	Two slots calibrating the same key at once run one calibration
+3ff6b32436816425	T4.2-P3	WK-231	calibration-key-is-stable-identity	required	Calibration is keyed on a stable adapter identity, not on a memory address
+3ff6b32436816425	T4.2-P3	WK-231	dropped-backend-clears-entries	superseded	The calibration entries of a dropped backend are removed (replaced by the stable adapter identity)
+3ff6b32436816425	T4.2-P3	WK-231	resolution-bucket-doc-matches	required	The resolution bucket doc describes the floor of the logarithm that the code takes
+6cd9cdb3f32f0b8f	T4.2-P3	WK-232	concurrent-passes-share-tile-store	required	Concurrent live passes of one render read and extend one shared tile store
+6cd9cdb3f32f0b8f	T4.2-P3	WK-232	other-scene-keeps-live-store	required	A pass for another scene does not drop the tile store of a render still running
+6cd9cdb3f32f0b8f	T4.2-P3	WK-232	unused-tile-store-is-released	required	The tile store is freed when its last connection ends or after an idle time
+6cd9cdb3f32f0b8f	T4.2-P3	WK-232	live-cache-doc-claims-no-stickiness	required	The module doc no longer claims that the coordinator assignment is sticky
+3588e62252430a7a	T4.2-P3	WK-233	trace-outcome-separates-cancel-and-refusal	required	CPU whitted tracing returns done, cancelled or refused with the reason
+3588e62252430a7a	T4.2-P3	WK-233	refused-trace-is-not-zero-frame	required	A refused trace reaches the caller as an error, not as a black frame or a cancel panic
+86cc5afbc7def2e1	T4.2-P3	WK-234	dropped-connection-reads-as-lost	required	I/O errors and timeouts while joining are reported as a lost connection
+86cc5afbc7def2e1	T4.2-P3	WK-234	version-text-only-for-incompatible	required	Only an incompatible answer advises updating both computers
+86cc5afbc7def2e1	T4.2-P3	WK-234	certificate-alert-shows-certificate-text	unconfirmed	A certificate alert, also on the first read after the TLS handshake, shows the certificate text
+8289060827032848	T4.2-P3	WK-235	backoff-resets-only-after-lasting-session	required	A session that closes right after registering does not reset the reconnect delay
+0661e985e30af107	T4.2-P3	WK-236	token-claim-tries-every-address	required	join --token claims at every listed coordinator address until one works
+349f24ca0e4e9248	T4.2-P3	WK-237	reconnected-slot-not-rendering	required	A slot that rejoins or waits does not show Rendering from an earlier large write
+349f24ca0e4e9248	T4.2-P3	WK-237	handshake-write-not-rendering	unconfirmed	The handshake flight right after a connect does not make an idle slot read Rendering
+349f24ca0e4e9248	T4.2-P3	WK-237	joined-address-doc-matches	required	The joined_address doc says the longest-joined slot is used
+349f24ca0e4e9248	T4.2-P3	WK-237	is-finished-doc-matches	required	The is_finished doc says slot threads may still run after the stop grace
+ac406c8324d77ba3	T4.2-P3	WK-238	finished-set-on-panic	required	A panic of the supervisor still marks the join as finished
+ac406c8324d77ba3	T4.2-P3	WK-238	panicked-slot-is-restarted	required	A panicked slot thread is logged and restarted
+ac406c8324d77ba3	T4.2-P3	WK-238	slot-threads-are-named	required	Slot threads carry the name join-slot-N
+6b3777b6fec5c6be	T4.2-P3	WK-239	cpu-cancel-checked-per-row	required	CPU path tracing checks cancel whenever a thread claims a row
+6b3777b6fec5c6be	T4.2-P3	WK-239	cancelled-cpu-trace-leaves-buffer	required	A cancelled CPU trace leaves the output buffer untouched
+ec98503429cb7160	T4.2-P3	WK-240	trace-prepared-once-per-request	required	Geometry and material preparation run once per request, not per sub-batch
+ec98503429cb7160	T4.2-P3	WK-240	trace-threads-kept-for-request	required	CPU worker threads are kept for the whole request instead of spawned per sub-batch
+77efd6534ea11d4d	T4.2-P3	WK-241	live-buffers-kept-per-connection	required	The two full-frame live pass buffers are kept per connection and reused
+c04bd6f643bbfe49	T4.2-P3	WK-242	test-only-trace-entries-in-test-support	required	trace_samples and trace_samples_with_gpu move to test support
+c04bd6f643bbfe49	T4.2-P3	WK-242	trace-docs-name-real-callers	required	The trace function docs name the callers and variants that exist
+c04bd6f643bbfe49	T4.2-P3	WK-242	panics-doc-names-unresolved-hdr	required	The Panics doc names the panic for an unresolved HDR map
+c04bd6f643bbfe49	T4.2-P3	WK-242	unreachable-split-code-removed	required	The unreachable GPU check in the split and the never-set cancel flags are gone
+c04bd6f643bbfe49	T4.2-P3	WK-242	test-only-split-helper-moved	required	The test-only hybrid_trace and its split doc comment leave the production file
+c04bd6f643bbfe49	T4.2-P3	WK-242	live-cache-doc-links-real-item	required	The live cache docs do not link a test-only item
+c04bd6f643bbfe49	T4.2-P3	WK-242	beam-doc-link-fixed	superseded	The doc link in beam.rs does not point at a test-only item (beam code removed)
+27d5a0cafd41d385	T4.2-P3	WK-243	one-scene-camera-constructor	required	Every tracing path builds the camera through one function
+27d5a0cafd41d385	T4.2-P3	WK-243	one-gpu-scene-ref-constructor	required	The GPU scene reference is assembled by one constructor
+27d5a0cafd41d385	T4.2-P3	WK-243	one-shared-probe-scene	required	Join and serve use the same probe scene
+27d5a0cafd41d385	T4.2-P3	WK-243	shared-render-test-fixtures	required	Render tests share fixtures and use the production sizing function instead of a hand copy
+0c7fbed86f983261	T4.2-P3	WK-244	split-sum-equals-cpu-only	required	A real split through a test GPU seam sums to the CPU-only result
+0c7fbed86f983261	T4.2-P3	WK-244	decline-retrace-equals-cpu-only	required	A declined GPU share retraced on the CPU sums to the CPU-only result
+0c7fbed86f983261	T4.2-P3	WK-244	cancel-while-queued-returns-false	required	A split cancelled while the CPU share is queued returns false
+235832a5c05e7c51	T4.2-P3	WK-245	beam-respects-thread-limit	superseded	Beam rendering obeys --threads (beam code removed)
+235832a5c05e7c51	T4.2-P3	WK-245	beam-takes-thread-permit	superseded	Beam rendering takes CPU thread permits (beam code removed)
+1bfa1c04feb66314	T4.2-P3	WK-246	one-absolute-sample-index-helper	required	Both CPU tracers compute the absolute sample index with one helper
+84367ecdf594c694	T4.3-P1	WK-004	long-cadence-keeps-ticking	required	With a cadence above the heartbeat interval a second FRAME is still sent on time
+84367ecdf594c694	T4.3-P1	WK-004	heartbeat-never-delays-tick	required	The tick clock and the heartbeat clock are separate, so a heartbeat does not postpone a tick
+6c22f1fe792c34ee	T4.3-P1	WK-005	denoise-guides-use-posed-stone	required	DisplayOnly denoise guides are built from the posed stone
+fb98a5b47db5fba1	T4.3-P1	WK-006	sizing-uses-samples-traced	required	The sub-batch controller is fed the samples really traced
+fb98a5b47db5fba1	T4.3-P1	WK-006	truncated-size-not-remembered	required	A size from a cut-off last sub-batch is not stored as the seed
+fb98a5b47db5fba1	T4.3-P1	WK-006	first-subbatch-is-capped	required	The first sub-batch of a job is capped at the target of the stored seed
+fb98a5b47db5fba1	T4.3-P1	WK-006	cpu-row-loop-sees-cancel	required	A CANCEL ends a running CPU sub-batch at the next row
+fb98a5b47db5fba1	T4.3-P1	WK-006	stall-watch-sees-row-progress	required	Rows done inside a sub-batch count as progress for the stall watchdog
+9b68814c79d2bdb2	T4.3-P2	WK-092	wind-down-is-bounded	required	After cancel, close or transport error a wedged producer is detached within the stall window
+9b68814c79d2bdb2	T4.3-P2	WK-092	only-finished-producer-is-joined	required	Only a producer that has finished is joined, so the connection thread is released
+5891d1bc2916b2f5	T4.3-P2	WK-093	contribution-upload-has-total-deadline	required	A trickled CONTRIBUTION upload is dropped at a total deadline and the producer reclaims
+5891d1bc2916b2f5	T4.3-P2	WK-093	slow-upload-holds-no-job-reservation	superseded	A waiting upload does not hold the memory budget or a whole-image slot against other viewers (withdrawn: its buffers exist, the wait is bounded)
+c0ae56e82dcb49a1	T4.3-P2	WK-094	sizing-has-no-lint-attribute	required	Sub-batch sizing computes in integers without an expect attribute
+2e8d869003ffef1e	T4.3-P3	WK-343	effective-cadence-counts-ticks	required	The effective cadence counts one per tick or heartbeat, not one per event
+b6e3c74dedf061da	T4.3-P3	WK-344	full-scale-preview-skipped-without-delta	required	Under LiveProgressive a full-scale PREVIEW is never sent, and the configuration stays accepted
+11ec02207ab488ec	T4.3-P3	WK-345	running-total-only-when-read	required	The full-frame running total is kept only for modes that read it
+11ec02207ab488ec	T4.3-P3	WK-345	trace-range-accumulates-in-place	required	trace_range accumulates into the buffer it returns without extra full frames
+2ac5667f28e3ce1e	T4.3-P3	WK-346	loop-waits-on-both-sources	required	The emitter blocks on producer and client messages at once, so neither is noticed late
+1cec3052ca85871b	T4.3-P3	WK-347	final-preview-is-never-stale	required	The final PREVIEW is sent whenever the last one is older than the final sample count
+bff362ece9e93fa6	T4.3-P3	WK-348	superseded-denoise-is-abandoned	required	The final display frame does not wait for a stale denoise to run to its end
+93e1fa5ff9e541bc	T4.3-P3	WK-349	encode-error-carries-request-id	required	A FINAL_IMAGE encode failure is sent with the request id
+93e1fa5ff9e541bc	T4.3-P3	WK-349	encode-error-has-fitting-code	required	A FINAL_IMAGE encode failure does not use the code TRACE_PANIC
+18491e452a2fd54e	T4.3-P3	WK-350	contribution-state-changes-atomically	required	Receiving a contribution checks and sets the state under one lock, so Reclaimed or Arrived stays
+67ad5b8c37bd7705	T4.3-P3	WK-351	tracer-output-is-finite	unconfirmed	A tracer never adds a NaN or infinite sample to the accumulation
+67ad5b8c37bd7705	T4.3-P3	WK-351	fold-asserts-finite	unconfirmed	The emitter fold has a debug assertion for finite values
+ae9af0c788281a33	T4.3-P3	WK-352	redundant-worker-gate-removed	required	The polling arm for ZoningPayload has no redundant worker feature gate
+ab35a4c43d816093	T4.3-P3	WK-353	swap-with-callers-doc	required	The accum doc names all callers of swap_with
+ab35a4c43d816093	T4.3-P3	WK-353	final-payload-docs-placed	required	emit_final_payload and emit_final_display each have the doc that describes them
+ab35a4c43d816093	T4.3-P3	WK-353	cpu-cancel-latency-doc	required	The tracer doc states the real cancel latency of CPU sub-batches
+ab35a4c43d816093	T4.3-P3	WK-353	heartbeat-bound-doc	required	The heartbeat_bound doc names where it is computed
+ab35a4c43d816093	T4.3-P3	WK-353	setsockopt-rate-docs-agree	required	Both docs state the same setsockopt call rate, the one the loop has
+ab35a4c43d816093	T4.3-P3	WK-353	liveness-test-doc	required	The liveness test doc does not claim that a real tracer thread is needed
+ab35a4c43d816093	T4.3-P3	WK-353	split-comments-say-purpose	required	Split comments say what the function does instead of citing the length lint
+ab35a4c43d816093	T4.3-P3	WK-353	determinism-doc-is-true	required	The producer doc claims bit determinism only as far as timing-sized sub-batches allow
+9048602412c8acd3	T4.3-P3	WK-354	adaptive-link-test-injects-durations	required	The adaptive link test uses injected write durations and asserts state
+9048602412c8acd3	T4.3-P3	WK-354	liveness-test-needs-no-sleep-window	required	The liveness test does not depend on two loop passes inside a sleep
+9048602412c8acd3	T4.3-P3	WK-354	stall-test-has-no-wall-bound	required	The stall test has no wall-clock bound
+9048602412c8acd3	T4.3-P3	WK-354	display-tests-do-not-poll	required	The display tests do not rely on sleeping poll loops
+9bff7031f4358005	T4.3-P3	WK-355	loop-cadence-is-tested	required	A test drives the emitter loop cadence
+9bff7031f4358005	T4.3-P3	WK-355	downsample-filter-is-tested	required	Downsample tests check pixel values, non-divisible sizes, a wider target and 1x1
+9bff7031f4358005	T4.3-P3	WK-355	emit-final-is-tested	required	Tests cover emit_final: final frame, last delta, sent samples equal to the request, final preview
+9bff7031f4358005	T4.3-P3	WK-355	display-only-posed-is-tested	required	A DisplayOnly test with a posed scene runs through run_stream_with
+9bff7031f4358005	T4.3-P3	WK-355	truncated-subbatch-is-tested	required	A test covers a truncated last sub-batch and the seed after a short job
+9bff7031f4358005	T4.3-P3	WK-355	wedged-producer-is-tested	required	A stall test uses a producer that never honors cancel
+9bff7031f4358005	T4.3-P3	WK-355	tick-test-uses-valid-config	required	No emit tick test pins behavior of a configuration that validation refuses
+9bff7031f4358005	T4.3-P3	WK-355	batch-sizing-repro-not-duplicated	required	The batch sizing repros share one loop that does not copy the sizing defect

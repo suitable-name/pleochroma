@@ -7,7 +7,7 @@
 //! pins WHERE, for the events of the files and the cutting steps: each is raised by the function
 //! in which the action has succeeded (after the download was handed to the browser, after the
 //! design was installed, after the mark was stored), never on a click and never when the action
-//! was refused. The Schedule tab's download buttons are the outline stand-ins for the menu items
+//! was refused. The Cutting Instructions tab's download buttons are the outline stand-ins for the menu items
 //! that cannot be outlined, so they must draw the two web-only targets.
 //!
 //! It only reads the sources as text, like `guide_targets.rs`; a copy of the crate without the web
@@ -74,7 +74,6 @@ fn each_download_raises_its_event_after_the_browser_took_the_file() {
         ("pub fn save_asc(", "ASC_EXPORTED"),
         ("pub fn save_gcs(", "GCS_EXPORTED"),
         ("pub fn download_cutting_sheet(", "SHEET_EXPORTED"),
-        ("pub fn download_cutting_sheet_pdf(", "SHEET_EXPORTED"),
         ("pub fn download_diagram(", "DIAGRAM_EXPORTED"),
     ] {
         let body = function(&save, signature);
@@ -90,6 +89,39 @@ fn each_download_raises_its_event_after_the_browser_took_the_file() {
             "{signature} raises exactly one event"
         );
     }
+}
+
+/// The PDF sheet hands its file and its event to `sheet_download::deliver_sheet_pdf`, which
+/// raises the event once the file was taken.
+#[test]
+fn the_pdf_sheet_raises_its_event_after_the_browser_took_the_file() {
+    let Some(app) = web_app() else {
+        return;
+    };
+    let save = source(&app, "src/io/save.rs");
+    let page = function(&save, "pub fn download_cutting_sheet_pdf(");
+    for hook in [
+        "deliver_sheet_pdf(",
+        "|file_name, bytes| deliver(ctx, file_name, MIME_PDF, bytes)",
+        "|event| raise(ctx, event)",
+    ] {
+        position(page, hook, "download_cutting_sheet_pdf");
+    }
+    assert_eq!(
+        page.matches("raise(ctx").count(),
+        1,
+        "download_cutting_sheet_pdf raises only what the hand-off gives it"
+    );
+    let shared = include_str!("../src/sheet_download.rs").replace("\r\n", "\n");
+    let body = function(&shared, "pub fn deliver_sheet_pdf(");
+    let refused = position(
+        body,
+        "if !deliver(name, &pdf.bytes) {\n        return;",
+        "deliver_sheet_pdf",
+    );
+    let raised = position(body, "raise(SHEET_EXPORTED);", "deliver_sheet_pdf");
+    assert!(refused < raised, "a refused file must not count");
+    assert_eq!(body.matches("raise(").count(), 1);
 }
 
 #[test]
@@ -172,7 +204,7 @@ fn the_schedule_tab_draws_the_stand_ins_for_the_menu_downloads() {
     for target in ["schedule_cutting_sheet", "schedule_diagram"] {
         assert!(
             schedule.contains(&format!("GuideModel.highlight-target == \"{target}\"")),
-            "the Schedule tab must outline {target}"
+            "the Cutting Instructions tab must outline {target}"
         );
     }
     assert!(

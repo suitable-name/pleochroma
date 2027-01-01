@@ -184,7 +184,7 @@ fn reason(
     }
 }
 
-/// The rules about one element (C1, C4 to C7, C9).
+/// The rules about one element (C1).
 fn element_reasons(
     fermi: &FermiData,
     input: &CheckInput<'_>,
@@ -258,7 +258,7 @@ fn element_reasons(
     out
 }
 
-/// The rules about the whole crystal (C2, C3, C8).
+/// The rules about the whole crystal.
 fn crystal_reasons(fermi: &FermiData, input: &CheckInput<'_>) -> Vec<CheckReason> {
     let lim = &fermi.check;
     let mut out = Vec::new();

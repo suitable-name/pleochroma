@@ -6,13 +6,13 @@
 //! stone size, provenance) and the staleness scans that compare it with the stored
 //! fingerprints are in `super::preview_material`.
 
-use super::Database;
+use super::{Database, entries::bump_entry_stamp};
 use crate::model::{
     material_match::{RiPresetCandidate, pick_ri_preset_by},
     preview::PreviewImages,
 };
 use anyhow::{Context, Result};
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
 impl Database {
     /// [`Self::ensure_preview_material_by`] with the tie between equally fitting candidates
@@ -39,7 +39,9 @@ impl Database {
     /// without consulting `candidates`/`tolerance`/`choose` at all. Otherwise picks one via
     /// `crate::model::material_match::pick_ri_preset_by`, with the tie between equally
     /// fitting candidates broken by `choose` (index into the shortlist it is given),
-    /// persists it, and returns it. Returns `Ok(None)` only when `candidates` is empty.
+    /// persists it, and returns it. Returns `Ok(None)` when no candidate fits: `candidates` is empty,
+    /// `target_ri` is not a finite number, or every candidate is farther than
+    /// `crate::model::material_match::NEAREST_PRESET_MAX_DISTANCE` (nothing is persisted then).
     ///
     /// # The "rolled once, reused forever" contract
     ///
@@ -50,7 +52,9 @@ impl Database {
     /// the shortlist has at most one entry. `ON CONFLICT ... DO UPDATE SET preview_material
     /// = COALESCE(...)` makes the write race-safe (the existing value wins), and the
     /// read-back returns what actually persisted, so concurrent callers for one `entry_id`
-    /// cannot disagree.
+    /// cannot disagree. A pick that stores a name moves the design's revision stamp in the same
+    /// transaction (the material is part of what a `DesignRecord` carries); the early return
+    /// and a lost race leave it alone.
     ///
     /// `target_ri` is the design's own refractive index, evaluated by the caller (see
     /// `crate::model::material_match`'s module doc for why evaluating a `GemMaterial`'s
@@ -75,15 +79,27 @@ impl Database {
             return Ok(None);
         };
 
-        self.conn
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .context("Failed to start the preview-material transaction")?;
+        let written = tx
             .execute(
                 "INSERT INTO diagram_previews (entry_id, preview_material)
                  VALUES (?1, ?2)
                  ON CONFLICT(entry_id) DO UPDATE SET
-                    preview_material = COALESCE(diagram_previews.preview_material, excluded.preview_material)",
+                    preview_material = COALESCE(diagram_previews.preview_material, excluded.preview_material)
+                 WHERE diagram_previews.preview_material IS NULL",
                 params![entry_id, picked.name],
             )
             .with_context(|| format!("Failed to persist preview_material for entry_id: {entry_id}"))?;
+        // Only a pick that actually stored a name changes what the design carries.
+        if written > 0 {
+            bump_entry_stamp(&tx, entry_id)?;
+        }
+        tx.commit().with_context(|| {
+            format!("Failed to commit the preview_material for entry_id: {entry_id}")
+        })?;
 
         // Re-read rather than trust `picked.name`: a concurrent call may have won the COALESCE.
         self.get_preview_material(entry_id)
@@ -91,8 +107,7 @@ impl Database {
 
     /// `entry_id`'s persisted `preview_material`, without consulting
     /// [`Self::ensure_preview_material_by`]'s candidate machinery at all -- a plain
-    /// read for a caller (e.g. a batch preview scan) that only wants to know what's
-    /// already on file.
+    /// read for callers that need the stored material. An unresolved mark has no material.
     ///
     /// # Errors
     ///
@@ -101,7 +116,8 @@ impl Database {
         Ok(self
             .conn
             .query_row(
-                "SELECT preview_material FROM diagram_previews WHERE entry_id = ?1",
+                "SELECT preview_material FROM diagram_previews
+                 WHERE entry_id = ?1 AND preview_material_source IS NOT 'unresolved'",
                 params![entry_id],
                 |row| row.get::<_, Option<String>>(0),
             )
@@ -178,12 +194,57 @@ impl Database {
         Ok(written > 0)
     }
 
+    /// Writes `fingerprint` as the key of `entry_id`'s preview row, creating the row when there
+    /// is none. Only the key is written: pictures, material and revision stamp stay. `Ok(false)`
+    /// when the design changed since `expected_updated_at` was read, or is gone.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the underlying `INSERT ... ON CONFLICT` fails.
+    pub fn mark_preview_fingerprint(
+        &self,
+        entry_id: i64,
+        fingerprint: &str,
+        expected_updated_at: Option<i64>,
+    ) -> Result<bool> {
+        let written = self
+            .conn
+            .execute(
+                "INSERT INTO diagram_previews (entry_id, params_fingerprint)
+                 SELECT id, ?2 FROM diagram_entries WHERE id = ?1 AND updated_at IS ?3
+                 ON CONFLICT(entry_id) DO UPDATE SET
+                    params_fingerprint = excluded.params_fingerprint",
+                params![entry_id, fingerprint, expected_updated_at],
+            )
+            .with_context(|| format!("Failed to mark the preview of entry_id: {entry_id}"))?;
+        Ok(written > 0)
+    }
+
+    /// The ids whose preview row carries `fingerprint` as its key, in id order.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the underlying `SELECT` fails.
+    pub fn entries_with_preview_fingerprint(&self, fingerprint: &str) -> Result<Vec<i64>> {
+        let read = || -> rusqlite::Result<Vec<i64>> {
+            let mut statement = self.conn.prepare(
+                "SELECT entry_id FROM diagram_previews
+                 WHERE params_fingerprint = ?1 ORDER BY entry_id",
+            )?;
+            statement
+                .query_map(params![fingerprint], |row| row.get(0))?
+                .collect()
+        };
+        read().context("Failed to read the marked previews")
+    }
+
     /// Loads `entry_id`'s cached preview state. A design with no `diagram_previews` row
     /// at all (preview generation never attempted, and
     /// [`Self::ensure_preview_material_by`](Database::ensure_preview_material_by) never
     /// called either) returns [`PreviewImages::default`] -- every field `None` -- not
     /// an error; "no previews yet" is an ordinary, expected state for the large
-    /// majority of a freshly-migrated real catalogue, not a failure.
+    /// majority of a freshly-migrated real catalogue, not a failure. For an unresolved mark,
+    /// the material is absent, even when the mark records the name that was refused.
     ///
     /// # Errors
     ///
@@ -192,7 +253,10 @@ impl Database {
         let row = self
             .conn
             .query_row(
-                "SELECT preview_front, preview_top, preview_material, preview_generated_at
+                "SELECT preview_front, preview_top,
+                        CASE WHEN preview_material_source IS 'unresolved'
+                             THEN NULL ELSE preview_material END,
+                        preview_generated_at
                  FROM diagram_previews WHERE entry_id = ?1",
                 params![entry_id],
                 |row| {
@@ -230,6 +294,28 @@ impl Database {
             .flatten())
     }
 
+    /// Whether both preview pictures of `entry_id` are stored; `false` without a row. Reads no
+    /// picture.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the underlying `SELECT` fails.
+    pub fn has_both_preview_images(&self, entry_id: i64) -> Result<bool> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT preview_front IS NOT NULL AND preview_top IS NOT NULL
+                 FROM diagram_previews WHERE entry_id = ?1",
+                params![entry_id],
+                |row| row.get::<_, bool>(0),
+            )
+            .optional()
+            .with_context(|| {
+                format!("Failed to look for the preview pair of entry_id: {entry_id}")
+            })?
+            .unwrap_or(false))
+    }
+
     /// Deletes `entry_id`'s entire `diagram_previews` row (images, generation
     /// timestamp, AND the persisted `preview_material` choice), if one exists.
     ///
@@ -257,43 +343,35 @@ impl Database {
         Ok(())
     }
 
-    /// Removes everything cached from design `entry_id`'s geometry, in ONE transaction: the
-    /// preview images (and the stored material choice and fingerprint of their row), the tilt
-    /// curves, the solid extents and the hull. Whoever replaces a design's geometry or
-    /// renderer-relevant metadata calls this afterwards, instead of the three deletes
-    /// ([`Self::delete_preview_images`], [`Self::delete_tilt_curves`],
-    /// [`Self::delete_solid_extents`]) one by one.
+    /// Removes everything cached from design `entry_id`'s geometry on `conn`, which is inside
+    /// the transaction that replaces the design: the preview images (and the stored material
+    /// choice and fingerprint of their row), the tilt curves, the solid extents and the hull.
     ///
-    /// Like [`Self::delete_solid_extents`] it moves [`Self::solid_extents_epoch`] first, so a
-    /// measurement that read the old geometry earlier cannot be stored over this invalidation;
-    /// a render in flight is covered by [`Self::save_preview_images`]. A design with nothing
+    /// The caller moves [`Self::solid_extents_epoch`] before it starts that transaction, so a
+    /// measurement that read the old geometry earlier cannot be stored over this deletion; a
+    /// render in flight is covered by [`Self::save_preview_images`]. A design with nothing
     /// cached is not an error.
     ///
     /// # Errors
     ///
-    /// Returns an error if the transaction cannot start or commit, or a `DELETE` fails; nothing
-    /// is removed then.
-    pub fn invalidate_design_caches(&self, entry_id: i64) -> Result<()> {
-        self.extents_epoch
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let tx = self.conn.unchecked_transaction().with_context(|| {
-            format!("Failed to start the cache invalidation for entry_id: {entry_id}")
-        })?;
+    /// Returns an error if a `DELETE` fails; the caller's transaction then does not commit.
+    pub(in crate::db::sqlite) fn delete_design_caches(
+        conn: &Connection,
+        entry_id: i64,
+    ) -> Result<()> {
         for table in [
             "diagram_previews",
             "diagram_tilt_curves",
             "diagram_solid_extents",
             "diagram_solid_hull",
         ] {
-            tx.execute(
+            conn.execute(
                 &format!("DELETE FROM {table} WHERE entry_id = ?1"),
                 params![entry_id],
             )
             .with_context(|| format!("Failed to delete {table} for entry_id: {entry_id}"))?;
         }
-        tx.commit().with_context(|| {
-            format!("Failed to commit the cache invalidation for entry_id: {entry_id}")
-        })
+        Ok(())
     }
 }
 

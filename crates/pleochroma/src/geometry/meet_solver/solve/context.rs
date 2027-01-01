@@ -4,11 +4,13 @@
 use glam::DVec3;
 
 use super::super::{
-    BLANK_DOMINATION_FACTOR, DEFAULT_PLAUSIBLE_SCALE, MeetConstraint, MeetPick, MeetTierInput,
-    PICK_INDEX_TOL, PICK_MIN_DET, SolveError, SolveStrategy, SolvedTier,
+    BLANK_DOMINATION_FACTOR, DEFAULT_PLAUSIBLE_SCALE, MAX_PLANES, MeetConstraint, MeetPick,
+    MeetTierInput, PICK_INDEX_TOL, PICK_MIN_DET, SolveControl, SolveError, SolveStrategy,
+    SolvedTier,
     blocks::{Block, classify_blocks, tier_sides},
     candidates::tier_normals,
-    names::MeetNameResolver,
+    first_invalid_input,
+    names::{MeetNameResolver, NamePartKind},
 };
 use crate::geometry::stone_metrics::pow2_scale_norm;
 
@@ -25,6 +27,7 @@ pub(in crate::geometry::meet_solver) struct SolveContext<'a> {
     pub(super) normals: Vec<Vec<DVec3>>,
     pub(super) blocks: Vec<Block>,
     pub(super) resolved_named: Vec<Vec<usize>>,
+    pub(super) unknown_named: Vec<Vec<String>>,
     pub(in crate::geometry::meet_solver) is_anchor: Vec<bool>,
     pub(super) scale_prior: f64,
     /// The design's absolute scale, rounded to the nearest power of two
@@ -50,17 +53,38 @@ pub(super) const PICK_CAUSE_PARALLEL: &str = "the picked facets do not meet in o
 /// Why a pick whose corner gives no usable mast cannot be used.
 pub(super) const PICK_CAUSE_RANGE: &str = "the picked point is out of range";
 
+/// The number of facet-plane instances the solver works with for `tiers`: the six
+/// bounding-blank planes plus, per tier, one instance per index (a tier without indices has
+/// the single instance `0`).
+///
+/// This is what [`SolveContext::prepare`] stores as its plane total and what the solver compares
+/// with [`MAX_PLANES`](super::super::MAX_PLANES), so a caller can ask whether a design is over
+/// the cap without solving it.
+#[must_use]
+pub fn plane_instance_count(tiers: &[MeetTierInput]) -> usize {
+    tiers.iter().fold(6usize, |total, tier| {
+        total.saturating_add(tier.indices.len().max(1))
+    })
+}
+
+/// Whether `tiers` hold more plane instances than the solver takes
+/// ([`SolveError::TooManyPlanes`]), decided from the input alone.
+#[must_use]
+pub fn exceeds_plane_cap(tiers: &[MeetTierInput]) -> bool {
+    plane_instance_count(tiers) > MAX_PLANES
+}
+
 /// Finds the instance of tier `tier` whose index-wheel position is `index` (modulo the
 /// gear). A tier without indices has the single instance `0`.
 fn pick_instance(tier: &MeetTierInput, gear: f64, index: f64) -> Option<usize> {
     if tier.indices.is_empty() {
         return Some(0);
     }
-    if !index.is_finite() {
+    if super::super::super::cuts::gear::validate_index(index).is_err() {
         return None;
     }
     tier.indices.iter().position(|&candidate| {
-        let diff = (candidate - index).rem_euclid(gear);
+        let diff = (candidate.rem_euclid(gear) - index.rem_euclid(gear)).rem_euclid(gear);
         diff.min(gear - diff) <= PICK_INDEX_TOL
     })
 }
@@ -82,7 +106,11 @@ fn resolve_pick(
             pick_instance(&tiers[plane.tier], gear, plane.index).ok_or(PICK_CAUSE_MISSING)?;
         *slot = (plane.tier, instance);
     }
-    let [a, b, c] = planes.map(|(t, j)| normals[t][j]);
+    let [Some(a), Some(b), Some(c)] =
+        planes.map(|(t, j)| normals.get(t).and_then(|row| row.get(j)).copied())
+    else {
+        return Err(PICK_CAUSE_MISSING);
+    };
     let det = a.dot(b.cross(c)).abs();
     if det.is_nan() || det < PICK_MIN_DET {
         return Err(PICK_CAUSE_PARALLEL);
@@ -90,74 +118,101 @@ fn resolve_pick(
     Ok(planes)
 }
 
+#[cfg(test)]
+thread_local! {
+    static PREPARATION_WORK: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+#[cfg(test)]
+pub(super) fn preparation_work() -> (usize, usize) {
+    PREPARATION_WORK.with(std::cell::Cell::get)
+}
+
 impl<'a> SolveContext<'a> {
-    /// Builds a new context, precomputing per-tier instance normals, block
-    /// classification, resolved `"Meet <names>"` references, anchor flags, and
-    /// the scale prior/domination limit -- see the type doc for why this is
-    /// done once and reused.
+    /// Test convenience for a validated design and a non-cancelling control.
+    #[cfg(test)]
     pub(in crate::geometry::meet_solver) fn new(
         gear_teeth_abs: u32,
         tiers: &'a [MeetTierInput],
     ) -> Self {
+        Self::prepare(gear_teeth_abs, tiers, &SolveControl::default()).expect("valid test design")
+    }
+
+    /// Retains validation, size limit, then cancellation precedence. The first
+    /// two checks scan input without allocating or preparing geometry.
+    pub(in crate::geometry::meet_solver) fn prepare(
+        gear_teeth_abs: u32,
+        tiers: &'a [MeetTierInput],
+        control: &SolveControl<'_>,
+    ) -> Result<Self, SolveError> {
+        if let Some(error) = first_invalid_input(gear_teeth_abs, tiers) {
+            return Err(error);
+        }
+        let total_planes = plane_instance_count(tiers);
+        if total_planes > MAX_PLANES {
+            return Err(SolveError::TooManyPlanes {
+                planes: total_planes,
+                max: MAX_PLANES,
+            });
+        }
+        if control.is_cancelled() {
+            return Err(SolveError::Cancelled);
+        }
+        Self::build(gear_teeth_abs, tiers, total_planes, control)
+    }
+
+    /// Builds a new context, precomputing per-tier instance normals, block
+    /// classification, resolved `"Meet <names>"` references, anchor flags, and
+    /// the scale prior/domination limit -- see the type doc for why this is
+    /// done once and reused.
+    fn build(
+        gear_teeth_abs: u32,
+        tiers: &'a [MeetTierInput],
+        total_planes: usize,
+        control: &SolveControl<'_>,
+    ) -> Result<Self, SolveError> {
         let sides = tier_sides(tiers);
-        let normals: Vec<Vec<DVec3>> = tiers
-            .iter()
-            .zip(&sides)
-            .map(|(t, &crown)| tier_normals(gear_teeth_abs, t.angle_deg, &t.indices, crown))
-            .collect();
+        let mut normals = Vec::with_capacity(tiers.len());
+        for (tier, crown) in tiers.iter().zip(sides) {
+            if control.is_cancelled() {
+                return Err(SolveError::Cancelled);
+            }
+            normals.push(tier_normals(
+                gear_teeth_abs,
+                tier.angle_deg,
+                &tier.indices,
+                crown,
+            ));
+            #[cfg(test)]
+            PREPARATION_WORK.with(|work| {
+                let (normals, lookups) = work.get();
+                work.set((normals + tier.indices.len().max(1), lookups));
+            });
+        }
 
         let blocks = classify_blocks(tiers);
-
-        // Resolve every MeetNamed tier's references up front via the shared
-        // [`MeetNameResolver`] rule set (see its doc comment).
-        let resolver = MeetNameResolver::new(tiers);
-        let resolved_named: Vec<Vec<usize>> = tiers
-            .iter()
-            .enumerate()
-            .map(|(i, t)| match &t.constraint {
-                MeetConstraint::MeetNamed(names) => {
-                    let mut refs = resolver.resolve_names(names).refs;
-                    refs.retain(|&r| r != i);
-                    refs
-                }
-                _ => Vec::new(),
-            })
-            .collect();
+        let NamedConstraints {
+            resolved: resolved_named,
+            unknown: unknown_named,
+        } = resolve_named_constraints(tiers, &blocks, control)?;
 
         let is_anchor: Vec<bool> = tiers
             .iter()
             .map(|t| matches!(t.constraint, MeetConstraint::ScaleReference(_)))
             .collect();
-        // A plain `.fold(0.0, f64::max)` would drop a NaN anchor. Propagating it makes
-        // `scale_prior > 1e-9` false below, so a NaN falls back to
-        // `DEFAULT_PLAUSIBLE_SCALE`. Unreachable: callers reject non-finite input
-        // (`first_non_finite_tier`).
-        let scale_prior = tiers
-            .iter()
-            .filter_map(|t| match &t.constraint {
-                MeetConstraint::ScaleReference(v) => Some(v.abs()),
-                _ => None,
-            })
-            .fold(0.0_f64, |acc, v| {
-                if acc.is_nan() || v.is_nan() {
-                    f64::NAN
-                } else {
-                    acc.max(v)
-                }
-            });
-        let scale_prior = if scale_prior > 1e-9 {
-            scale_prior
-        } else {
-            DEFAULT_PLAUSIBLE_SCALE
-        };
-        let scale_norm = pow2_scale_norm(scale_prior);
+        let scale_prior = scale_prior(tiers);
+        let scale_norm = reconstruction_scale(scale_prior);
         let domination_limit = BLANK_DOMINATION_FACTOR * (scale_prior / scale_norm);
 
-        let total_planes = 6 + normals.iter().map(Vec::len).sum::<usize>();
+        debug_assert_eq!(
+            total_planes,
+            6 + normals.iter().map(Vec::len).sum::<usize>(),
+            "the instance count is the number of normals built"
+        );
 
         // A pick is honoured only for a tier that is solved by meets. An unusable one
         // leaves the tier solved as if it had none, and records why.
-        let gear = f64::from(gear_teeth_abs.max(1));
+        let gear = f64::from(gear_teeth_abs);
         let mut picks: Vec<Option<[(usize, usize); 3]>> = vec![None; tiers.len()];
         let mut pick_cause: Vec<Option<&'static str>> = vec![None; tiers.len()];
         for (i, t) in tiers.iter().enumerate() {
@@ -172,11 +227,12 @@ impl<'a> SolveContext<'a> {
                 Err(cause) => pick_cause[i] = Some(cause),
             }
         }
-        Self {
+        Ok(Self {
             tiers,
             normals,
             blocks,
             resolved_named,
+            unknown_named,
             is_anchor,
             scale_prior,
             scale_norm,
@@ -184,40 +240,108 @@ impl<'a> SolveContext<'a> {
             total_planes,
             picks,
             pick_cause,
-        }
-    }
-
-    /// The early-out result for a refused solve (`error` is what the checked entry point
-    /// returned): a finite anchor keeps its given mast, everything else is a flagged
-    /// placeholder whose text names the reason. Only the plane-cap wording contains
-    /// "plane cap"; callers key on that phrase.
-    pub(in crate::geometry::meet_solver) fn failed_solved(
-        &self,
-        error: &SolveError,
-    ) -> Vec<SolvedTier> {
-        let total_planes = self.total_planes;
-        let reason = match error {
-            SolveError::TooManyPlanes { max, .. } => format!(
-                "design has {total_planes} planes, above the {max}-plane cap \
-                 for candidate-vertex enumeration"
-            ),
-            SolveError::NonFiniteInput { .. } => format!("not solved: {error}"),
-            SolveError::Cancelled => "solve cancelled".to_string(),
-        };
-        self.tiers
-            .iter()
-            .map(|t| match &t.constraint {
-                MeetConstraint::ScaleReference(v) if v.is_finite() => SolvedTier {
-                    mast: v.abs(),
-                    strategy: SolveStrategy::ScaleReference,
-                    detail: "given (scale reference)".to_string(),
-                },
-                _ => SolvedTier {
-                    mast: self.scale_prior,
-                    strategy: SolveStrategy::Failed,
-                    detail: reason.clone(),
-                },
-            })
-            .collect()
+        })
     }
 }
+
+// Lift subnormals before the common normal-range rounding and scale them back.
+fn reconstruction_scale(prior: f64) -> f64 {
+    const LIFT: f64 = 4_503_599_627_370_496.0;
+    if prior < f64::MIN_POSITIVE {
+        pow2_scale_norm(prior * LIFT) / LIFT
+    } else {
+        pow2_scale_norm(prior)
+    }
+}
+
+struct NamedConstraints {
+    resolved: Vec<Vec<usize>>,
+    unknown: Vec<Vec<String>>,
+}
+
+fn resolve_named_constraints(
+    tiers: &[MeetTierInput],
+    blocks: &[Block],
+    control: &SolveControl<'_>,
+) -> Result<NamedConstraints, SolveError> {
+    let mut resolved = vec![Vec::new(); tiers.len()];
+    let mut unknown = vec![Vec::new(); tiers.len()];
+    if !tiers
+        .iter()
+        .any(|tier| matches!(tier.constraint, MeetConstraint::MeetNamed(_)))
+    {
+        return Ok(NamedConstraints { resolved, unknown });
+    }
+    let name_resolver = MeetNameResolver::with_blocks(tiers, blocks, control)?;
+    for (i, tier) in tiers.iter().enumerate() {
+        let MeetConstraint::MeetNamed(names) = &tier.constraint else {
+            continue;
+        };
+        #[cfg(test)]
+        PREPARATION_WORK.with(|work| {
+            let (normals, lookups) = work.get();
+            work.set((normals, lookups + 1));
+        });
+        let result = name_resolver.resolve_names_with(names, control)?;
+        resolved[i] = result.refs;
+        resolved[i].retain(|&index| index != i);
+        unknown[i] = result
+            .parts
+            .into_iter()
+            .filter_map(|part| match part.kind {
+                NamePartKind::Unknown => Some(part.text),
+                NamePartKind::Tier(index) if index == i => Some(part.text),
+                _ => None,
+            })
+            .collect();
+    }
+    Ok(NamedConstraints { resolved, unknown })
+}
+
+fn scale_prior(tiers: &[MeetTierInput]) -> f64 {
+    let prior = tiers
+        .iter()
+        .filter_map(|t| match &t.constraint {
+            MeetConstraint::ScaleReference(v) if v.is_finite() => Some(v.abs()),
+            _ => None,
+        })
+        .fold(0.0, f64::max);
+    if prior > 0.0 {
+        prior
+    } else {
+        DEFAULT_PLAUSIBLE_SCALE
+    }
+}
+
+/// Forms the legacy placeholders without enumerating normals or resolving
+/// picks from input the checked solve already refused.
+pub(in crate::geometry::meet_solver) fn refused_tiers(
+    tiers: &[MeetTierInput],
+    error: &SolveError,
+) -> Vec<SolvedTier> {
+    let reason = match error {
+        SolveError::TooManyPlanes { planes, max } => format!(
+            "design has {planes} planes, above the {max}-plane cap for candidate-vertex enumeration"
+        ),
+        SolveError::Cancelled => "solve cancelled".to_string(),
+        SolveError::NonFiniteInput { .. } | SolveError::InvalidGear { .. } => {
+            format!("not solved: {error}")
+        }
+    };
+    tiers
+        .iter()
+        .map(|t| match &t.constraint {
+            MeetConstraint::ScaleReference(v) if v.is_finite() => SolvedTier::given(v.abs()),
+            _ => SolvedTier {
+                mast: 0.0,
+                strategy: SolveStrategy::Failed,
+                detail: reason.clone(),
+            },
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod pick_bound_tests;
+#[cfg(test)]
+mod scale_tests;

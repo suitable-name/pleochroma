@@ -1,12 +1,15 @@
 //! Optimize and Retarget through the solve handler, against the direct desktop calls.
 //!
 //! Every built-in template pins all of its tiers, so the quick tests here cover what a
-//! template does through the handlers: Optimize has nothing free, and Retarget's Shift mode
-//! runs the desktop's check and carries the masts it moved, or refuses in the check's words.
+//! template does through the handlers: Optimize is refused with the tab's reason unless Vary
+//! Anchored Tiers is on, and Retarget's Shift mode runs the desktop's check and carries the
+//! masts it moved, or refuses in the check's words. `unpinned` unpins the Standard Round
+//! Brilliant's optical tiers and pins that the same check answers for a design with nothing
+//! pinned.
 //!
-//! The two tests that run a real search are `#[ignore]`d, because each runs Full-fidelity
-//! tilt sweeps and is slow unoptimized (as the equivalent tests in `pleochroma-cut-core` are).
-//! Run them with `cargo test -p pleochroma-web-core -- --ignored`.
+//! The `#[ignore]`d tests run a real search, because each runs
+//! Full-fidelity tilt sweeps and is slow unoptimized (as the equivalent tests in
+//! `pleochroma-cut-core` are). Run them with `cargo test -p pleochroma-web-core -- --ignored`.
 
 use std::cell::RefCell;
 
@@ -18,22 +21,27 @@ use crate::{
 };
 use pleochroma::geometry::meet_solver::MeetConstraint;
 use pleochroma_cut_core::{
-    CANONICAL_LIGHTING_PRESET, ConstraintTier, Design, FreshDesignSpec, History, PreformSpec,
-    ScheduleMeta, SearchHooks, free_tier_indices,
+    ConstraintTier, Design, FreshDesignSpec, History, PreformSpec, ScheduleMeta, SearchHooks,
+    free_tier_indices,
     meet_preservation::{MeetPreservationBaseline, PreservationPolicy},
     templates::TEMPLATES,
 };
 use pleochroma_editor::{
     EditorSession,
-    material_lookup::{EditorMaterialLookup, resolved_gem_material},
-    optimize_view::default_optimize_material_ri,
+    material_lookup::StoneMaterial,
+    optimize_view::{optimize_availability, prepare_optimize_material},
     retarget::{
-        self, CrownShift, RetargetMode, apply_with_anchors,
-        check::{CheckInputs, check_retarget},
-        view::{resolved_material_from_selection, retarget_view},
+        self, CrownShift, apply_with_anchors,
+        check::{CheckInputs, MetricsRequest, check_retarget},
+        search::{SearchInputs, run_search},
+        view::{resolved_material_from_selection, resolved_material_from_selection_for_design},
     },
 };
 use pleochroma_vault::test_designs::{self, TestDesign};
+
+mod lesson;
+mod unpinned;
+mod vary_tick;
 
 /// "RBC-445" (PC 13.156): a small, genuinely meet-derived design, the same fixture the
 /// editor's and the cut core's own tests use. It comes from the design library
@@ -65,6 +73,12 @@ fn template_design(template_index: i32) -> Design {
     .design
 }
 
+/// The catalog's decision for a named target; its schedule index is never read.
+fn named_target(selection: MaterialSelectionData) -> StoneMaterial {
+    resolved_material_from_selection(&selection.into(), &[], f64::NAN)
+        .expect("a named target resolves")
+}
+
 fn quartz() -> MaterialSelectionData {
     MaterialSelectionData {
         name: Some("Quartz".to_string()),
@@ -89,11 +103,7 @@ fn shift_params(
 
 fn no_hooks<R>(f: impl FnOnce(&SolveHooks<'_>) -> R) -> R {
     let cancel = AtomicBool::new(false);
-    f(&SolveHooks {
-        cancel: &cancel,
-        on_progress: &|_| {},
-        on_sweep: &|_| {},
-    })
+    f(&SolveHooks::quiet(&cancel))
 }
 
 fn retargeted(response: SolveResponse) -> RetargetResultData {
@@ -157,20 +167,24 @@ fn an_outcome_round_trips_through_its_plain_data() {
         polish_evaluations: 7,
         polish_improvement: 0.5,
     };
-    let data = OptimizeResultData::from_outcome(&outcome, Some(1.54));
-    assert_eq!(data.defaulted_ri, Some(1.54));
+    let note = "Rated as Quartz, guessed from the refractive index 1.5400.".to_owned();
+    let data = OptimizeResultData::from_outcome(&outcome, Some(note.clone()));
+    assert_eq!(data.material_note, Some(note));
     assert_eq!(data.to_outcome(), outcome);
 }
 
 #[test]
-fn every_template_pins_all_its_tiers_so_optimize_says_nothing_is_free() {
+fn with_the_switch_off_every_template_is_refused_with_the_tabs_reason() {
+    let params = OptimizeParams::default();
+    let budget = usize::try_from(params.max_evaluations).expect("a default budget fits usize");
     for (i, template) in TEMPLATES.iter().enumerate() {
         let design = template_design(i32::try_from(i).expect("a template index fits i32") + 1);
+        let expected = optimize_availability(&design, budget, &optimize_options(&params)).1;
         let toml = design_to_toml(&design).expect("encodes");
         let response = handle_solve(
             &toml,
             &SolveRequest::Optimize {
-                params: OptimizeParams::default(),
+                params: params.clone(),
                 custom_materials: Vec::new(),
             },
         );
@@ -179,11 +193,7 @@ fn every_template_pins_all_its_tiers_so_optimize_says_nothing_is_free() {
                 message,
                 missing_anchor,
             } => {
-                assert!(
-                    message.contains("nothing free"),
-                    "{}: {message}",
-                    template.name
-                );
+                assert_eq!(message, expected, "{}", template.name);
                 assert!(!missing_anchor);
             }
             other => panic!("{}: expected a refusal, got {other:?}", template.name),
@@ -214,7 +224,6 @@ fn shift_retarget_through_the_handler_applies_or_refuses_in_the_checks_words_on_
                     custom_materials: Vec::new(),
                 },
             ));
-            assert!(got.anchored_errors.is_empty(), "{}", template.name);
             assert!(!got.validity_headline.is_empty(), "{}", template.name);
 
             if !got.solve_error.is_empty() {
@@ -236,7 +245,7 @@ fn shift_retarget_through_the_handler_applies_or_refuses_in_the_checks_words_on_
             // Accepted: the page rebuilds the proposal from the rows and applies it with the
             // transported masts; the edit validates and the original meets survive.
             applied += 1;
-            let target = resolved_material_from_selection(&params.target.into(), &[]);
+            let target = named_target(params.target);
             let rebuilt = got
                 .to_proposal(target)
                 .expect("a template has pavilion and crown tiers");
@@ -288,7 +297,7 @@ fn sapphire_shift() -> RetargetParams {
 /// 1.72 to quartz with the crown following the pavilion: the critical angle rises by 4.8
 /// degrees and the pavilion main (40.75 degrees, 5.2 over its critical angle) has to steepen by
 /// 1.6 to stay 2 degrees over the new one, so the Shift moves it by that part of the change.
-/// The census of 2026-11-26 has this stone valid at a quarter and at half of the whole change.
+/// The census has this stone valid at a quarter and at half of the whole change.
 fn quartz_shift() -> RetargetParams {
     shift_params(0.0, false, true)
 }
@@ -336,7 +345,6 @@ fn a_pinned_design_shifts_through_the_worker_and_keeps_its_meets() {
         },
     ));
     assert_eq!(got.solve_error, "");
-    assert_eq!(got.anchored_errors.len(), 0);
     assert_ne!(got.rows, Vec::new(), "the shift must offer rows");
     assert_ne!(
         got.anchors,
@@ -350,7 +358,7 @@ fn a_pinned_design_shifts_through_the_worker_and_keeps_its_meets() {
     );
 
     // It is the desktop's own check, transported.
-    let target = resolved_material_from_selection(&params.target.clone().into(), &[]);
+    let target = named_target(params.target.clone());
     let plan = retarget::build_shift_plan(
         &design,
         &target,
@@ -360,13 +368,14 @@ fn a_pinned_design_shifts_through_the_worker_and_keeps_its_meets() {
             follow_pavilion: params.crown_follows_pavilion,
         },
         &[],
-    );
+    )
+    .expect("the design's source index is usable");
     let direct = check_retarget(&CheckInputs {
         girdle: None,
         design: &design,
         plan: &plan,
         current_gem: None,
-        lighting: CANONICAL_LIGHTING_PRESET,
+        metrics: MetricsRequest::Skip,
     });
     assert!(direct.allows_apply(), "{}", direct.validity.headline());
     assert_eq!(got.validity_headline, direct.validity.headline());
@@ -408,7 +417,7 @@ fn the_same_rows_without_the_masts_are_refused_on_a_pinned_design() {
     let design = pinned_brilliant_at_172();
     let params = quartz_shift();
     let got = retargeted(no_hooks(|hooks| run_retarget(&design, &params, &[], hooks)));
-    let target = resolved_material_from_selection(&params.target.into(), &[]);
+    let target = named_target(params.target);
     let rebuilt = got
         .to_proposal(target)
         .expect("rows come back as a proposal");
@@ -436,15 +445,134 @@ fn a_design_that_does_not_solve_is_refused_in_the_checks_words() {
     assert!(got.solve_error.starts_with(&got.validity_headline));
 }
 
+/// Retarget's Optimize mode through the worker answers with the best option of the desktop's
+/// own search, run with the Optimize tab's settings.
+#[test]
+#[ignore = "runs Full-fidelity tilt sweeps: over a minute unoptimized"]
+fn an_optimize_mode_retarget_equals_build_proposal() {
+    let design = pinned_brilliant_at_172();
+    let params = RetargetParams {
+        mode: RetargetModeData::Optimize,
+        optimize: OptimizeParams {
+            seed: 3,
+            max_evaluations: 6,
+            ..OptimizeParams::default()
+        },
+        ..quartz_shift()
+    };
+    let got = retargeted(no_hooks(|hooks| run_retarget(&design, &params, &[], hooks)));
+
+    let selection: MaterialSelection = params.target.clone().into();
+    let target = resolved_material_from_selection_for_design(&selection, &[], &design)
+        .expect("a named target resolves");
+    let crown = CrownShift {
+        fraction: params.crown_fraction,
+        scale_by_ratio: params.scale_crown_by_ratio,
+        follow_pavilion: params.crown_follows_pavilion,
+    };
+    let plan = retarget::build_shift_plan(&design, &target, crown, &[])
+        .expect("the design's source index is usable");
+    let settings = super::handlers::search_settings(&params.optimize);
+    let report = run_search(
+        &SearchInputs {
+            design: &design,
+            plan: &plan,
+            current_gem: None,
+            settings: &settings,
+            checked: None,
+        },
+        &AtomicBool::new(false),
+        &|_, _| {},
+    )
+    .expect("the search runs");
+    let best = report.best().expect("the search offers an option");
+    assert!(best.validity.allows_apply(), "{}", best.validity.headline());
+    let shown = plan.with_angles(&design, &best.angles).proposal();
+    let mut notes = plan.notes;
+    notes.extend(report.notes());
+    assert_eq!(
+        got,
+        RetargetResultData {
+            rows: shown.rows.iter().map(RetargetRowData::from).collect(),
+            notes,
+            anchors: best.anchors.iter().map(AnchorChangeData::from).collect(),
+            validity_headline: best.validity.headline(),
+            ..RetargetResultData::default()
+        }
+    );
+}
+
+/// finding: a target the catalog cannot resolve is refused with the catalog's sentence, in
+/// both Retarget modes, instead of being rated as another material.
+#[test]
+fn an_unusable_retarget_target_is_refused_with_the_catalogs_sentence() {
+    let mut design = pinned_brilliant_at_172();
+    design.meta.refractive_index = 1.54;
+    let missing = |refractive_index_override| MaterialSelectionData {
+        name: Some("Unobtainium".to_string()),
+        refractive_index_override,
+        ..MaterialSelectionData::default()
+    };
+    let unknown = "Material Unobtainium is not in the library. Pick a material in the Stone tab, \
+                   or save the custom material again.";
+    for (target, message) in [
+        (MaterialSelectionData::default(), "Pick a target material."),
+        (missing(None), unknown),
+        (missing(Some(1.76)), unknown),
+    ] {
+        for mode in [RetargetModeData::Shift, RetargetModeData::Optimize] {
+            let params = RetargetParams {
+                target: target.clone(),
+                mode,
+                ..shift_params(0.0, false, true)
+            };
+            let got = retargeted(no_hooks(|hooks| run_retarget(&design, &params, &[], hooks)));
+            assert_eq!(
+                got,
+                RetargetResultData {
+                    solve_error: message.to_owned(),
+                    ..RetargetResultData::default()
+                }
+            );
+            assert!(got.to_proposal(named_target(quartz())).is_none());
+        }
+    }
+}
+
+/// finding: Optimize scores under the grading tray whatever the viewport shows; the request
+/// carries no lighting to follow.
+#[test]
+fn optimize_always_scores_under_the_grading_tray() {
+    assert_eq!(
+        OptimizeParams::default().config().lighting,
+        pleochroma_editor::rating::RATING_LIGHTING
+    );
+}
+
+/// finding: a design that names no material and whose index matches none is refused by
+/// Optimize with the catalog's sentence (no flat "typed" index nobody chose); one that matches
+/// is rated as the guessed material and says so.
+#[test]
+fn optimize_refuses_a_nameless_design_that_matches_no_material() {
+    let Some(mut design) = rbc_445() else {
+        return;
+    };
+    design.material = MaterialSelection::none();
+    design.meta.refractive_index = 1.2;
+    let got = no_hooks(|hooks| run_optimize(&design, &OptimizeParams::default(), &[], hooks));
+    match got {
+        SolveResponse::AnalysisFailed { message, .. } => {
+            assert!(message.contains("matches no listed material"), "{message}");
+        }
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+}
+
 #[test]
 fn a_raised_cancel_flag_ends_a_shift_check_without_rows() {
     let design = pinned_brilliant_at_172();
     let cancel = AtomicBool::new(true);
-    let hooks = SolveHooks {
-        cancel: &cancel,
-        on_progress: &|_| {},
-        on_sweep: &|_| {},
-    };
+    let hooks = SolveHooks::quiet(&cancel);
     let got = retargeted(run_retarget(&design, &sapphire_shift(), &[], &hooks));
     assert!(got.rows.is_empty() && got.anchors.is_empty());
     assert!(got.solve_error.contains("cancelled"), "{}", got.solve_error);
@@ -472,31 +600,6 @@ fn anchor_changes_round_trip_through_their_plain_data() {
 }
 
 #[test]
-fn optimize_mode_retarget_refuses_anchored_tiers_exactly_like_the_desktop_view() {
-    let Some(design) = rbc_445() else {
-        return;
-    };
-    let params = RetargetParams {
-        mode: RetargetModeData::Optimize,
-        ..shift_params(0.0, false, true)
-    };
-    let got = retargeted(no_hooks(|hooks| run_retarget(&design, &params, &[], hooks)));
-
-    let target = resolved_material_from_selection(&params.target.clone().into(), &[]);
-    let (view, proposal) = retarget_view(
-        &design,
-        &target,
-        CrownShift::default(),
-        RetargetMode::Optimize(params.optimize.config()),
-        &[],
-    );
-    assert!(proposal.is_none());
-    assert_eq!(got.anchored_errors, view.anchored_errors);
-    assert_eq!(got.anchored_errors.len(), 2);
-    assert!(got.rows.is_empty() && got.solve_error.is_empty());
-}
-
-#[test]
 fn selecting_tiers_restricts_variables_without_replacing_authored_meets() {
     let Some(design) = rbc_445() else {
         return;
@@ -512,14 +615,16 @@ fn selecting_tiers_restricts_variables_without_replacing_authored_meets() {
         pleochroma_cut_core::free_tier_indices_with(&design, &optimize_options(&params)),
         vec![free[0]]
     );
-    for only_tiers in [None, Some(Vec::new())] {
+    // No restriction is every tier; an empty one is no tier. Fails when an empty
+    // list is dropped and the whole design is searched.
+    for (only_tiers, expected) in [(None, free), (Some(Vec::new()), Vec::new())] {
         let params = OptimizeParams {
             only_tiers,
             ..Default::default()
         };
         assert_eq!(
             pleochroma_cut_core::free_tier_indices_with(&design, &optimize_options(&params)),
-            free
+            expected
         );
     }
     assert_eq!(design, before);
@@ -540,6 +645,17 @@ fn keep_look_reaches_the_options() {
     assert!(off.row_search.is_none());
     assert!(off.look_badges);
     assert_ne!(off.preservation_policy, PreservationPolicy::KEEP_LOOK);
+}
+
+#[test]
+fn vary_anchored_reaches_the_options() {
+    let on = optimize_options(&OptimizeParams {
+        vary_anchored: true,
+        ..OptimizeParams::default()
+    });
+    assert!(on.vary_anchored);
+    let off = optimize_options(&OptimizeParams::default());
+    assert!(!off.vary_anchored);
 }
 
 /// A real search through a Worker handler: streams progress, and its result equals the
@@ -584,20 +700,18 @@ fn an_optimize_search_through_the_worker_equals_a_direct_call() {
         &ticking,
         &|message| streamed.borrow_mut().push(message),
     );
-    let Some(FromWorker::SolveResult {
-        response: SolveResponse::Optimized(got),
-        ..
-    }) = reply
-    else {
+    let Some(FromWorker::SolveResult { response, .. }) = reply else {
         panic!("expected an optimize result, got {reply:?}");
     };
+    let SolveResponse::Optimized(got) = *response else {
+        panic!("expected an optimize result");
+    };
 
-    let mut selection = design.material.clone();
-    let defaulted = default_optimize_material_ri(&design, &mut selection, &[]);
-    let material = resolved_gem_material(&selection, &EditorMaterialLookup::new(&[]));
+    let solved = design.solve().expect("the fixture solves");
+    let material = prepare_optimize_material(&design, &solved, &[]).expect("the material resolves");
     let direct = pleochroma_cut_core::optimize_design(
         &design,
-        &material,
+        &material.gem,
         &params.config(),
         &SearchHooks::default(),
     )
@@ -610,7 +724,7 @@ fn an_optimize_search_through_the_worker_equals_a_direct_call() {
     };
     assert_eq!(
         got_outcome,
-        OptimizeResultData::from_outcome(&direct, defaulted)
+        OptimizeResultData::from_outcome(&direct, material.source_note)
     );
 
     let streamed = streamed.into_inner();
@@ -620,44 +734,4 @@ fn an_optimize_search_through_the_worker_equals_a_direct_call() {
             .iter()
             .all(|m| matches!(m, FromWorker::Progress { job_id: 1, .. }))
     );
-}
-
-/// Retarget's Optimize mode on a design with nothing anchored in scope (girdle only):
-/// the search runs (empty free set) and the answer equals `build_proposal`'s.
-#[test]
-#[ignore = "runs a Full-fidelity tilt sweep: over a minute unoptimized"]
-fn an_optimize_mode_retarget_equals_build_proposal() {
-    let design = Design::new(
-        PreformSpec::block(2.0, 1.0, 2.0),
-        ScheduleMeta::default(),
-        vec![ConstraintTier {
-            angle_deg: 90.0,
-            name: "Girdle".to_string(),
-            indices: vec![],
-            constraint: MeetConstraint::ScaleReference(1.0),
-            imported_meet: None,
-            original_notes: None,
-            detached: Vec::new(),
-        }],
-    );
-    let params = RetargetParams {
-        mode: RetargetModeData::Optimize,
-        optimize: OptimizeParams {
-            max_evaluations: 4,
-            ..OptimizeParams::default()
-        },
-        ..shift_params(0.0, false, true)
-    };
-    let got = retargeted(no_hooks(|hooks| run_retarget(&design, &params, &[], hooks)));
-    let target = resolved_material_from_selection(&params.target.clone().into(), &[]);
-    let direct = retarget::build_proposal(
-        &design,
-        &target,
-        CrownShift::default(),
-        RetargetMode::Optimize(params.optimize.config()),
-        &[],
-    )
-    .expect("nothing anchored in scope");
-    assert_eq!(got.rows.len(), direct.rows.len());
-    assert_eq!(got.notes, direct.notes);
 }

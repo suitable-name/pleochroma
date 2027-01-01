@@ -9,7 +9,7 @@ use super::{
 /// `trace_spectral_ray` itself uses, so this test's Monte Carlo trials are
 /// reproducible without pulling in an external `rand` dependency.
 fn unit_rand(seed: u32) -> f32 {
-    (hash_u32(seed) as f32) / 4_294_967_295.0
+    crate::optics::raytracer::unit_from_u32(hash_u32(seed))
 }
 
 /// The biased `own_pdf / sum_pdf * num_channels` weight that `mis_weighted_radiance` rejects,
@@ -54,21 +54,14 @@ fn two_channel_fresnel_monte_carlo_discriminates_correct_from_biased_weighting()
         }
     }
 
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "the averages are compared in f32, the precision of the shipped weights"
-    )]
+    // The averages are compared in f32, the precision of the shipped weights.
     let plain_avg: Vec<f32> = plain_sum
         .iter()
-        .map(|s| (*s / f64::from(TRIALS)) as f32)
+        .map(|s| crate::cast::f64_to_f32(*s / f64::from(TRIALS)))
         .collect();
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "the averages are compared in f32, the precision of the shipped weights"
-    )]
     let biased_avg: Vec<f32> = biased_sum
         .iter()
-        .map(|s| (*s / f64::from(TRIALS)) as f32)
+        .map(|s| crate::cast::f64_to_f32(*s / f64::from(TRIALS)))
         .collect();
 
     for (k, &avg) in plain_avg.iter().enumerate() {
@@ -227,7 +220,8 @@ fn spectral_mis_weight_approaches_n_as_companions_are_chromatically_terminated()
 ///                   + (1 - R[h]) * [h == k] * 8 ]
 /// ```
 ///
-/// which is `R[k] + (1 - R[k]) = 1` for every channel.
+/// which is `R[k] + (1 - R[k]) = 1` for every channel. (this runs the shipped
+/// `spectral_mis_weight`, not a toy weight.)
 #[test]
 fn eight_channel_fresnel_monte_carlo_with_the_shipped_weight_is_unbiased() {
     const R: [f32; 8] = [0.2, 0.6, 0.35, 0.5, 0.25, 0.45, 0.3, 0.55];
@@ -366,6 +360,51 @@ fn a_zero_density_sum_gives_the_unit_fallback_weight_at_the_comb_sum_sites() {
     );
 }
 
+#[test]
+fn spectral_balance_weights_match_exact_family_sums_and_cutoff() {
+    // At and below the cutoff the neutral weight is one. A hero-only family above it
+    // receives all eight shares. This drives the real plain comb, not a local formula.
+    for (hero_density, expected) in [(0.0, 1.0), (1e-12, 1.0), (1e-12_f32.next_up(), 8.0)] {
+        let mut path_pdf = [0.0; 8];
+        path_pdf[0] = hero_density;
+        assert_eq!(spectral_mis_weight(&path_pdf, 0), expected);
+    }
+    let path_pdf = [1.0, 3.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    assert_eq!(spectral_mis_weight(&path_pdf, 0), 2.0);
+    assert_eq!(spectral_mis_weight(&path_pdf, 1), 6.0);
+    let mut invalid = path_pdf;
+    invalid[1] = f32::NAN;
+    assert_eq!(spectral_mis_weight(&invalid, 0), 1.0);
+}
+
+/// `normalise_path_densities` divides every density by the hero's, so the hero's is exactly 1
+/// and the ratios are kept; a hero density that is zero or not finite leaves the array as it is.
+#[test]
+fn the_densities_are_rescaled_to_a_hero_of_one() {
+    let bits = |densities: [f32; 8]| densities.map(f32::to_bits);
+
+    let mut scaled = [1e-20, 2e-20, 1e-20, 0.0, 4e-20, 1e-20, 8e-20, 1e-20];
+    normalise_path_densities(&mut scaled, 0);
+    assert_eq!(bits(scaled), bits([1.0, 2.0, 1.0, 0.0, 4.0, 1.0, 8.0, 1.0]));
+
+    let mut off_hero = [2e-20, 1e-20, 0.0, 4e-20, 1e-20, 1e-20, 1e-20, 1e-20];
+    normalise_path_densities(&mut off_hero, 1);
+    assert_eq!(off_hero[1].to_bits(), 1.0f32.to_bits());
+    assert_eq!(off_hero[0].to_bits(), 2.0f32.to_bits());
+    assert_eq!(off_hero[3].to_bits(), 4.0f32.to_bits());
+
+    for hero in [0.0, f32::INFINITY, f32::NAN] {
+        let original = [hero, 0.5, 0.25, 0.0, 2.0, 1.0, 8.0, 0.125];
+        let mut untouched = original;
+        normalise_path_densities(&mut untouched, 0);
+        assert_eq!(bits(untouched), bits(original), "hero {hero}");
+    }
+
+    let mut equal = [3.5e-30; 8];
+    normalise_path_densities(&mut equal, 0);
+    assert_eq!(bits(equal), bits([1.0; 8]));
+}
+
 /// Monte Carlo regression for chromatic termination under dispersive refraction. The hero
 /// alternates between the two channels with probability 1/2 per trial, because the combined
 /// weight is biased under a fixed hero. On transmission the companion's `path_pdf` and
@@ -413,13 +452,10 @@ fn two_channel_dispersive_termination_monte_carlo_is_unbiased_under_alternating_
         sum_b += f64::from(f_b);
     }
 
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "the averages are compared in f32, the precision of the shipped weights"
-    )]
+    // The averages are compared in f32, the precision of the shipped weights.
     let (avg_a, avg_b) = (
-        (sum_a / f64::from(TRIALS)) as f32,
-        (sum_b / f64::from(TRIALS)) as f32,
+        crate::cast::f64_to_f32(sum_a / f64::from(TRIALS)),
+        crate::cast::f64_to_f32(sum_b / f64::from(TRIALS)),
     );
 
     for (label, avg) in [("A", avg_a), ("B", avg_b)] {

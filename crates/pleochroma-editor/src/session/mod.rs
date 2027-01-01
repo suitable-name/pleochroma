@@ -1,12 +1,11 @@
-//! [`EditorSession`]: the design under edit, its undo/redo [`History`], the
-//! tier-list multi-selection, the edit-generation counter and the saved-generation
-//! mark that together make an editor.
+//! [`EditorSession`]: the design under edit, its undo/redo history and its history views.
 //!
-//! Both the desktop editor and the web app edit
-//! a design through this type, so the two apply, coalesce, undo and redo
-//! identically.
+//! The session holds the tier-list multi-selection, the shared generation counter,
+//! the saved history state and the stable identities of history positions.
+//! Every front end edits a design through this type, so all of them apply, coalesce,
+//! undo and redo identically.
 //!
-//! # `History` is the only thing that mutates `Design`
+//! # Every edit goes through `History`
 //!
 //! `History::undo`/`redo` replay recorded inverses and fail if something else
 //! changed the design behind their back. So every mutation here goes through
@@ -14,14 +13,14 @@
 //! [`EditorSession::undo`], [`EditorSession::redo`] and
 //! [`EditorSession::apply_optimize_outcome`], plus the convenience actions built on
 //! [`EditorSession::apply`]. The one exception is
-//! [`EditorSession::from_template`], which seeds a brand-new design's STARTING
+//! [`EditorSession::try_from_template`], which seeds a brand-new design's STARTING
 //! tiers (and their `TierId`s) before any history exists (that is not an edit and
 //! must not be undoable).
 //!
 //! # The multi-selection follows its tiers
 //!
 //! [`EditorSession::multi_selected`] holds row indices, so every edit, undo and redo
-//! that adds, removes or moves a tier renumbers it to keep naming the same tiers (a
+//! that adds, removes, moves or replaces tiers follows their stable IDs (a
 //! removed tier leaves the selection) -- see the `selection` module.
 //! [`EditorSession::selected_concave`] does the same for the concave list.
 //!
@@ -30,23 +29,28 @@
 //! Nudge coalescing needs "how long since the last nudge". This crate reads no
 //! clock (`std::time::Instant` panics on `wasm32-unknown-unknown`): every
 //! coalescing entry point takes a caller-supplied `now`, a [`Duration`] since any
-//! fixed origin. The desktop passes the time since a process-wide `Instant`; the
-//! web app passes `performance.now()`.
+//! fixed origin. A native caller passes the time since a process-wide `Instant`; a
+//! browser passes `performance.now()` converted to a [`Duration`].
 //!
 //! # Generation counter
 //!
 //! `generation` is an `Arc<AtomicU64>` so a background job (a solve in a thread or
 //! a Worker round trip) can hold a clone and notice the design moved on. It is
-//! bumped by every successful edit/undo/redo, never by a solve.
+//! bumped once per successful edit, undo, redo or jump that moves the design.
+//! Refusals, saves and solves leave it alone. [`EditorSession::is_dirty`]
+//! instead tracks the last saved state of this document in history.
 //! [`EditorSession::continue_generation_from`] carries the SAME counter across a
 //! wholesale replacement (New, Load, Open), bumped once, so a job dispatched
-//! against the replaced design still sees the change.
+//! against the replaced design still sees the change. [`DesignWatch`] follows the
+//! current history identity across the same document replacements.
 
-use crate::manipulate::{HandleKind, drag_coalesce_key};
-use pleochroma::geometry::meet_solver::MeetConstraint;
+use crate::{
+    depth_rule::pin_edit,
+    manipulate::{HandleKind, drag_coalesce_key},
+};
 use pleochroma_cut_core::{
     ConstraintTier, Design, Edit, EditError, FreshDesignError, FreshDesignSpec, History,
-    OptimizeOutcome, PreformSpec,
+    PreformSpec,
 };
 use std::{
     collections::BTreeSet,
@@ -57,26 +61,50 @@ use std::{
     time::Duration,
 };
 
+mod capacity;
+pub(crate) use capacity::{can_seed_flat_ids, check_tier_capacity};
+mod design_watch;
 mod history_view;
 mod nudge;
+mod optimize;
+mod orbit;
+mod printed;
 mod relations;
+mod result_basis;
+mod saved;
 mod selection;
 mod tier_ops;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
+pub use crate::depth_rule::DepthRule;
 pub use selection::TierIndexMap;
+use selection::TierRows;
 
-pub use history_view::{HistorySnapshot, JumpFailure, JumpOutcome};
+pub use design_watch::DesignWatch;
+pub use history_view::{
+    HistoryDesignId, HistoryEntryRef, HistorySnapshot, JumpFailure, JumpOutcome,
+};
+use nudge::NudgePlan;
+pub(crate) use nudge::clamp_direct_angle;
 pub use nudge::{
-    angle_nudge_coalesce_key, clamp_nudge_to_side, displayed_nudge_delta, result_is_stale,
+    AngleStop, MAX_FACET_ANGLE_DEG, NudgeOutcome, NudgeStop, angle_nudge_coalesce_key,
+    clamp_nudge_to_side, displayed_nudge_delta, nudge_stop_message,
     tier_nudge_label,
 };
-pub use relations::{ClearedRelation, RelationNotice, RelationRefusal, SessionEditError};
+pub(crate) use optimize::{check_delivered_relations, stale_parameter};
+pub use relations::{
+    ClearedRelation, DRIVEN_ANGLE_HINT, RelationNotice, RelationRefusal, SessionEditError,
+    edits_for_relation_session, relation_cleared_text, relation_removed_text,
+};
+pub(crate) use relations::{checked_relations, relation_message, valid_relation_magnitude};
+pub use result_basis::{ResultBasis, basis_is_stale};
+pub use saved::SavePoint;
 pub use tier_ops::{
-    DetachOutcome, DuplicateOutcome, GeneratedSeries, InlineAngle, MeetPickError, MirrorOutcome,
-    MovedTier, RemoveTierError, RemovedTier, selection_after_remove,
+    DetachOutcome, DuplicateOutcome, GeneratedSeries, InlineAngle, LadderForm, MeetPickError,
+    MirrorOutcome, MirrorTierError, MovedTier, RemoveTierError, RemovedTier, RemovedTiers,
+    removal_toast_text, selection_after_remove,
 };
 
 /// The coalescing window every session's [`History`] is built with (via
@@ -85,10 +113,13 @@ pub use tier_ops::{
 /// Long enough that a deliberate, unhurried scroll-wheel angle nudge (ticks slower than
 /// 500 ms apart) still merges into one undo step.
 ///
-/// A caller ends a run early with
-/// [`History::end_coalesce_run`] when an interaction clearly finished (the desktop
-/// does so on a bit-identical inline-cell commit).
+/// A caller ends a run early with [`EditorSession::end_coalesce_run`] when an interaction
+/// clearly finished. The session ends the run itself on a bit-identical inline-cell commit,
+/// on an ordinary edit, undo, redo or jump, and on `mark_saved` or `save_point`.
 pub const ANGLE_NUDGE_COALESCE_WINDOW: Duration = Duration::from_millis(1500);
+
+/// The title of the question shown before removing a tier other tiers still meet by name.
+pub const REMOVE_ANYWAY_TITLE: &str = "Remove Anyway?";
 
 /// What one successful edit, undo or redo changed -- enough for a UI to decide how
 /// much to refresh.
@@ -122,81 +153,74 @@ impl EditChange {
     }
 }
 
-/// What [`EditorSession::nudge_angles`] applied.
-///
-/// That is the change itself, plus the labels
-/// of every tier whose nudge stopped at 0 degrees instead of crossing into the other
-/// block (see [`clamp_nudge_to_side`]).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NudgeOutcome {
-    /// See [`EditChange`].
-    pub change: EditChange,
-    /// `"tier 5 (Girdle)"`-style labels, in target order; empty when nothing was
-    /// clamped.
-    pub clamped_labels: Vec<String>,
-}
-
-/// What [`EditorSession::pin_tier_mast`] applied: the change itself, plus the meet
-/// constraint the pin replaced, so the UI can say "was: meets P2".
+/// What an explicit pin or a single tick of a depth drag changed.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PinOutcome {
     /// See [`EditChange`].
     pub change: EditChange,
-    /// The tier's constraint before the pin when it was a meet
-    /// ([`MeetConstraint::MeetExisting`] or [`MeetConstraint::MeetNamed`]); `None`
-    /// when the tier was already pinned by a scale reference. Only the call that
-    /// actually replaced the meet reports it -- later calls of the same drag find the
-    /// tier already pinned and report `None`, so the caller keeps the first answer.
-    pub replaced_meet: Option<MeetConstraint>,
+    /// The rule this pin replaced. Only the first tick of a drag can displace
+    /// a target, a pick or a meet. Later ticks update the numeric mast.
+    pub replaced: Option<DepthRule>,
 }
 
-/// The editor's live state: a design plus the undo/redo history over it, the
-/// multi-selection, and the generation/saved-generation pair behind "unsaved
-/// changes". See this module's doc comment.
+/// The editor's live design, history, selections, generation and saved state.
+/// A startup placeholder or loaded design begins clean. Use
+/// [`Self::created_by_user`] for a new design that needs saving.
 pub struct EditorSession {
     /// The design under edit. Mutate it only through this type's methods (see the
     /// module doc comment); reading it directly is fine.
     pub design: Design,
-    /// The undo/redo history over [`Self::design`].
-    pub history: History,
+    /// Only session operations may move history or add a revision.
+    pub(crate) history: History,
+    /// The shared step records the history views, the snapshots and replay read, kept in
+    /// step with `history` by the same operations that change it.
+    pub(crate) steps: Arc<history_view::SharedSteps>,
     /// The tier-list row indices currently Ctrl+click-toggled into a multi-select
     /// group. A transient UI selection, never part of `Design` or `History`: every
     /// successful edit/undo/redo renumbers it so it keeps naming the same tiers when
-    /// tiers are added, removed or moved (a removed tier leaves the group), and
-    /// clears it when the renumbering cannot be worked out.
+    /// tiers are added, removed, moved or replaced. A removed tier leaves the group.
     pub multi_selected: BTreeSet<usize>,
     /// The selected concave tier (a position in `design.concave_tiers`), if any. Kept
     /// apart from the flat selection because the two lists number independently; it
     /// is renumbered like [`Self::multi_selected`] and clears when its tier is removed.
     pub selected_concave: Option<usize>,
-    /// Bumped by every successful edit/undo/redo (and once by
-    /// [`Self::continue_generation_from`]). Shared so a background job can compare
-    /// against it -- see the module doc comment.
+    /// Bumped by every successful edit, undo, redo or jump that moves the design (a jump
+    /// once, however many steps it walks), and once by [`Self::continue_generation_from`].
+    /// Refusals and saves leave it alone. Shared so a background job can compare against it
+    /// -- see the module doc comment.
     pub generation: Arc<AtomicU64>,
-    /// [`Self::generation`]'s value as of the last successful save, or when this
-    /// design was created/loaded -- see [`Self::is_dirty`]. Undoing back to exactly
-    /// the saved content still reads as dirty: generation counts steps, not content.
-    pub saved_generation: u64,
-    /// The relations the last edit cleared, if nobody took them yet -- see
-    /// [`Self::take_relation_notice`]. The next edit, undo, redo or jump drops it.
+    saved: saved::SavedState,
+    watch: DesignWatch,
+    before_last_change: Option<HistoryDesignId>,
+    /// Waiting success notice. Only another real change expires it, including
+    /// a jump that moved before a replay error. See [`Self::take_relation_notice`].
     relation_notice: Option<RelationNotice>,
-    /// Whether a command made of several edits (removing every selected tier) is running:
-    /// its edits add to [`Self::relation_notice`] instead of dropping it.
-    notice_command_open: bool,
-    /// Why the last edit of the `apply` family was refused because of a tier
-    /// relation -- see [`Self::take_refusal`].
-    refusal: Option<SessionEditError>,
+    /// The printed proportions and their history, see the `printed` module.
+    printed: printed::PrintedHistory,
 }
 
 impl EditorSession {
     /// The startup design: a generously sized cylindrical preform (96 sides,
     /// half-width 1.5, L/W 1.0, depth 1.5) on a 96-tooth, 8-fold, RI 1.54 schedule
     /// with no tiers -- already a real, closed solid rather than an empty viewport.
+    ///
+    /// # Panics
+    ///
+    /// Never: the constants are a usable spec (a test pins it).
     #[must_use]
     pub fn fresh() -> Self {
         let preform = PreformSpec::cylinder(96, 1.5, 1.0, 1.5);
+        Self::opened(
+            Design::try_fresh(preform, 96, 8, 1.54).expect("the startup constants are usable"),
+        )
+    }
+
+    /// A session over a design that was opened: an empty history with the editor's own merge
+    /// window ([`ANGLE_NUDGE_COALESCE_WINDOW`]).
+    #[must_use]
+    pub fn opened(design: Design) -> Self {
         Self::with_history(
-            Design::fresh(preform, 96, 8, 1.54),
+            design,
             History::with_coalesce_window(ANGLE_NUDGE_COALESCE_WINDOW),
         )
     }
@@ -204,32 +228,30 @@ impl EditorSession {
     /// A brand-new design from the New Design dialog's full [`FreshDesignSpec`]
     /// (preform, gear, symmetry, mirror, starting material), with an empty history.
     ///
-    /// A spec that [`Self::try_from_spec`] refuses still builds a design here, as
-    /// [`Design::fresh_from_spec`] does; use the fallible form to show the reason.
+    /// For tests and fixtures only (this crate's tests and the `test-fixtures` feature): a
+    /// spec that [`Self::try_from_spec`] refuses panics here with the reason, it never builds
+    /// a design that cannot be solved or saved. Product code calls [`Self::try_from_spec`]
+    /// and shows the reason.
+    ///
+    /// # Panics
+    ///
+    /// When [`Self::try_from_spec`] refuses `spec`.
+    #[cfg(any(test, feature = "test-fixtures"))]
     #[must_use]
     pub fn from_spec(spec: FreshDesignSpec) -> Self {
-        Self::try_from_spec(spec.clone()).unwrap_or_else(|_| {
-            Self::with_history(
-                Design::fresh_from_spec(spec),
-                History::with_coalesce_window(ANGLE_NUDGE_COALESCE_WINDOW),
-            )
-        })
+        Self::try_from_spec(spec).expect("a usable spec")
     }
 
-    /// [`Self::from_spec`] for a spec that must be usable: a brand-new design with an
-    /// empty history.
+    /// A brand-new design from a spec that must be usable, with an empty history.
     ///
     /// # Errors
     /// [`FreshDesignError`] when the spec has no gear teeth, no symmetry order, or a
     /// preform size that is not a number above zero.
     pub fn try_from_spec(spec: FreshDesignSpec) -> Result<Self, FreshDesignError> {
-        Ok(Self::with_history(
-            Design::try_fresh_from_spec(spec)?,
-            History::with_coalesce_window(ANGLE_NUDGE_COALESCE_WINDOW),
-        ))
+        Ok(Self::opened(Design::try_fresh_from_spec(spec)?))
     }
 
-    /// [`Self::from_spec`], then seeded with template `template_index`'s tiers: `0`
+    /// [`Self::try_from_spec`], then seeded with template `template_index`'s tiers: `0`
     /// is "Empty"; `1..=N` index `pleochroma_cut_core::templates::TEMPLATES` at
     /// `template_index - 1`. Any index the table has no entry for (0, negative, past
     /// the end) is treated as empty rather than panicking.
@@ -239,30 +261,58 @@ impl EditorSession {
     /// cutter never saw. Each gets its `TierId` here ([`Design::ensure_tier_ids`]),
     /// so an edit that finds a tier by id (a depth, girdle-thickness or table-width
     /// target) works on a template tier from the first click.
-    #[must_use]
-    pub fn from_template(spec: FreshDesignSpec, template_index: i32) -> Self {
-        let mut session = Self::from_spec(spec);
+    ///
+    /// # Errors
+    /// [`FreshDesignError`], as [`Self::try_from_spec`].
+    pub fn try_from_template(
+        spec: FreshDesignSpec,
+        template_index: i32,
+    ) -> Result<Self, FreshDesignError> {
+        let mut session = Self::try_from_spec(spec)?;
         if let Some(tiers) = template_tiers(template_index) {
             session.design.tiers = tiers;
             session.design.ensure_tier_ids();
         }
-        session
+        Ok(session)
+    }
+
+    /// [`Self::try_from_template`] for tests and fixtures only (this crate's tests and the
+    /// `test-fixtures` feature).
+    ///
+    /// # Panics
+    ///
+    /// When `spec` is not usable.
+    #[cfg(any(test, feature = "test-fixtures"))]
+    #[must_use]
+    pub fn from_template(spec: FreshDesignSpec, template_index: i32) -> Self {
+        Self::try_from_template(spec, template_index).expect("a usable spec")
     }
 
     /// A session over an already-built `design` (a load or an open) with `history`
     /// as its (normally empty) undo history, generation 0 and nothing selected.
+    /// The loaded position starts clean, even with undo or redo steps. The incoming
+    /// coalescing run is ended so a new edit cannot merge across that position. A
+    /// nonempty history keeps every step's words and revision; its edits are read once
+    /// into the shared step records the snapshots and [`Self::designs_along`] replay
+    /// from, and the supplied history's steps, words and revisions stay as they were.
     #[must_use]
-    pub fn with_history(design: Design, history: History) -> Self {
+    pub fn with_history(design: Design, mut history: History) -> Self {
+        history.end_coalesce_run();
+        let steps = Arc::new(history_view::SharedSteps::from_history(&design, &history));
+        let saved = saved::SavedState::loaded(&steps);
+        let watch = DesignWatch::new(history_view::design_now(&steps, saved.document(), saved.base()));
         Self {
+            saved,
+            watch,
+            before_last_change: None,
             design,
             history,
+            steps,
             multi_selected: BTreeSet::new(),
             selected_concave: None,
             generation: Arc::new(AtomicU64::new(0)),
-            saved_generation: 0,
             relation_notice: None,
-            notice_command_open: false,
-            refusal: None,
+            printed: printed::PrintedHistory::default(),
         }
     }
 
@@ -272,14 +322,27 @@ impl EditorSession {
         self.generation.load(Ordering::Relaxed)
     }
 
-    /// Makes this (replacement) session continue `previous`'s generation counter
-    /// instead of its own fresh one: shares the SAME `Arc`, bumps it once, and marks
-    /// the result saved, so the replacement reads as clean while every clone a
-    /// background job took before the replacement observes the bump.
+    /// A snapshot reader that keeps following the open design after replacement.
+    #[must_use]
+    pub fn design_watch(&self) -> DesignWatch {
+        self.watch.clone()
+    }
+
+    /// The design just before the most recent successful change in this document.
+    #[must_use]
+    pub const fn design_before_last_change(&self) -> Option<&HistoryDesignId> {
+        self.before_last_change.as_ref()
+    }
+
+    /// Continues the previous session's design watch and advances its counter once.
+    /// The incoming session retains its own saved state.
     pub fn continue_generation_from(&mut self, previous: &Self) {
+        let mine = self.current_design_id();
+        self.watch = previous.watch.clone();
+        self.watch.replace(mine);
+        self.before_last_change = None;
         self.generation = Arc::clone(&previous.generation);
-        let now = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
-        self.saved_generation = now;
+        self.generation.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Replaces this session wholesale with `replacement`, continuing this
@@ -289,36 +352,15 @@ impl EditorSession {
         *self = replacement;
     }
 
-    /// Whether the design changed since the last save/load/new -- see
-    /// [`Self::saved_generation`].
+    /// Read-only access to the undo and redo stacks.
     #[must_use]
-    pub fn is_dirty(&self) -> bool {
-        self.generation.load(Ordering::Relaxed) != self.saved_generation
+    pub const fn history(&self) -> &History {
+        &self.history
     }
 
-    /// Records the current generation as saved.
-    pub fn mark_saved(&mut self) {
-        self.saved_generation = self.current_generation();
-    }
-
-    /// Marks this session as a design the USER just created and has not saved yet:
-    /// [`Self::is_dirty`] reads `true` until [`Self::mark_saved`], so closing,
-    /// replacing or quitting asks first and the autosave timer snapshots it.
-    ///
-    /// Bumps the generation once, so the saved mark stays strictly behind it
-    /// whatever edits follow. Call it AFTER a [`Self::replace_with`] /
-    /// [`Self::continue_generation_from`] (those mark the result clean). Never for
-    /// a design that was loaded or opened, or an app's own startup placeholder.
-    pub fn mark_unsaved(&mut self) {
-        self.saved_generation = self.current_generation();
-        self.generation.fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// [`Self::mark_unsaved`] as a builder step, for a freshly built session.
-    #[must_use]
-    pub fn created_by_user(mut self) -> Self {
-        self.mark_unsaved();
-        self
+    /// Ends a nudge or drag run without an edit or generation change.
+    pub const fn end_coalesce_run(&mut self) {
+        self.history.end_coalesce_run();
     }
 
     /// Applies `edit` through [`History::apply`], keeping tier relations true (see the
@@ -326,9 +368,9 @@ impl EditorSession {
     ///
     /// # Errors
     ///
-    /// [`History::apply`]'s error, verbatim; nothing changes on `Err`. An edit refused
-    /// because of a tier relation also fails with an `EditError` (naming the driven
-    /// tier); [`Self::take_refusal`] then has the real reason.
+    /// [`History::apply`]'s error, or a relation refusal with its cause and
+    /// diagnostic. Call [`Self::try_apply`] for the typed refusal. An error
+    /// preserves the session, including any pending success notice.
     pub fn apply(&mut self, edit: Edit) -> Result<EditChange, EditError> {
         self.try_apply(edit)
             .map_err(|error| self.legacy_edit_error(error))
@@ -372,14 +414,9 @@ impl EditorSession {
     ///
     /// [`History::undo`]'s error (a failed replay of the recorded inverse).
     pub fn undo_mapped(&mut self) -> Result<Option<(EditChange, TierIndexMap)>, EditError> {
-        self.expire_relation_notice();
-        let before = self.tier_counts();
-        let renumbering = self.history.peek_undo().map(TierIndexMap::of);
-        let undone = self.history.undo(&mut self.design)?;
-        Ok(undone.then(|| {
-            let change = self.record_change(before, renumbering.as_ref());
-            (change, renumbering.unwrap_or_default())
-        }))
+        let before = TierRows::capture(&self.design, self.history.peek_undo());
+        let moved = self.undo_recorded()?;
+        Ok(moved.then(|| self.record_replay(&before)))
     }
 
     /// Redoes through [`History::redo`]. `Ok(None)` when there was nothing to redo.
@@ -398,56 +435,23 @@ impl EditorSession {
     ///
     /// [`History::redo`]'s error, symmetrically to [`Self::undo`].
     pub fn redo_mapped(&mut self) -> Result<Option<(EditChange, TierIndexMap)>, EditError> {
-        self.expire_relation_notice();
-        let before = self.tier_counts();
-        let renumbering = self.history.peek_redo().map(TierIndexMap::of);
-        let redone = self.history.redo(&mut self.design)?;
-        Ok(redone.then(|| {
-            let change = self.record_change(before, renumbering.as_ref());
-            (change, renumbering.unwrap_or_default())
-        }))
+        let before = TierRows::capture(&self.design, self.history.peek_redo());
+        let moved = self.redo_recorded()?;
+        Ok(moved.then(|| self.record_replay(&before)))
     }
 
-    /// Applies an Optimize result's angle changes as real, undoable edits through
-    /// [`pleochroma_cut_core::apply_optimize_outcome`] (one `Edit::Batch` of
-    /// `Edit::ModifyTier`s, one per changed tier, so a single undo reverts the whole
-    /// Optimize). The batch is all-or-nothing: a change whose tier index is out of
-    /// range or whose recorded angle no longer matches the tier fails before the
-    /// design is touched. Bumps the generation iff `Ok(applied)` with `applied > 0`,
-    /// or on `Err` -- a failed apply leaves the design as it was, but the outcome was
-    /// computed against a design that has since moved, so this errs toward
-    /// over-invalidating.
+    /// Adds the same signed delta to each stored angle. A positive delta
+    /// steepens a crown tier and flattens a pavilion tier. For the tier table,
+    /// use [`Self::nudge_displayed_angles`].
     ///
-    /// # Errors
+    /// Both operations keep each tier on its own side, from signed zero to
+    /// 90 degrees in magnitude. Repeated indices count once. Missing tiers
+    /// or nonfinite inputs or sums cancel the whole request with `Ok(None)`.
+    /// Empty requests and unchanged angles without stops also return `Ok(None)`.
     ///
-    /// [`pleochroma_cut_core::apply_optimize_outcome`]'s error, verbatim.
-    pub fn apply_optimize_outcome(
-        &mut self,
-        outcome: &OptimizeOutcome,
-    ) -> Result<usize, EditError> {
-        if !self.design.tier_relations.is_empty() {
-            return self.apply_optimize_outcome_with_relations(outcome);
-        }
-        let result = pleochroma_cut_core::apply_optimize_outcome(
-            &mut self.history,
-            &mut self.design,
-            outcome,
-        );
-        match &result {
-            Ok(0) => {}
-            Ok(_) | Err(_) => {
-                self.generation.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-        result
-    }
-
-    /// Nudges every tier in `targets` by `delta_deg` as ONE coalescing
-    /// `Edit::RetargetAngles` (keyed by [`angle_nudge_coalesce_key`]), each new angle
-    /// clamped to its tier's original side of zero (see [`clamp_nudge_to_side`]).
-    ///
-    /// `Ok(None)` (nothing applied) when `targets` is empty or names a tier that
-    /// does not exist.
+    /// A stop is reported even if every angle stayed put. Only a present
+    /// [`NudgeOutcome::change`] advances generation, once per edit. A run on
+    /// the same tiers coalesces into one undo step until a save or a break.
     ///
     /// # Errors
     ///
@@ -458,17 +462,15 @@ impl EditorSession {
         delta_deg: f64,
         now: Duration,
     ) -> Result<Option<NudgeOutcome>, EditError> {
-        self.nudge_with(targets, now, |_| delta_deg)
+        self.nudge_with(targets, delta_deg, now, |_, delta| delta)
     }
 
-    /// Like [`Self::nudge_angles`], but `delta_deg` moves the number each tier's row
-    /// SHOWS: the tier table prints a pavilion tier's angle without its minus sign (the
-    /// side is the label), so a positive delta makes the shown number bigger for a crown
-    /// and a pavilion tier alike, and the stored sign stays. See [`displayed_nudge_delta`].
-    /// What the inline angle cell's Up/Down/wheel and the multi-select Offset box use.
+    /// Nudges the angle magnitudes shown in the tier table. Use this for
+    /// Up, Down and the wheel. A positive delta increases
+    /// both crown and pavilion magnitudes, keeping their signs.
     ///
-    /// `Ok(None)` (nothing applied) when `targets` is empty or names a tier that does not
-    /// exist.
+    /// As for [`Self::nudge_angles`], check [`NudgeOutcome::change`] for an
+    /// edit and [`nudge_stop_message`] for feedback, including at a hard stop.
     ///
     /// # Errors
     ///
@@ -479,57 +481,101 @@ impl EditorSession {
         delta_deg: f64,
         now: Duration,
     ) -> Result<Option<NudgeOutcome>, EditError> {
-        self.nudge_with(targets, now, |tier| {
-            displayed_nudge_delta(tier.angle_deg, delta_deg)
-        })
+        self.nudge_with(targets, delta_deg, now, displayed_nudge_delta)
     }
 
-    /// The one nudge both public entry points share: `delta_for` gives each tier's SIGNED
-    /// change.
+    /// Moves the shown angles of `targets` by `delta_deg` as one undo step of its own: what a
+    /// typed offset does. Clamping, stops and refusals are those of
+    /// [`Self::nudge_displayed_angles`].
+    ///
+    /// # Errors
+    ///
+    /// [`Self::apply`]'s error; a refusal because of a tier relation is reported there.
+    pub fn offset_displayed_angles(
+        &mut self,
+        targets: &[usize],
+        delta_deg: f64,
+    ) -> Result<Option<NudgeOutcome>, EditError> {
+        let Some(plan) = self.nudge_plan(targets, delta_deg, displayed_nudge_delta) else {
+            return Ok(None);
+        };
+        let moves = plan.moves();
+        let NudgePlan { changes, stops } = plan;
+        let change = if moves {
+            Some(self.apply(Edit::RetargetAngles { changes })?)
+        } else if stops.is_empty() {
+            return Ok(None);
+        } else {
+            None
+        };
+        Ok(Some(NudgeOutcome { change, stops }))
+    }
+
     fn nudge_with(
         &mut self,
         targets: &[usize],
+        delta_deg: f64,
         now: Duration,
-        delta_for: impl Fn(&ConstraintTier) -> f64,
+        signed_delta: impl Fn(f64, f64) -> f64,
     ) -> Result<Option<NudgeOutcome>, EditError> {
-        let mut clamped_labels: Vec<String> = Vec::new();
-        let changes: Option<Vec<(usize, f64, f64)>> = targets
-            .iter()
-            .map(|&index| {
-                self.design.tiers.get(index).map(|tier| {
-                    let wanted = tier.angle_deg + delta_for(tier);
-                    let nudged = clamp_nudge_to_side(tier.angle_deg, wanted);
-                    #[expect(
-                        clippy::float_cmp,
-                        reason = "the clamp returns `wanted` untouched when no clamping applies, so any difference is a real clamp"
-                    )]
-                    let was_clamped = nudged != wanted;
-                    if was_clamped {
-                        clamped_labels.push(tier_nudge_label(tier, index));
-                    }
-                    (index, tier.angle_deg, nudged)
-                })
-            })
-            .collect();
-        let Some(changes) = changes else {
+        let Some(plan) = self.nudge_plan(targets, delta_deg, signed_delta) else {
             return Ok(None);
         };
-        if changes.is_empty() {
+        let moves = plan.moves();
+        let NudgePlan { changes, stops } = plan;
+        let change = if moves {
+            let key = angle_nudge_coalesce_key(targets);
+            Some(self.apply_coalescing(Edit::RetargetAngles { changes }, key, now)?)
+        } else if stops.is_empty() {
             return Ok(None);
+        } else {
+            None
+        };
+        Ok(Some(NudgeOutcome { change, stops }))
+    }
+
+    /// The changes and stops a move of `delta_deg` makes, or `None` when the whole request is
+    /// cancelled: a delta of 0 or not finite, a missing tier, or an angle that is not finite.
+    fn nudge_plan(
+        &self,
+        targets: &[usize],
+        delta_deg: f64,
+        signed_delta: impl Fn(f64, f64) -> f64,
+    ) -> Option<NudgePlan> {
+        if !delta_deg.is_finite() || delta_deg == 0.0 {
+            return None;
         }
-        let key = angle_nudge_coalesce_key(targets);
-        let change = self.apply_coalescing(Edit::RetargetAngles { changes }, key, now)?;
-        Ok(Some(NudgeOutcome {
-            change,
-            clamped_labels,
-        }))
+        let mut seen = BTreeSet::new();
+        let mut changes = Vec::new();
+        let mut stops = Vec::new();
+        for &index in targets {
+            if !seen.insert(index) {
+                continue;
+            }
+            let tier = self.design.tiers.get(index)?;
+            let old = tier.angle_deg;
+            let wanted = old + signed_delta(old, delta_deg);
+            let (new, stop) = clamp_direct_angle(old, wanted)?;
+            if let Some(at) = stop {
+                stops.push(NudgeStop {
+                    label: tier_nudge_label(&self.design, index),
+                    at,
+                });
+            }
+            changes.push((index, old, new));
+        }
+        // Keep the entire selection in stable order across a run, even
+        // when only some rows still have room to move.
+        changes.sort_unstable_by_key(|&(index, _, _)| index);
+        Some(NudgePlan { changes, stops })
     }
 
     /// Sets tier `tier`'s angle to `angle_deg` as a coalescing `Edit::RetargetAngles`
     /// (one change) keyed by `drag_coalesce_key(tier, HandleKind::Angle)`, so every
     /// call of one angle-handle drag within the coalescing window is ONE undo step whose
     /// undo restores the pre-drag angle bit for bit. The angle is held to the tier's
-    /// original side of zero like [`Self::nudge_angles`] (see [`clamp_nudge_to_side`]).
+    /// original side between signed zero and 90 degrees in magnitude. An
+    /// explicit side change uses [`Self::set_tier_angle_from_text`] with a signed zero.
     ///
     /// `Ok(None)` (nothing applied) when the tier does not exist, `angle_deg` is not
     /// finite, or the (clamped) angle equals the current one bit for bit.
@@ -547,8 +593,10 @@ impl EditorSession {
             return Ok(None);
         };
         let old = current.angle_deg;
-        let new = clamp_nudge_to_side(old, angle_deg);
-        if !new.is_finite() || new.to_bits() == old.to_bits() {
+        let Some((new, _)) = clamp_direct_angle(old, angle_deg) else {
+            return Ok(None);
+        };
+        if new.to_bits() == old.to_bits() {
             return Ok(None);
         }
         let key = drag_coalesce_key(tier, HandleKind::Angle);
@@ -558,14 +606,21 @@ impl EditorSession {
         self.apply_coalescing(edit, key, now).map(Some)
     }
 
-    /// Pins tier `tier`'s mast at `mast` as a coalescing `Edit::SetConstraint`
-    /// (`ScaleReference(mast)`) keyed by `drag_coalesce_key(tier, HandleKind::Depth)`, so one
-    /// depth-handle drag is one undo step. Undo restores the tier's previous constraint exactly
-    /// (a `MeetNamed` tier meets its named facets again).
+    /// Pins the mast as an independent undo step, removing any target or
+    /// picked corner. See [`crate::manipulate::text::pin_toast`] for feedback.
     ///
-    /// `Ok(None)` when the tier does not exist, `mast` is not finite, or the tier is
-    /// already pinned at exactly `mast`. See [`PinOutcome::replaced_meet`] for what the
-    /// outcome reports about the constraint the pin replaced.
+    /// Returns `Ok(None)` for a missing tier, a nonfinite mast or an unchanged
+    /// numeric pin without metadata.
+    ///
+    /// # Errors
+    ///
+    /// [`Self::apply`]'s error.
+    pub fn pin_tier(&mut self, tier: usize, mast: f64) -> Result<Option<PinOutcome>, EditError> {
+        self.pin(tier, mast, None)
+    }
+
+    /// Like [`Self::pin_tier`], but coalesces the edits of a depth drag.
+    /// Undo restores the original constraint, target and picked corner together.
     ///
     /// # Errors
     ///
@@ -576,118 +631,58 @@ impl EditorSession {
         mast: f64,
         now: Duration,
     ) -> Result<Option<PinOutcome>, EditError> {
-        let Some(current) = self.design.tiers.get(tier) else {
-            return Ok(None);
-        };
-        if !mast.is_finite() {
-            return Ok(None);
-        }
-        let previous = current.constraint.clone();
-        if matches!(&previous, MeetConstraint::ScaleReference(m) if m.to_bits() == mast.to_bits()) {
-            return Ok(None);
-        }
-        let replaced_meet =
-            (!matches!(previous, MeetConstraint::ScaleReference(_))).then_some(previous);
-        let key = drag_coalesce_key(tier, HandleKind::Depth);
-        let edit = Edit::SetConstraint {
-            index: tier,
-            constraint: MeetConstraint::ScaleReference(mast),
-        };
-        let change = self.apply_coalescing(edit, key, now)?;
-        Ok(Some(PinOutcome {
-            change,
-            replaced_meet,
-        }))
+        self.pin(tier, mast, Some(now))
     }
 
-    /// Turns tier `tier`'s index-wheel positions (`indices` and `detached`) by
-    /// `k_teeth` whole teeth as a coalescing `Design::rotate_indices` edit keyed by
-    /// `drag_coalesce_key(tier, HandleKind::Index)`: one index-handle drag is one
-    /// undo step.
-    ///
-    /// `k_teeth` is RELATIVE TO THE TIER AS IT IS NOW: each call rotates the current
-    /// positions, so a drag that reports its total turn (`DragValue::IndexTeeth`) must
-    /// pass only the teeth added since the previous call.
-    ///
-    /// `Ok(None)` when `k_teeth` is 0.
-    ///
-    /// # Errors
-    ///
-    /// `Design::rotate_indices`'s error (no such tier), or [`Self::apply_coalescing`]'s.
-    pub fn rotate_tier_indices(
+    fn pin(
         &mut self,
         tier: usize,
-        k_teeth: i64,
-        now: Duration,
-    ) -> Result<Option<EditChange>, EditError> {
-        if k_teeth == 0 {
+        mast: f64,
+        now: Option<Duration>,
+    ) -> Result<Option<PinOutcome>, EditError> {
+        let Some((edit, replaced)) = pin_edit(&self.design, tier, mast) else {
             return Ok(None);
-        }
-        let edit = self.design.rotate_indices(tier, k_teeth as f64)?;
-        let key = drag_coalesce_key(tier, HandleKind::Index);
-        self.apply_coalescing(edit, key, now).map(Some)
-    }
-
-    /// The tier table's "Complete orbit": expands EVERY incomplete orbit unit tier
-    /// `index` decomposes into to its full symmetric membership, one
-    /// `Design::add_orbit_member` edit (one undo step) per unit, anchored on the
-    /// unit's own first member.
-    ///
-    /// `Ok(false)` when there is nothing to do (no such tier, or every unit is
-    /// already complete); `Ok(true)` when every unit was completed. A failing unit
-    /// does not stop the others; the LAST failure is returned.
-    ///
-    /// # Errors
-    ///
-    /// The last [`EditError`] one of the per-unit edits returned.
-    pub fn complete_orbit(&mut self, index: usize) -> Result<bool, EditError> {
-        let Ok(units) = self.design.orbit_units(index) else {
-            return Ok(false);
         };
-        let anchors: Vec<f64> = units
-            .iter()
-            .filter(|unit| !unit.is_complete())
-            .filter_map(|unit| unit.members.first().copied())
-            .collect();
-        if anchors.is_empty() {
-            return Ok(false);
-        }
-        let mut last_err = None;
-        for position in anchors {
-            let outcome = self
-                .design
-                .add_orbit_member(index, position)
-                .and_then(|edit| self.apply(edit));
-            if let Err(e) = outcome {
-                last_err = Some(e);
+        let change = match now {
+            Some(now) => {
+                self.apply_coalescing(edit, drag_coalesce_key(tier, HandleKind::Depth), now)?
             }
-        }
-        last_err.map_or(Ok(true), Err)
+            None => self.apply(edit)?,
+        };
+        Ok(Some(PinOutcome { change, replaced }))
     }
 
-    /// Mirrors every index-wheel position of tier `index` (both `indices` and
-    /// `detached`) to the other side of the symmetry axis, via
-    /// `Design::mirror_indices`, as one undoable edit.
-    ///
-    /// # Errors
-    ///
-    /// `Design::mirror_indices`'s error (no such tier), or [`Self::apply`]'s.
-    pub fn mirror_indices(&mut self, index: usize) -> Result<EditChange, EditError> {
-        self.design
-            .mirror_indices(index)
-            .and_then(|edit| self.apply(edit))
+    /// Called only after History accepts an edit.
+    fn record_change(&mut self, before: &TierRows) -> (EditChange, TierIndexMap) {
+        self.saved.edited(&self.steps);
+        self.printed.edited();
+        self.finish_change(before)
     }
 
-    /// Bumps the generation, renumbers the selection through `renumbering` (the edit's
-    /// row shifts; `None` when they are unknown, which clears the selection rather
-    /// than leave it naming arbitrary tiers), and describes the change.
-    fn record_change(
+    /// After one or more successful replay steps.
+    fn record_replay(&mut self, before: &TierRows) -> (EditChange, TierIndexMap) {
+        self.expire_relation_notice();
+        self.saved.replayed(&self.steps);
+        self.replay_printed_proportions();
+        self.finish_change(before)
+    }
+
+    fn finish_change(&mut self, before: &TierRows) -> (EditChange, TierIndexMap) {
+        let map = TierIndexMap::between(before, &self.design);
+        self.selected_concave = self
+            .selected_concave
+            .and_then(|index| map.map_concave(index));
+        map.renumber(&mut self.multi_selected);
+        (self.describe_change(before.counts), map)
+    }
+
+    fn describe_change(
         &mut self,
         (tier_count_before, concave_count_before): (usize, usize),
-        renumbering: Option<&TierIndexMap>,
     ) -> EditChange {
+        let now = self.current_design_id();
+        self.before_last_change = Some(self.watch.replace(now));
         let generation = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
-        self.renumber_selection(renumbering);
         let (tier_count_after, concave_count_after) = self.tier_counts();
         EditChange {
             generation,
@@ -698,33 +693,16 @@ impl EditorSession {
         }
     }
 
-    /// Renumbers the selections through `renumbering` (see [`Self::record_change`]) without
-    /// touching the generation.
-    fn renumber_selection(&mut self, renumbering: Option<&TierIndexMap>) {
-        let (tier_count_after, concave_count_after) = self.tier_counts();
-        self.selected_concave = renumbering
-            .and_then(|map| map.map_concave(self.selected_concave?))
-            .filter(|&index| index < concave_count_after);
-        self.multi_selected = renumbering.map_or_else(BTreeSet::new, |map| {
-            map.remap(&self.multi_selected)
-                .into_iter()
-                .filter(|&index| index < tier_count_after)
-                .collect()
-        });
-    }
-
     /// `(flat, concave)` tier counts, for [`EditChange`].
     const fn tier_counts(&self) -> (usize, usize) {
         (self.design.tiers.len(), self.design.concave_tiers.len())
     }
 }
 
-/// Template `template_index`'s starting tiers -- see [`EditorSession::from_template`]
+/// Template `template_index`'s starting tiers -- see [`EditorSession::try_from_template`]
 /// for the index convention. `None` for "Empty" and any index the table lacks.
 #[must_use]
 pub fn template_tiers(template_index: i32) -> Option<Vec<ConstraintTier>> {
-    usize::try_from(template_index - 1)
-        .ok()
-        .and_then(|table_index| pleochroma_cut_core::templates::TEMPLATES.get(table_index))
+    crate::templates::template_spec(template_index)
         .map(pleochroma_cut_core::templates::TemplateSpec::tiers)
 }

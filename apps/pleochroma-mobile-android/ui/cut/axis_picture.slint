@@ -1,4 +1,5 @@
-// The crystal axis in the stone, from above (index 0 at the right) and from the side (table up):
+// The crystal axis in the stone, from above, turned as the crown view (azimuth 0 up, clockwise),
+// and from the side (table up):
 // the first step of Cutting Mode shows it under the sentence that says how to orient the rough.
 //
 // The strokes are SVG path commands in a 380 x 190 box (`pleochroma_editor::cutting_mode::
@@ -12,19 +13,31 @@ export component AxisPicture inherits Rectangle {
     in property <string> description;
     // The stone's outlines in both views and the index 0 mark.
     in property <string> frame;
-    // The crystal axis in both views.
+    // The lines of the crystal axis in both views.
     in property <string> axis;
+    // Its filled dots.
+    in property <string> dots;
     // The two optic axes of a two-axis stone, as dashes; empty for a one-axis stone.
     in property <string> optic;
+    // The number at the index mark and the middle of it, as fractions of the drawing's width and
+    // height.
+    in property <string> index-label;
+    in property <float> index-x;
+    in property <float> index-y;
 
     accessible-role: AccessibleRole.image;
     accessible-label: "Crystal Axis in the Stone";
     accessible-description: root.description;
 
-    property <length> picture-width: min(root.width, root.height * 2);
+    // Room for the number of a mark that points up, and under the drawing for the number of
+    // one that points down and for the legend of a two-axis stone.
+    property <length> above: 4px;
+    property <length> below: root.optic != "" ? 24px : 6px;
+    property <length> room-h: max(0px, root.height - root.above - root.below);
+    property <length> picture-width: min(root.width, root.room-h * 2);
     property <length> picture-height: root.picture-width / 2;
     property <length> origin-x: (root.width - root.picture-width) / 2;
-    property <length> origin-y: (root.height - root.picture-height) / 2;
+    property <length> origin-y: root.above + (root.room-h - root.picture-height) / 2;
 
     Path {
         x: root.origin-x;
@@ -50,7 +63,19 @@ export component AxisPicture inherits Rectangle {
         commands: root.axis;
         stroke: ModeColors.accent;
         stroke-width: 3px;
+        fill: transparent;
+    }
+    Path {
+        x: root.origin-x;
+        y: root.origin-y;
+        width: root.picture-width;
+        height: root.picture-height;
+        fit: fill;
+        viewbox-width: 380;
+        viewbox-height: 190;
+        commands: root.dots;
         fill: ModeColors.accent;
+        stroke-width: 0px;
     }
     if root.optic != "": Path {
         x: root.origin-x;
@@ -65,9 +90,19 @@ export component AxisPicture inherits Rectangle {
         stroke-width: 1.5px;
         fill: transparent;
     }
+    if root.index-label != "": Text {
+        x: root.origin-x + root.index-x * root.picture-width - self.width / 2;
+        y: root.origin-y + root.index-y * root.picture-height - self.height / 2;
+        text: root.index-label;
+        font-size: 12px;
+        font-weight: 600;
+        color: ModeColors.dim;
+    }
     if root.optic != "": Text {
-        x: root.origin-x + 4px;
-        y: root.origin-y + 2px;
+        x: root.origin-x;
+        y: root.origin-y + root.picture-height + 8px;
+        width: root.picture-width;
+        horizontal-alignment: center;
         text: "Dashed: Optic Axes";
         font-size: 12px;
         color: ModeColors.ink;

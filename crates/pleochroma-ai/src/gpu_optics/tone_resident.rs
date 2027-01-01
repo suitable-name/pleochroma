@@ -36,7 +36,7 @@ impl ToneCuda {
         counts: &[u32],
         materials: Option<&[&GemMaterial]>,
     ) -> Result<Vec<ToneSpectrum>, OpticalError> {
-        validate(inputs)?;
+        validate(inputs, materials.is_none())?;
         if counts.len() != inputs.len()
             || counts.iter().any(|&n| n as usize > MAX_PATHS)
             || paths.len() < inputs.len() * MAX_PATHS * 5

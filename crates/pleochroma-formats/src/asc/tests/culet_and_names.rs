@@ -2,7 +2,7 @@
 //! other lenient-read fixes to the `.asc` reader.
 
 use super::{
-    super::{AscSchedule, AscTier, parse_asc, to_asc_string},
+    super::{AscSchedule, AscTier, parse_asc, to_asc_string, write::to_asc_string_observed},
     fixtures::TWO_NAMES_TIER_LINE,
 };
 
@@ -138,6 +138,55 @@ fn a_whitespace_only_note_is_not_written() {
     );
 }
 
+/// A tier with thousands of named indices writes every name after its
+/// own index, reading each name entry once. Every third index has no name and every seventh
+/// named one carries its name twice. Fails when the writer searches the name list for each
+/// index (`entries * indices` reads), or places any name elsewhere.
+#[test]
+fn many_named_indices_each_keep_their_name_at_their_own_index() {
+    for count in [1500_usize, 3000] {
+        let mut names = Vec::new();
+        let mut folded = Vec::new();
+        let mut indices = Vec::new();
+        let mut expected = vec!["a".to_string(), "41".to_string(), "0.5".to_string()];
+        for i in 0..count {
+            let tooth = u32::try_from(i % 96).expect("below 96") + 1;
+            indices.push(f64::from(tooth));
+            expected.push(tooth.to_string());
+            if i % 3 == 2 {
+                continue;
+            }
+            folded.push(format!("N{i}"));
+            let times = if i % 7 == 0 { 2 } else { 1 };
+            for _ in 0..times {
+                names.push((i, format!("N{i}")));
+                expected.extend(["n".to_string(), format!("N{i}")]);
+            }
+        }
+        let mut schedule = parse_with("a 41 0.5 0\n");
+        let tier = &mut schedule.tiers[0];
+        tier.indices.clone_from(&indices);
+        tier.set_name(folded.join("/"));
+        tier.set_index_names(names.clone()).expect("in index order");
+
+        let mut visits = 0_usize;
+        let text = to_asc_string_observed(&schedule, &mut || visits += 1).expect("writes");
+        assert!(
+            visits >= names.len() && visits <= names.len() + indices.len(),
+            "{visits} reads for {} names at {count} indices",
+            names.len()
+        );
+        let line = text
+            .lines()
+            .find(|line| line.starts_with("a "))
+            .expect("the tier line");
+        assert_eq!(line.split_whitespace().collect::<Vec<_>>(), expected);
+        let read = parse_asc(&text).expect("reads");
+        assert_eq!(read.tiers[0].indices, indices);
+        assert_eq!(read.tiers[0].index_names(), names);
+    }
+}
+
 /// A duplicate `y` or `I` line warns like a duplicate `g` line, and the last one wins.
 #[test]
 fn a_duplicate_symmetry_or_refractive_index_line_warns() {
@@ -163,6 +212,50 @@ fn a_keyword_named_facet_wrapped_after_its_marker_is_the_name() {
     let schedule = parse_with("a 41 0.5 3 n\ng\n9 15\n");
     assert_eq!(schedule.tiers[0].name, "g");
     assert_eq!(schedule.tiers[0].indices, vec![3.0, 9.0, 15.0]);
+}
+
+/// The first token after an `n` marker at the end of a line is the facet name
+/// whatever it reads like, and the rest of that line continues the record.
+#[test]
+fn a_name_wrapped_after_its_marker_is_the_name_whatever_follows_it() {
+    // Keyword names with indices after them: the line is not a record of its own.
+    for keyword in ["g", "y", "I", "H", "F", "a"] {
+        let schedule = parse_with(&format!("a 41 0.5 3 n\n{keyword} 9 15\n"));
+        assert_eq!(schedule.tiers.len(), 1, "{keyword}");
+        assert_eq!(schedule.tiers[0].name, keyword);
+        assert_eq!(schedule.tiers[0].indices, vec![3.0, 9.0, 15.0], "{keyword}");
+        assert_eq!(schedule.gear_teeth, 96, "{keyword}");
+        assert_eq!(schedule.refractive_index, 1.54, "{keyword}");
+        assert!(schedule.headers.is_empty(), "{keyword}");
+        assert!(schedule.footnotes.is_empty(), "{keyword}");
+        assert!(
+            schedule.warnings.is_empty(),
+            "{keyword}: {:?}",
+            schedule.warnings
+        );
+    }
+    // An ordinary name followed by indices is not free text.
+    let schedule = parse_with("a 41 0.5 3 n\nCrown 9 15\n");
+    assert_eq!(schedule.tiers.len(), 1);
+    assert_eq!(schedule.tiers[0].name, "Crown");
+    assert_eq!(schedule.tiers[0].indices, vec![3.0, 9.0, 15.0]);
+    assert!(schedule.warnings.is_empty(), "{:?}", schedule.warnings);
+    // A second marker and the notes on the wrapped line.
+    let schedule = parse_with("a 41 0.5 3 n\ng 9 n P2 15 G cut to meet\n");
+    assert_eq!(schedule.tiers.len(), 1);
+    assert_eq!(schedule.tiers[0].name, "g/P2");
+    assert_eq!(schedule.tiers[0].names(), vec!["g", "P2"]);
+    assert_eq!(schedule.tiers[0].indices, vec![3.0, 9.0, 15.0]);
+    assert_eq!(schedule.tiers[0].notes, "cut to meet");
+    // Control: a complete name followed by a keyword line still ends the record.
+    let schedule = parse_with("a 41 0.5 3 n P1\ng 64 0\n");
+    assert_eq!(schedule.tiers.len(), 1);
+    assert_eq!(schedule.tiers[0].name, "P1");
+    assert_eq!(schedule.gear_teeth, 64);
+    // A comment line between the marker and the name is skipped.
+    let schedule = parse_with("a 41 0.5 3 n\n; note\ng 9\n");
+    assert_eq!(schedule.tiers[0].name, "g");
+    assert_eq!(schedule.tiers[0].indices, vec![3.0, 9.0]);
 }
 
 /// A trailing note that starts with `Infinity` or `NaN` is free text, not a

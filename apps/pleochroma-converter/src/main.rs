@@ -176,5 +176,4 @@ fn save_report(output: &Output, report: &Report) -> Result<()> {
 }
 
 #[cfg(test)]
-#[path = "export_tests.rs"]
 mod tests;

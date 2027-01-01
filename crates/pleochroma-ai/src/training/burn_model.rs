@@ -168,7 +168,9 @@ pub struct BurnForward {
 
 /// Read a tensor back to the host as `f32`.
 pub(crate) fn host_vec<const D: usize>(t: Tensor<D>) -> Result<Vec<f32>, TrainError> {
-    let data = t.into_data();
+    let data = t
+        .try_into_data()
+        .map_err(|error| TrainError::Tensor(format!("{error:?}")))?;
     data.as_slice::<f32>()
         .map(<[f32]>::to_vec)
         .map_err(|e| TrainError::Tensor(format!("{e:?}")))
@@ -190,79 +192,38 @@ fn log_std_param(values: [f32; LOG_STD_SLOTS], device: &Device) -> Param<Tensor<
     ))
 }
 
-/// Convert a pure-Rust linear layer (`[out, in]` row-major weights) into a Burn layer
-/// (`[in, out]`).
-fn burn_linear(
-    l: &crate::model::Linear,
-    what: &str,
-    device: &Device,
-) -> Result<Linear, TrainError> {
-    let (i, o) = (l.in_features, l.out_features);
-    if l.weights.len() != i * o || l.biases.len() != o {
-        return Err(TrainError::ShapeMismatch(format!(
-            "{what}: {} weights / {} biases for a {i}x{o} layer",
-            l.weights.len(),
-            l.biases.len()
-        )));
-    }
-    let mut w = vec![0.0f32; i * o];
-    for out in 0..o {
-        for inp in 0..i {
-            w[inp * o + out] = l.weights[out * i + inp];
+/// Convert a validated pure-Rust linear layer from row-major `[out, in]` to Burn's `[in, out]`.
+fn burn_linear(layer: &crate::model::Linear, device: &Device) -> Linear {
+    let (inputs, outputs) = (layer.in_features, layer.out_features);
+    let mut weights = vec![0.0; layer.weights.len()];
+    for out in 0..outputs {
+        for input in 0..inputs {
+            weights[input * outputs + out] = layer.weights[out * inputs + input];
         }
     }
-    let weight = Tensor::<2>::from_data(TensorData::new(w, [i, o]), device);
-    let bias = Tensor::<1>::from_data(TensorData::new(l.biases.clone(), [o]), device);
-    Ok(Linear {
+    let weight = Tensor::<2>::from_data(TensorData::new(weights, [inputs, outputs]), device);
+    let bias = Tensor::<1>::from_data(TensorData::new(layer.biases.clone(), [outputs]), device);
+    Linear {
         weight: Param::from_tensor(weight),
         bias: Some(Param::from_tensor(bias)),
-    })
+    }
 }
 
-/// Convert a pure-Rust `LayerNorm` into a Burn `LayerNorm`.
-fn burn_layernorm(
-    ln: &crate::model::LayerNorm,
-    what: &str,
-    dim: usize,
-    device: &Device,
-) -> Result<LayerNorm, TrainError> {
-    if ln.gamma.len() != dim || ln.beta.len() != dim {
-        return Err(TrainError::ShapeMismatch(format!(
-            "{what}: gamma {} / beta {} for dim {dim}",
-            ln.gamma.len(),
-            ln.beta.len()
-        )));
-    }
+/// Convert a validated pure-Rust normalization layer.
+fn burn_layernorm(norm: &crate::model::LayerNorm, device: &Device) -> LayerNorm {
+    let dim = norm.gamma.len();
     let mut out = LayerNormConfig::new(dim)
-        .with_epsilon(f64::from(ln.eps))
+        .with_epsilon(f64::from(norm.eps))
         .init(device);
     out.gamma = Param::from_tensor(Tensor::<1>::from_data(
-        TensorData::new(ln.gamma.clone(), [dim]),
+        TensorData::new(norm.gamma.clone(), [dim]),
         device,
     ));
     out.beta = Some(Param::from_tensor(Tensor::<1>::from_data(
-        TensorData::new(ln.beta.clone(), [dim]),
+        TensorData::new(norm.beta.clone(), [dim]),
         device,
     )));
-    Ok(out)
-}
-
-/// Reject a pure-Rust head that is not a `d_in -> d_out` layer (the layer conversion alone only
-/// checks that the arrays agree with the layer's own declared shape).
-fn expect_head(
-    l: &crate::model::Linear,
-    what: &str,
-    d_in: usize,
-    d_out: usize,
-) -> Result<(), TrainError> {
-    if l.in_features == d_in && l.out_features == d_out {
-        Ok(())
-    } else {
-        Err(TrainError::ShapeMismatch(format!(
-            "{what}: a {}x{} layer, expected {d_in}x{d_out}",
-            l.in_features, l.out_features
-        )))
-    }
+    out
 }
 
 /// The policy mean on tensors: the twin of [`crate::model::compose_mean`].
@@ -297,10 +258,8 @@ impl BurnSetAttention {
     ///
     /// # Errors
     ///
-    /// [`TrainError::InvalidConfig`] when a dimension is zero, `d_tier` is too small to carry the
-    /// block feature (entry [`BLOCK_TYPE_INDEX`]), `d_global` is too small to carry the objective's
-    /// weight fractions (entries `WEIGHT_FRACTION_INDEX..+N_COMPONENTS`) or `d_model` is not
-    /// divisible by `num_heads`.
+    /// [`TrainError::InvalidConfig`] for token widths missing the mobility or objective
+    /// weight features, invalid attention dimensions or an unrepresentable parameter shape.
     pub fn new(
         d_tier: usize,
         d_global: usize,
@@ -309,7 +268,10 @@ impl BurnSetAttention {
         num_layers: usize,
         device: &Device,
     ) -> Result<Self, TrainError> {
-        Self::check_dims(d_tier, d_global, d_model, num_heads)?;
+        GemstoneSetAttentionNetwork::validate_architecture(
+            d_tier, d_global, d_model, num_heads, num_layers,
+        )
+        .map_err(|error| TrainError::InvalidConfig(error.to_string()))?;
 
         let tier_proj = LinearConfig::new(d_tier, d_model).init(device);
         let global_proj = LinearConfig::new(d_global, d_model).init(device);
@@ -376,110 +338,79 @@ impl BurnSetAttention {
         })
     }
 
-    /// The dimension rules of [`Self::new`].
-    pub(super) fn check_dims(
-        d_tier: usize,
-        d_global: usize,
-        d_model: usize,
-        num_heads: usize,
-    ) -> Result<(), TrainError> {
-        if d_tier <= MOBILITY_INDEX || d_global == 0 || d_model == 0 || num_heads == 0 {
-            return Err(TrainError::InvalidConfig(
-                "d_tier must carry the mobility feature and d_global, d_model and num_heads must be >= 1".into(),
-            ));
-        }
-        if d_tier <= BLOCK_TYPE_INDEX {
-            return Err(TrainError::InvalidConfig(format!(
-                "d_tier {d_tier} must exceed {BLOCK_TYPE_INDEX}: the log-std head reads the block \
-                 feature at tier-token entry {BLOCK_TYPE_INDEX}"
-            )));
-        }
-        let needed_global = WEIGHT_FRACTION_INDEX + N_COMPONENTS;
-        if d_global < needed_global {
-            return Err(TrainError::InvalidConfig(format!(
-                "d_global {d_global} must be at least {needed_global}: the composed mean reads the \
-                 {N_COMPONENTS} weight fractions at global-token entry {WEIGHT_FRACTION_INDEX}"
-            )));
-        }
-        if !d_model.is_multiple_of(num_heads) {
-            return Err(TrainError::InvalidConfig(format!(
-                "d_model {d_model} must be divisible by num_heads {num_heads}"
-            )));
-        }
-        Ok(())
-    }
-
     /// Build a Burn model holding exactly the weights of a pure-Rust network, the inverse of
     /// [`Self::export_to_set_attention`]. Used to resume training and to move a model between
     /// devices.
     ///
     /// # Errors
     ///
-    /// [`TrainError::ShapeMismatch`] when the network's layer lists or weight arrays are
-    /// inconsistent or a head has the wrong shape (critic, gain and action residual
-    /// `d_model -> 1`, sensitivities `d_model -> N_COMPONENTS`),
-    /// [`TrainError::InvalidConfig`] when `d_model` is not divisible by `num_heads`, `d_tier` is
-    /// too small to carry the block feature or `d_global` is too small to carry the weight
-    /// fractions (see [`Self::new`]).
+    /// [`TrainError::ShapeMismatch`] when the shared network validator rejects the weights,
+    /// dimensions or other model parameters. Validation completes before tensor allocation.
     pub fn from_set_attention(
         net: &GemstoneSetAttentionNetwork,
         device: &Device,
     ) -> Result<Self, TrainError> {
+        net.validate()
+            .map_err(|error| TrainError::ShapeMismatch(error.to_string()))?;
+        let linear = |layer: &crate::model::Linear| burn_linear(layer, device);
+        let norm = |layer: &crate::model::LayerNorm| burn_layernorm(layer, device);
         let num_layers = net.attn_layers.len();
-        if net.pre_attn_norms.len() != num_layers
-            || net.post_attn_norms.len() != num_layers
-            || net.mlp_blocks.len() != num_layers
-        {
-            return Err(TrainError::ShapeMismatch(format!(
-                "layer lists disagree: {num_layers} attention / {} pre-norm / {} post-norm / {} mlp",
-                net.pre_attn_norms.len(),
-                net.post_attn_norms.len(),
-                net.mlp_blocks.len()
-            )));
+        let mut attn_q = Vec::with_capacity(num_layers);
+        let mut attn_k = Vec::with_capacity(num_layers);
+        let mut attn_v = Vec::with_capacity(num_layers);
+        let mut attn_out = Vec::with_capacity(num_layers);
+        for layer in &net.attn_layers {
+            attn_q.push(linear(&layer.q_proj));
+            attn_k.push(linear(&layer.k_proj));
+            attn_v.push(linear(&layer.v_proj));
+            attn_out.push(linear(&layer.out_proj));
         }
-        // Allocates the layer skeleton (validates dims); every parameter is replaced below.
-        let mut model = Self::new(
-            net.d_tier,
-            net.d_global,
-            net.d_model,
-            net.num_heads,
+        Ok(Self {
+            tier_proj: linear(&net.tier_proj),
+            global_proj: linear(&net.global_proj),
+            attn_q,
+            attn_k,
+            attn_v,
+            attn_out,
+            pre_attn_norms: net.pre_attn_norms.iter().map(norm).collect(),
+            post_attn_norms: net.post_attn_norms.iter().map(norm).collect(),
+            pre_attn_eps: net.pre_attn_norms.iter().map(|layer| layer.eps).collect(),
+            post_attn_eps: net.post_attn_norms.iter().map(|layer| layer.eps).collect(),
+            mlp_fc1: net
+                .mlp_blocks
+                .iter()
+                .map(|block| linear(&block.fc1))
+                .collect(),
+            mlp_fc2: net
+                .mlp_blocks
+                .iter()
+                .map(|block| linear(&block.fc2))
+                .collect(),
+            final_norm: norm(&net.final_norm),
+            final_eps: net.final_norm.eps,
+            critic_head: linear(&net.critic_head),
+            sens_head: linear(&net.sens_head),
+            action_head: linear(&net.action_head),
+            gain_head: linear(&net.gain_head),
+            log_std_raw: log_std_param(net.log_std_raw, device),
+            d_model: net.d_model,
+            num_heads: net.num_heads,
             num_layers,
-            device,
-        )?;
-        expect_head(&net.critic_head, "critic head", net.d_model, 1)?;
-        expect_head(&net.sens_head, "sens head", net.d_model, N_COMPONENTS)?;
-        expect_head(&net.action_head, "action head", net.d_model, 1)?;
-        expect_head(&net.gain_head, "gain head", net.d_model, 1)?;
+            d_tier: net.d_tier,
+            d_global: net.d_global,
+        })
+    }
 
-        model.tier_proj = burn_linear(&net.tier_proj, "tier_proj", device)?;
-        model.global_proj = burn_linear(&net.global_proj, "global_proj", device)?;
-        for l in 0..num_layers {
-            let a = &net.attn_layers[l];
-            model.attn_q[l] = burn_linear(&a.q_proj, "attn q", device)?;
-            model.attn_k[l] = burn_linear(&a.k_proj, "attn k", device)?;
-            model.attn_v[l] = burn_linear(&a.v_proj, "attn v", device)?;
-            model.attn_out[l] = burn_linear(&a.out_proj, "attn out", device)?;
-            model.pre_attn_norms[l] =
-                burn_layernorm(&net.pre_attn_norms[l], "pre-attn norm", net.d_model, device)?;
-            model.post_attn_norms[l] = burn_layernorm(
-                &net.post_attn_norms[l],
-                "post-attn norm",
-                net.d_model,
-                device,
-            )?;
-            model.pre_attn_eps[l] = net.pre_attn_norms[l].eps;
-            model.post_attn_eps[l] = net.post_attn_norms[l].eps;
-            model.mlp_fc1[l] = burn_linear(&net.mlp_blocks[l].fc1, "mlp fc1", device)?;
-            model.mlp_fc2[l] = burn_linear(&net.mlp_blocks[l].fc2, "mlp fc2", device)?;
-        }
-        model.final_norm = burn_layernorm(&net.final_norm, "final norm", net.d_model, device)?;
-        model.final_eps = net.final_norm.eps;
-        model.critic_head = burn_linear(&net.critic_head, "critic head", device)?;
-        model.sens_head = burn_linear(&net.sens_head, "sens head", device)?;
-        model.action_head = burn_linear(&net.action_head, "action head", device)?;
-        model.gain_head = burn_linear(&net.gain_head, "gain head", device)?;
-        model.log_std_raw = log_std_param(net.log_std_raw, device);
-        Ok(model)
+    /// Construct a device inference model from validated pure-Rust weights.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::from_set_attention`].
+    pub fn inference_from_set_attention(
+        net: &GemstoneSetAttentionNetwork,
+        device: &Device,
+    ) -> Result<Self, TrainError> {
+        Self::from_set_attention(net, device).map(|model| model.valid())
     }
 
     /// Forward pass through the Set Attention model.

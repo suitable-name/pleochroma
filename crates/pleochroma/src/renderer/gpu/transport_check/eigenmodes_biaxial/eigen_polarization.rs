@@ -2,15 +2,16 @@
 
 use glam::Vec3;
 
-use crate::{
-    optics::birefringence::BiaxialIndicatrix,
-    renderer::gpu::{
-        compute,
-        transport_check::{SHADER_SRC, UlpAccumulator, UlpCheckResult},
-    },
+use crate::renderer::gpu::{
+    compute,
+    self_check_error::{InCheck, SelfCheck},
+    transport_check::{SHADER_SRC, UlpAccumulator, UlpCheckResult},
 };
 
-use super::{biaxial_test_directions, biaxial_test_indicatrices};
+use super::{
+    alpha_axis_flag, biaxial_test_directions_in_frame, biaxial_test_frames,
+    biaxial_test_indicatrices, case_indicatrix,
+};
 
 /// One input case for the biaxial eigen polarization check.
 #[repr(C)]
@@ -24,6 +25,9 @@ pub struct BiaxialEigenPolarizationCase {
     _pad1: f32,
     wave_normal: [f32; 3],
     _pad2: f32,
+    /// `.xyz` the requested alpha direction, `.w` 1.0 when set; all zero is the gamma-only
+    /// completion.
+    a_axis_and_flag: [f32; 4],
 }
 
 const BIAXIAL_EIGEN_POLARIZATION_ULP_BUDGET: u32 = 48;
@@ -39,17 +43,23 @@ const BIAXIAL_EIGEN_POLARIZATION_ABS_FLOOR: f32 = 5e-5;
 fn build_biaxial_eigen_polarization_cases() -> Vec<BiaxialEigenPolarizationCase> {
     let mut cases = Vec::new();
     for (_, n_alpha, n_beta, n_gamma, gamma_axis) in biaxial_test_indicatrices() {
-        for wave_normal in biaxial_test_directions(n_alpha, n_beta, n_gamma, gamma_axis) {
-            cases.push(BiaxialEigenPolarizationCase {
-                n_alpha,
-                n_beta,
-                n_gamma,
-                _pad0: 0.0,
-                gamma_axis: gamma_axis.to_array(),
-                _pad1: 0.0,
-                wave_normal: wave_normal.to_array(),
-                _pad2: 0.0,
-            });
+        // Each crystal frame has its own principal and optic axis directions.
+        for alpha_axis in biaxial_test_frames(gamma_axis) {
+            for wave_normal in
+                biaxial_test_directions_in_frame((n_alpha, n_beta, n_gamma), gamma_axis, alpha_axis)
+            {
+                cases.push(BiaxialEigenPolarizationCase {
+                    n_alpha,
+                    n_beta,
+                    n_gamma,
+                    _pad0: 0.0,
+                    gamma_axis: gamma_axis.to_array(),
+                    _pad1: 0.0,
+                    wave_normal: wave_normal.to_array(),
+                    _pad2: 0.0,
+                    a_axis_and_flag: alpha_axis_flag(alpha_axis),
+                });
+            }
         }
     }
     cases
@@ -57,13 +67,17 @@ fn build_biaxial_eigen_polarization_cases() -> Vec<BiaxialEigenPolarizationCase>
 
 /// Runs the biaxial eigen polarization check against the CPU reference.
 ///
+/// # Errors
+///
+/// A [`SelfCheckError`](crate::renderer::gpu::self_check_error::SelfCheckError) naming the check
+/// when the dispatch or the readback fails or the context recorded a GPU failure.
+///
 /// # Panics
 ///
-/// Panics if the number of cases does not fit in `u32`, which the fixed case table never reaches.
-#[must_use]
+/// If the number of cases does not fit in `u32`, which the fixed case table never reaches.
 pub fn run_biaxial_eigen_polarization(
     ctx: &crate::renderer::gpu::GpuContext,
-) -> UlpCheckResult<BiaxialEigenPolarizationCase> {
+) -> SelfCheck<UlpCheckResult<BiaxialEigenPolarizationCase>> {
     let cases = build_biaxial_eigen_polarization_cases();
     let total = cases.len();
     let in_buf = compute::upload(
@@ -99,8 +113,13 @@ pub fn run_biaxial_eigen_polarization(
         &pipeline,
         &bind_group,
         (workgroups, 1, 1),
-    );
-    let gpu_out: Vec<f32> = compute::readback(&ctx.device, &ctx.queue, &out_buf, total * 6);
+    )
+    .in_check("eigenmodes_biaxial::eigen_polarization")?;
+    let gpu_out: Vec<f32> = ctx.checked_readback(
+        &out_buf,
+        total * 6,
+        "eigenmodes_biaxial::eigen_polarization",
+    )?;
 
     let mut acc = UlpAccumulator::new(
         "BiaxialIndicatrix::eigen_polarizations",
@@ -108,29 +127,82 @@ pub fn run_biaxial_eigen_polarization(
         BIAXIAL_EIGEN_POLARIZATION_ABS_FLOOR,
     );
     for (idx, case) in cases.iter().enumerate() {
-        let ind = BiaxialIndicatrix::from_gamma_axis(
-            case.n_alpha,
-            case.n_beta,
-            case.n_gamma,
-            Vec3::from_array(case.gamma_axis),
+        let ind = case_indicatrix(
+            (case.n_alpha, case.n_beta, case.n_gamma),
+            case.gamma_axis,
+            case.a_axis_and_flag,
         );
-        let (d_slow, d_fast) = ind.eigen_polarizations(Vec3::from_array(case.wave_normal));
-        for (c_idx, comp) in ["slow_x", "slow_y", "slow_z"].iter().enumerate() {
-            acc.record(
-                case,
-                comp,
-                d_slow.to_array()[c_idx],
-                gpu_out[idx * 6 + c_idx],
-            );
-        }
-        for (c_idx, comp) in ["fast_x", "fast_y", "fast_z"].iter().enumerate() {
-            acc.record(
-                case,
-                comp,
-                d_fast.to_array()[c_idx],
-                gpu_out[idx * 6 + 3 + c_idx],
-            );
+        let wave_normal = Vec3::from_array(case.wave_normal);
+        let cpu_modes: [Vec3; 2] = ind.eigen_polarizations(wave_normal).into();
+        let d_gpu = [
+            Vec3::from_slice(&gpu_out[idx * 6..]),
+            Vec3::from_slice(&gpu_out[idx * 6 + 3..]),
+        ];
+        let (n_slow, n_fast) = ind.wave_indices(wave_normal);
+        record_projectors(
+            &mut acc,
+            case,
+            cpu_modes,
+            d_gpu,
+            n_slow - n_fast,
+            wave_normal,
+        );
+    }
+    Ok(acc.finish())
+}
+
+fn record_projectors(
+    acc: &mut UlpAccumulator<BiaxialEigenPolarizationCase>,
+    case: &BiaxialEigenPolarizationCase,
+    cpu: [Vec3; 2],
+    gpu: [Vec3; 2],
+    gap: f32,
+    wave_normal: Vec3,
+) {
+    for mode in gpu {
+        acc.record(case, "D transverse", 0.0, mode.dot(wave_normal));
+        acc.record(case, "D unit", 1.0, mode.length_squared());
+    }
+    acc.record(case, "D orthogonal", 0.0, gpu[0].dot(gpu[1]));
+    for i in 0..3 {
+        for j in i..3 {
+            if gap <= 1e-6 {
+                // At a repeated root a pair represents the entire transverse plane.
+                let k = wave_normal.normalize();
+                let expected = (-k[i]).mul_add(k[j], f32::from(u8::from(i == j)));
+                let projected = gpu[0][i].mul_add(gpu[0][j], gpu[1][i] * gpu[1][j]);
+                acc.record(case, "repeated transverse projector", expected, projected);
+            } else {
+                for (e, g) in cpu.into_iter().zip(gpu) {
+                    acc.record(case, "simple mode projector", e[i] * e[j], g[i] * g[j]);
+                }
+            }
         }
     }
-    acc.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        super::required_cases::{BankRow, assert_bank_holds_every_case},
+        build_biaxial_eigen_polarization_cases,
+    };
+
+    /// The eigen-polarization bank holds every tensor,
+    /// identified by all three indices, gamma and the actual alpha axis, unframed and framed.
+    /// Fails when the bank drops the framed or the unframed rows of one repeated-index tensor, or
+    /// marks an identity frame as turned.
+    #[test]
+    fn the_eigen_polarization_bank_holds_every_tensor_in_every_frame() {
+        let rows: Vec<BankRow> = build_biaxial_eigen_polarization_cases()
+            .iter()
+            .map(|case| BankRow {
+                indices: [case.n_alpha, case.n_beta, case.n_gamma],
+                gamma_axis: case.gamma_axis,
+                a_axis_and_flag: case.a_axis_and_flag,
+                wave_normal: case.wave_normal,
+            })
+            .collect();
+        assert_bank_holds_every_case(&rows);
+    }
 }

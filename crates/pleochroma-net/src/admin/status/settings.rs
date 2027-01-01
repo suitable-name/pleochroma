@@ -72,9 +72,10 @@ impl SettingsPatch {
         *self == Self::default()
     }
 
-    /// True if any field is set besides the three a running coordinator takes at once.
+    /// True if any field is set besides those a running coordinator takes at once.
     ///
-    /// Those are `whole_image_seconds`, `whole_image_pixels` and `jobs_per_device`. A
+    /// Those are `whole_image_seconds`, `whole_image_pixels`, `jobs_per_device` and the own
+    /// render lane (`render_enabled`, `render_mode`, `render_threads`, `cpu_threads`). A
     /// coordinator with no settings file can apply a patch only when this is false.
     #[must_use]
     pub fn sets_restart_fields(&self) -> bool {
@@ -82,6 +83,10 @@ impl SettingsPatch {
         rest.whole_image_seconds = None;
         rest.whole_image_pixels = None;
         rest.jobs_per_device = None;
+        rest.render_enabled = None;
+        rest.render_mode = None;
+        rest.render_threads = None;
+        rest.cpu_threads = None;
         !rest.is_empty()
     }
 }
@@ -123,6 +128,14 @@ mod tests {
             ..SettingsPatch::default()
         };
         assert!(!live.sets_restart_fields());
+        let lane = SettingsPatch {
+            render_enabled: Some(true),
+            render_mode: Some(RenderMode::CpuOnly),
+            render_threads: Some(2),
+            cpu_threads: Some(2),
+            ..live.clone()
+        };
+        assert!(!lane.sets_restart_fields());
         let with_name = SettingsPatch {
             display_name: Some("Studio PC".to_string()),
             ..live

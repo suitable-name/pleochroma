@@ -17,10 +17,7 @@ use crate::{
     renderer::{
         env_map::{EnvRotation, EnvironmentMap},
         frame_scene::FrameScene,
-        gpu::{
-            GpuContext,
-            z_stats::{Welford, batch_frames_agree, batch_mean_stats},
-        },
+        gpu::z_stats::{Welford, batch_frames_agree, batch_mean_stats},
     },
 };
 
@@ -39,17 +36,7 @@ const FROSTED_BATCH_SPP: u32 = 8;
 
 /// The renderer, or `None` (a clean skip) when no adapter is available.
 fn renderer_or_skip(test_name: &str) -> Option<EventWavefrontRenderer> {
-    match GpuContext::acquire() {
-        Ok(ctx) => Some(EventWavefrontRenderer::new(ctx)),
-        Err(err) => {
-            assert!(
-                !std::env::var("PLEOCHROMA_REQUIRE_GPU").is_ok_and(|v| v == "1"),
-                "{test_name}: PLEOCHROMA_REQUIRE_GPU=1 was set, but GPU acquisition failed: {err}"
-            );
-            println!("skipping {test_name}: no GPU adapter ({err})");
-            None
-        }
-    }
+    crate::renderer::gpu::test_support::context_or_skip(test_name).map(EventWavefrontRenderer::new)
 }
 
 /// A sky whose radiance changes with the azimuth everywhere, so any wrong turn shows.
@@ -114,7 +101,7 @@ fn frame_range(
     first: u32,
     spp: u32,
 ) -> Vec<Vec3> {
-    let camera = Camera::new(0.35, 0.28, 5.0, 18.0);
+    let camera = Camera::new(0.35, 0.28, 5.0, 18.0).expect("a fixed pose is a valid camera");
     let planes = StandardGemCuts::standard_round_brilliant();
     let material = GemMaterial::diamond();
     let scene = FrameScene {
@@ -142,6 +129,27 @@ fn differing(a: &[Vec3], b: &[Vec3], relative: f32) -> usize {
             (**x - **y).abs().max_element() > relative * scale
         })
         .count()
+}
+
+/// A map that replaces another in place (the same owned field, so the same address) is
+/// uploaded again: the second frame follows the second map, not the first map's texels.
+#[test]
+fn ew_a_new_environment_map_is_uploaded_even_when_it_replaces_one_in_place() {
+    let Some(mut renderer) =
+        renderer_or_skip("ew_a_new_environment_map_is_uploaded_even_when_it_replaces_one_in_place")
+    else {
+        return;
+    };
+    let mut map = EnvironmentMap::uniform(32, 16, [0.2, 0.2, 0.2]);
+    let dim = frame(&mut renderer, &[], EnvironmentSource::hdr(&map));
+    // Assigned in place: the new map lives at the address the old one had.
+    map = EnvironmentMap::uniform(32, 16, [2.0, 2.0, 2.0]);
+    let bright = frame(&mut renderer, &[], EnvironmentSource::hdr(&map));
+    let sum = |pixels: &[Vec3]| pixels.iter().map(|v| v.x + v.y + v.z).sum::<f32>();
+    assert!(
+        sum(&dim) > 0.0 && sum(&bright) > sum(&dim) * 2.0,
+        "the brighter map must light the frame, not the first map's upload"
+    );
 }
 
 /// A map turned by a whole number of texel columns is the map with its columns shifted, on the

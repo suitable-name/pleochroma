@@ -34,7 +34,7 @@ pub fn admit_if_ready(ctx: &Ctx, pool: &WorkerPool) {
         pool.render().set_gpu_admitted(false);
         return;
     }
-    if GATE.with(|gate| gate.borrow().ray_only_device) {
+    if GATE.with(|gate| gate.borrow().limits.ray_only_device) {
         pool.render().set_gpu_admitted(false);
         return;
     }
@@ -48,8 +48,8 @@ pub fn admit_if_ready(ctx: &Ctx, pool: &WorkerPool) {
         (
             gate.compiled(ISOTROPIC_CLASS),
             gate.busy(),
-            gate.failed_in_session,
-            gate.compile_blocked,
+            gate.failures.failed_in_session,
+            gate.failures.compile_blocked,
             gate.records
                 .get(&ISOTROPIC_CLASS)
                 .map(|record| record.state),

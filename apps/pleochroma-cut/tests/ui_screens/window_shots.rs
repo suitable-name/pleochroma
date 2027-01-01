@@ -2,26 +2,30 @@
 //! of the Rough Planner before and after a plan.
 
 use crate::{
-    editor_shots::{busy_status, pick_best_candidate, run_optimize},
-    kit::{Rect, Sc, clickable, rect_of, size_window},
-    support::app::pump,
+    axis_shots::planned_with_axis,
+    editor_shots::{pick_best_candidate, run_optimize},
+    frame::{ScreenRect, rect_of},
+    kit::{Sc, clickable, size_window},
+    support::{app::pump, reach},
 };
 use pleochroma_cut::{
     CompareModel, LibraryModel, RoughPlanModel, RoughPlannerWindow, harness_support,
 };
+use pleochroma_cut_test_support::{
+    screen_rect::Rect,
+    screens_gate::{exact_name, without_gravity},
+    shot_rules::{Comparison, layout_pictures},
+};
 use slint::{ComponentHandle, Model};
+use std::time::Duration;
 use uiprobe::screenshot::Shot;
 
 /// The Rough Planner's preferred size, logical pixels.
 const PLANNER_SIZE: (u32, u32) = (1280, 820);
-/// How long the tilt average may take, in seconds.
-const TILT_SECS: u64 = 600;
-/// How long a plan may take, in seconds.
-const PLAN_SECS: u64 = 900;
 /// The edges of the five cuts (indices into the planner's 12 edge names).
 const CUT_EDGES: [i32; 5] = [1, 3, 5, 7, 9];
 /// The library shape filter the planner's Current Filter candidates come from.
-const PLANNER_SHAPE: &str = "oval";
+const PLANNER_SHAPE: &str = "Oval";
 /// How long the planner's 3D view may take to show its final picture, in seconds.
 const VIEW_SECS: u64 = 120;
 /// The least share of the 3D view's pixels that must differ from its background: below it the
@@ -48,20 +52,29 @@ pub fn open_compare(sc: &Sc<'_, '_>) -> Result<(), String> {
     }
 }
 
-/// Waits until the pane shows a finished frame; a timeout is a note.
-pub fn settle_compare(sc: &mut Sc<'_, '_>) {
+/// Waits until the comparison shows the pictures of the present view and has measured them: the
+/// app is asked, not its status line.
+///
+/// # Errors
+///
+/// It stands still, or it ends without the tilt average or the pattern rating.
+pub fn settle_comparison(sc: &Sc<'_, '_>) -> Result<(), String> {
     let ui = sc.ui();
     let model = ui.global::<CompareModel>();
-    let seconds = sc.cfg.render_timeout.as_secs();
-    let settled = Sc::wait(seconds, || {
-        model.get_after_image().size().width > 0 && !busy_status(model.get_status().as_str())
-    });
-    if !settled {
-        sc.note(format!(
-            "the comparison did not finish within {seconds} s; photographed anyway"
-        ));
-    }
+    let comparison = || Comparison {
+        unsettled: harness_support::comparison_unsettled(),
+        tilt_running: model.get_tilt_running(),
+        tilt_done: model.get_tilt_done(),
+        tilt_progress: model.get_tilt_progress(),
+        pattern_state: model.get_pattern_state(),
+    };
+    sc.until_done("the comparison", || {
+        let now = comparison();
+        (now.finished(), now.mark())
+    })?;
+    comparison().measured(&model.get_metric_note())?;
     pump(800);
+    Ok(())
 }
 
 /// Presses the pill called `label` in the comparison pane.
@@ -84,7 +97,7 @@ pub fn press_pill(sc: &Sc<'_, '_>, label: &str) -> Result<(), String> {
 
 /// The main window with the comparison pane kept: the pane's own rectangle.
 pub fn snap_compare(sc: &Sc<'_, '_>) -> Result<Shot, String> {
-    let shot = sc.snap_main()?;
+    let shot = sc.snap_aside()?;
     Ok(rect_of(&sc.view(), "OptimizerComparePane")?.crop(&shot))
 }
 
@@ -97,11 +110,31 @@ pub fn compare_1(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
     open_compare(sc)?;
     press_pill(sc, "Overlay")?;
     press_pill(sc, "Solid")?;
-    settle_compare(sc);
+    settle_comparison(sc)?;
     snap_compare(sc)
 }
 
-/// `optimizer__compare_2.png`: Side by Side and Path Traced after the Tilt Average.
+/// Sees that the comparison's Tilt Average is under way. It starts by itself a moment after the
+/// comparison is solved; its button is only there after a Cancel or a failure, and is pressed
+/// then. [`settle_comparison`] waits for the end.
+///
+/// # Errors
+///
+/// The comparison offers none.
+pub fn finish_tilt_average(sc: &Sc<'_, '_>) -> Result<(), String> {
+    let ui = sc.ui();
+    let model = ui.global::<CompareModel>();
+    let going = || model.get_tilt_running() || model.get_tilt_done();
+    if !Sc::wait(VIEW_SECS, going) {
+        if !model.get_tilt_available() {
+            return Err("the comparison offers no Tilt Average for this pair".to_owned());
+        }
+        press_pill(sc, "Tilt Average")?;
+    }
+    Ok(())
+}
+
+/// `optimizer__compare_2.png`: Side by Side and Path-Traced after the Tilt Average.
 ///
 /// # Errors
 ///
@@ -109,27 +142,10 @@ pub fn compare_1(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
 pub fn compare_2(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
     open_compare(sc)?;
     press_pill(sc, "Side by Side")?;
-    press_pill(sc, "Path Traced")?;
-    settle_compare(sc);
-    let ui = sc.ui();
-    let model = ui.global::<CompareModel>();
-    // The tilt average starts by itself with the comparison; the button is only there after a
-    // Cancel or a failure.
-    let going = model.get_tilt_running() || model.get_tilt_done();
-    if going || model.get_tilt_available() {
-        if !going {
-            press_pill(sc, "Tilt Average")?;
-        }
-        let done = Sc::wait(TILT_SECS, || model.get_tilt_done());
-        if !done {
-            sc.note(format!(
-                "the Tilt Average did not finish within {TILT_SECS} s; photographed anyway"
-            ));
-        }
-        pump(800);
-    } else {
-        sc.note("the comparison offers no Tilt Average for this pair");
-    }
+    press_pill(sc, "Path-Traced")?;
+    finish_tilt_average(sc)?;
+    // The pictures are traced beside the tilt average, on the same cores.
+    settle_comparison(sc)?;
     snap_compare(sc)
 }
 
@@ -142,19 +158,13 @@ fn filter_library_shape(sc: &Sc<'_, '_>, shape: &str) -> Result<(), String> {
         .iter()
         .map(String::from)
         .collect();
-    let index = options
-        .iter()
-        .position(|option| option.eq_ignore_ascii_case(shape))
-        .or_else(|| {
-            options
-                .iter()
-                .position(|option| option.to_lowercase().contains(shape))
-        })
-        .ok_or_else(|| format!("the library offers no {shape} shape among {options:?}"))?;
-    let before = library.get_diagram_list().row_count();
+    let index = exact_name("shape", &options, shape)?;
     library.set_selected_shape_index(i32::try_from(index).unwrap_or(0));
-    library.invoke_filter_shape_changed(options[index].as_str().into());
-    let _ = Sc::wait(30, || library.get_diagram_list().row_count() != before);
+    library.invoke_filter_shape_changed();
+    reach("the designs of the shape", Duration::from_secs(30), || {
+        let rows = library.get_diagram_list();
+        rows.row_count() > 0 && rows.iter().all(|row| row.shape.as_str() == shape)
+    })?;
     pump(1500);
     Ok(())
 }
@@ -178,11 +188,12 @@ pub fn planner_with_block(sc: &Sc<'_, '_>) -> Result<RoughPlannerWindow, String>
         .ok_or_else(|| "the Rough Planner did not open".to_owned())?;
     size_window(&window, PLANNER_SIZE);
     let model = window.global::<RoughPlanModel>();
-    let names: Vec<String> = model.get_materials().iter().map(String::from).collect();
-    let wanted = |text: &str| names.iter().position(|n| n.to_lowercase().contains(text));
-    let index = wanted("sapphire")
-        .or_else(|| wanted("corundum"))
-        .ok_or_else(|| format!("the planner lists no sapphire among {names:?}"))?;
+    let names: Vec<String> = model
+        .get_materials()
+        .iter()
+        .map(|entry| without_gravity(&entry).to_owned())
+        .collect();
+    let index = exact_name("material", &names, "Sapphire")?;
     model.set_material_index(i32::try_from(index).unwrap_or(0));
     model.invoke_set_base(0);
     model.set_rough_x("14".into());
@@ -256,10 +267,6 @@ pub fn wait_planner_view(sc: &mut Sc<'_, '_>, window: &RoughPlannerWindow) -> Re
 
 /// The share of the 3D view picture's pixels that differ from its top-left pixel (the
 /// background); 0 without a picture.
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "pixel counts of one view picture are far below 2^52"
-)]
 fn drawn_share(window: &RoughPlannerWindow) -> f64 {
     let Some(buffer) = window
         .global::<RoughPlanModel>()
@@ -273,7 +280,42 @@ fn drawn_share(window: &RoughPlannerWindow) -> f64 {
         return 0.0;
     };
     let drawn = pixels.iter().filter(|&&pixel| pixel != background).count();
-    drawn as f64 / pixels.len() as f64
+    // A view picture holds far fewer than `u32::MAX` pixels.
+    let count = |n: usize| f64::from(u32::try_from(n).unwrap_or(u32::MAX));
+    count(drawn) / count(pixels.len())
+}
+
+/// Plans the rough of `window` (at most two designs per layout; the stones are not capped),
+/// selects the best layout and waits for the small pictures of the layouts.
+///
+/// # Errors
+///
+/// The plan stands still or fails, or a layout has no picture.
+pub fn plan_and_select_best(sc: &Sc<'_, '_>, window: &RoughPlannerWindow) -> Result<(), String> {
+    let model = window.global::<RoughPlanModel>();
+    model.set_max_designs(2);
+    pump(300);
+    model.invoke_plan();
+    pump(500);
+    sc.until_done("the plan", || {
+        let done = !model.get_running()
+            && (model.get_results().row_count() > 0 || !model.get_error_text().is_empty());
+        (done, model.get_stage().to_string())
+    })?;
+    if !model.get_error_text().is_empty() {
+        return Err(format!("the plan failed: {}", model.get_error_text()));
+    }
+    model.invoke_select_result(0);
+    pump(500);
+    reach("the pictures of the layouts", Duration::from_secs(120), || {
+        harness_support::rough_planner_view_unsettled().is_none()
+    })?;
+    let has: Vec<bool> = model
+        .get_results()
+        .iter()
+        .map(|result| result.has_thumbnail)
+        .collect();
+    layout_pictures(&has)
 }
 
 /// `rough_planner.png`: the planner before planning.
@@ -284,10 +326,42 @@ fn drawn_share(window: &RoughPlannerWindow) -> f64 {
 pub fn rough_planner(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
     let window = planner_with_block(sc)?;
     let model = window.global::<RoughPlanModel>();
-    let _ = Sc::wait(60, || {
+    reach("the candidates of the planner", Duration::from_secs(60), || {
         !model.get_view_busy() && model.get_filter_count() > 0 && model.get_library_count() > 0
-    });
+    })?;
     wait_planner_view(sc, &window)?;
+    sc.snap_window("RoughPlannerWindow", &window)
+}
+
+/// The Rough Planner's size in which its columns are narrow, logical pixels.
+const NARROW_PLANNER_SIZE: (u32, u32) = (1040, 820);
+
+/// `rough_planner_narrow_photos.png`: the narrow planner with the two photo buttons of the
+/// inclusions, which no font may cut off.
+///
+/// # Errors
+///
+/// As [`rough_planner`].
+pub fn rough_planner_narrow_photos(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
+    let window = planner_with_block(sc)?;
+    size_window(&window, NARROW_PLANNER_SIZE);
+    let model = window.global::<RoughPlanModel>();
+    model.set_inclusions_possible(true);
+    model.set_locate_possible(true);
+    pump(800);
+    sc.snap_window("RoughPlannerWindow", &window)
+}
+
+/// `rough_planner_narrow_stones.png`: the narrow planner with the stone rows of the best layout
+/// open, whose buttons no font may cut off.
+///
+/// # Errors
+///
+/// As [`rough_planner_result`], or the layout lists no stone rows.
+pub fn rough_planner_narrow_stones(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
+    let window = planned_with_axis(sc)?;
+    size_window(&window, NARROW_PLANNER_SIZE);
+    pump(800);
     sc.snap_window("RoughPlannerWindow", &window)
 }
 
@@ -299,29 +373,7 @@ pub fn rough_planner(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
 /// As [`rough_planner`], or the plan fails.
 pub fn rough_planner_result(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
     let window = planner_with_block(sc)?;
-    let model = window.global::<RoughPlanModel>();
-    model.set_max_designs(2);
-    pump(300);
-    model.invoke_plan();
-    pump(500);
-    let done = Sc::wait(PLAN_SECS, || {
-        !model.get_running()
-            && (model.get_results().row_count() > 0 || !model.get_error_text().is_empty())
-    });
-    if !done {
-        return Err(format!(
-            "the plan did not finish within {PLAN_SECS} s: {}",
-            model.get_stage()
-        ));
-    }
-    if !model.get_error_text().is_empty() {
-        return Err(format!("the plan failed: {}", model.get_error_text()));
-    }
-    model.invoke_select_result(0);
-    pump(500);
-    let _ = Sc::wait(120, || {
-        !model.get_thumbnails_pending() && !model.get_view_busy()
-    });
+    plan_and_select_best(sc, &window)?;
     wait_planner_view(sc, &window)?;
     sc.snap_window("RoughPlannerWindow", &window)
 }

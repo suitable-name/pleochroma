@@ -1,0 +1,10 @@
+// The normal list delegate has only the row's layout and its children.
+export global TierDelegateProbe {
+    out property <bool> observing: false;
+    out property <length> viewport_extension: 0px;
+}
+
+export component TierDelegate inherits Rectangle {
+    in property <string> probe_identity;
+    @children
+}

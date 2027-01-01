@@ -37,7 +37,7 @@ fn every_orbit_position_survives_and_an_overfull_orbit_is_rejected() {
 #[test]
 fn implicit_index_zero_has_the_same_physical_orbit_as_explicit_zero() {
     let mut design = Design::concave_fixture();
-    design.meta.gear_reference_angle = 2.0;
+    design.meta.gear_index_offset = 2.0;
     let explicit = program::orbit(&design, &[0.0], 3.0).unwrap();
     assert_eq!(program::orbit(&design, &[], 3.0).unwrap(), explicit);
 }
@@ -265,7 +265,7 @@ fn too_many_concave_tools_is_a_visible_refusal() {
     assert!(
         validate_design_representation(&design)
             .unwrap_err()
-            .contains("8")
+            .contains('8')
     );
 }
 

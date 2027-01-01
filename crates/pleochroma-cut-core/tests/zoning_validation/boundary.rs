@@ -97,11 +97,12 @@ fn click_points(rig: &RigProfile, points: &[DVec3], seed: u64) -> Vec<ViewPolyli
         .collect()
 }
 
+/// The half space also reports its leave-one-view-out residual, below 0.1 mm.
 #[test]
 fn marks_find_a_half_space_boundary_within_0_1_mm() {
     let mesh = box_mesh(DVec3::splat(5.0)).expect("a cube");
     let rig = mark_rig();
-    let scene = Scene::new(&mesh, &rig, Rigid::IDENTITY);
+    let scene = Scene::try_new(&mesh, &rig, Rigid::IDENTITY).expect("a sound rig");
     let offset = 0.3;
     // The boundary x = 0.3 meets the top face along a line and the front face along another.
     let mut points = Vec::new();
@@ -128,13 +129,22 @@ fn marks_find_a_half_space_boundary_within_0_1_mm() {
         "boundary error {error} mm (rms {} mm, normal {normal:?}, offset {fitted_offset})",
         fitted.rms_mm
     );
+    // Three views are marked, so the refit without each view is reported and agrees.
+    assert!(
+        fitted.leave_one_view_out_rms.is_some_and(|r| r < 0.1),
+        "leave-one-view-out rms {:?}",
+        fitted.leave_one_view_out_rms
+    );
 }
 
+/// The prism is fitted with the given axis and with the free axis the application uses,
+/// and the error is measured against the finite sides of the fitted polygon (`prism_error_mm`),
+/// not against planes extended past the corners.
 #[test]
 fn marks_find_a_prism_boundary_within_0_1_mm() {
     let mesh = box_mesh(DVec3::splat(5.0)).expect("a cube");
     let rig = mark_rig();
-    let scene = Scene::new(&mesh, &rig, Rigid::IDENTITY);
+    let scene = Scene::try_new(&mesh, &rig, Rigid::IDENTITY).expect("a sound rig");
     // The trigonal prism core (axis Z, apothem 2 mm) meets the top face in an equilateral
     // triangle; mark three points on each of its sides.
     let points = prism_outline_marks(5.0);
@@ -179,7 +189,7 @@ fn marks_on_two_faces_find_a_prism_boundary_with_a_free_axis_within_0_1_mm() {
         (&BOTTOM_MARK_POSITIONS, -5.0, 0xB0D4),
     ] {
         let rig = rig_of(positions);
-        let scene = Scene::new(&mesh, &rig, Rigid::IDENTITY);
+        let scene = Scene::try_new(&mesh, &rig, Rigid::IDENTITY).expect("a sound rig");
         let clicks = click_points(&rig, &prism_outline_marks(z), seed);
         let located = BoundaryPoints::locate(&scene, &clicks, false, &LocateOptions::default())
             .expect("every mark is located");

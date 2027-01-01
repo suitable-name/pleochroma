@@ -19,7 +19,8 @@
 //! ([`SettingsPersister::set_disk_override`], so closing the app, or killing it, leaves the
 //! normal lighting in the file), and the restore writes them back into the in-memory
 //! settings too. Applying a named lighting preset is the exception: it is a choice of
-//! normal lighting, so [`normal_lighting_chosen`] drops the remembered values and the pin.
+//! normal lighting. [`normal_lighting_chosen`] hands back the remembered environment so a failed
+//! preset map can keep it; the settings stay pinned until this choice is stored.
 //!
 //! # A render job's view holds the same session
 //!
@@ -27,15 +28,14 @@
 //! through this session. The first Load remembers the normal lighting (unless a design's own
 //! lighting did already) and the settings the job view changes ([`ViewPins`]), and pins both over
 //! every write to the settings file in the one [`SettingsPersister::set_disk_override`] closure
-//! ([`job_view_pin`]); a second job's view takes no new snapshot. Back to my view, and every
+//! ([`job_view::job_view_pin`]); a second job's view takes no new snapshot. Back to My View, and every
 //! other end of the view, puts the normal lighting and the pinned settings back in memory and
 //! drops the pin ([`release_job_view`]). Nothing the job view shows is persisted.
 //!
 //! # Nothing here waits on the library or the disk
 //!
-//! A design opens on the UI thread. The saved lighting is read with a lock that never
-//! waits; when the library is busy the read moves to a thread and the lighting is applied
-//! when it lands. An HDR map the lighting names is reused when it is the one already loaded,
+//! A design opens on the UI thread. The saved lighting is read over the vault desk and
+//! applied when it lands (see the `lookup` module). An HDR map the lighting names is reused when it is the one already loaded,
 //! and decoded on a thread otherwise. Both answers carry the number of the opening they were
 //! asked for ([`Session::open_generation`]) and are dropped when another design has opened,
 //! or the lighting was forgotten or replaced, since. The dialog keeps showing the earlier map
@@ -47,117 +47,84 @@
 //! hand since the opening began ([`map_chosen_since_open`]) is kept when the lookup lands, and
 //! the saved lighting's map is neither decoded nor allowed to clear it.
 //!
+//! The saved map the start is still decoding belongs to the normal lighting and waits with it:
+//! while another lighting shows, `Normal` holds the wait, the decode's answer goes into it
+//! ([`keep_saved_map`]), and the restore hands a wait that is left back to the render context.
+//!
 //! # What is stored
 //!
 //! [`LightingValues`] as JSON: the lighting rig, the light's position, exposure, surface
 //! glare, backdrop, head shadow, Stone Shadow, Tray Reflection and the HDR environment map
-//! path, if one is in use. A row without a head-shadow value reads the default for it. The
-//! camera is not part of a design's lighting (the shared struct can carry one, and this row
-//! never does). The decisions (what a stored row means, what to do when a design
-//! opens) are pure functions, tested without a window; the rest is thin glue over Slint.
+//! path, if one is in use. A browser's map name (`browser-hdr:` and its hash) is no file on
+//! this computer: it opens as a missing map. A row without a head-shadow value reads the
+//! default for it. The camera is not part of a design's lighting (the shared struct can
+//! carry one, and this row never does). The decisions (what a stored row means, what to do
+//! when a design opens) are the vault's pure functions, tested without a window; the rest
+//! is thin glue over Slint.
 
+mod deferred;
+mod job_view;
+mod library;
+mod lookup;
+mod map_line;
+mod numbers;
 mod opening;
 mod stored;
+mod writes;
+
+pub(in crate::gui) use deferred::{
+    Arrival, MAP_LATER, arrival_of, keep_applied_preset, keep_loaded_map, keep_saved_map,
+    opening_mark,
+};
+use deferred::note_opening;
+pub(in crate::gui) use job_view::{
+    ViewPins, hold_for_job_view, job_view_held, reapply_design_lighting, release_job_view,
+    show_job_env_map, show_job_lighting,
+};
+// The pin the disk override writes is built in `job_view`; the job view's tests call it directly.
+#[cfg(test)]
+pub(in crate::gui) use job_view::job_view_pin;
+use library::{forget_values, read_lookup, store_values, unix_now};
+use lookup::{LookupUse, look_up, void_lookups};
+pub(in crate::gui) use map_line::{
+    MapLine, last_map_path, remember_map_path, show_map_line, shown_map_line,
+};
+use writes::{forget_lighting_for_design, use_lighting_for_design};
 
 use crate::{
     DesignLightingModel, MainWindow, SettingsModel, ViewportModel,
     bridge::render_thread::{RenderContext, load_env_map},
-    gui::{
-        env_map_status_text,
-        render_jobs::view::session::{EndReason, end},
-        show_toast,
-        tutorial_events::raise,
-    },
+    gui::background::{Lost, run_in_background},
+    gui::{background::Question, show_toast},
     settings::{
-        SettingsFile, SettingsPersister,
-        model::{AppSettings, percent_from_surface_glare, percent_from_tray_reflection},
-        persist::DiskOverride,
+        SettingsPersister,
+        model::{
+            lighting_values_from_app_settings, percent_from_surface_glare,
+            percent_from_tray_reflection, write_lighting_into,
+        },
     },
 };
+use crate::gui::messages::MessageKind;
 use opening::{
-    Lookup, Note, Plan, decide, first_time_for, lookup_from_row, may_show_over, note_text,
+    Lookup, Note, Plan, answer_is_current, decide, first_time_for, message_kind, note_text,
 };
 use pleochroma::{optics::LightingPreset, renderer::env_map::EnvironmentMap};
-use pleochroma_editor::guide::viewing_events as events;
-use pleochroma_vault::{db::sqlite::Database, model::design_key::normalize_design_uuid};
+use pleochroma_vault::model::design_key::normalize_design_uuid;
 use slint::ComponentHandle;
 use std::{
-    cell::RefCell,
     collections::HashSet,
-    panic::{AssertUnwindSafe, catch_unwind},
-    sync::{Arc, Mutex, PoisonError, TryLockError},
-    thread,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    sync::{Arc, Mutex},
+    time::Duration,
 };
+pub(in crate::gui::render) use stored::from_live;
 use stored::{
-    EnvSource, LightingValues, PITCH_RANGE_RAD, answer_is_current, env_path_for_capture,
-    env_path_to_store, env_source_for_opening,
+    EnvSource, LightingValues, PITCH_RANGE_RAD, disk_pin, env_path_for_capture, env_path_to_store,
+    env_source_for_opening, missing_map_error, rig,
 };
 
 /// How long the notes about opening a design wait, so the "Loaded ..." message the open
 /// itself shows can be read first.
 const NOTE_DELAY: Duration = Duration::from_millis(1200);
-
-// ---------------------------------------------------------------------------------------
-// The database.
-// ---------------------------------------------------------------------------------------
-
-/// What the library holds for design `uuid`, reading it on the caller's thread with the
-/// library's lock held for the one-row read.
-fn read_with(db: &Database, uuid: &str) -> Lookup {
-    match db.design_lighting(uuid) {
-        Ok(row) => lookup_from_row(row.as_ref().map(|row| row.settings_json.as_str())),
-        Err(err) => Lookup::Unreadable(format!("{err:#}")),
-    }
-}
-
-/// What the library holds for design `uuid`. Waits for the library's lock: call it on a
-/// thread of its own, or in a test.
-fn read_lookup(db: &Mutex<Database>, uuid: &str) -> Lookup {
-    read_with(&db.lock().unwrap_or_else(PoisonError::into_inner), uuid)
-}
-
-/// [`read_lookup`] for the UI thread: `None` when the library is busy right now, instead of
-/// waiting for it.
-fn try_read_lookup(db: &Mutex<Database>, uuid: &str) -> Option<Lookup> {
-    let guard = match db.try_lock() {
-        Ok(guard) => guard,
-        Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
-        Err(TryLockError::WouldBlock) => return None,
-    };
-    Some(read_with(&guard, uuid))
-}
-
-/// Stores `values` as design `uuid`'s lighting. `now` is Unix seconds.
-fn store_values(
-    db: &Mutex<Database>,
-    uuid: &str,
-    values: &LightingValues,
-    now: i64,
-) -> Result<(), String> {
-    let json = values.to_json()?;
-    db.lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .set_design_lighting(uuid, &values.lighting_rig, &json, now)
-        .map_err(|err| format!("{err:#}"))
-}
-
-/// Removes design `uuid`'s stored lighting. Nothing stored is not an error.
-fn forget_values(db: &Mutex<Database>, uuid: &str) -> Result<(), String> {
-    db.lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .clear_design_lighting(uuid)
-        .map(|_| ())
-        .map_err(|err| format!("{err:#}"))
-}
-
-fn unix_now() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| {
-            i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX)
-        })
-}
 
 // ---------------------------------------------------------------------------------------
 // The window side.
@@ -166,17 +133,8 @@ fn unix_now() -> i64 {
 /// The shared handles the callbacks and the open hook work through.
 #[derive(Clone)]
 struct Handles {
-    db: Arc<Mutex<Database>>,
     render_ctx: Arc<Mutex<RenderContext>>,
     settings_store: Arc<SettingsPersister>,
-}
-
-/// The HDR controls' state: what the Lighting tab shows about the environment map.
-#[derive(Clone)]
-struct EnvUi {
-    loaded: bool,
-    status: String,
-    path_text: String,
 }
 
 /// The app's normal lighting, remembered while a design's own lighting is showing.
@@ -184,7 +142,50 @@ struct Normal {
     values: LightingValues,
     /// The decoded HDR map in use, so putting it back needs no file read.
     env_map: Option<Arc<EnvironmentMap>>,
-    env_ui: EnvUi,
+    /// The file `env_map` was decoded from (`RenderContext::env_map_source`).
+    env_source: Option<Arc<str>>,
+    /// What the HDR map row says about it.
+    map_line: MapLine,
+    /// The saved map the start is still decoding for this lighting.
+    awaited_map: Option<String>,
+    /// The sentence for a choice that joined the normal lighting while a design's lighting
+    /// was showing and waits behind it (see the `deferred` module).
+    later: Option<&'static str>,
+}
+
+/// The environment of the lighting being replaced. Holds the disk pin until the choice is stored.
+pub(super) struct NormalEnvironment {
+    normal: Normal,
+    pinned_settings: Option<Arc<SettingsPersister>>,
+}
+
+impl NormalEnvironment {
+    /// Gives the live view the saved map and wait, and keeps the map's settings in the new look.
+    pub(super) fn restore(&self, ctx: &mut RenderContext, values: &mut LightingValues) {
+        let normal = &self.normal;
+        ctx.restore_env_map(normal.env_map.clone(), normal.env_source.clone());
+        if let Some(path) = &normal.awaited_map {
+            ctx.begin_saved_env_reload(path);
+        } else {
+            ctx.end_saved_env_reload();
+        }
+        values.env_map_path.clone_from(&normal.values.env_map_path);
+        values.env_map_yaw_deg = normal.values.env_map_yaw_deg;
+        values.env_map_follows_camera = normal.values.env_map_follows_camera;
+    }
+
+    /// The map row for the restored environment. Releases the pin when the choice is stored.
+    pub(super) fn into_map_line(mut self) -> MapLine {
+        std::mem::take(&mut self.normal.map_line)
+    }
+}
+
+impl Drop for NormalEnvironment {
+    fn drop(&mut self) {
+        if let Some(settings) = &self.pinned_settings {
+            settings.set_disk_override(None);
+        }
+    }
 }
 
 /// What this window remembers between design opens.
@@ -201,118 +202,123 @@ struct Session {
     job_pins: Option<ViewPins>,
     /// Designs whose unusable saved lighting has been reported already.
     told: HashSet<String>,
-    /// The number of the latest design opening, forget or normal-lighting choice. A lookup
-    /// or an HDR decode started for an earlier number is stale when it lands and is dropped.
-    open_generation: u64,
     /// The HDR map the lighting now showing names while a thread is still decoding it. The
     /// Lighting tab keeps showing the earlier map until the decode lands, so "Use this
     /// lighting for this design" reads the map from here first ([`env_path_to_store`]).
     /// Cleared when the decode answers, fails to start, or any newer opening or reset begins,
     /// or when the cutter loads or clears a map by hand ([`env_map_chosen`]).
     pending_env_path: Option<String>,
-    /// The number of the latest HDR decode started or manual map choice made. A decode that
-    /// finds its number outdated when it lands is dropped, so the newest of the cutter's own
-    /// actions and the saved lighting's map is the one that stays.
-    env_decode: u64,
-    /// What [`Self::env_decode`] read when the latest opening, forget or normal-lighting
-    /// choice began. A different number now means the cutter loaded or cleared a map by hand
-    /// since ([`map_chosen_since_open`]), which a lookup that lands late must not undo.
-    env_decode_at_open: u64,
+    /// The look-ups of the saved lighting. An opening, save or forget withdraws the one on its
+    /// way, so it cannot apply a row that Use for Design has replaced meanwhile. A save or
+    /// forget does not move the opening generation, so an HDR decode for the same opening is
+    /// kept.
+    lookups: Question,
+    /// What the look-up of the open design's row was asked for, while it has neither landed
+    /// nor been voided.
+    lookup_waiting: Option<LookupUse>,
+    /// A save or forget is being written on its thread: the next one waits for it, so the
+    /// library never receives two writes in the wrong order.
+    writing: bool,
+    /// What the HDR map row says, without the sentence about a waiting choice.
+    shown_map: MapLine,
+    /// The file of the HDR map shown last; the file dialog opens in its folder. Clear keeps it.
+    last_map: String,
 }
 
-thread_local! {
+crate::gui::window_local::window_local! {
     /// The window's session. Slint callbacks and the editor run on one thread, so a
     /// thread-local needs no lock, the same way the editor's other per-window state works.
-    static SESSION: RefCell<Session> = RefCell::new(Session::default());
+    static SESSION: Session, holds: |session| session.handles.is_some();
 }
 
-thread_local! {
+crate::gui::window_local::window_local! {
     /// The open design's usable saved lighting, as last published to the Lighting tab.
-    static DESIGN_VALUES: RefCell<Option<LightingValues>> = const { RefCell::new(None) };
+    static DESIGN_VALUES: Option<LightingValues>, holds: |_| false;
 }
 
-/// Forgets what a previous main window left behind: the handles (database, render context,
-/// settings writer) and the remembered lighting. See `gui::window_release`.
+/// Invalidates lighting answers still on their way from the closing window.
 pub(in crate::gui) fn release_window_state() {
-    let old = SESSION.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
-    drop(old);
-    DESIGN_VALUES.with(|cell| *cell.borrow_mut() = None);
-}
-
-/// Names this module's holder in `out` while it is still set. See
-/// `gui::window_release::live_holders`.
-#[cfg(feature = "ui-harness")]
-pub(in crate::gui) fn note_holders(out: &mut Vec<&'static str>) {
-    if SESSION.with(|cell| cell.borrow().handles.is_some()) {
-        out.push("render::design_lighting SESSION (vault, render context)");
-    }
+    void_lookups();
+    numbers::move_on();
 }
 
 fn handles() -> Option<Handles> {
-    SESSION.with(|session| session.borrow().handles.clone())
+    SESSION.with(|session| session.handles.clone())
 }
 
 fn open_design() -> Option<String> {
-    SESSION.with(|session| session.borrow().design.clone())
+    SESSION.with(|session| session.design.clone())
 }
 
 fn override_active() -> bool {
-    SESSION.with(|session| session.borrow().normal.is_some())
+    SESSION.with(|session| session.normal.is_some())
+}
+
+/// The map file and the turn (degrees) of the remembered normal lighting; `None` while the normal
+/// lighting itself is on screen.
+#[must_use]
+pub(in crate::gui) fn normal_map() -> Option<(Option<String>, f32)> {
+    SESSION.with(|session| {
+        let values = &session.normal.as_ref()?.values;
+        Some((values.env_map_path.clone(), values.env_map_yaw_deg))
+    })
 }
 
 /// Makes everything still on its way for an earlier opening (a lookup waiting for the
 /// library, an HDR map being decoded) stale, and returns the number of what starts now.
 fn begin_generation() -> u64 {
-    SESSION.with(|session| {
-        let mut session = session.borrow_mut();
-        session.open_generation = session.open_generation.wrapping_add(1);
-        // A decode for an earlier number is void, so the map it was decoding is not the one
-        // the lighting names any more.
-        session.pending_env_path = None;
-        // Map choices from here on are newer than this opening.
-        session.env_decode_at_open = session.env_decode;
-        session.open_generation
+    void_lookups();
+    set_pending_env_path(None);
+    numbers::change(|numbers| {
+        numbers.open_generation = numbers.open_generation.wrapping_add(1);
+        numbers.env_decode_at_open = numbers.env_decode;
+        numbers.open_generation
     })
+}
+
+/// Claims the one write lane; `false` when a save or forget is still being written.
+fn begin_write() -> bool {
+    SESSION.with_mut(|session| !std::mem::replace(&mut session.writing, true))
+}
+
+fn end_write() {
+    SESSION.with_mut(|session| session.writing = false);
 }
 
 /// Whether the cutter loaded or cleared an HDR map by hand ([`env_map_chosen`]) since the
 /// latest opening began. Read when the saved lighting lands: a lookup that waited for a busy
 /// library finds the cutter's map newer than the saved one.
 fn map_chosen_since_open() -> bool {
-    SESSION.with(|session| {
-        let session = session.borrow();
-        session.env_decode != session.env_decode_at_open
-    })
+    let numbers = numbers::read();
+    numbers.env_decode != numbers.env_decode_at_open
 }
 
 /// The HDR map being decoded for the lighting now showing, if a decode is on its way.
 fn pending_env_path() -> Option<String> {
-    SESSION.with(|session| session.borrow().pending_env_path.clone())
+    SESSION.with(|session| session.pending_env_path.clone())
 }
 
 /// Remembers (`Some`) or forgets (`None`) the HDR map being decoded, see
 /// [`Session::pending_env_path`].
 fn set_pending_env_path(path: Option<String>) {
-    SESSION.with(|session| session.borrow_mut().pending_env_path = path);
+    SESSION.with_mut(|session| session.pending_env_path = path);
 }
 
 /// Starts the books on a decode of the HDR map at `path`: it is the map being decoded now, and
 /// the returned number is what its answer must still match when it lands.
 fn begin_env_decode(path: &str) -> u64 {
-    SESSION.with(|session| {
-        let mut session = session.borrow_mut();
-        session.env_decode = session.env_decode.wrapping_add(1);
-        session.pending_env_path = Some(path.to_owned());
-        // This decode is the opening's own action, not a choice of the cutter's: it must not
-        // read as "a map chosen by hand since the opening began".
-        session.env_decode_at_open = session.env_decode;
-        session.env_decode
+    set_pending_env_path(Some(path.to_owned()));
+    numbers::change(|numbers| {
+        numbers.env_decode = numbers.env_decode.wrapping_add(1);
+        // A decode requested by the opening does not count as a manual map change.
+        numbers.env_decode_at_open = numbers.env_decode;
+        numbers.env_decode
     })
 }
 
 /// Whether a decode started under number `asked` is still the newest map action.
 fn env_decode_is_current(asked: u64) -> bool {
-    SESSION.with(|session| answer_is_current(asked, session.borrow().env_decode))
+    answer_is_current(asked, numbers::read().env_decode)
 }
 
 /// The cutter loaded an HDR map by hand, or cleared it: that is the newest word on which map is
@@ -321,29 +327,29 @@ fn env_decode_is_current(asked: u64) -> bool {
 /// this design" stores the map the dialog shows. The rest of the design's lighting, and a lookup
 /// still waiting for the library, are not affected.
 pub(in crate::gui) fn env_map_chosen() {
-    SESSION.with(|session| {
-        let mut session = session.borrow_mut();
-        session.env_decode = session.env_decode.wrapping_add(1);
-        session.pending_env_path = None;
-    });
+    numbers::change(|numbers| numbers.env_decode = numbers.env_decode.wrapping_add(1));
+    set_pending_env_path(None);
 }
 
 /// Whether an answer asked for under `asked` still counts.
 fn generation_is_current(asked: u64) -> bool {
-    SESSION.with(|session| answer_is_current(asked, session.borrow().open_generation))
+    answer_is_current(asked, current_generation())
+}
+
+/// The number of the latest opening, forget or normal-lighting choice.
+fn current_generation() -> u64 {
+    numbers::read().open_generation
 }
 
 /// Wires the Lighting tab's two buttons and remembers the handles the open hook
 /// ([`design_opened`]) needs. Called once, when the window is built.
 pub(in crate::gui) fn setup_design_lighting_callbacks(
     ui: &MainWindow,
-    db: &Arc<Mutex<Database>>,
     render_ctx: &Arc<Mutex<RenderContext>>,
     settings_store: &Arc<SettingsPersister>,
 ) {
-    SESSION.with(|session| {
-        session.borrow_mut().handles = Some(Handles {
-            db: Arc::clone(db),
+    SESSION.with_mut(|session| {
+        session.handles = Some(Handles {
             render_ctx: Arc::clone(render_ctx),
             settings_store: Arc::clone(settings_store),
         });
@@ -382,43 +388,13 @@ pub(in crate::gui) fn design_opened(ui: &MainWindow, design_uuid: &str, has_desi
     };
     // Whatever is still on its way for the design before this one is void now.
     let generation = begin_generation();
-    SESSION.with(|session| session.borrow_mut().design.clone_from(&uuid));
+    note_opening();
+    SESSION.with_mut(|session| session.design.clone_from(&uuid));
     let Some(uuid) = uuid else {
         finish_open(ui, &handles, None, &Lookup::NoRow, generation);
         return;
     };
-    // The saved lighting is one row, usually read at once. When the library is busy with
-    // another job the read moves to a thread instead of freezing the window.
-    match try_read_lookup(&handles.db, &uuid) {
-        Some(lookup) => finish_open(ui, &handles, Some(&uuid), &lookup, generation),
-        None => read_lookup_on_a_thread(ui, &handles, uuid, generation),
-    }
-}
-
-/// Reads design `uuid`'s saved lighting on a thread and finishes the opening when it lands,
-/// unless another design opened (or the lighting was forgotten) meanwhile.
-fn read_lookup_on_a_thread(ui: &MainWindow, shared: &Handles, uuid: String, generation: u64) {
-    let db = Arc::clone(&shared.db);
-    let weak = ui.as_weak();
-    let spawned = thread::Builder::new()
-        .name("design-lighting-read".to_owned())
-        .spawn(move || {
-            let lookup = read_lookup(&db, &uuid);
-            let _ = weak.upgrade_in_event_loop(move |ui| {
-                if !generation_is_current(generation) {
-                    return;
-                }
-                if let Some(handles) = handles() {
-                    finish_open(&ui, &handles, Some(&uuid), &lookup, generation);
-                }
-            });
-        });
-    if spawned.is_err() {
-        // No thread to read it on: say so, and keep the normal lighting.
-        let unreadable = Lookup::Unreadable("the program could not start the work".to_owned());
-        let uuid = open_design();
-        finish_open(ui, shared, uuid.as_deref(), &unreadable, generation);
-    }
+    look_up(ui, uuid, generation, LookupUse::Open);
 }
 
 /// The second half of [`design_opened`], once what the library holds for the design is known:
@@ -450,7 +426,7 @@ fn finish_open(
         .filter(|note| should_announce(note, uuid));
     if let Some(note) = announce {
         let (text, kind) = note_text(note);
-        toast_after_open(ui, text, kind);
+        toast_after_open(ui, text, message_kind(kind));
     }
 }
 
@@ -459,7 +435,7 @@ fn finish_open(
 fn should_announce(note: &Note, design_uuid: Option<&str>) -> bool {
     match (note, design_uuid) {
         (Note::UnknownRig(_) | Note::Unreadable(_), Some(uuid)) => {
-            SESSION.with(|session| first_time_for(&mut session.borrow_mut().told, uuid))
+            SESSION.with_mut(|session| first_time_for(&mut session.told, uuid))
         }
         _ => true,
     }
@@ -471,21 +447,48 @@ fn should_announce(note: &Note, design_uuid: Option<&str>) -> bool {
 /// Called when the cutter applies a named lighting preset, which is a choice of normal
 /// lighting (it is written to the settings) and so must not be undone the next time a
 /// design without saved lighting opens. The design's saved lighting stays saved.
-pub(in crate::gui) fn normal_lighting_chosen() {
-    // A lookup or an HDR decode on its way for the design is void: the cutter chose.
-    begin_generation();
-    let showing_own = SESSION.with(|session| session.borrow_mut().normal.take().is_some());
-    if showing_own && let Some(handles) = handles() {
-        // The settings now hold the preset's look, and that is what the file should get.
-        handles.settings_store.set_disk_override(None);
+///
+/// A look-up on its way is asked again, only to describe the design's row. Keep the answer
+/// until the new lighting is stored, even when its map does not need the remembered one.
+pub(super) fn normal_lighting_chosen(ui: &MainWindow) -> Option<NormalEnvironment> {
+    let (cut_off, environment) = let_go_of_own_lighting();
+    if let Some((uuid, generation)) = cut_off {
+        look_up(ui, uuid, generation, LookupUse::Describe);
     }
+    environment
+}
+
+/// Begins a new number. The answer is the look-up it cut off, if one was waiting: the open
+/// design and the number to ask under.
+fn cut_off_lookup() -> Option<(String, u64)> {
+    // Asked first: `begin_generation` voids too and drops the answer.
+    let waited = void_lookups().is_some();
+    let generation = begin_generation();
+    waited
+        .then(open_design)
+        .flatten()
+        .map(|uuid| (uuid, generation))
+}
+
+/// Lets go of a design's own lighting and hands back the normal environment. Also gives the
+/// look-up it cut off, if one was waiting: the open design and the number to ask under.
+fn let_go_of_own_lighting() -> (Option<(String, u64)>, Option<NormalEnvironment>) {
+    // A lookup or an HDR decode on its way for the design may not change the picture: the
+    // cutter chose.
+    let cut_off = cut_off_lookup();
+    let normal = SESSION.with_mut(|session| session.normal.take());
+    let environment = normal.map(|normal| NormalEnvironment {
+        normal,
+        pinned_settings: handles().map(|handles| handles.settings_store),
+    });
+    (cut_off, environment)
 }
 
 /// Puts the app's normal lighting back, if a design's own is showing.
 fn restore_normal_lighting(ui: &MainWindow, handles: &Handles) {
     // A lookup or an HDR decode on its way for the design is void now.
     begin_generation();
-    let normal = SESSION.with(|session| session.borrow_mut().normal.take());
+    let normal = SESSION.with_mut(|session| session.normal.take());
     if let Some(normal) = normal {
         restore_normal(ui, handles, &normal);
         // The settings hold the normal lighting again: let the file take what they hold.
@@ -498,28 +501,38 @@ fn restore_normal_lighting(ui: &MainWindow, handles: &Handles) {
 /// ([`SettingsPersister::set_disk_override`]), so the light controls, which write the
 /// settings as they are moved, cannot leave the design's values there.
 fn begin_override(ui: &MainWindow, handles: &Handles) {
-    let normal = capture_normal(ui, handles);
+    let normal = capture_normal(handles);
+    let waits = normal.awaited_map.is_some();
     handles
         .settings_store
-        .set_disk_override(Some(normal.values.disk_pin()));
-    SESSION.with(|session| session.borrow_mut().normal = Some(normal));
+        .set_disk_override(Some(disk_pin(&normal.values)));
+    SESSION.with_mut(|session| session.normal = Some(normal));
+    // The map on its way is not for the lighting that shows now.
+    if waits {
+        show_map_line(ui, MapLine::Studio);
+    }
 }
 
 /// Reads the app's normal lighting: the settings file's values, the HDR map in use and
-/// what the HDR controls show.
-fn capture_normal(ui: &MainWindow, handles: &Handles) -> Normal {
-    let values = LightingValues::from_app_settings(&handles.settings_store.snapshot().settings);
-    let env_map = RenderContext::lock(&handles.render_ctx).env_map.clone();
-    let settings = ui.global::<SettingsModel>();
-    let env_ui = EnvUi {
-        loaded: settings.get_env_map_loaded(),
-        status: settings.get_env_map_status().to_string(),
-        path_text: settings.get_env_map_path().to_string(),
+/// what the HDR map row says. A wait for the start's saved map moves out of the render context
+/// into the answer.
+fn capture_normal(handles: &Handles) -> Normal {
+    let values = lighting_values_from_app_settings(&handles.settings_store.snapshot().settings);
+    let (env_map, env_source, awaited_map) = {
+        let mut ctx = RenderContext::lock(&handles.render_ctx);
+        (
+            ctx.env_map.clone(),
+            ctx.env_map_source.clone(),
+            ctx.take_saved_env_reload(),
+        )
     };
     Normal {
         values,
         env_map,
-        env_ui,
+        env_source,
+        map_line: shown_map_line(),
+        awaited_map,
+        later: None,
     }
 }
 
@@ -531,8 +544,8 @@ fn capture_normal(ui: &MainWindow, handles: &Handles) -> Normal {
 /// decoded the new one ([`start_env_decode`]); when the lighting names none, the studio rig
 /// comes back.
 fn apply_values(ui: &MainWindow, handles: &Handles, values: &LightingValues, generation: u64) {
-    let rig = values.rig().unwrap_or_default();
-    let loaded = loaded_env_path(ui, handles);
+    let rig = rig(values).unwrap_or_default();
+    let loaded = loaded_env_path(handles);
     let source = env_source_for_opening(
         map_chosen_since_open(),
         values.env_map_path.as_deref(),
@@ -542,32 +555,33 @@ fn apply_values(ui: &MainWindow, handles: &Handles, values: &LightingValues, gen
         let mut ctx = RenderContext::lock(&handles.render_ctx);
         push_values_to_context(&mut ctx, values, rig);
         if source == EnvSource::Studio {
-            ctx.env_map = None;
+            ctx.clear_env_map();
         }
         ctx.dirty = true;
     }
     push_values_to_controls(ui, values, rig);
     match source {
-        EnvSource::Studio => {
-            let settings = ui.global::<SettingsModel>();
-            settings.set_env_map_status(String::new().into());
-            settings.set_env_map_loaded(false);
-        }
+        EnvSource::Studio => show_map_line(ui, MapLine::Studio),
         // The controls already show this map, or the cutter's own choice stays (the rest of
         // the saved lighting is applied either way).
         EnvSource::AlreadyLoaded | EnvSource::ChosenByHand => {}
         EnvSource::Decode(path) => start_env_decode(ui, path, generation),
+        EnvSource::Missing(path) => {
+            toast_after_open(
+                ui,
+                env_load_failed_note(&missing_map_error(&path)),
+                MessageKind::Warning,
+            );
+        }
     }
 }
 
-/// The path of the HDR map in use: the one in the Lighting tab's field, but only while a
-/// map is actually loaded (see [`env_path_for_capture`]).
-fn loaded_env_path(ui: &MainWindow, handles: &Handles) -> Option<String> {
-    let has_map = RenderContext::lock(&handles.render_ctx).env_map.is_some();
-    let settings = ui.global::<SettingsModel>();
+/// The file of the HDR map in use, `None` for the studio rig.
+fn loaded_env_path(handles: &Handles) -> Option<String> {
+    let ctx = RenderContext::lock(&handles.render_ctx);
     env_path_for_capture(
-        has_map && settings.get_env_map_loaded(),
-        settings.get_env_map_path().as_str(),
+        ctx.shown_env_source().is_some(),
+        ctx.shown_env_source().unwrap_or_default(),
     )
 }
 
@@ -578,27 +592,21 @@ fn start_env_decode(ui: &MainWindow, path: String, generation: u64) {
     // Until the map lands the dialog still shows the earlier one: saving the lighting in the
     // meantime must store this path, not that one. Unless the cutter picks a map of their own
     // meanwhile ([`env_map_chosen`]), which voids this decode.
-    let decode = begin_env_decode(&path);
-    let weak = ui.as_weak();
-    let spawned = thread::Builder::new()
-        .name("design-lighting-hdr".to_owned())
-        .spawn(move || {
-            let decoded = catch_unwind(AssertUnwindSafe(|| load_env_map(&path)))
-                .unwrap_or_else(|_| Err("the file could not be decoded".to_owned()));
-            let _ = weak.upgrade_in_event_loop(move |ui| {
-                env_decoded(&ui, &path, decoded, generation, decode);
-            });
-        });
-    if spawned.is_err() {
-        // Nothing is decoding, so the earlier map is what stays in use.
-        set_pending_env_path(None);
-        toast_after_open(
-            ui,
-            "This design's saved lighting uses an HDR environment map that could not be \
-             loaded (the program could not start the work). The current environment is kept."
-                .to_owned(),
-            "warning",
-        );
+    let (decode, shown) = (begin_env_decode(&path), path.clone());
+    run_in_background(
+        "design-lighting-hdr",
+        ui,
+        move || load_env_map(&path),
+        move |ui, answer| env_decoded(ui, &shown, decoded_or_why(answer), generation, decode),
+    );
+}
+
+fn decoded_or_why<T>(answer: Result<Result<T, String>, Lost>) -> Result<T, String> {
+    match answer {
+        Ok(decoded) => decoded,
+        Err(Lost::NotStarted(_)) => Err("the program could not start the work".to_owned()),
+        Err(Lost::Panicked) => Err("the file could not be decoded".to_owned()),
+        Err(Lost::Closed) => Err("the work was stopped".to_owned()),
     }
 }
 
@@ -628,23 +636,23 @@ fn env_decoded(
         Ok(map) => {
             {
                 let mut ctx = RenderContext::lock(&handles.render_ctx);
-                ctx.env_map = Some(Arc::clone(&map));
+                ctx.set_env_map(Arc::clone(&map), path);
                 ctx.dirty = true;
             }
-            let settings = ui.global::<SettingsModel>();
-            settings.set_env_map_status(env_map_status_text(&map, path).into());
-            settings.set_env_map_loaded(true);
-            settings.set_env_map_path(path.into());
+            show_map_line(ui, MapLine::loaded(&map, path));
         }
-        Err(err) => toast_after_open(
-            ui,
-            format!(
-                "This design's saved lighting uses an HDR environment map that could not be \
-                 loaded ({err}). The current environment is kept."
-            ),
-            "warning",
-        ),
+        Err(err) => toast_after_open(ui, env_load_failed_note(&err), MessageKind::Warning),
     }
+}
+
+/// The note shown when a design's saved lighting names an HDR map that could not be loaded.
+///
+/// `error` says why: a missing file, a decode failure, or no thread to run the work.
+fn env_load_failed_note(error: &str) -> String {
+    format!(
+        "This design's saved lighting uses an HDR map that could not be \
+         loaded ({error}). The current environment is kept."
+    )
 }
 
 /// Puts `normal` back: the render context, the controls, and the settings file.
@@ -654,19 +662,19 @@ fn restore_normal(ui: &MainWindow, handles: &Handles, normal: &Normal) {
     {
         let mut ctx = RenderContext::lock(&handles.render_ctx);
         push_values_to_context(&mut ctx, values, rig);
-        ctx.env_map.clone_from(&normal.env_map);
+        ctx.restore_env_map(normal.env_map.clone(), normal.env_source.clone());
+        if let Some(path) = &normal.awaited_map {
+            ctx.begin_saved_env_reload(path);
+        }
         ctx.dirty = true;
     }
     // Anything the light controls wrote while a design's own lighting was showing is
     // undone here, so the normal lighting is exactly what it was.
     handles
         .settings_store
-        .update(|file| values.write_into(&mut file.settings));
+        .update(|file| write_lighting_into(values, &mut file.settings));
     push_values_to_controls(ui, values, rig);
-    let settings = ui.global::<SettingsModel>();
-    settings.set_env_map_loaded(normal.env_ui.loaded);
-    settings.set_env_map_status(normal.env_ui.status.clone().into());
-    settings.set_env_map_path(normal.env_ui.path_text.clone().into());
+    show_map_line(ui, normal.map_line.clone());
 }
 
 /// The render-context half of showing `values`.
@@ -685,16 +693,17 @@ const fn push_values_to_context(
     ctx.surface_glare = values.surface_glare;
     ctx.backdrop = values.backdrop;
     ctx.head_shadow_deg = values.head_shadow_deg;
-    ctx.stone_shadow = values.stone_shadow;
+    ctx.switches.stone_shadow = values.stone_shadow;
     ctx.tray_reflection = values.tray_reflection;
     ctx.hdr_yaw = values.env_map_yaw_deg.to_radians();
-    ctx.hdr_follows_camera = values.env_map_follows_camera;
+    ctx.follows.hdr_follows_camera = values.env_map_follows_camera;
 }
 
 /// The controls half of showing `values`: the sliders, the backdrop pills and the
 /// lighting drop-down. Setting a property from Rust does not fire the control's own
 /// "changed" callback, so nothing is written to the settings file by this.
 fn push_values_to_controls(ui: &MainWindow, values: &LightingValues, rig: LightingPreset) {
+    crate::gui::render::look_angles::drop_typed(ui, &crate::gui::render::look_angles::LIGHT_ANGLES);
     let settings = ui.global::<SettingsModel>();
     settings.set_light_yaw_deg(values.light_yaw_deg);
     settings.set_light_pitch_deg(values.light_pitch_deg);
@@ -722,7 +731,7 @@ fn publish_model(ui: &MainWindow, design_open: bool, lookup: &Lookup) {
         Lookup::Row(values) if design_open => Some(values.clone()),
         _ => None,
     };
-    DESIGN_VALUES.with(|cell| cell.borrow_mut().clone_from(&values));
+    DESIGN_VALUES.with_mut(|cell| cell.clone_from(&values));
     let index = match (values, handles()) {
         (Some(values), Some(handles)) => crate::gui::startup_settings::design_preset_index(
             &handles.settings_store.snapshot().presets,
@@ -737,273 +746,27 @@ fn publish_model(ui: &MainWindow, design_open: bool, lookup: &Lookup) {
 /// The open design's usable saved lighting, or `None`. `refresh_lighting_preset_options` reads
 /// it to re-mark the starred saved lighting when the saved lightings change.
 pub(in crate::gui) fn design_values() -> Option<LightingValues> {
-    DESIGN_VALUES.with(|cell| cell.borrow().clone())
+    DESIGN_VALUES.with(Clone::clone)
 }
 
-/// Shows a note once the open's own message has had time to be read, unless a warning or
-/// error is on screen by then.
-fn toast_after_open(ui: &MainWindow, text: String, kind: &'static str) {
+/// Gives the open's own message time to be read, then shows the lighting note
+/// while the same design opening is current.
+fn toast_after_open(ui: &MainWindow, text: String, kind: MessageKind) {
     let weak = ui.as_weak();
+    let opening = opening_mark();
     slint::Timer::single_shot(NOTE_DELAY, move || {
         let Some(ui) = weak.upgrade() else {
             return;
         };
-        if may_show_over(ui.get_toast_visible(), ui.get_toast_type().as_str()) {
+        if opening_mark() == opening {
             show_toast(&ui, &text, kind);
         }
     });
 }
 
-/// The "Use this lighting for this design" button: stores what the live view shows.
-fn use_lighting_for_design(ui: &MainWindow) {
-    let (Some(handles), Some(uuid)) = (handles(), open_design()) else {
-        show_toast(
-            ui,
-            "Open or create a design first, then save its lighting.",
-            "info",
-        );
-        return;
-    };
-    let settings = ui.global::<SettingsModel>();
-    // A map still being decoded for the lighting on screen counts as the map in use: the
-    // dialog keeps showing the earlier one until the decode lands.
-    let env_path = env_path_to_store(
-        pending_env_path().as_deref(),
-        settings.get_env_map_loaded(),
-        settings.get_env_map_path().as_str(),
-    );
-    let values = {
-        let ctx = RenderContext::lock(&handles.render_ctx);
-        LightingValues::from_live(&ctx, env_path)
-    };
-    if let Err(err) = store_values(&handles.db, &uuid, &values, unix_now()) {
-        show_toast(
-            ui,
-            &format!("Could not save the lighting for this design: {err}"),
-            "error",
-        );
-        return;
-    }
-    // The normal lighting is remembered now, for when this design's lighting ends. Nothing
-    // changes if it was already remembered.
-    if !override_active() {
-        begin_override(ui, &handles);
-    }
-    SESSION.with(|session| session.borrow_mut().told.remove(&uuid));
-    publish_model(ui, true, &Lookup::Row(values));
-    show_toast(
-        ui,
-        "Saved. This design will open with this lighting.",
-        "success",
-    );
-    // A tutorial step may wait for the lighting to be saved.
-    raise(ui, events::DESIGN_LIGHTING_SAVED);
-}
-
-/// The "Forget for this design" button: clears the stored lighting and puts the normal
-/// lighting back.
-fn forget_lighting_for_design(ui: &MainWindow) {
-    let (Some(handles), Some(uuid)) = (handles(), open_design()) else {
-        return;
-    };
-    if let Err(err) = forget_values(&handles.db, &uuid) {
-        show_toast(
-            ui,
-            &format!("Could not forget the lighting for this design: {err}"),
-            "error",
-        );
-        return;
-    }
-    if job_view_held() {
-        // The view of a render job holds the normal lighting: ending it puts that back.
-        end(ui, EndReason::LightingChosen);
-    } else {
-        restore_normal_lighting(ui, &handles);
-    }
-    publish_model(ui, true, &Lookup::NoRow);
-    show_toast(ui, "This design now uses your normal lighting.", "info");
-    // A tutorial step may wait for the lighting to be forgotten.
-    raise(ui, events::DESIGN_LIGHTING_FORGOTTEN);
-}
-
-// ---------------------------------------------------------------------------------------
-// The view of a render job.
-// ---------------------------------------------------------------------------------------
-
-/// The settings a job view changes, as they were before the first Load.
-///
-/// They are the camera, the Stone Pose, the material and its overrides, the bounce cap, the engine
-/// and its options, the quality choice and the view color. The job view pins them over every
-/// write to the settings file and puts them back in memory when it ends, so the controls the
-/// cutter moves during the view never leave a job's values in the file. It clones one whole
-/// [`AppSettings`] and copies the listed fields out of it.
-#[derive(Clone)]
-pub(in crate::gui) struct ViewPins {
-    held: Arc<AppSettings>,
-}
-
-impl ViewPins {
-    /// The pins of the settings `app` holds now.
-    pub(in crate::gui) fn of(app: &AppSettings) -> Self {
-        Self {
-            held: Arc::new(app.clone()),
-        }
-    }
-
-    /// Writes every pinned field into `app`.
-    pub(in crate::gui) fn write_into(&self, app: &mut AppSettings) {
-        let held = &*self.held;
-        app.ray_trace = held.ray_trace;
-        app.max_bounces = held.max_bounces;
-        app.quality_preset = held.quality_preset;
-        app.custom_quality = held.custom_quality;
-        app.camera_yaw = held.camera_yaw;
-        app.camera_pitch = held.camera_pitch;
-        app.camera_roll = held.camera_roll;
-        app.camera_pan = held.camera_pan;
-        app.stone_pose = held.stone_pose;
-        app.camera_distance = held.camera_distance;
-        app.selected_material.clone_from(&held.selected_material);
-        app.inclusion_sigma_s = held.inclusion_sigma_s;
-        app.c_axis_override_enabled = held.c_axis_override_enabled;
-        app.c_axis_tilt_deg = held.c_axis_tilt_deg;
-        app.c_axis_azimuth_deg = held.c_axis_azimuth_deg;
-        app.girdle_frosted = held.girdle_frosted;
-        app.edge_rounding_radius = held.edge_rounding_radius;
-        app.stone_width_mm = held.stone_width_mm;
-        // A job view sets the picture's view mode to the job's engine.
-        app.solid_view_mode = held.solid_view_mode;
-        app.render_body_color_override = held.render_body_color_override;
-        app.render_body_color_bands
-            .clone_from(&held.render_body_color_bands);
-        app.render_body_color_variant
-            .clone_from(&held.render_body_color_variant);
-    }
-}
-
-/// The one rewrite that keeps the normal look in the settings file while a job's view shows.
-///
-/// It writes the normal lighting and the pinned settings over whatever the controls wrote, see
-/// [`SettingsPersister::set_disk_override`]. It owns clones: it runs on the writer's threads.
-pub(in crate::gui) fn job_view_pin(normal: &LightingValues, pins: &ViewPins) -> DiskOverride {
-    let normal = normal.clone();
-    let pins = pins.clone();
-    Arc::new(move |file: &mut SettingsFile| {
-        normal.write_into(&mut file.settings);
-        pins.write_into(&mut file.settings);
-    })
-}
-
-/// Whether a render job's view holds this session.
-pub(in crate::gui) fn job_view_held() -> bool {
-    SESSION.with(|session| session.borrow().job_pins.is_some())
-}
-
-/// Starts the hold of a render job's view, or goes on with the one a first Load made.
-///
-/// Only the first Load remembers anything, so loading a second job's view takes no new snapshot
-/// of the normal look. It remembers the normal lighting unless a design's own lighting did
-/// already, keeps the pinned settings and installs the one disk pin. Returns `false` when the
-/// window is not set up.
-pub(in crate::gui) fn hold_for_job_view(ui: &MainWindow) -> bool {
-    let Some(handles) = handles() else {
-        return false;
-    };
-    // A lookup or an HDR decode on its way for a design is void: the job's lighting comes next.
-    begin_generation();
-    if job_view_held() {
-        return true;
-    }
-    if !override_active() {
-        let normal = capture_normal(ui, &handles);
-        SESSION.with(|session| session.borrow_mut().normal = Some(normal));
-    }
-    let pins = ViewPins::of(&handles.settings_store.snapshot().settings);
-    let pin = SESSION.with(|session| {
-        let mut session = session.borrow_mut();
-        session.job_pins = Some(pins.clone());
-        session
-            .normal
-            .as_ref()
-            .map(|normal| job_view_pin(&normal.values, &pins))
-    });
-    handles.settings_store.set_disk_override(pin);
-    true
-}
-
-/// Shows `values` as the lighting of the job view, in the render context and the controls.
-///
-/// The settings are never touched. `studio` takes a loaded HDR map away (the job is lit by the
-/// studio rig); without it the map in use stays until [`show_job_env_map`] replaces it.
-pub(in crate::gui) fn show_job_lighting(ui: &MainWindow, values: &LightingValues, studio: bool) {
-    let Some(handles) = handles() else {
-        return;
-    };
-    let rig = values.rig().unwrap_or_default();
-    {
-        let mut ctx = RenderContext::lock(&handles.render_ctx);
-        push_values_to_context(&mut ctx, values, rig);
-        if studio {
-            ctx.env_map = None;
-        }
-        ctx.dirty = true;
-    }
-    push_values_to_controls(ui, values, rig);
-    if studio {
-        let settings = ui.global::<SettingsModel>();
-        settings.set_env_map_status(String::new().into());
-        settings.set_env_map_loaded(false);
-    }
-}
-
-/// Shows the decoded HDR map of the job view, in the render context and the HDR controls.
-pub(in crate::gui) fn show_job_env_map(ui: &MainWindow, map: &Arc<EnvironmentMap>, path: &str) {
-    let Some(handles) = handles() else {
-        return;
-    };
-    {
-        let mut ctx = RenderContext::lock(&handles.render_ctx);
-        ctx.env_map = Some(Arc::clone(map));
-        ctx.dirty = true;
-    }
-    let settings = ui.global::<SettingsModel>();
-    settings.set_env_map_status(env_map_status_text(map, path).into());
-    settings.set_env_map_loaded(true);
-    settings.set_env_map_path(path.into());
-}
-
-/// Ends the hold of a render job's view and puts the normal look back.
-///
-/// The normal lighting and the pinned settings return in memory, in the render context and in the
-/// controls, and the disk pin goes. Does nothing when no job view holds the session. The settings
-/// file was never changed, so nothing is written to it that was not there.
-pub(in crate::gui) fn release_job_view(ui: &MainWindow) {
-    let Some(pins) = SESSION.with(|session| session.borrow_mut().job_pins.take()) else {
-        return;
-    };
-    // A lookup or an HDR decode on its way is void now.
-    begin_generation();
-    let normal = SESSION.with(|session| session.borrow_mut().normal.take());
-    let Some(handles) = handles() else {
-        return;
-    };
-    if let Some(normal) = normal {
-        restore_normal(ui, &handles, &normal);
-    }
-    handles
-        .settings_store
-        .update(|file| pins.write_into(&mut file.settings));
-    handles.settings_store.set_disk_override(None);
-}
-
-/// Shows the open design's saved lighting again, if it has some.
-///
-/// Called after a job view ends, so a design with its own lighting shows that lighting.
-pub(in crate::gui) fn reapply_design_lighting(ui: &MainWindow) {
-    if let Some(uuid) = open_design() {
-        design_opened(ui, &uuid, true);
-    }
-}
-
+#[cfg(test)]
+mod settings_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod write_tests;

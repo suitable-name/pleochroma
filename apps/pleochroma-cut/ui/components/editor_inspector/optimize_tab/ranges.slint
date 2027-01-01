@@ -1,0 +1,94 @@
+import { FollowField } from "../../follow_controls.slint";
+import { Theme } from "../../../theme.slint";
+import { OptimizeModel } from "../../../models/optimize.slint";
+import { TipButton } from "../../compact_controls.slint";
+import { ColumnHead } from "../candidate_row.slint";
+import { KitSection } from "../../kit/kit.slint";
+import { R3Link } from "../../kit/r3c.slint";
+
+// The angle ranges: the heading, the summary, a link that opens the table and the table itself.
+export component OptimizeRanges inherits VerticalLayout {
+    // `false` while the worked-example guide locks the tab.
+    in property <bool> unlocked;
+
+    spacing: 10px;
+
+    KitSection { label: "ANGLE RANGES"; }
+    HorizontalLayout {
+        spacing: 8px;
+        height: 24px;
+        Text {
+            horizontal-stretch: 1;
+            text: OptimizeModel.range_summary == "" ? "Each tier may change by 5 degrees either way." : OptimizeModel.range_summary;
+            font-size: 11px;
+            color: Theme.text-muted;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        tip-button-ranges-open := R3Link {
+            enabled: root.unlocked;
+            text: OptimizeModel.ranges_open ? "Hide" : "Edit...";
+            reader_label: OptimizeModel.ranges_open ? "Hide Angle Ranges" : "Edit Angle Ranges";
+            hint: "Each tier the search may move can change by 5 degrees either\nway. Open this to give a tier a narrower or wider range.";
+            clicked => {
+                OptimizeModel.ranges_open = !OptimizeModel.ranges_open;
+                OptimizeModel.ranges_toggled(OptimizeModel.ranges_open);
+            }
+        }
+    }
+    if OptimizeModel.ranges_open: VerticalLayout {
+        spacing: 3px;
+        HorizontalLayout {
+            spacing: 4px;
+            ColumnHead { width: 24px; text: "#"; align_left: true; }
+            ColumnHead { horizontal-stretch: 1; text: "NAME"; align_left: true; }
+            ColumnHead { width: 46px; text: "ANGLE"; tip: "The tier's angle now, in degrees."; }
+            ColumnHead { width: 58px; text: "MIN"; tip: "The lowest angle the search may try for this tier, in degrees."; }
+            ColumnHead { width: 58px; text: "MAX"; tip: "The highest angle the search may try for this tier, in degrees."; }
+        }
+        for range_row in OptimizeModel.range_rows: HorizontalLayout {
+            spacing: 4px;
+            Text { width: 24px; text: range_row.tier_number; font-size: 10px; color: Theme.text-secondary; vertical-alignment: center; }
+            Text { horizontal-stretch: 1; text: range_row.name == "" ? "(unnamed)" : range_row.name; font-size: 10px; color: Theme.text-secondary; overflow: elide; vertical-alignment: center; }
+            Text { width: 46px; horizontal-alignment: right; text: range_row.angle; font-size: 10px; color: Theme.text-muted; vertical-alignment: center; }
+            if range_row.driven: Text {
+                width: 120px;
+                horizontal-alignment: right;
+                text: "follows a relation";
+                font-size: 9px;
+                color: Theme.text-muted;
+                vertical-alignment: center;
+            }
+            if !range_row.driven: HorizontalLayout {
+                spacing: 4px;
+                min_edit := FollowField {
+                    width: 58px;
+                    enabled: root.unlocked;
+                    font_size: 10px;
+                    value: range_row.min_text;
+                    label: "Lowest Angle for Tier " + range_row.tier_number;
+                    hint: "The lowest angle the search may try for this tier, in degrees.";
+                    edited(typed) => { OptimizeModel.range_edited(range_row.tier_index, typed, max_edit.text); }
+                }
+                max_edit := FollowField {
+                    width: 58px;
+                    enabled: root.unlocked;
+                    font_size: 10px;
+                    value: range_row.max_text;
+                    label: "Highest Angle for Tier " + range_row.tier_number;
+                    hint: "The highest angle the search may try for this tier, in degrees.";
+                    edited(typed) => { OptimizeModel.range_edited(range_row.tier_index, min_edit.text, typed); }
+                }
+            }
+        }
+        HorizontalLayout {
+            TipButton {
+                enabled: root.unlocked;
+                text: "Reset Ranges";
+                hint: "Give every tier the default range again (5 degrees either way).";
+                clicked => { OptimizeModel.reset_ranges(); }
+            }
+            Rectangle { horizontal-stretch: 1; }
+        }
+    }
+}

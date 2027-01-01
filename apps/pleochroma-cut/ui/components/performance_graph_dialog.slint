@@ -1,31 +1,27 @@
-import { ScrollView, CheckBox, Button } from "std-widgets.slint";
+import { ScrollView, CheckBox } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
-import { TiltModel, TiltVideoExportModel } from "../models/tilt.slint";
-import { ViewportModel } from "../models/viewport.slint";
+import { TiltModel, TiltVideoExportModel, TiltOverlayModel, TiltToWindowState } from "../models/tilt.slint";
+import { GuideModel } from "../models/guide.slint";
+import { TiltOverlayControls, TiltOverlayLegend } from "performance_graph/tilt_overlay_controls.slint";
 import { HelpTopics } from "../models/help.slint";
 import { StaleBadge } from "stale_badge.slint";
+import { LiveText } from "live_text.slint";
 import { HelpButton } from "help_button.slint";
 import { IconButton } from "icon_button.slint";
 import { ChipToggle, ActionButton } from "chip_toggle.slint";
+import { TipBox } from "tip_box.slint";
 import { TiltCurveChart } from "performance_graph/tilt_curve_chart.slint";
 import { TiltVideoExportSection } from "performance_graph/tilt_video_export_section.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
+import { ModalScope, Shield } from "@pleochroma-kit/components/kit/modal.slint";
 
-export component PerformanceGraphDialog inherits Rectangle {
-    // Azimuth-0 sweep; the other three are in `graph_*_extra_axes`. Kept flat because the
-    // Design panel's mini tilt chart binds to this property too, so its meaning is fixed.
-    in property <[float]> graph_brilliance: TiltModel.graph_brilliance;
-    in property <[float]> graph_extinction: TiltModel.graph_extinction;
-    in property <[float]> graph_windowing: TiltModel.graph_windowing;
-    // SVG path-data strings (`M x y L x y ...`) for the same three curves, built by
-    // `curve_path::tilt_curve_path` in a 0..100 x 0..100 viewbox.
-    in property <string> graph_brilliance_path: TiltModel.graph_brilliance_path;
-    in property <string> graph_extinction_path: TiltModel.graph_extinction_path;
-    in property <string> graph_windowing_path: TiltModel.graph_windowing_path;
+// The Tilt Chart, mounted from `components/app/global_dialogs.slint` while `TiltModel.dialog_open`.
+// Escape and a click beside the card close it; it has no primary action, so Enter does nothing.
+export component PerformanceGraphDialog inherits ModalScope {
     // One row per camera azimuth (0/45/90/135 deg, `PROFILE_AZIMUTHS_DEG`), each over the full
     // +-90 deg tilt range at 1 deg steps (181 points, `TILT_ANGLES_DEG`). Computed off the UI
     // thread by `gui::tilt::tilt_profile` while the dialog is open. Empty until ready: check
-    // `extra_axes_ready`, not the length. Axis 0 is included because the live `graph_*` values
-    // only cover 0..90 deg.
+    // `extra_axes_ready`, not the length.
     in property <[[float]]> graph_brilliance_extra_axes: TiltModel.graph_brilliance_extra_axes;
     in property <[[float]]> graph_extinction_extra_axes: TiltModel.graph_extinction_extra_axes;
     in property <[[float]]> graph_windowing_extra_axes: TiltModel.graph_windowing_extra_axes;
@@ -36,16 +32,19 @@ export component PerformanceGraphDialog inherits Rectangle {
     // True when the swept geometry, material or light changed since the last finished sweep
     // (`AxesCacheKey` in `gui::tilt::tilt_profile`).
     in property <bool> curves_stale: TiltModel.curves_stale;
-    in property <float> cam_pitch_deg: TiltModel.cam_pitch_deg;
-    in property <string> material_name: ViewportModel.material_options[ViewportModel.selected_material_index];
+    // The material the curves on screen were swept in; empty while there are none.
+    in property <string> material_name: TiltModel.curves_material;
+    // True when the figures on screen are a finished sweep of the loaded inputs: all four axes
+    // have arrived, none is being recomputed and the inputs have not changed since. Copy and
+    // Inspect act on a ready result only.
+    property <bool> result_ready: root.extra_axes_ready && !root.extra_axes_loading && !root.curves_stale;
 
     // Sweeps the tilt curve again with the loaded inputs, even when they match the last sweep.
-    callback rerender_curve_with_current_material();
-    rerender_curve_with_current_material => { TiltModel.rerender_curve_with_current_material(); }
+    callback recompute_curves();
+    recompute_curves => { TiltModel.recompute_curves(); }
 
-    // Stone preview at the hovered angle, rendered off the UI thread by
-    // `gui::tilt::tilt_hover_preview`. Keeps its last image between hovers; the panel is only
-    // shown while hovering.
+    // Stone preview at one tilt, rendered off the UI thread by `gui::tilt::tilt_hover_preview`:
+    // small in the hover card, large in the inspection. Keeps its last image between requests.
     in property <image> tilt_hover_preview_image: TiltModel.hover_preview_image;
     // Requests a preview for `(axis_index, tilt_deg)`. The worker debounces, so calling this on
     // every hovered pixel is safe.
@@ -69,9 +68,10 @@ export component PerformanceGraphDialog inherits Rectangle {
     // each open (the dialog is re-created). Other video settings live on `TiltVideoExportModel`
     // and persist across opens.
     in-out property <bool> video_export_expanded: false;
-    // A run over 2000 frames first only arms this and shows a confirmation banner; a second
-    // click starts it.
-    in-out property <bool> confirmed_large_run: false;
+    // A long run first only arms this with its action and settings
+    // (`TiltVideoExportSection.confirmed_request`); a second press of the same action with the
+    // same settings proceeds.
+    in-out property <string> confirmed_request: "";
 
     property <[string]> axis_labels: ["0° (length)", "45°", "90° (width)", "135°"];
     property <string> selected_axis_label: root.axis_labels[root.selected_axis_index];
@@ -102,38 +102,49 @@ export component PerformanceGraphDialog inherits Rectangle {
     // comments.
 
     // Shown again while a video renders (the header's export indicator): open on the section
-    // that holds the progress, instead of collapsed.
-    init => { root.video_export_expanded = TiltVideoExportModel.is_exporting; }
+    // that holds the progress, instead of collapsed. The added curves are all off on each
+    // opening.
+    init => {
+        root.video_export_expanded = TiltVideoExportModel.is_exporting;
+        TiltOverlayModel.reset();
+        TiltModel.chosen_tilt = 0;
+    }
+
+    // Chooses the angle of the inspection; an open one asks for its picture at once.
+    function choose_tilt(tilt: float) {
+        TiltModel.chosen_tilt = Math.clamp(tilt, -90, 90);
+        if TiltModel.hover_inspect {
+            root.request_tilt_hover_preview(root.selected_axis_index, TiltModel.chosen_tilt);
+        }
+    }
+
+    // The four switches of the added curves are Advanced only and do not come back on by
+    // themselves.
+    property <bool> advanced: GuideModel.shows_advanced();
+    changed advanced => {
+        if !root.advanced {
+            TiltOverlayModel.reset();
+        }
+    }
+
+    // An open inspection follows the plotted axis: switching axes redraws the inspected pose.
+    changed selected_axis_index => {
+        if TiltModel.hover_inspect {
+            TiltModel.request_tilt_hover_preview(root.selected_axis_index, TiltModel.chosen_tilt);
+        }
+    }
 
     callback close();
     close => { TiltModel.dialog_open = false; }
-    // Forwarded to `TiltModel.copy_curve_data()` (`gui::library::clipboard`), like the callbacks
+    // Forwarded to `TiltModel.copy_curve_data()` (`gui::tilt::tilt_profile`), like the callbacks
     // above. The footer's Copy button calls it.
     callback copy_curve_data();
     copy_curve_data => { TiltModel.copy_curve_data(); }
 
-    // Full-window modal backdrop.
-    background: Theme.overlay-backdrop;
-
-    TouchArea {
-        clicked => { root.close(); }
-    }
-
-    // Escape closes, except while `TiltVideoExportModel.is_exporting` (closing would abandon the
-    // export). No Return binding: this read-only viewer has no primary action. Other keys are
-    // accepted so they do not reach `global_shortcuts`.
-    key_scope := FocusScope {
-        init => { self.focus(); }
-        key-pressed(event) => {
-            if event.text == Key.Escape {
-                if (!TiltVideoExportModel.is_exporting) {
-                    root.close();
-                }
-                return accept;
-            }
-            accept
-        }
-    }
+    title: "Tilt Performance";
+    // Escape, the backdrop, the × and Close only close the window. A video that renders goes on;
+    // the header shows it.
+    dismissed => { root.close(); }
 
     // Card sized from the backdrop (`root`, which `GlobalDialogsOverlay` pins to the window).
     Rectangle {
@@ -151,8 +162,8 @@ export component PerformanceGraphDialog inherits Rectangle {
         drop-shadow-offset-y: 8px;
         clip: true;
 
-        // Isolate clicks inside modal card
-        TouchArea {}
+        // No click and no wheel passes the card.
+        Shield {}
 
         content := VerticalLayout {
             padding: 18px;
@@ -175,7 +186,7 @@ export component PerformanceGraphDialog inherits Rectangle {
                             Image { source: @image-url("../icons/trend-up.svg"); colorize: Theme.text-primary; width: 16px; height: 16px; }
                         }
                         Text {
-                            text: "Tilt Performance Curve Analysis";
+                            text: "Tilt Performance";
                             font-size: 15px;
                             font-weight: 700;
                             color: Theme.text-primary;
@@ -184,7 +195,7 @@ export component PerformanceGraphDialog inherits Rectangle {
                         }
                     }
                     Text {
-                        text: "Analytical raytracing across -90° to +90° tilt away from table-up (1° step resolution) for " + root.material_name;
+                        text: "Analytical raytracing across -90° to +90° tilt away from table-up (1° step resolution)" + (root.material_name != "" ? " for " + root.material_name : "");
                         font-size: 11px;
                         color: Theme.text-muted;
                         wrap: word-wrap;
@@ -197,7 +208,7 @@ export component PerformanceGraphDialog inherits Rectangle {
                         alignment: start;
                         HelpButton {
                             topic: HelpTopics.tilt-curves;
-                            hint: "Open the manual page on the tilt performance graph";
+                            hint: "Open the manual page on the tilt chart";
                         }
                     }
                     VerticalLayout {
@@ -206,7 +217,7 @@ export component PerformanceGraphDialog inherits Rectangle {
                             icon: @image-url("../icons/close.svg");
                             glyph: 13px;
                             tint: Theme.text-muted;
-                            hint: "Close the tilt performance graph";
+                            hint: "Close the tilt chart";
                             clicked => { root.close(); }
                         }
                     }
@@ -219,15 +230,20 @@ export component PerformanceGraphDialog inherits Rectangle {
             // video section. `vertical-stretch: 1` takes the room the card leaves over.
             body := ScrollView {
                 vertical-stretch: 1;
+                // Scrolls down only: a long sentence must not push the right-hand controls out of view.
+                content-width: self.visible-width;
                 VerticalLayout {
                     spacing: 14px;
                     // Top-aligned, so spare height does not spread between the captions.
                     alignment: start;
+                    // The scroll bar is drawn over the right edge of the content: keep the chart's
+                    // last degrees clear of it.
+                    padding-right: 14px;
 
                     // Only the 181 points are measured; the curve and hover readout between
                     // them (`interpolated_value`) are linear interpolation, not more raytracing.
                     Text {
-                        text: "Between the 181 measured 1°-step points, the curve and hover readout are linearly interpolated, not additional raytracing.";
+                        text: "Between the 181 measured 1°-step points, the curve and the hover readout (half-degree steps) are linearly interpolated, not additional raytracing.";
                         font-size: 11px;
                         font-italic: true;
                         color: Theme.text-disabled;
@@ -238,7 +254,7 @@ export component PerformanceGraphDialog inherits Rectangle {
                     // the canonical light pose with a 16° head shadow, as Optimize and the
                     // library's stored curves are. The viewport's lighting never changes them.
                     Text {
-                        text: "Scored under the Grading tray with a 16° head shadow, as Optimize and the library are. Your lighting, light position and head-shadow setting do not change these curves.";
+                        text: "Scored under the Grading tray with a 16° head shadow, as Optimize and the library are. The stone is rocked under a light that stays with you. Your lighting, light position and head-shadow setting do not change these curves.";
                         font-size: 11px;
                         font-italic: true;
                         color: Theme.text-disabled;
@@ -248,7 +264,7 @@ export component PerformanceGraphDialog inherits Rectangle {
                     // `SceneSnapshot::capture_finished` (material with overrides, tools and facet
                     // finishes); the hover preview is a picture under the current lighting.
                     Text {
-                        text: "Finished stone with the current material and finish: " + root.material_name + ". The hover picture shows your current lighting.";
+                        text: (root.material_name != "" ? "The curves show the finished stone in " + root.material_name + ", with its finish. " : "") + "The hover picture shows your current lighting; its classes are scored like the curves.";
                         font-size: 11px;
                         font-italic: true;
                         color: Theme.text-disabled;
@@ -263,7 +279,8 @@ export component PerformanceGraphDialog inherits Rectangle {
                 // Face-Up Brilliance
                 Rectangle {
                     horizontal-stretch: 1;
-                    height: 52px;
+                    min-width: 0px;
+                    min-height: 52px;
                     background: Theme.surface-chip;
                     border-radius: Theme.radius-sm;
                     border-width: 1px;
@@ -273,7 +290,7 @@ export component PerformanceGraphDialog inherits Rectangle {
                         padding: 8px;
                         alignment: center;
                         spacing: 2px;
-                        Text { text: "Face-Up Brilliance (0°, " + root.selected_axis_label + ")"; font-size: 10px; font-weight: 600; color: Theme.text-muted; }
+                        Text { text: "Face-Up Brilliance (0°, " + root.selected_axis_label + ")"; font-size: 10px; font-weight: 600; color: Theme.text-muted; wrap: word-wrap; }
                         Text {
                             text: root.extra_axes_ready ? Math.round(root.active_brilliance_values[90]) + "%" : "…";
                             font-size: 16px;
@@ -286,7 +303,8 @@ export component PerformanceGraphDialog inherits Rectangle {
                 // Face-Up Windowing
                 Rectangle {
                     horizontal-stretch: 1;
-                    height: 52px;
+                    min-width: 0px;
+                    min-height: 52px;
                     background: Theme.surface-chip;
                     border-radius: Theme.radius-sm;
                     border-width: 1px;
@@ -296,7 +314,7 @@ export component PerformanceGraphDialog inherits Rectangle {
                         padding: 8px;
                         alignment: center;
                         spacing: 2px;
-                        Text { text: "Face-Up Windowing (0°, " + root.selected_axis_label + ")"; font-size: 10px; font-weight: 600; color: Theme.text-muted; }
+                        Text { text: "Face-Up Windowing (0°, " + root.selected_axis_label + ")"; font-size: 10px; font-weight: 600; color: Theme.text-muted; wrap: word-wrap; }
                         Text {
                             text: root.extra_axes_ready ? Math.round(root.active_windowing_values[90]) + "%" : "…";
                             font-size: 16px;
@@ -309,7 +327,8 @@ export component PerformanceGraphDialog inherits Rectangle {
                 // Tilt Extinction
                 Rectangle {
                     horizontal-stretch: 1;
-                    height: 52px;
+                    min-width: 0px;
+                    min-height: 52px;
                     background: Theme.surface-chip;
                     border-radius: Theme.radius-sm;
                     border-width: 1px;
@@ -319,7 +338,7 @@ export component PerformanceGraphDialog inherits Rectangle {
                         padding: 8px;
                         alignment: center;
                         spacing: 2px;
-                        Text { text: "Extinction Shadow (0°, " + root.selected_axis_label + ")"; font-size: 10px; font-weight: 600; color: Theme.text-muted; }
+                        Text { text: "Face-Up Extinction (0°, " + root.selected_axis_label + ")"; font-size: 10px; font-weight: 600; color: Theme.text-muted; wrap: word-wrap; }
                         Text {
                             text: root.extra_axes_ready ? Math.round(root.active_extinction_values[90]) + "%" : "…";
                             font-size: 16px;
@@ -328,22 +347,123 @@ export component PerformanceGraphDialog inherits Rectangle {
                         }
                     }
                 }
+
+                // Tilt to window: by its state, never by rounding the degrees. No badge while
+                // it is not known.
+                if root.extra_axes_ready && TiltModel.tilt_to_window_state != TiltToWindowState.unavailable: Rectangle {
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                    min-height: 52px;
+                    background: Theme.surface-chip;
+                    border-radius: Theme.radius-sm;
+                    border-width: 1px;
+                    border-color: Theme.surface-raised;
+
+                    Tooltip { TooltipText { text: @markdown("The smallest tilt at which a tenth of the face is see-through."); } }
+
+                    VerticalLayout {
+                        padding: 8px;
+                        alignment: center;
+                        Text {
+                            text: TiltModel.tilt_to_window_text(TiltModel.tilt_to_window_state, TiltModel.tilt_to_window_deg);
+                            accessible-description: "The smallest tilt at which a tenth of the face is see-through.";
+                            font-size: 13px;
+                            font-weight: 700;
+                            color: Theme.accent-amber;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
             }
 
             // Curves stale against the live design. Skipped while a sweep is in flight
             // (`extra_axes_loading`).
             if root.curves_stale && !root.extra_axes_loading: StaleBadge {
-                recompute => { root.rerender_curve_with_current_material(); }
+                recompute => { root.recompute_curves(); }
+            }
+            // Why the last sweep gave no new curves. Without curves the chart says it.
+            if TiltModel.curves_problem != "" && root.extra_axes_ready: curves_reason := LiveText {
+                text: TiltModel.curves_problem;
+                font-size: 11px;
+                color: Theme.text-secondary;
+                wrap: word-wrap;
+            }
+            // While the new sweep runs the old curves stay on screen: say so, instead of
+            // showing them with no sign that they belong to the previous inputs.
+            if root.curves_stale && root.extra_axes_loading: Text {
+                text: "Recomputing the curves for the current stone. The figures shown belong to the previous one until it finishes.";
+                font-size: 11px;
+                color: Theme.text-secondary;
+                wrap: word-wrap;
             }
 
             HorizontalLayout {
-                CheckBox { text: "Optical Diagnostics at Hovered Pose"; checked <=> TiltModel.hover_diagnostics; toggled => { TiltModel.request_tilt_hover_preview(TiltModel.hover_axis,TiltModel.hover_tilt); } }
-                Button { text: TiltModel.hover_inspect ? "Close Inspection" : "Inspect This Angle"; clicked => { TiltModel.hover_inspect=!TiltModel.hover_inspect; TiltModel.request_tilt_hover_preview(TiltModel.hover_axis,TiltModel.hover_tilt); } }
+                spacing: 10px;
+                pose_tip := TipBox {
+                    hint: "Color the picture of the stone by where its light goes, as Optical Diagnostics does.";
+                    reason: root.result_ready ? "" : "Available once the sweep of the current stone has finished.";
+                    CheckBox {
+                        text: "Optical Diagnostics at Hovered Pose";
+                        accessible-description: pose_tip.said;
+                        enabled: root.result_ready;
+                        checked <=> TiltModel.hover_diagnostics;
+                        toggled => {
+                            TiltModel.request_tilt_hover_preview(root.selected_axis_index,
+                                TiltModel.hover_inspect ? TiltModel.chosen_tilt : TiltModel.hover_tilt);
+                        }
+                    }
+                }
+                ActionButton {
+                    width: max(150px, self.natural_width);
+                    text: TiltModel.hover_inspect ? "Close Inspection" : "Inspect This Angle";
+                    enabled: root.result_ready || TiltModel.hover_inspect;
+                    hint: TiltModel.hover_inspect
+                        ? "Close the larger picture."
+                        : "Show a larger picture of the stone at the chosen angle. Click the chart to choose another one.";
+                    reason: root.result_ready ? "" : "Available once the sweep of the current stone has finished.";
+                    clicked => {
+                        TiltModel.hover_inspect = !TiltModel.hover_inspect;
+                        if TiltModel.hover_inspect {
+                            root.request_tilt_hover_preview(root.selected_axis_index, TiltModel.chosen_tilt);
+                        }
+                    }
+                }
+                Text {
+                    text: "Chosen angle: " + (Math.round(TiltModel.chosen_tilt * 10) / 10) + "° about the "
+                        + root.axis_short_labels[root.selected_axis_index] + " axis";
+                    font-size: 11px;
+                    color: Theme.text-secondary;
+                    vertical-alignment: center;
+                }
             }
-            // The one place the dialog says tilt views omit the stone shadow: the hover worker
-            // appends the note to this status line only when the shadow would apply.
-            Text { text: TiltModel.hover_status; color:Theme.text-secondary; wrap:word-wrap; }
-            if TiltModel.hover_inspect && TiltModel.hover_ready: Image { source:TiltModel.hover_preview_image; height:360px; image-fit:contain; }
+            // A frame of constant height, so that nothing under the pointer moves while a picture
+            // is traced.
+            if TiltModel.hover_inspect: inspection := Rectangle {
+                height: 360px;
+                background: Theme.chart-bg;
+                // The picture on screen is the one of the chosen pose.
+                property <bool> current: TiltModel.hover_ready
+                    && TiltModel.hover_axis == root.selected_axis_index
+                    && TiltModel.hover_tilt == TiltModel.chosen_tilt;
+                if inspection.current || TiltModel.hover_pending: Image {
+                    width: 100%;
+                    height: 100%;
+                    source: TiltModel.hover_preview_image;
+                    image-fit: contain;
+                    opacity: inspection.current ? 1.0 : 0.45;
+                    accessible-role: AccessibleRole.image;
+                    accessible-label: "Stone at the Chosen Angle";
+                    accessible-description: inspection.current ? "" : "Updating";
+                }
+                if !inspection.current && !TiltModel.hover_pending: inspection_reason := Text {
+                    width: parent.width - 24px;
+                    text: TiltModel.hover_status;
+                    color: Theme.text-secondary;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    wrap: word-wrap;
+                }
+            }
 
             // 3. Channel Toggle Filters. Below 900px the caption moves onto its
             // own line above the pills, and the pills drop their long
@@ -374,8 +494,8 @@ export component PerformanceGraphDialog inherits Rectangle {
 
                     // Brilliance Channel Toggle
                     chip-toggle-narrow := ChipToggle {
-                        text: root.narrow ? "Brilliance" : "Brilliance % (Light Return)";
-                        hint: "Show or hide the brilliance line: how much of the light that enters the stone comes back out through the top.";
+                        text: root.narrow ? "Brilliance" : "Brilliance % (Light Returned)";
+                        hint: "Show or hide the brilliance line: the light that comes back through the stone to your eye.";
                         active: root.show_brilliance;
                         accent: Theme.accent-cyan;
                         fill: Theme.tint-cyan;
@@ -385,8 +505,8 @@ export component PerformanceGraphDialog inherits Rectangle {
 
                     // Windowing Channel Toggle
                     chip-toggle-narrow-2 := ChipToggle {
-                        text: root.narrow ? "Windowing" : "Windowing % (TIR Leakage)";
-                        hint: "Show or hide the windowing line: how much light leaks straight through the stone instead of reflecting inside it.";
+                        text: root.narrow ? "Windowing" : "Windowing % (See-Through Area)";
+                        hint: "Show or hide the windowing line: the part of the face that is see-through.";
                         active: root.show_windowing;
                         accent: Theme.accent-amber;
                         fill: Theme.tint-amber;
@@ -396,8 +516,8 @@ export component PerformanceGraphDialog inherits Rectangle {
 
                     // Extinction Channel Toggle
                     chip-toggle-narrow-3 := ChipToggle {
-                        text: root.narrow ? "Extinction" : "Extinction % (Shadows)";
-                        hint: "Show or hide the extinction line: how much of the stone looks dark, where it shows the viewer's own head or the room instead of light.";
+                        text: root.narrow ? "Extinction" : "Extinction % (Dark Area)";
+                        hint: "Show or hide the extinction line: the part of the face that reads dark and is not a window.";
                         active: root.show_extinction;
                         accent: Theme.chart-extinction;
                         fill: Theme.tint-red;
@@ -407,6 +527,13 @@ export component PerformanceGraphDialog inherits Rectangle {
                 }
             }
             } // end channel-row VerticalLayout
+
+            // 3.2. Advanced: the curves the switches add under the three rated ones.
+            if root.advanced: TiltOverlayControls {
+                loading: root.extra_axes_loading;
+                ready: root.extra_axes_ready;
+                stale: root.curves_stale;
+            }
 
             // 3.5. Tilt Axis Switcher. Styled to match the "Optical Channels" pills
             // above, but in purple rather than per-channel color so the two rows
@@ -426,7 +553,7 @@ export component PerformanceGraphDialog inherits Rectangle {
                     vertical-alignment: center;
                 }
                 if root.extra_axes_loading: Text {
-                    text: "(sweeping ±90° across all 4 axes, ~1.5s)";
+                    text: "(sweeping ±90° across all 4 axes, Linux reference ~29.5 s)";
                     font-size: 10px;
                     font-italic: true;
                     color: Theme.text-muted;
@@ -448,9 +575,9 @@ export component PerformanceGraphDialog inherits Rectangle {
                         vertical-alignment: center;
                     }
                     if root.extra_axes_loading: Text {
-                        // Named explicitly (not a bare "loading...") since ~1.5s is
-                        // long enough that a silent spinner would read as hung.
-                        text: "(sweeping ±90° across all 4 axes, ~1.5s)";
+                        // Name the sweep explicitly while it runs. The 16-thread Linux
+                        // reference time is ~29.5 s.
+                        text: "(sweeping ±90° across all 4 axes, Linux reference ~29.5 s)";
                         font-size: 10px;
                         font-italic: true;
                         color: Theme.text-muted;
@@ -493,9 +620,10 @@ export component PerformanceGraphDialog inherits Rectangle {
             // Tilt angle is continuous, so this draws each channel as a line (via
             // `Path`'s SVG `commands`, Slint has no polyline element) rather than
             // discrete bars -- bars would hide the curve shape a reader is here for.
-            TiltCurveChart {
+            chart := TiltCurveChart {
                 extra_axes_ready: root.extra_axes_ready;
                 extra_axes_loading: root.extra_axes_loading;
+                problem: TiltModel.curves_problem;
                 show_all_axes: root.show_all_axes;
                 selected_axis_index: root.selected_axis_index;
                 show_extinction: root.show_extinction;
@@ -512,15 +640,28 @@ export component PerformanceGraphDialog inherits Rectangle {
                 active_windowing_values: root.active_windowing_values;
                 tilt_hover_preview_image: root.tilt_hover_preview_image;
                 request_tilt_hover_preview(a, t) => { root.request_tilt_hover_preview(a, t); }
+                tilt_chosen(tilt) => { root.choose_tilt(tilt); }
             }
+
+            if TiltOverlayModel.drawing && root.extra_axes_ready: TiltOverlayLegend {
+                show_brilliance: root.show_brilliance;
+                show_windowing: root.show_windowing;
+                show_extinction: root.show_extinction;
+            }
+
+            // The one place the dialog says what tilt views leave out: the hover worker adds a
+            // sentence for the stone shadow and one for the tray reflection, each only when the
+            // effect would apply. It stands under the chart, where its height moves nothing the
+            // pointer is on.
+            Text { text: TiltModel.hover_status; color: Theme.text-secondary; wrap: word-wrap; }
 
             // 4.5. Export tilt video, collapsed on each open (see `video_export_expanded`).
             // One frame per swept angle, posed like the curve (`gui::tilt::video_export`),
             // optionally with the values overlaid, muxed into the video file. Settings live on
-            // `TiltVideoExportModel`; expansion and the large-run guard live on `root`.
+            // `TiltVideoExportModel`; expansion and the large-run confirmation live on `root`.
             TiltVideoExportSection {
                 video_export_expanded <=> root.video_export_expanded;
-                confirmed_large_run <=> root.confirmed_large_run;
+                confirmed_request <=> root.confirmed_request;
                 selected_axis_index: root.selected_axis_index;
                 selected_axis_label: root.selected_axis_label;
                 axis_labels: root.axis_labels;
@@ -536,16 +677,19 @@ export component PerformanceGraphDialog inherits Rectangle {
                 ActionButton {
                     height: 32px;
                     icon: @image-url("../icons/clipboard.svg");
-                    text: "Copy 181-Point Data Table (4 Axes, ±90°)";
-                    hint: "Copy the full sweep, four directions of 181 points each, to the clipboard as a table.";
+                    text: "Copy Measured Tilt Data";
+                    hint: root.result_ready
+                        ? "Copy the full sweep of all four axes, with its axes and angles labeled."
+                        : "Available once the sweep of the current stone has finished.";
+                    enabled: root.result_ready;
                     clicked => { root.copy_curve_data(); }
                 }
 
                 ActionButton {
-                    width: 90px;
+                    width: max(90px, self.natural_width);
                     height: 32px;
                     text: "Close";
-                    hint: "Close the tilt performance graph.";
+                    hint: "Close the tilt chart.";
                     fill: Theme.accent-cyan;
                     hover_fill: Theme.accent-cyan-hover;
                     edge: Theme.accent-cyan;

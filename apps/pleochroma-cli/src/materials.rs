@@ -9,34 +9,38 @@
 //!
 //! [`gem_from_row`] builds a library row's `GemMaterial` with `LibraryMaterial::gem_material`
 //! of `pleochroma-cut-core`, the same code the desktop editor runs. That restores the
-//! refractive index, dispersion (or its Sellmeier/Cauchy curve), birefringence, body colour,
+//! refractive index, dispersion (or its Sellmeier/Cauchy curve), birefringence, body color,
 //! the stored crystal system, optical character, biaxial delta, per-axis dispersion and the
-//! physics colour recipe.
+//! physics color recipe.
 //!
 //! # Library materials are saved as the desktop saves them
 //!
 //! The catalogue also keeps each library row's [`CustomMaterialSnapshot`], built with
-//! `LibraryMaterial::snapshot`, the code the desktop's Save runs. A `.psdd` file that names
+//! `LibraryMaterial::try_snapshot`, the code the desktop's Save runs. A `.psdd` file that names
 //! a library material embeds it ([`Catalogue::library_snapshot`]), so the file opens on a machine
 //! without the library, and without `--db`.
 
 use crate::{args::MaterialArg, outcome::CliError};
 use pleochroma::{geometry::GpuFacetPlane, optics::materials::GemMaterial};
 use pleochroma_cut_core::{
-    CrystalOrientation, Design, MaterialSelection, ResolvedMaterial,
-    material::{LibraryMaterial, MaterialLookup, built_in_material_by_exact_name},
+    CrystalOrientation, Design, MaterialSelection,
+    material::{
+        ColorModeError, LibraryMaterial, built_in_material_by_exact_name, crystal_system_from_name,
+    },
     native::CustomMaterialSnapshot,
 };
 use pleochroma_editor::{
     material::sort_material_names,
     material_lookup::{
-        EditorMaterialLookup, resolved_gem_material_for_design, sized_material_for_optimize,
+        EditorMaterialLookup, MaterialProblem, StoneMaterial, design_stone_material,
+        resolve_stone_material,
     },
-    optimize_view::default_optimize_material_ri,
-    retarget::view::resolved_material_from_selection_for_design,
+    material_reference::CustomGemData,
 };
 use pleochroma_vault::{db::sqlite::Database, model::material::CustomMaterialRow};
 use std::path::Path;
+
+mod gravity;
 
 /// The words for a library whose material table cannot be read.
 ///
@@ -61,10 +65,14 @@ fn unreadable_library(path: &Path, error: &str) -> String {
 #[derive(Debug, Clone, Default)]
 pub struct Catalogue {
     custom: Vec<GemMaterial>,
+    /// Recorded crystal systems, kept separate from the renderer's inferred systems.
+    reference_data: Vec<(String, CustomGemData)>,
     /// The snapshot of each library row, by the row's name.
     snapshots: Vec<(String, CustomMaterialSnapshot)>,
     /// The stored default Crystal Axis of each library row that has one, by the row's name.
     defaults: Vec<(String, CrystalOrientation)>,
+    /// The sentence for each library row whose per-axis curves are not used, by the row's name.
+    curve_notes: Vec<(String, String)>,
 }
 
 impl Catalogue {
@@ -91,17 +99,28 @@ impl Catalogue {
             }
             None => Vec::new(),
         };
-        Ok(Self::from_rows(&rows, from_file))
+        Self::from_rows(&rows, from_file)
     }
 
     /// The catalogue of the library rows `rows` and, unless a row has the same name, `from_file`.
-    #[must_use]
-    pub fn from_rows(rows: &[CustomMaterialRow], from_file: Option<GemMaterial>) -> Self {
+    ///
+    /// # Errors
+    ///
+    /// [`CliError::io`] when the color of a library material cannot be written into its
+    /// snapshot (see [`row_snapshot`]): the command stops and says which material, instead of
+    /// saving designs that lose the color.
+    pub fn from_rows(
+        rows: &[CustomMaterialRow],
+        from_file: Option<GemMaterial>,
+    ) -> Result<Self, CliError> {
         let mut custom: Vec<GemMaterial> = rows.iter().map(gem_from_row).collect();
         let snapshots = rows
             .iter()
-            .map(|row| (row.name.clone(), library_material(row).snapshot()))
-            .collect();
+            .map(|row| {
+                row_snapshot(&row.name, library_material(row).try_snapshot())
+                    .map(|snapshot| (row.name.clone(), snapshot))
+            })
+            .collect::<Result<Vec<_>, CliError>>()?;
         if let Some(gem) = from_file
             && !custom
                 .iter()
@@ -117,11 +136,35 @@ impl Catalogue {
                     .map(|found| (row.name.clone(), found))
             })
             .collect();
-        Self {
+        // The system is a column of its own, even for rows without gem data JSON.
+        let reference_data = rows
+            .iter()
+            .map(|row| {
+                let data = CustomGemData {
+                    crystal_system: row
+                        .crystal_system
+                        .as_deref()
+                        .and_then(crystal_system_from_name),
+                    ..CustomGemData::default()
+                };
+                (row.name.clone(), data)
+            })
+            .collect();
+        let curve_notes = rows
+            .iter()
+            .filter_map(|row| {
+                library_material(row)
+                    .unused_curves_sentence()
+                    .map(|sentence| (row.name.clone(), sentence))
+            })
+            .collect();
+        Ok(Self {
             custom,
+            reference_data,
             snapshots,
             defaults,
-        }
+            curve_notes,
+        })
     }
 
     /// The stored default Crystal Axis of the library material `design` names, read from its
@@ -135,6 +178,21 @@ impl Catalogue {
             .iter()
             .find(|(known, _)| known.eq_ignore_ascii_case(name))
             .map(|(_, orientation)| *orientation)
+    }
+
+    /// The sentence saying that the per-axis curves of the library material `name` are not
+    /// used; `None` for every other material.
+    fn curve_note(&self, name: &str) -> Option<&str> {
+        self.curve_notes
+            .iter()
+            .find(|(known, _)| known.eq_ignore_ascii_case(name))
+            .map(|(_, sentence)| sentence.as_str())
+    }
+
+    /// The library's recorded systems for the Material Reference table and detail header.
+    #[must_use]
+    pub fn reference_data(&self) -> &[(String, CustomGemData)] {
+        &self.reference_data
     }
 
     /// The custom materials, library first.
@@ -171,13 +229,6 @@ impl Catalogue {
             .or_else(|| GemMaterial::alias_target(name).and_then(built_in_material_by_exact_name))
     }
 
-    /// Whether the design's own lookup (the one every desktop view uses) finds `name`.
-    fn design_lookup_finds(&self, name: &str) -> bool {
-        EditorMaterialLookup::new(&self.custom)
-            .lookup(name)
-            .is_some()
-    }
-
     /// Every name a command may use, built-ins and custom materials in one case-insensitive
     /// alphabetical list (what the "unknown material" error shows).
     #[must_use]
@@ -190,6 +241,20 @@ impl Catalogue {
         sort_material_names(&mut names);
         names
     }
+}
+
+/// The snapshot of the library material `name`, or the error saying that its color cannot be
+/// saved and why (the [`ColorModeError`]'s own words). Never dropped: a design saved with the
+/// snapshot without its color would open without it.
+fn row_snapshot(
+    name: &str,
+    snapshot: Result<CustomMaterialSnapshot, ColorModeError>,
+) -> Result<CustomMaterialSnapshot, CliError> {
+    snapshot.map_err(|error| {
+        CliError::io(format!(
+            "the color of the library material {name:?} cannot be saved with a design: {error}"
+        ))
+    })
 }
 
 /// The shared [`LibraryMaterial`] of a library row. The row's fields are copied into it, because
@@ -230,11 +295,13 @@ pub fn gem_from_row(row: &CustomMaterialRow) -> GemMaterial {
 pub struct Scoring {
     /// The selection that produced it (what `retarget` saves as the design's material).
     pub selection: MaterialSelection,
-    /// The material, its refractive index at the sodium D line and its critical angle.
-    pub resolved: ResolvedMaterial,
+    /// The catalog decision: the material, its refractive index at the sodium D line and its
+    /// critical angle. Rate it on a stone with [`Scoring::sized_gem`].
+    pub resolved: StoneMaterial,
     /// How to say it in a report: `Diamond`, `refractive index 1.7600`.
     pub label: String,
-    /// An assumption worth saying aloud (the design names no material).
+    /// What is worth saying aloud: an assumption (the design names no material, or only an
+    /// index), and per-axis curves of a library material that are not used.
     pub note: Option<String>,
 }
 
@@ -242,22 +309,23 @@ impl Scoring {
     /// The refractive index scoring is done at.
     #[must_use]
     pub const fn n_d(&self) -> f64 {
-        self.resolved.n_d
+        self.resolved.n_d()
     }
 
-    /// The material sized for `design`'s stone, with the girdle diameter as the stone width
-    /// ([`sized_material_for_optimize`]), the same material the live render and `optimize` score.
-    /// Every command that scores optics (`metrics`, `validate`, `sweep`, `optimize`) takes this
-    /// instead of the bare `resolved.gem`, so its figures match the render. A design with no
-    /// girdle diameter is scored as the render shows it at Stone Size "not set".
+    /// The material rated on `design`'s stone, sized by the girdle width
+    /// ([`StoneMaterial::rated`]), the same material the live render and `optimize` score.
+    /// Every command that scores optics (`metrics`, `validate`, `sweep`, `optimize`) takes this,
+    /// so its figures match the render. A design with no girdle width is scored as the
+    /// render shows it at Stone Size "not set".
     #[must_use]
     pub fn sized_gem(&self, design: &Design, planes: &[GpuFacetPlane]) -> GemMaterial {
-        sized_material_for_optimize(self.resolved.gem.clone(), design, planes)
+        self.resolved.rated(design, planes)
     }
 }
 
-/// The selection naming `canonical`, keeping what a material change keeps: the specific
-/// gravity override, and the body colour while the material stays the same.
+/// The selection naming `canonical`. The specific gravity override and the color stay only
+/// while the material does, as in the editor's Retarget: a figure typed for one species does
+/// not weigh another.
 #[must_use]
 pub fn named_selection(base: &MaterialSelection, canonical: &str) -> MaterialSelection {
     let same = base
@@ -266,7 +334,7 @@ pub fn named_selection(base: &MaterialSelection, canonical: &str) -> MaterialSel
         .is_some_and(|name| name.eq_ignore_ascii_case(canonical));
     MaterialSelection {
         name: Some(canonical.to_string()),
-        specific_gravity_override: base.specific_gravity_override,
+        specific_gravity_override: base.specific_gravity_override.filter(|_| same),
         refractive_index_override: None,
         body_color_override: if same { base.body_color_override } else { None },
         body_color_bands_override: if same {
@@ -284,20 +352,17 @@ pub fn named_selection(base: &MaterialSelection, canonical: &str) -> MaterialSel
     }
 }
 
-/// The selection of a bare refractive index `ri`, keeping the specific gravity override and,
-/// when the design had no name either, the body colour.
+/// The selection of a bare refractive index `ri`, keeping the specific gravity override and the
+/// body color only when the design had no name either.
 #[must_use]
-pub const fn ri_selection(base: &MaterialSelection, ri: f64) -> MaterialSelection {
+pub fn ri_selection(base: &MaterialSelection, ri: f64) -> MaterialSelection {
+    let nameless = base.name.is_none();
     MaterialSelection {
         name: None,
-        specific_gravity_override: base.specific_gravity_override,
+        specific_gravity_override: base.specific_gravity_override.filter(|_| nameless),
         refractive_index_override: Some(ri),
-        body_color_override: if base.name.is_none() {
-            base.body_color_override
-        } else {
-            None
-        },
-        // The bands are dropped with a name change (a bare-RI selection recolours nothing).
+        body_color_override: base.body_color_override.filter(|_| nameless),
+        // The bands are dropped with a name change (a bare-RI selection recolors nothing).
         body_color_bands_override: None,
         absorption_path_scale_override: None,
         color_pattern_override: None,
@@ -330,23 +395,49 @@ fn unknown_material(name: &str, catalogue: &Catalogue) -> CliError {
     ))
 }
 
+/// The refusal for a selection the editor's catalog cannot prepare. A problem of `--material`
+/// or `--ri` is a usage error; one of the design's own material is a design error that says
+/// how to choose another.
+fn scoring_error(problem: &MaterialProblem, from_arg: bool) -> CliError {
+    if from_arg {
+        return CliError::usage(problem.sentence());
+    }
+    CliError::design(match problem {
+        MaterialProblem::MissingTarget => problem.sentence(),
+        MaterialProblem::NotInCatalog(name) => format!(
+            "the design's material {name:?} is not a built-in material or a custom material of \
+             the library: give --db FILE with that library, or choose one with --material NAME \
+             or --ri N"
+        ),
+        MaterialProblem::NoMaterial(index) => format!(
+            "the design names no material and its refractive index {index:.4} matches no \
+             listed material: choose one with --material NAME or --ri N"
+        ),
+        MaterialProblem::InvalidRefractiveIndex(_) | MaterialProblem::IndexDoesNotFit { .. } => {
+            format!(
+                "{} Or choose one with --material NAME or --ri N.",
+                problem.sentence()
+            )
+        }
+    })
+}
+
 /// The material to score `design` in: `arg` when given, else the design's own.
 ///
-/// A design that names no material is scored with its refractive index as a flat material (the
-/// Optimize tab's rule), and the result's `note` says so. A design that names a material the
-/// catalogue does not have, with no refractive index override, is refused rather than scored as
-/// diamond.
+/// A design that names no material is scored as the built-in material its schedule's refractive
+/// index matches, and the result's `note` says so; when none matches it is refused, and so is a
+/// design that names a material the catalogue does not have. Nothing is scored as diamond or as
+/// a flat index nobody chose.
 ///
 /// # Errors
 ///
-/// [`CliError::usage`] for an unknown `--material`; [`CliError::design`] for a design whose own
-/// material cannot be found.
+/// [`CliError::usage`] for an unknown `--material` or an unusable `--ri`; [`CliError::design`]
+/// for a design whose own material cannot be resolved.
 pub fn resolve_scoring(
     design: &Design,
     catalogue: &Catalogue,
     arg: Option<&MaterialArg>,
 ) -> Result<Scoring, CliError> {
-    let mut note = None;
     let selection = match arg {
         Some(MaterialArg::Named(name)) => {
             let gem = catalogue
@@ -355,36 +446,31 @@ pub fn resolve_scoring(
             named_selection(&design.material, &gem.name)
         }
         Some(MaterialArg::Ri(ri)) => ri_selection(&design.material, *ri),
-        None => {
-            let mut selection = design.material.clone();
-            if let Some(name) = &selection.name
-                && selection.refractive_index_override.is_none()
-                && !catalogue.design_lookup_finds(name)
-            {
-                return Err(CliError::design(format!(
-                    "the design's material {name:?} is not a built-in material or a custom \
-                     material of the library: give --db FILE with that library, or choose one \
-                     with --material NAME or --ri N"
-                )));
-            }
-            if let Some(n_d) =
-                default_optimize_material_ri(design, &mut selection, catalogue.custom())
-            {
-                note = Some(format!(
-                    "the design names no material, so its refractive index {n_d:.4} is used \
-                     as a flat material"
-                ));
-            }
-            selection
-        }
+        None => design.material.clone(),
     };
-    // In the orientation the design gives its stone (a `retarget` target keeps it).
-    let resolved = resolved_material_from_selection_for_design(
+    let resolved = resolve_stone_material(
         &selection,
-        catalogue.custom(),
-        &design.render_effects,
-    );
-    let label = label_of(&selection, resolved.n_d);
+        design.meta.refractive_index,
+        &EditorMaterialLookup::new(catalogue.custom()),
+    )
+    .map_err(|problem| scoring_error(&problem, arg.is_some()))?;
+    // What the person typed on the command line needs no note back.
+    let source = resolved.source_note().filter(|_| arg.is_none());
+    // Curves that are not used are said also for a material named on the command line.
+    let curves = selection
+        .name
+        .as_deref()
+        .and_then(|name| catalogue.curve_note(name));
+    let notes: Vec<String> = source
+        .into_iter()
+        .chain(curves.map(str::to_owned))
+        .collect();
+    let note = (!notes.is_empty()).then(|| notes.join(" "));
+    let label = if selection.name.is_none() && selection.refractive_index_override.is_none() {
+        resolved.name().to_string()
+    } else {
+        label_of(&selection, resolved.n_d())
+    };
     Ok(Scoring {
         selection,
         resolved,
@@ -393,459 +479,13 @@ pub fn resolve_scoring(
     })
 }
 
-/// The design's own material as the tracer sees it, when it names one (or an index override):
-/// the "current material" column of the retarget metrics.
+/// The design's own material, resolved once against the catalogue: the "current material"
+/// column of the retarget metrics. `None` when the design's material cannot be resolved, which
+/// leaves that column empty (the plan itself refuses a material the catalogue lacks).
 #[must_use]
-pub fn current_gem(design: &Design, catalogue: &Catalogue) -> Option<GemMaterial> {
-    let material = &design.material;
-    (material.name.is_some() || material.refractive_index_override.is_some()).then(|| {
-        resolved_gem_material_for_design(
-            material,
-            &EditorMaterialLookup::new(catalogue.custom()),
-            &design.render_effects,
-        )
-    })
+pub fn current_gem(design: &Design, catalogue: &Catalogue) -> Option<StoneMaterial> {
+    design_stone_material(design, catalogue.custom()).ok()
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{
-        load::{Loaded, from_bytes},
-        testing,
-    };
-    use pleochroma::optics::materials::{CrystalSystem, OpticalCharacter};
-
-    fn row(name: &str) -> CustomMaterialRow {
-        CustomMaterialRow {
-            name: name.to_string(),
-            refractive_index: 1.75,
-            dispersion: 0.02,
-            birefringence: 0.0,
-            absorption_rgb: [0.0, 0.0, 0.0],
-            crystal_system: None,
-            optical_character: None,
-            biaxial_delta_beta_alpha: None,
-            per_axis_dispersion_json: None,
-            specific_gravity: Some(3.9),
-            color_recipe_json: None,
-            dispersion_model_json: None,
-            absorption_bands_json: None,
-            c_axis_tilt_deg: None,
-            c_axis_azimuth_deg: None,
-            c_axis_second_azimuth_deg: None,
-            inclusion_families_json: None,
-            structure_json: None,
-            gem_data_json: None,
-        }
-    }
-
-    fn catalogue_with(name: &str) -> Catalogue {
-        Catalogue::from_rows(&[row(name)], None)
-    }
-
-    /// The design `testing::template()` made to name the material `name`, as `retarget` does.
-    fn design_on(name: &str) -> Design {
-        let mut design = testing::template();
-        design.material = named_selection(&design.material, name);
-        design
-    }
-
-    #[test]
-    fn a_library_material_is_embedded_so_the_file_opens_without_the_library() {
-        let catalogue = catalogue_with("My Spinel");
-        let design = design_on("My Spinel");
-        let original = Loaded::in_memory(testing::template(), "round.psdd");
-        let text = original.design_text(&design, &catalogue).expect("writes");
-        assert!(text.contains("[material.custom]"), "{text}");
-
-        // Reopened with no library at all: the file's own snapshot answers.
-        let again = from_bytes("spinel.psdd", text.as_bytes()).expect("opens");
-        let bare = again.catalogue(None).expect("no library to fail");
-        let without = resolve_scoring(&again.design, &bare, None).expect("resolves without --db");
-        let with = resolve_scoring(&design, &catalogue, None).expect("resolves with the library");
-        assert_eq!(without.label, "My Spinel");
-        assert!(
-            (without.n_d() - with.n_d()).abs() < 1e-9,
-            "{} against {}",
-            without.n_d(),
-            with.n_d()
-        );
-        assert!((without.n_d() - 1.75).abs() < 0.01, "{}", without.n_d());
-
-        // Saving the reopened file again, still without a library, keeps the snapshot.
-        let resaved = again
-            .design_text(&again.design, &bare)
-            .expect("writes again");
-        assert_eq!(resaved, text);
-    }
-
-    #[test]
-    fn a_built_in_material_and_a_name_the_library_lacks_embed_nothing() {
-        let catalogue = catalogue_with("My Spinel");
-        assert!(catalogue.library_snapshot("My Spinel").is_some());
-        assert!(catalogue.library_snapshot("my spinel").is_some());
-        assert!(catalogue.library_snapshot("Sapphire").is_none());
-        assert!(catalogue.library_snapshot("Not In The Library").is_none());
-        // A library row that shares a built-in's name is not embedded, as on the desktop.
-        assert!(
-            catalogue_with("Diamond")
-                .library_snapshot("Diamond")
-                .is_none()
-        );
-
-        let loaded = Loaded::in_memory(testing::template(), "round.psdd");
-        let text = loaded
-            .design_text(&design_on("Sapphire"), &catalogue)
-            .expect("writes");
-        assert!(!text.contains("[material.custom]"), "{text}");
-    }
-
-    /// A library row with a stored default axis hands it to the cutting sheet (a default of tilt 0
-    /// included); a row without one, a built-in material and a nameless design do not.
-    #[test]
-    fn a_library_materials_stored_default_axis_reaches_the_sheet() {
-        let mut stored = row("My Rutile");
-        stored.c_axis_tilt_deg = Some(0.0);
-        stored.c_axis_azimuth_deg = Some(0.0);
-        let catalogue = Catalogue::from_rows(&[stored, row("Plain")], None);
-        let flat = catalogue
-            .stored_default(&design_on("my rutile"))
-            .expect("the stored default");
-        assert!(flat.axis.tilt_deg().abs() < 1e-9);
-        assert_eq!(catalogue.stored_default(&design_on("Plain")), None);
-        assert_eq!(catalogue.stored_default(&design_on("Sapphire")), None);
-        let mut nameless = testing::template();
-        nameless.material = MaterialSelection::none();
-        assert_eq!(catalogue.stored_default(&nameless), None);
-    }
-
-    #[test]
-    fn a_library_of_an_older_version_says_how_to_bring_it_up_to_date() {
-        let path = Path::new("library.sqlite");
-        let older =
-            unreadable_library(path, "no such column: absorption_bands_json in SELECT name");
-        assert!(
-            older.starts_with("cannot read the custom materials of library.sqlite: no such column"),
-            "{older}"
-        );
-        assert!(older.contains("Open it once in Pleochroma Cut"), "{older}");
-        let other = unreadable_library(path, "database disk image is malformed");
-        assert!(!other.contains("older version"), "{other}");
-        assert!(other.ends_with("malformed."), "{other}");
-    }
-
-    #[test]
-    fn a_row_becomes_a_material_of_its_name_and_index() {
-        let gem = gem_from_row(&row("My Spinel"));
-        assert_eq!(gem.name, "My Spinel");
-        let n_d = f64::from(gem.dispersion.evaluate(589.3));
-        assert!((n_d - 1.75).abs() < 0.01, "{n_d}");
-    }
-
-    #[test]
-    fn a_row_keeps_its_stored_crystal_optics_as_the_desktop_does() {
-        let mut stored = row("Biaxial");
-        stored.birefringence = 0.01;
-        stored.crystal_system = Some("Orthorhombic".to_string());
-        stored.optical_character = Some("BiaxialPositive".to_string());
-        stored.biaxial_delta_beta_alpha = Some(0.004);
-        let gem = gem_from_row(&stored);
-        assert_eq!(gem.crystal_system, CrystalSystem::Orthorhombic);
-        assert_eq!(gem.optical_character, OpticalCharacter::BiaxialPositive);
-        assert_eq!(gem.biaxial_delta_beta_alpha, Some(0.004));
-        // A row that stores no biaxial delta has none.
-        assert_eq!(gem_from_row(&row("Plain")).biaxial_delta_beta_alpha, None);
-    }
-
-    #[test]
-    fn lookup_is_exact_and_ignores_case() {
-        let catalogue = catalogue_with("My Spinel");
-        assert_eq!(
-            catalogue.lookup_exact("sapphire").map(|g| g.name),
-            Some("Sapphire".to_string())
-        );
-        assert_eq!(
-            catalogue.lookup_exact("MY SPINEL").map(|g| g.name),
-            Some("My Spinel".to_string())
-        );
-        // A name that merely contains a built-in's name is not that built-in.
-        assert!(catalogue.lookup_exact("My Blue Sapphire").is_none());
-        assert!(catalogue.lookup_exact("").is_none());
-    }
-
-    #[test]
-    fn a_library_material_beats_a_built_in_of_the_same_name() {
-        let catalogue = catalogue_with("Diamond");
-        let gem = catalogue.lookup_exact("diamond").expect("found");
-        let n_d = f64::from(gem.dispersion.evaluate(589.3));
-        assert!((n_d - 1.75).abs() < 0.01, "{n_d}");
-    }
-
-    #[test]
-    fn opening_without_a_library_adds_only_the_file_material() {
-        let none = Catalogue::open(None, None).expect("no library to fail");
-        assert_eq!(none.custom().len(), 0);
-        let from_file = Catalogue::open(None, Some(gem_from_row(&row("Filed")))).expect("opens");
-        assert_eq!(from_file.custom().len(), 1);
-        assert!(from_file.names().iter().any(|name| name == "Filed"));
-    }
-
-    /// The "Available" list of the unknown-material error is alphabetical (case-insensitive),
-    /// a library material among the built-ins rather than after them.
-    #[test]
-    fn the_listed_names_are_alphabetical() {
-        let catalogue = Catalogue::from_rows(&[row("my spinel"), row("Aaa Library")], None);
-        let names = catalogue.names();
-        assert!(
-            names
-                .windows(2)
-                .all(|pair| pair[0].to_lowercase() <= pair[1].to_lowercase()),
-            "{names:?}"
-        );
-        assert_eq!(names.first().map(String::as_str), Some("Aaa Library"));
-        let at = names.iter().position(|n| n == "my spinel").expect("listed");
-        assert!(at > 0 && at + 1 < names.len());
-        let error = unknown_material("Nope", &catalogue);
-        assert!(
-            error.message.contains(&names.join(", ")),
-            "{}",
-            error.message
-        );
-    }
-
-    #[test]
-    fn a_missing_library_is_an_io_error() {
-        let path = testing::temp_path("no-such-library.sqlite");
-        let error = Catalogue::open(Some(&path), None).expect_err("there is no such file");
-        assert_eq!(error.code, crate::outcome::EXIT_IO);
-        assert!(
-            error.message.contains("design library"),
-            "{}",
-            error.message
-        );
-    }
-
-    /// `metrics`, `validate`, `sweep` and `optimize` all take `Scoring::sized_gem`, which is the
-    /// render's size rule (`material_for_stone`) with the design's girdle diameter; a design
-    /// without one keeps the bare material.
-    #[test]
-    fn the_scoring_material_is_sized_by_the_girdle_diameter_like_the_render() {
-        use crate::stone::analyze;
-        use pleochroma_editor::solve_policy::design_to_gpu_planes_from_solved;
-        let arg = MaterialArg::Named("Emerald".to_string());
-        let mut design = testing::template();
-        let bare_scoring =
-            resolve_scoring(&design, &Catalogue::default(), Some(&arg)).expect("resolves");
-        let analysis = analyze(&design);
-        let solved = analysis.require_stone(&design).expect("a usable stone");
-        let planes = design_to_gpu_planes_from_solved(&design, solved);
-
-        // No girdle diameter: the render's "not set", the material at the face-up calibration
-        // scale (7 mm look) and nothing else changed.
-        design.girdle_diameter_mm = None;
-        assert_eq!(
-            bare_scoring.sized_gem(&design, &planes),
-            bare_scoring
-                .resolved
-                .gem
-                .clone()
-                .with_absorption_path_scale(
-                    1.0 / pleochroma::render_setup::MODEL_UNIT_FACE_UP_PATH
-                )
-        );
-
-        design.girdle_diameter_mm = Some(10.87);
-        let sized = bare_scoring.sized_gem(&design, &planes);
-        assert_eq!(
-            sized,
-            pleochroma::render_setup::material_for_stone(
-                bare_scoring.resolved.gem.clone(),
-                10.87,
-                &planes
-            )
-        );
-        assert!(
-            (sized.absorption_path_scale
-                - 10.87 / 7.0 / pleochroma::render_setup::MODEL_UNIT_FACE_UP_PATH)
-                .abs()
-                < 1e-6
-        );
-        assert_ne!(sized, bare_scoring.resolved.gem);
-    }
-
-    /// The command-line scoring uses the design's own Crystal Axis (`stone_orientation`): a design
-    /// that sets none is scored exactly as before, one that sets it is scored in that orientation,
-    /// and an isotropic material ignores it.
-    #[test]
-    fn the_scoring_material_carries_the_designs_crystal_axis() {
-        use crate::stone::analyze;
-        use pleochroma_cut_core::StoneRenderEffects;
-        use pleochroma_editor::solve_policy::design_to_gpu_planes_from_solved;
-
-        let arg = MaterialArg::Named("Tourmaline".to_string());
-        let mut design = testing::template();
-        let analysis = analyze(&design);
-        let solved = analysis.require_stone(&design).expect("a usable stone");
-        let planes = design_to_gpu_planes_from_solved(&design, solved);
-
-        let plain = resolve_scoring(&design, &Catalogue::default(), Some(&arg))
-            .expect("resolves")
-            .sized_gem(&design, &planes);
-        assert_eq!(
-            plain.c_axis,
-            GemMaterial::by_name("Tourmaline").expect("built-in").c_axis,
-            "no axis set: the built-in axis, untouched"
-        );
-
-        design.render_effects = StoneRenderEffects {
-            c_axis_override_enabled: true,
-            c_axis_tilt_deg: 0.0,
-            c_axis_azimuth_deg: 0.0,
-            ..StoneRenderEffects::default()
-        };
-        let scoring =
-            resolve_scoring(&design, &Catalogue::default(), Some(&arg)).expect("resolves");
-        let oriented = scoring.sized_gem(&design, &planes);
-        assert_eq!(oriented.c_axis.to_array(), [0.0, 1.0, 0.0]);
-        assert_ne!(oriented, plain);
-
-        let diamond = MaterialArg::Named("Diamond".to_string());
-        let iso = resolve_scoring(&design, &Catalogue::default(), Some(&diamond))
-            .expect("resolves")
-            .sized_gem(&design, &planes);
-        assert_eq!(iso.c_axis, GemMaterial::diamond().c_axis);
-    }
-
-    #[test]
-    fn the_design_material_is_the_default() {
-        let design = testing::template();
-        let scoring = resolve_scoring(&design, &Catalogue::default(), None).expect("resolves");
-        assert_eq!(scoring.label, "Diamond");
-        assert!(scoring.note.is_none());
-        assert!((scoring.n_d() - 2.417).abs() < 0.01, "{}", scoring.n_d());
-    }
-
-    #[test]
-    fn a_named_material_replaces_the_design_material() {
-        let design = testing::template();
-        let arg = MaterialArg::Named("sapphire".to_string());
-        let scoring =
-            resolve_scoring(&design, &Catalogue::default(), Some(&arg)).expect("resolves");
-        assert_eq!(scoring.selection.name.as_deref(), Some("Sapphire"));
-        assert_eq!(scoring.selection.refractive_index_override, None);
-        assert_eq!(scoring.label, "Sapphire");
-        assert!((scoring.n_d() - 1.77).abs() < 0.02, "{}", scoring.n_d());
-    }
-
-    #[test]
-    fn a_bare_index_is_a_nameless_override() {
-        let design = testing::template();
-        let scoring = resolve_scoring(&design, &Catalogue::default(), Some(&MaterialArg::Ri(1.76)))
-            .expect("resolves");
-        assert_eq!(scoring.selection.name, None);
-        assert_eq!(scoring.selection.refractive_index_override, Some(1.76));
-        assert_eq!(scoring.label, "refractive index 1.7600");
-        assert_eq!(scoring.n_d(), 1.76);
-    }
-
-    #[test]
-    fn an_unknown_name_is_a_usage_error_that_lists_the_choices() {
-        let design = testing::template();
-        let arg = MaterialArg::Named("Unobtainium".to_string());
-        let error =
-            resolve_scoring(&design, &Catalogue::default(), Some(&arg)).expect_err("unknown");
-        assert_eq!(error.code, crate::outcome::EXIT_USAGE);
-        assert!(
-            error.message.contains("\"Unobtainium\""),
-            "{}",
-            error.message
-        );
-        assert!(error.message.contains("Diamond"), "{}", error.message);
-        assert!(error.message.contains("--db"), "{}", error.message);
-    }
-
-    #[test]
-    fn a_design_with_no_material_is_scored_at_its_own_index() {
-        let mut design = testing::template();
-        design.material = MaterialSelection::none();
-        let scoring = resolve_scoring(&design, &Catalogue::default(), None).expect("resolves");
-        assert!(
-            scoring
-                .note
-                .as_deref()
-                .is_some_and(|n| n.contains("names no material"))
-        );
-        assert_eq!(
-            scoring.selection.refractive_index_override,
-            Some(design.effective_refractive_index())
-        );
-    }
-
-    #[test]
-    fn a_design_naming_a_missing_custom_material_is_refused() {
-        let mut design = testing::template();
-        design.material = MaterialSelection {
-            name: Some("Vanished Custom".to_string()),
-            specific_gravity_override: None,
-            refractive_index_override: None,
-            body_color_override: None,
-            body_color_bands_override: None,
-            absorption_path_scale_override: None,
-            color_pattern_override: None,
-            color_variant_override: None,
-        };
-        let error = resolve_scoring(&design, &Catalogue::default(), None).expect_err("refused");
-        assert_eq!(error.code, crate::outcome::EXIT_DESIGN);
-        assert!(
-            error.message.contains("Vanished Custom"),
-            "{}",
-            error.message
-        );
-        // The library that has it resolves it.
-        let found =
-            resolve_scoring(&design, &catalogue_with("Vanished Custom"), None).expect("found");
-        assert_eq!(found.label, "Vanished Custom");
-    }
-
-    #[test]
-    fn a_material_change_keeps_the_specific_gravity_and_drops_a_stale_colour() {
-        let base = MaterialSelection {
-            name: Some("Diamond".to_string()),
-            specific_gravity_override: Some(3.5),
-            refractive_index_override: None,
-            body_color_override: Some([0.1, 0.2, 0.3]),
-            body_color_bands_override: None,
-            absorption_path_scale_override: None,
-            color_pattern_override: None,
-            color_variant_override: None,
-        };
-        let same = named_selection(&base, "diamond");
-        assert_eq!(same.body_color_override, Some([0.1, 0.2, 0.3]));
-        let other = named_selection(&base, "Sapphire");
-        assert_eq!(other.specific_gravity_override, Some(3.5));
-        assert_eq!(other.body_color_override, None);
-        let flat = ri_selection(&base, 1.7);
-        assert_eq!(flat.specific_gravity_override, Some(3.5));
-        assert_eq!(flat.body_color_override, None);
-    }
-
-    #[test]
-    fn labels_read_naturally() {
-        let mut selection = MaterialSelection::none();
-        assert_eq!(label_of(&selection, 1.5), "none");
-        selection.name = Some("Quartz".to_string());
-        assert_eq!(label_of(&selection, 1.5442), "Quartz");
-        selection.refractive_index_override = Some(1.7);
-        assert_eq!(label_of(&selection, 1.7), "Quartz, refractive index 1.7000");
-    }
-
-    #[test]
-    fn the_current_gem_needs_a_name_or_an_override() {
-        let catalogue = Catalogue::default();
-        let mut design = testing::template();
-        assert!(current_gem(&design, &catalogue).is_some());
-        design.material = MaterialSelection::none();
-        assert!(current_gem(&design, &catalogue).is_none());
-    }
-}
+mod tests;

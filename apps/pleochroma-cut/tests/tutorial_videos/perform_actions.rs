@@ -1,24 +1,26 @@
 //! Secondary filmed widget routes for `Perform` recipes: steps ladder, mirroring, tier notes,
-//! material selection, yield, solid view modes, inspector tabs, and toolbar commands.
+//! material selection, yield, solid view modes and inspector tabs. The toolbar commands are in
+//! `command_bar`.
 
 use crate::{
-    debug_log::{self, debug_check, debug_check_with},
+    debug_log::{debug_check, debug_check_with},
     director::Film,
     pacing,
-    scripts::pure_tables::PALETTE_COMMANDS,
+    settle_rules::setting_mismatch,
     support::app::pump,
-    targets::{self, Query, Resolved, Spot},
+    targets::{self, Query, Spot},
 };
 use pleochroma_cut::{
-    CommandPaletteModel, EditorModel, GuideModel, ParametersModel, SolidPreviewModel,
+    EditorModel, GuideModel, KeyboardHolder, SolidPreviewModel, harness_kit::said,
+    harness_routes::stone, harness_support,
 };
-use pleochroma_editor::guide::{
-    CMD_ADOPT_ALL, CMD_COMPARE, CMD_DELETE, CMD_SOLVE, CMD_UNDO, StepSeries,
-};
+use pleochroma_cut_core::Design;
+use pleochroma_editor::guide::StepSeries;
 use slint::{ComponentHandle, Model};
 use std::time::Duration;
 
-const FIELD_PAUSE: Duration = Duration::from_millis(200);
+mod command_bar;
+mod command_routes;
 
 /// Mock time held before the Solve button is clicked: the app's auto-solve debounce and a little
 /// more, so an auto-solve armed by the edit before it has started (and can be waited for) before
@@ -30,10 +32,6 @@ pub const AUTO_SOLVE_SETTLE: Duration =
 /// fields with the same labels ("Index Positions"), so every lookup is scoped to it.
 const TOOLBAR_COMPONENT: &str = "TierTableToolbar";
 
-/// What the accessible label of the Delete item of a tier row's menu starts with
-/// (`TierRowActions`; the item's text is "Delete").
-const REMOVE_BUTTON: &str = "Remove this tier";
-
 /// Whether a typed value and its readback say the same: equal as numbers when both are numbers
 /// (the app shows "0.50" for a typed "0.5"), else equal as trimmed text.
 fn same_value(actual: &str, expected: &str) -> bool {
@@ -42,6 +40,21 @@ fn same_value(actual: &str, expected: &str) -> bool {
         _ => actual.trim() == expected.trim(),
     }
 }
+
+/// Waits up to two seconds until what `held` reads from the design for tier `row` says `text`,
+/// and returns what is held at the end, "" for nothing.
+fn wait_stored(row: i32, text: &str, held: fn(&Design, usize) -> Option<String>) -> String {
+    let mut stored = String::new();
+    pacing::wait_real(Duration::from_secs(2), || {
+        stored = harness_support::editor_design()
+            .zip(usize::try_from(row).ok())
+            .and_then(|(design, row)| held(&design, row))
+            .unwrap_or_default();
+        same_value(&stored, text)
+    });
+    stored
+}
+
 impl Film<'_> {
     /// The toolbar is above the row `ScrollView`, not inside it. Its clipping
     /// boundary is the whole editor dock (which scrolls on a short window).
@@ -112,32 +125,25 @@ impl Film<'_> {
                 )
             })
             .collect();
-        fields.join(", ")
+        self.cfg
+            .safe_text(&fields.join(", "), "the Steps / Mirror panel")
     }
 
-    /// Clicks the Steps / Mirror field `label` and types `text` into it, then reads the field
-    /// again from a fresh lookup (the handle found before the click can go stale if the panel is
-    /// rebuilt) and requires it to hold `text`. One retry; a failure names what every field of
-    /// the panel read and whether the app thought a text field had the focus.
+    /// Clicks the Steps / Mirror field `label` once and types `text` into it, then reads the
+    /// field again from a fresh lookup (the handle found before the click can go stale if the
+    /// panel is rebuilt) and requires it to hold `text`. A failure names the click, the holder of
+    /// the keyboard, the value read and what every field of the panel reads.
     fn type_toolbar_field(&mut self, label: &str, text: &str) -> Result<(), String> {
-        let mut seen = Vec::new();
-        for _attempt in 0..2 {
-            let spot = self
-                .toolbar_input(label)
-                .ok_or_else(|| format!("Steps / Mirror: missing field {label:?} in the toolbar"))?;
-            if !spot.usable(self.view().size) {
-                return Err(format!(
-                    "Steps / Mirror: field {label:?} is outside the window"
-                ));
-            }
-            let window = self.ui.window();
-            let (cx, cy) = spot.center();
-            self.rec
-                .click_at(window, (cx, cy), (0.0, 0.0))
-                .map_err(|e| format!("Steps / Mirror {label:?} click: {e:?}"))?;
-            self.cursor = (cx, cy);
-            pump(30);
-            let focused = self.ui.global::<EditorModel>().get_text_focus();
+        self.click_aimed(&format!("the Steps / Mirror field {label:?}"), |film| {
+            film.toolbar_input(label).map(|spot| spot.center())
+        })?;
+        let ui = self.ui;
+        let window = ui.window();
+        let focused = pacing::wait_real(Duration::from_secs(1), || {
+            harness_support::keyboard_holder(window) == KeyboardHolder::Line
+        });
+        let mut read = None;
+        if focused {
             self.rec
                 .press_keys(window, "Ctrl+A")
                 .map_err(|e| format!("Steps / Mirror {label:?} select all: {e:?}"))?;
@@ -146,27 +152,44 @@ impl Film<'_> {
                 .map_err(|e| format!("Steps / Mirror {label:?} clear: {e:?}"))?;
             pump(20);
             self.rec
-                .type_text(window, text, Duration::from_millis(55))
+                .type_text(window, text, pacing::KEY_HOLD)
                 .map_err(|e| format!("Steps / Mirror {label:?} typing: {e:?}"))?;
-            pump(40);
-            let fresh = self
-                .toolbar_input(label)
-                .and_then(|spot| spot.handle)
-                .and_then(|handle| handle.accessible_value())
-                .map(|value| value.to_string());
-            debug_check("toolbar field value", &Some(text), &fresh.as_deref());
-            if fresh.as_deref() == Some(text) {
-                return self.rec.hold(FIELD_PAUSE);
+            pacing::wait_real(Duration::from_millis(400), || {
+                read = self
+                    .toolbar_input(label)
+                    .and_then(|spot| spot.handle)
+                    .and_then(|handle| handle.accessible_value())
+                    .map(|value| value.to_string());
+                read.as_deref() == Some(text)
+            });
+            debug_check("toolbar field value", &Some(text), &read.as_deref());
+            if read.as_deref() == Some(text) {
+                return self.rec.hold(pacing::FIELD_PAUSE);
             }
-            seen.push(format!(
-                "click at ({cx:.0}, {cy:.0}), text focus after click {focused}, field read {fresh:?}, panel reads [{}]",
-                self.toolbar_values()
-            ));
         }
-        Err(format!(
-            "Steps / Mirror: typed field {label:?} readback mismatch: expected {text:?}; {}",
-            seen.join("; then ")
+        let (cx, cy) = self.cursor;
+        let holder = harness_support::keyboard_holder(window);
+        Err(self.cfg.safe_text(
+            &format!(
+                "Steps / Mirror: typed field {label:?} readback mismatch: expected {text:?}; \
+                 click at ({cx:.0}, {cy:.0}), keyboard holder {holder:?}, field read {read:?}, \
+                 panel reads [{}]",
+                self.toolbar_values()
+            ),
+            "the Steps / Mirror field readback",
         ))
+    }
+
+    /// Types `text` into the Steps / Mirror field `label` unless the field reads it already.
+    fn fill_toolbar_field(&mut self, label: &str, text: &str) -> Result<(), String> {
+        let shown = self
+            .toolbar_input(label)
+            .and_then(|spot| spot.handle)
+            .and_then(|handle| handle.accessible_value());
+        if shown.is_some_and(|value| crate::settle_rules::reads_already(&value, text)) {
+            return Ok(());
+        }
+        self.type_toolbar_field(label, text)
     }
 
     /// Makes the Keep Linked tick box of the Steps / Mirror panel read `linked`, clicking it only
@@ -215,7 +238,7 @@ impl Film<'_> {
         Ok(())
     }
 
-    /// Films the Steps / Mirror panel: opens it, types each series field and clicks Generate.
+    /// Films the Steps / Mirror panel: opens it, fills each series field and clicks Generate.
     pub(crate) fn film_steps(&mut self, series: &StepSeries) -> Result<(), String> {
         if self.ui.global::<EditorModel>().get_tier_table_collapsed() {
             let header = targets::run_label_start(&self.view(), "TIERS (")
@@ -232,7 +255,7 @@ impl Film<'_> {
             )
             .ok_or("Steps / Mirror panel toggle is missing")?;
             self.click_and_invoke(&toggle)?;
-            self.hold(FIELD_PAUSE)?;
+            self.hold(pacing::FIELD_PAUSE)?;
         }
         let count_str = series.count.to_string();
         for (label, val) in [
@@ -243,7 +266,7 @@ impl Film<'_> {
             ("Index Positions", series.indices.as_str()),
             ("Anchor Scale Value", series.anchor.as_str()),
         ] {
-            self.type_toolbar_field(label, val)?;
+            self.fill_toolbar_field(label, val)?;
         }
         self.set_keep_linked(series.linked)?;
         let editor = self.ui.global::<EditorModel>();
@@ -321,12 +344,9 @@ impl Film<'_> {
             )
             .ok_or("Steps / Mirror panel toggle is missing")?;
             self.click_and_invoke(&toggle)?;
-            self.hold(FIELD_PAUSE)?;
+            self.hold(pacing::FIELD_PAUSE)?;
         }
-        let spot = self
-            .toolbar_input("Name Suffix for the Mirrored Tier")
-            .ok_or("Mirror suffix input is missing in the toolbar")?;
-        self.click_and_type(&spot, suffix)?;
+        self.fill_toolbar_field("Name Suffix for the Mirrored Tier", suffix)?;
         let btn = self
             .toolbar_label("Mirror")
             .ok_or("Mirror button is missing in the toolbar")?;
@@ -355,10 +375,9 @@ impl Film<'_> {
         Ok(())
     }
 
-    /// Films setting or clearing the selected tier's note with the matching visible button.
+    /// Films setting the note of `tier` with Enter in its field, or clearing it with Clear Note.
     pub(crate) fn film_tier_note(&mut self, tier: &str, text: &str) -> Result<(), String> {
-        self.film_select_tier(tier)?;
-        let editor = self.ui.global::<EditorModel>();
+        let row = self.film_select_tier(tier)?;
         if text.is_empty() {
             let clear = self
                 .inspector_form_control("Clear Note", uiprobe::AccessibleRole::Button)?
@@ -375,20 +394,18 @@ impl Film<'_> {
                 .map_err(|e| format!("Note Return: {e:?}"))?;
         }
         pump(80);
-        self.reselect_tier_to_verify_commit(tier)?;
-        self.verify_tier_annotation(
-            "Note for This Tier",
-            text,
-            editor.get_selected_tier_note_text().as_str(),
-        )?;
+        let stored = wait_stored(row, text, |design, row| {
+            design.tier_note(row).map(str::to_owned)
+        });
+        self.verify_tier_annotation("Note for This Tier", text, &stored)?;
         self.hold(pacing::RESULT_HOLD)?;
         Ok(())
     }
 
-    /// Films setting or clearing the selected tier's cheater offset with its visible button.
+    /// Films setting the cheater offset of `tier` with Enter in its field, or clearing it with
+    /// Clear Cheater Offset.
     pub(crate) fn film_cheater_offset(&mut self, tier: &str, text: &str) -> Result<(), String> {
-        self.film_select_tier(tier)?;
-        let editor = self.ui.global::<EditorModel>();
+        let row = self.film_select_tier(tier)?;
         if text.is_empty() {
             let clear = self
                 .inspector_form_control("Clear Cheater Offset", uiprobe::AccessibleRole::Button)?
@@ -405,28 +422,64 @@ impl Film<'_> {
                 .map_err(|e| format!("Cheater offset Return: {e:?}"))?;
         }
         pump(80);
-        self.reselect_tier_to_verify_commit(tier)?;
-        self.verify_tier_annotation(
-            "Cheater Offset in Degrees",
-            text,
-            editor.get_selected_tier_cheater_offset_text().as_str(),
-        )?;
+        let stored = wait_stored(row, text, |design, row| {
+            design
+                .cheater_offset_deg(row)
+                .map(|degrees| degrees.to_string())
+        });
+        self.verify_tier_annotation("Cheater Offset in Degrees", text, &stored)?;
         self.hold(pacing::RESULT_HOLD)?;
         Ok(())
     }
 
-    fn reselect_tier_to_verify_commit(&mut self, tier: &str) -> Result<(), String> {
-        let other = self
-            .ui
-            .global::<EditorModel>()
-            .get_tiers()
-            .iter()
-            .find(|row| row.name.as_str() != tier)
-            .map(|row| row.name.to_string())
-            .ok_or("cannot verify annotation commit without another tier")?;
-        self.film_select_tier(&other)?;
-        self.film_select_tier(tier)?;
+    /// Films setting or clearing the Design Settings sheet's Index offset field with its visible
+    /// input: opens the sheet from the Edit button, types the teeth and presses Enter.
+    pub(crate) fn film_gear_index_offset(&mut self, text: &str) -> Result<(), String> {
+        self.ensure_design_place()?;
+        self.film_inspector_tab(0)?;
+        let edit = targets::run_label(&self.view(), "Edit Design Settings")
+            .ok_or("the Design Settings Edit button is missing")?;
+        self.click_and_invoke(&edit)?;
+        self.hold(pacing::MENU_HOLD)?;
+        let field = targets::run_label(&self.view(), "Index offset (teeth)")
+            .ok_or("the Index offset field is missing")?;
+        self.click_and_type(&field, text)?;
+        self.rec
+            .press_keys(self.ui.window(), "Return")
+            .map_err(|e| format!("Index offset Return: {e:?}"))?;
+        pump(80);
+        // Before the sheet closes, so that a failure picture shows the field.
+        self.require_setting("Index offset (teeth)", text, |design| {
+            Some(design.meta.gear_index_offset)
+        })?;
+        self.rec
+            .press_keys(self.ui.window(), "Escape")
+            .map_err(|e| format!("close Design Settings: {e:?}"))?;
+        self.hold(pacing::RESULT_HOLD)?;
         Ok(())
+    }
+
+    /// Requires the design to hold the number typed into the field `label`, which `held` reads.
+    fn require_setting(
+        &self,
+        label: &str,
+        typed: &str,
+        held: fn(&Design) -> Option<f64>,
+    ) -> Result<(), String> {
+        let mut why = None;
+        pacing::wait_real(Duration::from_secs(2), || {
+            let value = harness_support::editor_design().as_ref().and_then(held);
+            why = setting_mismatch(label, typed, value);
+            why.is_none()
+        });
+        let Some(mut why) = why else {
+            return Ok(());
+        };
+        if let Some(toast) = said::toast(self.ui) {
+            let shown = toast.safe(&self.cfg.private_words);
+            why = format!("{why} (message: {shown})");
+        }
+        Err(self.cfg.safe_text(&why, "the typed setting"))
     }
 
     pub(super) fn verify_tier_annotation(
@@ -462,8 +515,11 @@ impl Film<'_> {
             same_value(&actual, expected),
         );
         if !same_value(&actual, expected) {
-            return Err(format!(
-                "{label} visible readback mismatch: expected {expected:?}, observed {actual:?}"
+            return Err(self.cfg.safe_text(
+                &format!(
+                    "{label} visible readback mismatch: expected {expected:?}, observed {actual:?}"
+                ),
+                "the annotation readback",
             ));
         }
         Ok(())
@@ -471,103 +527,15 @@ impl Film<'_> {
 
     /// Films choosing a material in the Stone tab of the side panel.
     pub(crate) fn film_material(&mut self, name: &str) -> Result<(), String> {
-        let params = self.ui.global::<ParametersModel>();
-        // The panel's tabs: 0 Tiers, 1 Stone, 2 Lighting, 3 Render.
-        if !params.get_open() || params.get_panel_tab() != 1 {
-            let btn = targets::dock_tab_button(&self.view(), "stone")
-                .or_else(|| targets::run_label(&self.view(), "Edit in Stone Tab"))
-                .ok_or("Stone tab button is missing")?;
-            self.click_and_invoke(&btn)?;
-            pump(100);
-            if !params.get_open() || params.get_panel_tab() != 1 {
-                return Err("Stone tab click did not open the tab".into());
-            }
-            self.hold(pacing::STAGE_HOLD)?;
-        }
-        let combo = targets::role_label(
-            &self.view(),
-            "Material",
-            uiprobe::AccessibleRole::Combobox,
-            Some("StoneTab"),
-        )
-        .ok_or("Material combo is missing in the Stone tab")?;
-        let editor = self.ui.global::<EditorModel>();
-        let options = editor.get_material_combo_options();
-        let wanted = name.trim();
-        let index = (0..options.row_count())
-            .find(|&at| {
-                options
-                    .row_data(at)
-                    .is_some_and(|opt| opt.trim().eq_ignore_ascii_case(wanted))
-            })
-            .and_then(|at| i32::try_from(at).ok())
-            .ok_or_else(|| format!("'{wanted}' is not in the Material list."))?;
-        self.click_and_invoke(&combo)?;
-        // Every arrow key of the open list applies the material at once (`selected` fires per
-        // key), so each press waits for the combo to follow it. The indices seen after each key
-        // are kept: if the app ever sends the combo back, the error shows where.
-        let start = editor.get_material_combo_index();
-        let mut trace = vec![start];
-        let mut escaped = false;
-        let budget = 3 * (index - start).abs() + 4;
-        for _ in 0..budget {
-            let current = editor.get_material_combo_index();
-            if current == index {
-                break;
-            }
-            let key = if index > current { "Down" } else { "Up" };
-            self.rec
-                .press_keys(self.ui.window(), key)
-                .map_err(|e| format!("Material {key}: {e:?}"))?;
-            let moved = pacing::wait_real(Duration::from_millis(600), || {
-                editor.get_material_combo_index() != current
-            });
-            trace.push(editor.get_material_combo_index());
-            if !moved {
-                if escaped {
-                    break;
-                }
-                // The list did not take the key: close it, which hands the focus back to the
-                // combo itself, whose own arrow keys select the same way.
-                escaped = true;
-                self.rec
-                    .press_keys(self.ui.window(), "Escape")
-                    .map_err(|e| format!("Material Escape: {e:?}"))?;
-                pump(60);
-            }
-        }
-        if !escaped {
-            self.rec
-                .press_keys(self.ui.window(), "Return")
-                .map_err(|e| format!("Material Return: {e:?}"))?;
-        }
-        let settled = pacing::wait_real(Duration::from_secs(2), || {
-            editor.get_material_combo_index() == index
-        });
-        pump(150);
-        debug_check(
-            "Material combo index",
-            &index,
-            &editor.get_material_combo_index(),
-        );
-        if !settled || editor.get_material_combo_index() != index {
+        stone::choose_material(self, name).map_err(|why| {
             let guide = self.ui.global::<GuideModel>();
-            return Err(format!(
-                "Material combo selected {}, expected {index} ({wanted}); start {start}, indices after each key {trace:?}, closed with Escape: {escaped}, combo shows {:?}, enabled {:?}, guide hint {:?}, waiting {:?}",
-                editor.get_material_combo_index(),
-                combo
-                    .handle
-                    .as_ref()
-                    .and_then(uiprobe::ElementHandle::accessible_value),
-                combo
-                    .handle
-                    .as_ref()
-                    .and_then(uiprobe::ElementHandle::accessible_enabled),
+            format!(
+                "{why} (guide hint {:?}, waiting {:?})",
                 guide.get_locked_hint(),
                 guide.get_current().waiting
-            ));
-        }
-        self.hold(FIELD_PAUSE)
+            )
+        })?;
+        self.hold(pacing::FIELD_PAUSE)
     }
 
     /// Films typing the Girdle Width in the Preform tab and pressing Enter (there is no Apply button).
@@ -593,7 +561,9 @@ impl Film<'_> {
             .press_keys(self.ui.window(), "Return")
             .map_err(|e| format!("Girdle Width Return:{e:?}"))?;
         pump(100);
-        Ok(())
+        self.require_setting("Girdle Width (mm)", &text, |design| {
+            design.girdle_diameter_mm
+        })
     }
 
     /// Films the real mode toggles, including Solid plus either tracing engine.
@@ -640,206 +610,13 @@ impl Film<'_> {
         }
         Ok(())
     }
+}
 
-    /// Films clicking the visible toolbar/row button for a command and executing it.
-    #[expect(clippy::too_many_lines, reason = "one filmed route step by step")]
-    pub(crate) fn film_command(&mut self, id: &str) -> Result<(), String> {
-        debug_log::route_command(id);
-        let palette_title = PALETTE_COMMANDS
-            .iter()
-            .find(|(command, _)| *command == id)
-            .map(|&(_, title)| title);
-        if let Some(title) = palette_title {
-            let palette_model = self.ui.global::<CommandPaletteModel>();
-            if !palette_model.get_open() {
-                self.rec
-                    .press_keys(self.ui.window(), "Ctrl+K")
-                    .map_err(|e| format!("open command palette: {e:?}"))?;
-            }
-            if !pacing::wait_real(pacing::START_TIMEOUT, || palette_model.get_open()) {
-                return Err("Ctrl+K did not open the command palette".into());
-            }
-            let search = targets::text_input(&self.view(), "Search Commands")
-                .ok_or("command palette search input is missing")?;
-            self.click_and_type(&search, title)?;
-            if !pacing::wait_real(pacing::START_TIMEOUT, || {
-                palette_model.get_query() == title
-                    && palette_model
-                        .get_rows()
-                        .iter()
-                        .any(|row| row.title == title && row.reason.is_empty())
-            }) {
-                return Err(format!(
-                    "palette command {title:?} did not become available"
-                ));
-            }
-            // Scope the result to the palette: a title can also occur in a
-            // menu or elsewhere behind its modal backdrop.
-            let palette = self
-                .view()
-                .root
-                .query_descendants()
-                .match_inherits("CommandPalette")
-                .find_first()
-                .ok_or("command palette is not visible")?;
-            let command = palette
-                .query_descendants()
-                .match_inherits("PaletteRowView")
-                .find_all()
-                .into_iter()
-                .filter(|row| row.accessible_label().is_some_and(|label| label == title))
-                .map(|row| Spot::of(&row))
-                .find(|spot| spot.usable(self.view().size))
-                .ok_or_else(|| format!("palette command {title:?} is not visible"))?;
-            self.click_and_invoke(&command)?;
-            if palette_model.get_open() {
-                return Err(format!(
-                    "clicking palette command {title:?} did not activate it"
-                ));
-            }
-            self.hold(Duration::from_millis(500))?;
-            if id == "help.manual" {
-                self.attach_help_window()?;
-            }
-            return Ok(());
-        }
-        if id == CMD_SOLVE {
-            // An edit made just before arms the app's auto-solve, which starts a background
-            // solve once its debounce has run out on mock time. While that solve runs the Solve
-            // button reads "Solving..." and takes no click, and the cursor's glide to the button
-            // is long enough for the debounce to end under it: the click would then do nothing
-            // and the step would wait for a solve nobody asked for. So the debounce is let run
-            // out here, and whatever it started is waited for, before the cursor sets off.
-            self.hold(AUTO_SOLVE_SETTLE)?;
-            let ui = self.ui;
-            let _ = pacing::wait_real(Duration::from_secs(10), || {
-                !ui.global::<EditorModel>().get_solve_running()
-            });
-        }
-        if id == CMD_DELETE {
-            return self.click_selected_row_remove();
-        }
-        // Snap and Slice are toggles of the Solid view's toolbar; a narrow view folds them into
-        // its Show menu, which opens first and closes after the click.
-        let solid_toggle = match id {
-            "view.snap" => Some("Snap"),
-            "view.slice" => Some("Slice"),
-            _ => None,
-        };
-        if let Some(label) = solid_toggle {
-            self.click_solid_toggle(label)?;
-            pump(60);
-            return self.hold(Duration::from_millis(500));
-        }
-        // Adopt All is an item of the "Tier List Menu" above the tier table, which opens first.
-        if id == CMD_ADOPT_ALL {
-            // The bar above the tier table scrolls with the editor dock.
-            let menu = targets::role_label(
-                &self.view(),
-                "Tier List Menu",
-                uiprobe::AccessibleRole::Button,
-                None,
-            );
-            if menu.is_none() {
-                self.scroll_dock_to_top()?;
-            }
-            let item = self.tier_list_menu_item("Adopt All")?;
-            self.click_and_invoke(&item)?;
-            pump(60);
-            return self.hold(Duration::from_millis(500));
-        }
-        // Set Baseline and Compare are items of the command bar's Baseline menu: press the menu
-        // button first, unless the menu is already open.
-        if matches!(id, "solve.snapshot" | CMD_COMPARE) {
-            let item = if id == CMD_COMPARE {
-                "Compare"
-            } else {
-                "Set Baseline"
-            };
-            if targets::role_label(&self.view(), item, uiprobe::AccessibleRole::Button, None)
-                .is_none()
-            {
-                let menu = targets::role_label(
-                    &self.view(),
-                    "Baseline",
-                    uiprobe::AccessibleRole::Button,
-                    None,
-                )
-                .ok_or("the Baseline menu button is missing")?;
-                self.click_and_invoke(&menu)?;
-                pump(80);
-            }
-        }
-        let mut spot = self.command_spot(id);
-        // The command bar scrolls with the editor dock: a tall tab (Optimize grows the dock)
-        // can leave it above the dock's top edge, so scroll the dock back up, as a user would.
-        let in_command_bar = matches!(id, CMD_SOLVE | CMD_UNDO | "solve.snapshot" | CMD_COMPARE);
-        if spot.is_none() && in_command_bar {
-            self.scroll_dock_to_top()?;
-            spot = self.command_spot(id);
-        }
-        let spot =
-            spot.ok_or_else(|| format!("command {id:?}: required visible control missing"))?;
-        self.click_and_invoke(&spot)?;
-        pump(60);
-        self.hold(Duration::from_millis(500))?;
-        if id == CMD_SOLVE {
-            // The Solve button's tooltip is a long line under the cursor that covers the guide's
-            // subtitle and the verdict banner: rest the cursor off the button.
-            self.glide_to(crate::config::WINDOW_CENTER)?;
-        }
-        Ok(())
-    }
-
-    /// The visible control a command route clicks, `None` while it is off screen.
-    fn command_spot(&self, id: &str) -> Option<Spot> {
-        let view = self.view();
-        let resolved = |t: &str| match targets::resolve(&view, t) {
-            Resolved::Found(s) => Some(s),
-            _ => None,
-        };
-        match id {
-            CMD_SOLVE => resolved("solve_button"),
-            // The command bar's own button: the Solid view's "Facets were cut away" notice has
-            // an Undo button too, and it goes away when the next verdict lands.
-            CMD_UNDO => targets::role_label(
-                &view,
-                "Undo",
-                uiprobe::AccessibleRole::Button,
-                Some("EditorCommandBar"),
-            ),
-            "solve.snapshot" => resolved("snapshot_button"),
-            CMD_COMPARE => resolved("compare_button"),
-            "view.design" => targets::design_pill(&view),
-            _ => None,
-        }
-    }
-
-    /// Wheels the editor dock back to its top, where the command bar sits.
-    pub(crate) fn scroll_dock_to_top(&mut self) -> Result<(), String> {
-        let view = self.view();
-        let dock = targets::run(&view, &Query::Id("EditorView::dock_scroll"))
-            .ok_or("editor dock scroll area is missing")?;
-        let target = crate::perform_inputs::dock_wheel_target(&dock, view.size);
-        drop(view);
-        self.wheel_over(&target, 3000.0)?;
-        pump(100);
-        self.hold(Duration::from_millis(180))
-    }
-
-    /// Films Delete on the selected tier: the item of that row's "Actions for Tier N" menu.
-    /// The director checks that the tier is gone afterwards.
-    fn click_selected_row_remove(&mut self) -> Result<(), String> {
-        let selected = self.ui.global::<EditorModel>().get_selected_tier_index();
-        if selected < 0 {
-            return Err(format!("{REMOVE_BUTTON:?}: no tier row is selected"));
-        }
-        // Delete is an item of the row's "Actions for Tier N" menu, which opens first.
-        let item = self
-            .tier_row_menu_item(selected, REMOVE_BUTTON)
-            .map_err(|why| format!("{REMOVE_BUTTON:?} on the selected tier row: {why}"))?;
-        self.click_and_invoke(&item)?;
-        pump(60);
-        self.hold(Duration::from_millis(500))
-    }
+/// The note the design holds for the tier the table has selected.
+pub fn selected_tier_note(editor: &EditorModel<'_>) -> slint::SharedString {
+    let identity = usize::try_from(editor.get_selected_tier_index())
+        .ok()
+        .and_then(|row| editor.get_tier_form_identities().row_data(row))
+        .unwrap_or_default();
+    editor.invoke_saved_tier_annotation(identity, false, editor.get_tier_form_revision())
 }

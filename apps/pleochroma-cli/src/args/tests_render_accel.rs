@@ -257,7 +257,7 @@ fn adaptive_sampling_is_refused_with_the_ray_traced_engine() {
     ] {
         let message = error(line);
         assert!(message.contains("--adaptive"), "{line}: {message}");
-        assert!(message.contains("Ray Traced"), "{line}: {message}");
+        assert!(message.contains("Ray-Traced"), "{line}: {message}");
     }
     // The path-traced engine, spelled out, is fine.
     assert!(

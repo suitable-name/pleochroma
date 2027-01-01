@@ -49,9 +49,9 @@ pub fn platelet_sample(w_i: Vec3, m: Vec3, alpha: f32, u1: f32, u2: f32) -> Vec3
     let cos_m = 1.0 / (1.0 + tan2).sqrt();
     // Separate multiply and subtract, not `mul_add`: the WGSL twin
     // (`transport_physics/11_oriented_scattering.wgsl`) computes it the same way, and a fused
-    // operation would round differently. `allow`, not `expect`: older clippy does not raise it.
-    #[allow(clippy::suboptimal_flops)]
-    let sin_m = (1.0 - cos_m * cos_m).max(0.0).sqrt();
+    // operation would round differently; the named product keeps the two operations apart.
+    let cos_sq = cos_m * cos_m;
+    let sin_m = (1.0 - cos_sq).max(0.0).sqrt();
     let (sin_p, cos_p) = (2.0 * PI * u2).sin_cos();
     let (e1, e2) = perpendicular_basis(m);
     let h = e1 * (sin_m * cos_p) + e2 * (sin_m * sin_p) + m * cos_m;

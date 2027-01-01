@@ -57,6 +57,8 @@ Goshenite: colorless; no chromophore entry (host only). Cr3+ and V3+ emerald dif
 Non-additivity: Fe quenches Cr3+ R-line luminescence (Report p.21; Report p.31: above 0.5-1.0 wt% FeO R-line emission is completely quenched). Red beryl requires Mn3+ with very low Fe; Fe-rich red beryl does not occur (prior digest, not in report).
 Maxixe centre is unstable (fades); color centre entries must carry a treatment flag and should not combine with strong Fe2+-Fe3+ blue in a stable gem.
 Emerald Cr + V coexist commonly (Colombia, Zambia, Brazil), so allow Cr+V together.
+Heat treatment. Heating to about 400 C in a reducing atmosphere (700 to 800 F) turns greenish aquamarine blue: the yellow Fe3+ absorption goes and the blue stays (GIA; Caltech GRR 1754; fit record of `aquamarine.greenish`). Morganite is heated the same way to remove an orange tint.
+Shipped catalogue: treatment `heat_treatment_400`, which sets the Fe3+ (heliodor) bands to 0 and leaves the Fe2+ / Fe3+ split of the pair as it is.
 Report p.22 table is a verbatim match of the directory rows on p.41-42; both are cited as one source.
 
 ```toml
@@ -178,7 +180,7 @@ sources = ["Report p.22 (Beryl table, Aquamarine Fe2+-Fe3+ IVCT row; directory p
 # cross-check: 1 wt% FeO, rho 2.70, M 71.84: 3.76e-4 mol/cm3 = 0.376 mol/L; eps(680) = 12.0/(2.303*0.376) = 13.9 (below the report's own IVCT range 100-2000, but IVCT scales with Fe2+*Fe3+ pairs, not total FeO)
 # NOTE: the 370 and 426 nm bands that the prior revision kept in this block are Fe3+ bands; the report lists them under heliodor, so they moved to "Fe3+ (heliodor)".
 [[host.chromophore.band]]
-centre_nm = 680.0   # 14,706 cm-1
+centre_nm = 680.0   # 14,706 cm-1. Shipped catalogue: 658.6 nm, FWHM 5770, o = 0.1702 (fit of Caltech GRR 1488)
 fwhm_cm1 = 3500.0
 shape = "gaussian_energy"
 peak_coeff = 12.0   # cm-1 per wt% FeO total
@@ -186,7 +188,7 @@ pol = { o = 0.2, e = 1.0 }   # prior estimate identical; Report p.21 "strongly p
 confidence = "secondary"
 source = "Report p.22 (Beryl table, Aquamarine row, 680 nm)"
 [[host.chromophore.band]]
-centre_nm = 835.0   # 11,976 cm-1; isolated octahedral Fe2+ (E perp c)
+centre_nm = 835.0   # 11,976 cm-1; isolated octahedral Fe2+ (E perp c). Shipped catalogue: 825.1 nm / FWHM 2180 in the o-ray and 877.2 nm / FWHM 4373 / 12.4 in the e-ray (fit of Caltech GRR 1488)
 fwhm_cm1 = 4000.0
 shape = "gaussian_energy"
 peak_coeff = 10.0   # cm-1 per wt% FeO total; eps = 10.0/(2.303*0.376) = 11.5
@@ -371,7 +373,7 @@ kind = "ion"
 elements = ["Cr"]
 site = "Al octahedral (Cs)"
 conc_unit = "ppm Cr"   # report: "cm-1/ppm" with no wt/atoms basis stated; assumed wt ppm Cr as in the prior file
-conc_typical = [10.0, 200.0]   # digest: imperial samples up to 204 ppm Cr (RSC Adv. 2025); lower bound estimate; not in report
+conc_typical = [10.0, 204.0]   # digest: imperial samples up to 204 ppm Cr (RSC Adv. 2025); that one reported maximum is both the typical top and conc_max; lower bound estimate; not in report
 conc_max = 204.0               # max reported in that digest only
 color = "Pink to purple-pink; imperial orange when combined with radiation color centres. Heating at 500 C bleaches the centres and leaves pink."
 requires = []

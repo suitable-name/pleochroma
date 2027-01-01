@@ -13,7 +13,7 @@
 //! Start-up: the thread loads the design library itself (the default lookup, see
 //! `dataset::find_db_path`) and announces the result with [`WorkerEvent::Dataset`]; the window
 //! does not wait for it. When the load fails the worker stays alive and idle, answering a start
-//! with one error, until a [`TrainerCommand::LoadDatabase`] succeeds. The configuration commands
+//! with one error, until a [`TrainerCommand::PrepareDatabase`] succeeds. The configuration commands
 //! that arrive meanwhile (mode, tier, material, toggles, hyperparameters) are replayed in order
 //! once the data set is there.
 //!
@@ -27,44 +27,159 @@
 //!
 //! Lifecycle: the thread ends on [`TrainerCommand::Shutdown`] (clean) or when the UI drops its
 //! command sender; an error or panic is caught and reported as [`WorkerEvent::Died`]. To make a
-//! shutdown prompt the UI should clear the `is_active` flag before sending `Shutdown`: the
-//! rollout loop checks the flag between environment steps, a validation pass that would start is
-//! skipped once the flag is clear, and an update already in progress must finish before shutdown.
+//! shutdown prompt the UI sends a direct stop signal with the command. Rollouts use the current
+//! admission epoch, optional validation is skipped at the boundary, and retiring CUDA services
+//! release owned work at device-safe checkpoints.
 
-#[path = "runner.rs"]
-pub mod runner;
-
+#[path = "trainer_worker_checkpoints.rs"]
+mod checkpoints;
 #[path = "trainer_worker_commands.rs"]
 mod commands;
+#[path = "trainer_worker_transactions.rs"]
+mod transactions;
+
+pub use transactions::same_database;
 
 use std::{
     any::Any,
     panic::{AssertUnwindSafe, catch_unwind},
     path::PathBuf,
     sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, Weak,
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{Receiver, Sender, TryRecvError},
     },
     thread,
-    time::{Duration, Instant},
 };
 
 use pleochroma_ai::model::{ModelTier, TrainingMode};
 
 use crate::{
+    gui::settings::SettingsStore,
+    runner::{self, Algorithm, IterationReport, RunConfig, RunnerError, TrainingRunner},
     stats::{IterationMetricPoint, describe_drops, rfc3339_utc_now},
     ui_state::{DesignInfo, ProgressSnapshot, ValidationSnapshot, WorkerEvent},
 };
+use checkpoints::PreparedCheckpoint;
 use commands::{DatasetLoader, defer_without_dataset, load_dataset};
-use runner::{Algorithm, IterationReport, RunConfig, RunnerError, TrainingRunner};
 
 /// Iterations between two status log lines.
 const STATUS_EVERY: usize = 20;
 /// Window over which the throughput is measured.
-const RATE_WINDOW: Duration = Duration::from_millis(500);
 /// Metric points and log lines kept for the stats export.
 const HISTORY_CAP: usize = 5000;
+static NEXT_RUN_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+fn next_run_generation() -> u64 {
+    NEXT_RUN_GENERATION.fetch_add(1, Ordering::Relaxed)
+}
+
+/// A stop invalidates the epochs of older starts and single steps at admission time.
+#[derive(Default)]
+pub struct WorkerSignal {
+    epoch: AtomicU64,
+    shutdown: AtomicBool,
+    scopes: Mutex<Vec<Weak<AtomicBool>>>,
+    pub(super) settings: Option<SettingsStore>,
+}
+
+pub struct QueuedCommand {
+    pub(crate) command: TrainerCommand,
+    epoch: u64,
+    serial: u64,
+}
+
+impl WorkerSignal {
+    pub(super) fn with_settings(settings: SettingsStore) -> Self {
+        Self {
+            settings: Some(settings),
+            ..Self::default()
+        }
+    }
+
+    pub fn enqueue(
+        &self,
+        sender: &Sender<QueuedCommand>,
+        command: TrainerCommand,
+        serial: u64,
+    ) -> bool {
+        if matches!(command, TrainerCommand::Shutdown) {
+            self.request_shutdown();
+        }
+        let epoch = if matches!(
+            command,
+            TrainerCommand::Pause | TrainerCommand::Shutdown | TrainerCommand::SaveAndClose { .. }
+        ) {
+            self.epoch.fetch_add(1, Ordering::SeqCst).wrapping_add(1)
+        } else {
+            self.epoch.load(Ordering::SeqCst)
+        };
+        sender
+            .send(QueuedCommand {
+                command,
+                epoch,
+                serial,
+            })
+            .is_ok()
+    }
+
+    fn request_shutdown(&self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        let scopes = self
+            .scopes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for scope in scopes.iter().filter_map(Weak::upgrade) {
+            scope.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn new_scope(&self) -> Arc<AtomicBool> {
+        let mut scopes = self
+            .scopes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        scopes.retain(|scope| scope.strong_count() > 0);
+        let scope = Arc::new(AtomicBool::new(self.is_shutdown()));
+        scopes.push(Arc::downgrade(&scope));
+        scope
+    }
+
+    fn admits(&self, epoch: u64) -> bool {
+        self.epoch.load(Ordering::SeqCst) == epoch && !self.is_shutdown()
+    }
+
+    fn is_shutdown(&self) -> bool {
+        self.shutdown.load(Ordering::SeqCst)
+    }
+}
+
+/// A file operation is bound to the generation visible when its dialog opened.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RunRequest {
+    pub id: u64,
+    pub generation: Option<u64>,
+}
+
+#[derive(Debug)]
+pub enum DatabaseDecision {
+    Save(PathBuf),
+    Discard,
+    Cancel,
+}
+
+#[derive(Debug)]
+pub enum DatabaseOutcome {
+    NeedsDecision,
+    Unchanged,
+    Cancelled,
+    Replaced {
+        info: crate::ui_state::DatasetInfo,
+        snapshot: Box<ProgressSnapshot>,
+        selected: Option<usize>,
+        device: String,
+    },
+}
 
 /// Command messages sent from the UI thread to the training worker thread.
 #[derive(Debug)]
@@ -79,9 +194,11 @@ pub enum TrainerCommand {
     Reset,
     /// Save the network weights as a checkpoint at this path (answered by
     /// [`WorkerEvent::WeightsSaved`]; an existing file is replaced, the UI asks first).
-    SaveWeights(PathBuf),
-    /// Load a checkpoint; refused when its mode, tier or observation layout differs.
-    LoadWeights(String),
+    SaveWeights { request: RunRequest, path: PathBuf },
+    /// Read and validate a candidate for the selected run before enabling Load.
+    PrepareWeights { request: RunRequest, path: PathBuf },
+    /// Discard the candidate or load the exact checkpoint that was approved.
+    ResolveWeights { request: RunRequest, load: bool },
     /// Write the full run telemetry (`TrainingRunStats`) to this path (answered by
     /// [`WorkerEvent::StatsExported`]).
     ExportStats(PathBuf),
@@ -120,26 +237,33 @@ pub enum TrainerCommand {
         /// GAE lambda (no effect in an imitation run).
         gae_lambda: f32,
     },
-    /// Load a design library: `Some(path)` of a database file, `None` for the default lookup.
-    /// Answered by [`WorkerEvent::Dataset`]. A new data set replaces the run (the model is
-    /// re-initialised, the statistics start over); a failed load changes nothing.
-    LoadDatabase(Option<PathBuf>),
+    /// Quiesce and check the current weights before replacing the library.
+    PrepareDatabase { request: RunRequest, path: PathBuf },
+    /// Complete a prepared replacement with an explicit user decision.
+    ResolveDatabase {
+        request: RunRequest,
+        decision: DatabaseDecision,
+    },
+    /// Stop admission and save the named generation as one command.
+    SaveAndClose { request: RunRequest, path: PathBuf },
     /// End the worker thread.
     Shutdown,
 }
 
 /// Spawns the dedicated training thread. It loads the design library itself.
 pub fn spawn_trainer_worker(
-    cmd_rx: Receiver<TrainerCommand>,
+    cmd_rx: Receiver<QueuedCommand>,
     event_tx: Sender<WorkerEvent>,
-    is_active: Arc<AtomicBool>,
+    signal: Arc<WorkerSignal>,
+    startup_path: Option<PathBuf>,
 ) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         let outcome = catch_unwind(AssertUnwindSafe(|| {
             run_worker(
                 &cmd_rx,
                 &event_tx,
-                &is_active,
+                &signal,
+                startup_path,
                 load_dataset,
                 &RunConfig::new(TrainingMode::Retarget, ModelTier::Medium),
             )
@@ -150,7 +274,6 @@ pub fn spawn_trainer_worker(
             Err(payload) => Some(format!("panic: {}", panic_text(payload.as_ref()))),
         };
         if let Some(message) = death {
-            is_active.store(false, Ordering::SeqCst);
             let _ = event_tx.send(WorkerEvent::Died(message));
         }
     })
@@ -177,13 +300,9 @@ fn status_line(
         let cosine = point
             .train_cosine
             .map_or_else(|| "-".to_owned(), |c| format!("{c:+.2}"));
-        // No update installed yet (the first iteration): the loss is a default, not a figure.
-        let loss = if point.has_update() {
-            format!("{:.3}", point.imitation_loss)
-        } else {
-            "-".to_owned()
-        };
-        let zero = if point.has_update() {
+        let measured = point.measured_imitation_loss();
+        let loss = measured.map_or_else(|| "-".to_owned(), |loss| format!("{loss:.3}"));
+        let zero = if measured.is_some() {
             format!("{:.3}", point.zero_loss)
         } else {
             "-".to_owned()
@@ -230,10 +349,16 @@ fn status_line(
 fn update_note(report: &IterationReport) -> String {
     report.update_of_iteration.map_or_else(String::new, |of| {
         format!(
-            ", update of iteration #{of} took {:.1}s (waited {:.1}s)",
-            report.update_secs, report.update_wait_secs
+            ", update of iteration #{} took {:.1}s (waited {:.1}s)",
+            crate::stats::observations::display_rollout(of),
+            report.update_secs,
+            report.update_wait_secs,
         )
     })
+}
+
+const fn status_due(iteration: usize) -> bool {
+    iteration != 0 && iteration.is_multiple_of(STATUS_EVERY)
 }
 
 fn panic_text(payload: &(dyn Any + Send)) -> String {
@@ -254,18 +379,23 @@ enum Flow {
 struct Worker<'a> {
     runner: TrainingRunner,
     events: &'a Sender<WorkerEvent>,
-    is_active: &'a AtomicBool,
+    signal: &'a WorkerSignal,
+    active: bool,
+    admission_epoch: u64,
+    database_path: PathBuf,
+    database_pending: Option<(RunRequest, PathBuf)>,
+    checkpoint_pending: Option<PreparedCheckpoint>,
+    close_saved: bool,
     /// Where `LoadDatabase` gets its data set from.
     loader: DatasetLoader,
-    step_once: bool,
+    step_once: Option<u64>,
     /// Data-set entry of the design the user selected in the library.
     selected_entry: Option<usize>,
     /// Every record of the loaded library with its split (the design picker's rows).
     designs: Vec<DesignInfo>,
     steps_per_sec: f32,
-    rate_start: Instant,
-    rate_steps: usize,
     history: Vec<IterationMetricPoint>,
+    published_updates: usize,
     logs: Vec<(String, String, String)>,
     /// An update changed the weights since the last save, load or re-initialisation.
     weights_dirty: bool,
@@ -274,27 +404,38 @@ struct Worker<'a> {
 }
 
 fn run_worker(
-    cmd_rx: &Receiver<TrainerCommand>,
+    cmd_rx: &Receiver<QueuedCommand>,
     events: &Sender<WorkerEvent>,
-    is_active: &AtomicBool,
+    signal: &WorkerSignal,
+    startup_path: Option<PathBuf>,
     loader: DatasetLoader,
     config: &RunConfig,
 ) -> Result<(), String> {
     // Without a data set the worker only waits for `LoadDatabase`; configuration commands wait
     // in `pending` and run once the data set is there.
     let mut pending = Vec::new();
-    let mut wanted = Some(None);
-    let mut worker = loop {
-        if let Some(path) = wanted.take()
-            && let Some(worker) = commands::open_worker(path, events, is_active, loader, config)
-        {
-            break worker;
+    let mut worker = commands::open_worker(startup_path, events, signal, loader, config, None);
+    while worker.is_none() && !signal.is_shutdown() {
+        let Ok(queued) = cmd_rx.recv() else {
+            return Ok(());
+        };
+        match queued.command {
+            TrainerCommand::PrepareDatabase { request, path } if request.generation.is_none() => {
+                worker = commands::open_worker(
+                    Some(path),
+                    events,
+                    signal,
+                    loader,
+                    config,
+                    Some(request),
+                );
+            }
+            TrainerCommand::Shutdown => return Ok(()),
+            _ => defer_without_dataset(queued, &mut pending, events),
         }
-        match cmd_rx.recv() {
-            Ok(TrainerCommand::LoadDatabase(path)) => wanted = Some(path),
-            Ok(TrainerCommand::Shutdown) | Err(_) => return Ok(()),
-            Ok(command) => defer_without_dataset(command, &mut pending, events),
-        }
+    }
+    let Some(mut worker) = worker else {
+        return Ok(());
     };
     for command in pending {
         if worker.handle(command) == Flow::Stop {
@@ -303,7 +444,7 @@ fn run_worker(
     }
 
     loop {
-        loop {
+        while !(worker.step_once.is_some() && worker.signal.admits(worker.admission_epoch)) {
             match cmd_rx.try_recv() {
                 Ok(command) => {
                     if worker.handle(command) == Flow::Stop {
@@ -314,10 +455,17 @@ fn run_worker(
                 Err(TryRecvError::Disconnected) => return Ok(()),
             }
         }
-        if worker.is_active.load(Ordering::SeqCst) || worker.step_once {
+        if (worker.active || worker.step_once.is_some())
+            && worker.signal.admits(worker.admission_epoch)
+        {
             worker.run_iteration();
         } else {
-            thread::sleep(Duration::from_millis(50));
+            let Ok(command) = cmd_rx.recv() else {
+                return Ok(());
+            };
+            if worker.handle(command) == Flow::Stop {
+                return Ok(());
+            }
         }
     }
 }
@@ -340,7 +488,7 @@ impl Worker<'_> {
     }
 
     fn report_error(&mut self, what: &str, error: &RunnerError) {
-        self.is_active.store(false, Ordering::SeqCst);
+        self.active = false;
         self.log("ERROR", format!("{what}: {error}"));
     }
 
@@ -373,16 +521,12 @@ impl Worker<'_> {
                 gap,
             });
         let (src, tgt) = runner.display_materials().unzip();
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "refractive index is stored as f64 and shown as f32; values are around 1 to 4"
-        )]
-        let src_n_d = src.map_or(0.0, |m| m.n_d as f32);
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "refractive index is stored as f64 and shown as f32; values are around 1 to 4"
-        )]
-        let tgt_n_d = tgt.map_or(0.0, |m| m.n_d as f32);
+        let src_n_d = src
+            .map(|m| m.n_d)
+            .filter(|&value| valid_refractive_index(value));
+        let tgt_n_d = tgt
+            .map(|m| m.n_d)
+            .filter(|&value| valid_refractive_index(value));
         let tier_count = self
             .selected_entry
             .or_else(|| runner.display_entry())
@@ -392,7 +536,7 @@ impl Worker<'_> {
             .map(|e| split.entries[e].title.clone())
             .unwrap_or_default();
         ProgressSnapshot {
-            running: self.is_active.load(Ordering::SeqCst),
+            running: self.active,
             mode: config.mode,
             tier: config.tier,
             iteration: stats.iteration,
@@ -411,13 +555,14 @@ impl Worker<'_> {
             baseline_extinction: baseline.extinction,
             baseline_yield_pct: baseline.yield_pct,
             validation,
-            is_corpus_mode: config.corpus_mode,
-            is_universal_spectrum: config.universal_spectrum,
+            corpus_scope: config.corpus_mode.into(),
+            material_scope: config.universal_spectrum.into(),
             train_count: split.train.len(),
             val_count: split.val.len(),
             test_count: split.test.len(),
             tier_count,
             display_design_title,
+            training_focus_title: split.entries[runner.training_focus()].title.clone(),
             src_material_name: src.map(|m| m.name.clone()).unwrap_or_default(),
             src_n_d,
             tgt_material_name: tgt.map(|m| m.name.clone()).unwrap_or_default(),
@@ -430,7 +575,7 @@ impl Worker<'_> {
             ppo_epochs: hp.ppo_epochs,
             updates_per_round: config.imitation.updates_per_round,
             worker_count: hp.workers,
-            weights_dirty: self.weights_dirty,
+            weights_dirty: self.weights_dirty || self.runner.has_pending_update(),
             run_generation: self.run_generation,
         }
     }
@@ -442,30 +587,28 @@ impl Worker<'_> {
     }
 
     fn restart_bookkeeping(&mut self) {
+        self.invalidate_checkpoint();
         self.history.clear();
+        self.published_updates = 0;
         self.steps_per_sec = 0.0;
-        self.rate_steps = 0;
-        self.rate_start = Instant::now();
-        self.run_generation += 1;
+        self.run_generation = next_run_generation();
     }
 
     fn run_iteration(&mut self) {
-        let force = std::mem::take(&mut self.step_once);
-        let is_active = self.is_active;
-        let mut keep_going = || force || is_active.load(Ordering::SeqCst);
+        let step = self.step_once.take();
+        self.active &= step.is_none();
+        let signal = self.signal;
+        let epoch = self.admission_epoch;
+        let mut keep_going = || {
+            #[cfg(test)]
+            pause_hooks::rollout_wait_point();
+            signal.admits(epoch)
+        };
         match self.runner.iterate(&mut keep_going) {
             Ok(Some(report)) => {
-                self.weights_dirty = true;
-                self.rate_steps += report.steps;
-                let elapsed = self.rate_start.elapsed();
-                if elapsed >= RATE_WINDOW {
-                    self.steps_per_sec = self.rate_steps as f32 / elapsed.as_secs_f32();
-                    self.rate_steps = 0;
-                    self.rate_start = Instant::now();
-                }
-                let mut point = self.runner.metric_point(self.steps_per_sec);
-                // The report has the exact iteration; the runner's point rebuilds it.
-                point.update_of_iteration = report.update_of_iteration;
+                self.publish_updates();
+                let mut point = self.runner.metric_point(0.0);
+                self.steps_per_sec = point.steps_per_sec;
                 self.flush_warnings();
 
                 let iteration = self.runner.stats().iteration;
@@ -484,15 +627,28 @@ impl Worker<'_> {
                     );
                 }
                 if iteration.is_multiple_of(self.runner.config().validation_every) {
+                    #[cfg(test)]
+                    pause_hooks::validation_pause_point();
                     // A pass that would only delay a pause or a close is left for the next
                     // interval; a single step validates as asked.
-                    if force || self.is_active.load(Ordering::SeqCst) {
+                    if signal.admits(epoch) {
                         self.busy("Validating…", Self::validate);
-                        // The point carries the fresh validation figures.
-                        point = self.runner.metric_point(self.steps_per_sec);
-                        point.update_of_iteration = report.update_of_iteration;
+                        self.publish_updates();
+                        let fresh = self.runner.metric_point(self.steps_per_sec);
+                        if fresh
+                            .validation_identity
+                            .as_ref()
+                            .is_some_and(|id| id.iteration == iteration)
+                        {
+                            point.attach_validation(&fresh);
+                        }
                     }
-                } else if iteration.is_multiple_of(STATUS_EVERY) {
+                }
+                if self.history.len() >= HISTORY_CAP {
+                    self.history.remove(0);
+                }
+                self.history.push(point.clone());
+                if status_due(iteration) {
                     let reward = self.runner.stats().mean_step_reward;
                     let line = status_line(
                         iteration,
@@ -501,16 +657,19 @@ impl Worker<'_> {
                         &point,
                         self.runner.config().algo == Algorithm::Imitation,
                     );
-                    self.log("OPT", format!("{line}{}", update_note(&report)));
+                    let counts = point
+                        .update_counts
+                        .map_or_else(String::new, |counts| format!(", {}", counts.describe()));
+                    self.log("OPT", format!("{line}{}{counts}", update_note(&report)));
                 }
-                if self.history.len() >= HISTORY_CAP {
-                    self.history.remove(0);
-                }
-                self.history.push(point.clone());
                 self.send_snapshot();
                 let _ = self.events.send(WorkerEvent::Point(Box::new(point)));
             }
-            Ok(None) => self.send_snapshot(),
+            Ok(None) => {
+                self.publish_updates();
+                self.send_snapshot();
+            }
+            Err(RunnerError::Env(pleochroma_ai::env::EnvError::Cancelled)) => return,
             Err(error) => {
                 self.report_error("Training iteration failed, training paused", &error);
                 if self.runner.needs_resync() {
@@ -523,16 +682,37 @@ impl Worker<'_> {
                 self.send_snapshot();
             }
         }
+        if let Some(serial) = step {
+            if let Err(error) = self.quiesce() {
+                self.log(
+                    "ERROR",
+                    format!("The single step finished with an update failure: {error}"),
+                );
+            }
+            self.acknowledge_control(serial);
+        }
+    }
+
+    fn publish_updates(&mut self) {
+        let updates = &self.runner.stats().telemetry.updates;
+        for update in &updates[self.published_updates.min(updates.len())..] {
+            self.weights_dirty |= update.applied() > 0;
+            let _ = self.events.send(WorkerEvent::Update {
+                rollout: update.display_rollout(),
+                loss: update.imitation_loss(),
+            });
+        }
+        self.published_updates = updates.len();
     }
 
     fn validate(&mut self) {
         let designs = self.runner.config().validation_designs;
         match self.runner.validate(designs) {
             Ok(Some(report)) if report.designs > 0 => {
-                let gap = self
-                    .runner
-                    .generalization_gap()
-                    .map_or_else(|| "n/a".to_owned(), |g| format!("{g:+.2}"));
+                let gap = self.runner.generalization_gap().map_or_else(
+                    || format!("n/a ({})", self.runner.generalization_gap_reason()),
+                    |g| format!("{g:+.2}"),
+                );
                 let drops = describe_drops(
                     report.mean_improvement,
                     report.mean_improvement_oracle,
@@ -567,9 +747,164 @@ impl Worker<'_> {
                 );
             }
             // An empty split is reported once when the data set loads.
-            Ok(None) => {}
+            Ok(None) | Err(RunnerError::Env(pleochroma_ai::env::EnvError::Cancelled)) => {}
             Err(error) => self.report_error("Validation failed", &error),
         }
+    }
+}
+
+const fn valid_refractive_index(value: f64) -> bool {
+    value.is_finite() && value >= 1.0
+}
+
+/// Test-only rendezvous gates that hold the worker at a deterministic point while a test
+/// enqueues a real pause command. They are never armed outside the tests that use them.
+#[cfg(test)]
+mod pause_hooks {
+    use std::{
+        sync::{
+            Condvar, Mutex, MutexGuard, OnceLock, PoisonError,
+            atomic::{AtomicBool, Ordering},
+        },
+        time::{Duration, Instant},
+    };
+
+    const WAIT: Duration = Duration::from_secs(300);
+
+    #[derive(Default)]
+    struct Gate {
+        armed: bool,
+        reached: bool,
+        released: bool,
+    }
+
+    struct Rendezvous {
+        armed: AtomicBool,
+        state: Mutex<Gate>,
+        ready: Condvar,
+    }
+
+    impl Rendezvous {
+        fn new() -> Self {
+            Self {
+                armed: AtomicBool::new(false),
+                state: Mutex::new(Gate::default()),
+                ready: Condvar::new(),
+            }
+        }
+
+        fn locked(&self) -> MutexGuard<'_, Gate> {
+            self.state.lock().unwrap_or_else(PoisonError::into_inner)
+        }
+
+        fn arm(&self) {
+            {
+                let mut gate = self.locked();
+                *gate = Gate {
+                    armed: true,
+                    reached: false,
+                    released: false,
+                };
+            }
+            self.armed.store(true, Ordering::SeqCst);
+            self.ready.notify_all();
+        }
+
+        fn wait_until_reached(&self) {
+            let gate = self.locked();
+            let deadline = Instant::now() + WAIT;
+            self.wait_reached(gate, deadline);
+        }
+
+        fn wait_reached(&self, mut gate: MutexGuard<'_, Gate>, deadline: Instant) {
+            while !gate.reached {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                assert!(
+                    !remaining.is_zero(),
+                    "the worker never reached the test gate"
+                );
+                let (next, _) = self
+                    .ready
+                    .wait_timeout(gate, remaining)
+                    .unwrap_or_else(PoisonError::into_inner);
+                gate = next;
+            }
+        }
+
+        fn release(&self) {
+            {
+                let mut gate = self.locked();
+                gate.released = true;
+            }
+            self.ready.notify_all();
+        }
+
+        fn pause_point(&self) {
+            if !self.armed.load(Ordering::SeqCst) {
+                return;
+            }
+            let mut gate = self.locked();
+            if !gate.armed {
+                return;
+            }
+            gate.armed = false;
+            gate.reached = true;
+            self.armed.store(false, Ordering::SeqCst);
+            self.ready.notify_all();
+            self.wait_released(gate);
+        }
+
+        fn wait_released(&self, mut gate: MutexGuard<'_, Gate>) {
+            while !gate.released {
+                gate = self
+                    .ready
+                    .wait(gate)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
+        }
+    }
+
+    static VALIDATION_GATE: OnceLock<Rendezvous> = OnceLock::new();
+    static ROLLOUT_GATE: OnceLock<Rendezvous> = OnceLock::new();
+
+    fn validation() -> &'static Rendezvous {
+        VALIDATION_GATE.get_or_init(Rendezvous::new)
+    }
+
+    fn rollout() -> &'static Rendezvous {
+        ROLLOUT_GATE.get_or_init(Rendezvous::new)
+    }
+
+    pub(super) fn arm_validation() {
+        validation().arm();
+    }
+
+    pub(super) fn wait_until_validation_reached() {
+        validation().wait_until_reached();
+    }
+
+    pub(super) fn release_validation() {
+        validation().release();
+    }
+
+    pub(super) fn validation_pause_point() {
+        validation().pause_point();
+    }
+
+    pub(super) fn arm_rollout() {
+        rollout().arm();
+    }
+
+    pub(super) fn wait_until_rollout_reached() {
+        rollout().wait_until_reached();
+    }
+
+    pub(super) fn release_rollout() {
+        rollout().release();
+    }
+
+    pub(super) fn rollout_wait_point() {
+        rollout().pause_point();
     }
 }
 

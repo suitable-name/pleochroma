@@ -24,7 +24,7 @@
 //! [`FRESNEL_REL_TOLERANCE`]; a branch that cannot reach it is left out, and every lookup that no
 //! branch serves returns `None` so the caller keeps its closed form.
 
-use crate::optics::materials::GemMaterial;
+use crate::{cast::f64_to_f32, optics::materials::GemMaterial};
 
 /// Relative error the build requires of the interpolated `A` and `B`.
 ///
@@ -199,10 +199,8 @@ impl FresnelBranch {
     }
 
     /// Samples the exact `(A, B)` on the node grid.
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "the f64 node values are rounded to f32 on purpose"
-    )]
+    ///
+    /// The f64 node values are rounded to f32 on purpose.
     fn fill(side: FresnelSide, range: (f32, f32), cells: (usize, usize)) -> Self {
         let (n_lo, n_hi) = range;
         let (index_cells, key_cells) = cells;
@@ -212,8 +210,8 @@ impl FresnelBranch {
             let n = f64::from(n_lo) + span * j as f64 / index_cells as f64;
             for i in 0..=key_cells {
                 let (a, b) = exact_ab(side, n, i as f64 / key_cells as f64);
-                values.push(a as f32);
-                values.push(b as f32);
+                values.push(f64_to_f32(a));
+                values.push(f64_to_f32(b));
             }
         }
         Self {
@@ -229,22 +227,18 @@ impl FresnelBranch {
     }
 
     /// The glass index at `position` cells from `n_lo`, rounded to `f32`.
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "the probe point is rounded to f32, the precision the lookup takes"
-    )]
+    ///
+    /// The probe point is rounded to f32, the precision the lookup takes.
     fn index_at(&self, position: f64) -> f32 {
         let span = f64::from(self.n_hi) - f64::from(self.n_lo);
-        (f64::from(self.n_lo) + span * position / self.index_cells as f64) as f32
+        f64_to_f32(f64::from(self.n_lo) + span * position / self.index_cells as f64)
     }
 
     /// The key at `position` cells from zero, rounded to `f32`.
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "the probe point is rounded to f32, the precision the lookup takes"
-    )]
+    ///
+    /// The probe point is rounded to f32, the precision the lookup takes.
     fn key_at(&self, position: f64) -> f32 {
-        (position / self.key_cells as f64) as f32
+        f64_to_f32(position / self.key_cells as f64)
     }
 
     /// The larger relative error of the interpolated `A` and `B` against the exact values at one
@@ -262,10 +256,8 @@ impl FresnelBranch {
     /// The worst relative error along each axis, `(key, index)`: interior points of the key cells
     /// on every index node, and interior points of the index cells on every key node. On a node
     /// line the bilinear interpolation reduces to one dimension.
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "the error is reported as f32"
-    )]
+    ///
+    /// The error is reported as f32.
     fn axis_errors(&self) -> (f32, f32) {
         let mut worst_key = 0.0f64;
         let mut worst_index = 0.0f64;
@@ -286,15 +278,13 @@ impl FresnelBranch {
                 }
             }
         }
-        (worst_key as f32, worst_index as f32)
+        (f64_to_f32(worst_key), f64_to_f32(worst_index))
     }
 
     /// The worst relative error of the lookup against the exact `(A, B)` over interior points of
     /// every cell (the quarter, half and three-quarter points in each direction).
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "the error is reported as f32"
-    )]
+    ///
+    /// The error is reported as f32.
     fn measure(&self) -> f32 {
         let mut worst = 0.0f64;
         for j in 0..self.index_cells {
@@ -308,7 +298,7 @@ impl FresnelBranch {
                 }
             }
         }
-        worst as f32
+        f64_to_f32(worst)
     }
 
     /// The bilinear interpolation of `(A, B)` at glass index `n` and key `u`, or `None` outside

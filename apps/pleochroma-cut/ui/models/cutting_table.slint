@@ -1,25 +1,42 @@
 import { AngleItem } from "../types.slint";
+import { CmWheelMark, CmWheelScale } from "cutting_mode.slint";
 
-// One question the library's cutting-instructions table asks Rust, for its keyboard cursor. The
-// table (`components/cutting_table.slint`) hides the rows a Pavilion or Crown filter leaves out,
-// and Slint has no loop to find the next row that is still shown. The rule and its tests are in
-// Rust: `gui::library::detail::row_cursor`.
+// The index wheel of one step, as `CmIndexWheel` draws it; all empty when no index can be read.
+export struct CtWheel { caption: string, minor: string, major: string, spokes: string, marks: [CmWheelMark], numbers: [CmWheelScale] }
+
+// What the Cutting Instructions list (`components/cutting_table.slint`) asks Rust and hands to
+// it: the keyboard cursor, the counts behind the filter, the index chips, copying, and opening a
+// step's tier. Slint has no loop over a list. Rust: `gui::library::detail::row_cursor`,
+// `gui::library::clipboard`.
 export global CuttingTableModel {
-    // The `order_idx` the cursor moves to. In this order: the table's rows, the `order_idx` the
-    // cursor is on now (-1 for none), how far to move (1 = down, -1 = up, a very large number
+    // The position in the list the cursor moves to. In this order: the table's rows, the position
+    // the cursor is on now (-1 for none), how far to move (1 = down, -1 = up, a very large number
     // = End, a very large negative number = Home), and the filter (0 = All, 1 = Pavilion,
     // 2 = Crown). Stops at the first and last shown row. -1 when no row is shown.
+    // Rust reads the rows with `tracked_rows`, so a binding follows a row that changes in place.
     pure callback step_row([AngleItem], int, int, int) -> int;
 
-    // --- R3D: the page works on the rows it shows (the open design as edited, or the library's). ---
-    // How many of the rows the filter (0 All, 1 Pavilion, 2 Crown) shows. Same rule as
-    // `LibraryModel.filtered_row_count`, over the rows given.
+    // How many of the rows the filter (0 All, 1 Pavilion, 2 Crown) shows.
+    // Rust reads the rows with `tracked_rows`, so a binding follows a row that changes in place.
     pure callback count_rows([AngleItem], int) -> int;
-    // A row's index text split into its indices (`"4, 56, 64"` -> `["4", "56", "64"]`), for chips.
+    // The indices of the row's `index_list`, one each, for chips.
     pure callback split_indices(string) -> [string];
+    // Whether the row's `index_list` is shown as one text that elides, not as chips (`CtChip`, 5px
+    // apart): 16 or more indices, chips that do not fit, or no index. In this order: the row's
+    // `index_list`, the room the chips have, and their font size.
+    pure callback shown_as_text(string, length, length) -> bool;
+    // How many chips of this `index_list` stand side by side in the room given, at this font size;
+    // 0 for an empty list and when one chip alone is wider than the room.
+    pure callback chip_columns(string, length, length) -> int;
+    // The wheel for a row's `index_list` on a gear of so many teeth.
+    pure callback wheel_of(string, int) -> CtWheel;
+    // Whether a row of this side (`AngleItem.side`) shows under this filter (0 All, 1 Pavilion,
+    // 2 Crown).
+    pure callback row_shown(int, int) -> bool;
     // Copy the whole table as text, or one row (by its position in the list), to the clipboard.
     callback copy_rows([AngleItem]);
     callback copy_row_of([AngleItem], int);
-    // A click on a step's note: select the tier with this code and show the Tiers tab of the Design place.
-    callback open_tier(string);
+    // Selects the tier at this place of `EditorModel.tiers` (`AngleItem.table_row`) and shows it in
+    // the Design place.
+    callback open_tier(int);
 }

@@ -1,6 +1,6 @@
 //! Walks of the lessons in `tiers/series.rs`.
 
-use super::{Sim, act, read, walk};
+use super::{Sim, act, guide_named, read, walk};
 use crate::loading::eval_number;
 use pleochroma::geometry::meet_solver::MeetConstraint;
 
@@ -16,6 +16,15 @@ fn ladder(sim: &mut Sim, linked: bool) {
     };
     let made = made.expect("the ladder generates");
     assert_eq!(made.added, 3);
+}
+
+/// Mirrors the tier called `name` with `suffix`, as the Steps / Mirror form does.
+fn mirror(sim: &mut Sim, name: &str, suffix: &str) {
+    let row = sim.row(name);
+    sim.session
+        .mirror_tier_to_other_block(row, suffix)
+        .expect("the tier mirrors")
+        .expect("the tier exists");
 }
 
 #[test]
@@ -81,6 +90,33 @@ fn mirroring_copies_a_tier_to_the_other_block() {
         sim.session.design.tiers.len(),
         6,
         "two copies were appended"
+    );
+}
+
+/// Mirroring the wrong row first leaves a pavilion tier at 34.5, but the second step waits
+/// for the copy of Crown Main itself (`Crown_Mainb`): only the named copies finish the steps.
+#[test]
+fn mirroring_the_wrong_row_first_does_not_finish_the_second_step() {
+    let guide = guide_named("tiers-mirror-to-other-block");
+    let mut sim = Sim::start(&guide.starting_state);
+    mirror(&mut sim, "Crown Main", "'");
+    assert!(
+        !sim.met(&guide.steps[1].goal),
+        "a copy of another row does not finish the second step"
+    );
+    assert!(
+        !sim.met(&guide.steps[0].goal),
+        "the copy of Pavilion Main is still missing"
+    );
+    mirror(&mut sim, "Pavilion Main", "'");
+    assert!(
+        sim.met(&guide.steps[0].goal),
+        "the copy of Pavilion Main finishes the first step"
+    );
+    mirror(&mut sim, "Crown Main", "b");
+    assert!(
+        sim.met(&guide.steps[1].goal),
+        "the copy Crown_Mainb finishes the second step"
     );
 }
 

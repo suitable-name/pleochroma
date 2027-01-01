@@ -18,9 +18,10 @@
 //! `build.rs`, so builds of the same release pair across platforms and checkouts. That
 //! guarantee rests on a release-process promise ("bump the version whenever anything
 //! under `src/` that affects a traced sample changes"). [`pleochroma::SOURCE_HASH`] is a
-//! content hash of the `pleochroma` source tree; it is carried in `HELLO` and `WELCOME`
-//! and is never a reason to refuse, so builds of the same version from different
-//! machines pair normally (a test pins that).
+//! content hash of the files the `pleochroma` build reads (its compiled sources and the data
+//! and shader files they pull in), so the same source built on two machines hashes the same;
+//! it is carried in `HELLO` and `WELCOME` and is never a reason to refuse, so builds of the
+//! same version from different machines pair normally (a test pins that).
 //!
 //! When both source hashes are known and differ, the two peers run the same version from
 //! different source (two checkouts on different commits). [`verify_compatible`] still
@@ -136,13 +137,19 @@ pub fn local_hello_zoning() -> Hello {
 /// Builds this process's `HELLO` as a render worker joining a coordinator.
 ///
 /// Like [`local_hello`] but with role [`crate::messages::PeerRole::Worker`] and the
-/// worker's own `capability`. Only compiled under this crate's `render` feature.
+/// worker's own `capability`, and `batch_credits` set to the batch credits the worker's
+/// session admits (0 when it takes no batches). Only compiled under this crate's `render`
+/// feature.
 #[cfg(feature = "render")]
 #[must_use]
-pub fn local_worker_hello(capability: crate::messages::RenderCapability) -> Hello {
+pub fn local_worker_hello(
+    capability: crate::messages::RenderCapability,
+    batch_credits: u16,
+) -> Hello {
     Hello {
         role: crate::messages::PeerRole::Worker,
         capability: Some(capability),
+        batch_credits,
         ..local_hello()
     }
 }
@@ -363,6 +370,25 @@ mod tests {
         assert!(verify_compatible(&hello, &hello).is_ok());
     }
 
+    #[cfg(feature = "render")]
+    #[test]
+    fn local_worker_hello_reports_the_given_credits() {
+        let capability = crate::messages::RenderCapability {
+            backend: crate::messages::Backend::Cpu { threads: 4 },
+            max_pixels: 1_000_000,
+            min_cadence_ms: 100,
+            hdr: false,
+        };
+        for credits in [0_u16, 1, 12, u16::MAX] {
+            let hello = local_worker_hello(capability.clone(), credits);
+            assert_eq!(hello.batch_credits, credits);
+            assert_eq!(hello.role, crate::messages::PeerRole::Worker);
+            assert_eq!(hello.capability, Some(capability.clone()));
+        }
+        assert_eq!(local_hello().batch_credits, 0);
+        assert_eq!(local_hello_zoning().batch_credits, 0);
+    }
+
     /// A [`Hello`] with an unknown `source_hash`, so the `build_hash` alone drives the
     /// outcome (the `source_hash` is never compared).
     fn hello(protocol_version: u16, build_hash: [u8; 8]) -> Hello {
@@ -402,10 +428,6 @@ mod tests {
     #[test]
     fn a_peer_advertising_the_previous_protocol_version_is_refused() {
         let current = crate::messages::PROTOCOL_VERSION;
-        assert_eq!(
-            current, 47,
-            "update this pinned value if PROTOCOL_VERSION moves again"
-        );
         let local = hello(current, [1; 8]);
         let remote = hello(current - 1, [1; 8]);
         assert_eq!(
@@ -431,19 +453,20 @@ mod tests {
                 "{message}"
             );
             assert!(
-                message.contains("v36") && message.contains("v47"),
+                message.contains("v36")
+                    && message.contains(&format!("v{}", crate::messages::PROTOCOL_VERSION)),
                 "{message}"
             );
         }
     }
 
-    /// Each of protocol versions 37 to 44 changes a layout or a meaning that the current build
-    /// relies on, so each is refused with the version-mismatch message, naming both versions,
-    /// whichever side is older.
+    /// Each of protocol versions 37 to 48 changes a layout or a meaning that the current build
+    /// relies on, so each is refused with the
+    /// version-mismatch message, naming both versions, whichever side is older.
     #[test]
-    fn a_v37_to_v44_peer_is_refused_with_the_version_mismatch_message() {
+    fn a_v37_to_v48_peer_is_refused_with_the_version_mismatch_message() {
         let current = hello(crate::messages::PROTOCOL_VERSION, [1; 8]);
-        for version in [37, 38, 39, 40, 41, 42, 43, 44] {
+        for version in 37..crate::messages::PROTOCOL_VERSION {
             let old = hello(version, [1; 8]);
             for (local, remote) in [(&current, &old), (&old, &current)] {
                 let refusal = verify_compatible(local, remote).unwrap_err();
@@ -453,7 +476,8 @@ mod tests {
                     "{message}"
                 );
                 assert!(
-                    message.contains(&format!("v{version}")) && message.contains("v47"),
+                    message.contains(&format!("v{version}"))
+                        && message.contains(&format!("v{}", crate::messages::PROTOCOL_VERSION)),
                     "{message}"
                 );
             }
@@ -496,11 +520,13 @@ mod tests {
         assert!(verify_compatible(&local, &local).is_ok());
     }
 
+    /// A differing source hash pairs and is reported by the flag `ConnectionInfo` carries.
     #[test]
     fn mismatched_source_hash_is_ignored_when_build_hash_matches() {
         let local = Hello::viewer(1, [4; 8], [5; 8]);
         let remote = Hello::viewer(1, [4; 8], [6; 8]);
         assert!(verify_compatible(&local, &remote).is_ok());
+        assert!(source_hashes_differ(&local, &remote));
     }
 
     /// The flag front ends show: both source hashes known and different.
@@ -564,6 +590,72 @@ mod tests {
             message.contains(&local) && message.contains("v13"),
             "{message}"
         );
+    }
+
+    /// The exact v47 `HELLO` layout: the fields of the current `Hello` in order, without the
+    /// trailing `batch_credits` that protocol 48 appended.
+    #[derive(serde::Serialize)]
+    struct HelloV47 {
+        protocol_version: u16,
+        build_hash: [u8; 8],
+        source_hash: [u8; 8],
+        role: crate::messages::PeerRole,
+        capability: Option<crate::messages::RenderCapability>,
+        accept_encodings: Vec<crate::messages::PayloadEncoding>,
+    }
+
+    /// The `HELLO` a 0.12.4 worker or viewer (protocol 47, the last release) really sends does
+    /// not decode as the current `Hello`; `decode_hello` reports a version mismatch naming both
+    /// versions.
+    #[test]
+    fn decode_hello_reports_a_protocol_47_hello_as_a_version_mismatch() {
+        let v47 = postcard::to_allocvec(&HelloV47 {
+            protocol_version: 47,
+            build_hash: [1; 8],
+            source_hash: [2; 8],
+            role: crate::messages::PeerRole::Viewer,
+            capability: None,
+            accept_encodings: vec![crate::messages::PayloadEncoding::Raw],
+        })
+        .unwrap();
+        assert!(postcard::from_bytes::<Hello>(&v47).is_err());
+        let err = decode_hello(&v47).unwrap_err();
+        let HelloReadError::Incompatible(incompatible) = err else {
+            panic!("expected a version mismatch, got {err:?}");
+        };
+        assert_eq!(
+            incompatible,
+            Incompatible::ProtocolVersionMismatch {
+                local: crate::messages::PROTOCOL_VERSION,
+                remote: 47
+            }
+        );
+        let message = incompatible.to_string();
+        let local = format!("v{}", crate::messages::PROTOCOL_VERSION);
+        assert!(
+            message.contains(&local) && message.contains("v47"),
+            "{message}"
+        );
+    }
+
+    /// A viewer or worker on the previous protocol, and one on protocol 49 (before the
+    /// single-reply tags), are refused by every server that reads its `HELLO` here, with the
+    /// version error naming both versions.
+    #[test]
+    fn decode_hello_refuses_an_older_protocol_hello_with_the_version_error() {
+        let local = crate::messages::PROTOCOL_VERSION;
+        for remote in [local - 1, 49] {
+            let bytes = postcard::to_allocvec(&hello(remote, [3; 8])).unwrap();
+            assert!(
+                matches!(
+                    decode_hello(&bytes),
+                    Err(HelloReadError::Incompatible(
+                        Incompatible::ProtocolVersionMismatch { local: l, remote: r }
+                    )) if l == local && r == remote
+                ),
+                "protocol {remote}"
+            );
+        }
     }
 
     #[test]

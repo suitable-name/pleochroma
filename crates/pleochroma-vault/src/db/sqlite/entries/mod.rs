@@ -5,10 +5,13 @@
 //!   children) in one transaction.
 //! - [`read`]: loading a full design record back out, for local and remote-metadata
 //!   callers.
+//! - `concave_repair`: the one-time repair of designs stored without their concave tiers.
 //! - [`edit`]: the small, targeted mutations a cutter can make to an already-imported
 //!   design (rename, hand-corrected metadata, provenance, ignore, delete).
+//! - `lookups`: single values of one design or one attachment.
 //! - [`import`]: an import written in one transaction (entry, detail and the row state of its
 //!   extras), and the lookup of a local file name.
+//! - `patch`: the write of single metadata fields, marked as edited by hand.
 
 use super::Database;
 use crate::model::{detail::FacetingDiagramDetail, entry::FacetingDiagramEntry};
@@ -16,10 +19,21 @@ use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, params};
 use tracing::debug;
 
+mod concave_repair;
 mod detail;
 mod edit;
 mod import;
+mod lookups;
+mod patch;
 mod read;
+pub(super) use read::real_column_text;
+mod snapshot;
+
+#[cfg(test)]
+pub(in crate::db::sqlite) use import::{FAMILY_SQL, NAME_SQL};
+pub use concave_repair::ConcaveRows;
+pub use import::{FamilyGuard, FamilyRow, ImportEffect, ImportWrite, StoredImport};
+pub use snapshot::DesignSnapshot;
 
 /// The error an edit of one design returns when no `diagram_entries` row has the id.
 ///
@@ -38,6 +52,25 @@ impl std::fmt::Display for EntryNotFound {
 }
 
 impl std::error::Error for EntryNotFound {}
+
+/// The error a metadata edit returns when the design exists but has no `diagram_details` row
+/// (an entry that was saved without a detail).
+///
+/// A caller tells it from a database failure with `error.downcast_ref::<DetailRowNotFound>()`;
+/// the message is the text of the error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DetailRowNotFound {
+    /// The entry whose detail row is missing.
+    pub entry_id: i64,
+}
+
+impl std::fmt::Display for DetailRowNotFound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "No diagram detail row for entry_id {}.", self.entry_id)
+    }
+}
+
+impl std::error::Error for DetailRowNotFound {}
 
 impl Database {
     /// Saves a diagram entry tagged with `source_id`.
@@ -222,6 +255,25 @@ impl Database {
             .optional()
             .with_context(|| format!("Failed to look up diagram entry for url: {url}"))
     }
+}
+
+/// Moves `entry_id`'s revision stamp (`diagram_entries.updated_at`) strictly upward, on `conn`,
+/// which must be inside the transaction that writes the data the stamp stands for.
+///
+/// For the side-table writes whose data a `DesignRecord` carries (the frosting, the preview
+/// material): a token taken before such a write must not validate after it, so the write and the
+/// bump commit together.
+///
+/// # Errors
+///
+/// Returns an error if the `UPDATE` fails.
+pub(in crate::db::sqlite) fn bump_entry_stamp(conn: &Connection, entry_id: i64) -> Result<()> {
+    conn.execute(
+        "UPDATE diagram_entries SET updated_at = MAX(?1, COALESCE(updated_at, 0) + 1) WHERE id = ?2",
+        params![unix_now(), entry_id],
+    )
+    .with_context(|| format!("Failed to move the revision stamp of entry_id: {entry_id}"))?;
+    Ok(())
 }
 
 /// The current time as Unix seconds, for `diagram_entries.created_at`/`updated_at`.

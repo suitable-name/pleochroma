@@ -101,7 +101,12 @@ fn a_turn_about_the_girdle_outline_is_granted_the_travel_it_implies() {
     let error = baseline
         .validate(&grown, PreservationPolicy::RETARGET)
         .unwrap_err();
-    assert!(error.to_string().contains("girdle radius"), "{error}");
+    assert!(matches!(error, PreservationViolation::GirdleGauge { .. }));
+    // This octahedron's radius is 1 and its original extent is sqrt(2).
+    assert_eq!(
+        error.to_string(),
+        "The candidate moves the girdle gauge: the girdle radius moved by 2.1213 % of the stone."
+    );
 }
 
 #[test]
@@ -330,7 +335,18 @@ fn the_projection_judges_by_the_request_it_is_given() {
     let error =
         project_preserved_design(&design, &turned, &options(Some(request.as_slice())), None)
             .expect_err("a state turned further than its request is not granted the difference");
-    assert!(error.to_string().contains("permitted change"), "{error}");
+    assert_eq!(
+        error,
+        PreservationViolation::ProjectionFailed {
+            stage: "line search (no improving bounded correction)".into(),
+            reason: Box::new(PreservationViolation::ShapeLimit),
+        }
+    );
+    assert_eq!(
+        error.to_string(),
+        "Meet-preserving projection stopped during line search (no improving bounded correction). \
+         Candidate geometry check: The candidate exceeds the permitted change to the original shape."
+    );
     // A request that asks for the full turn grants it.
     let full = tangent_changes(&design, &turned);
     let granted = project_preserved_design(&design, &turned, &options(Some(full.as_slice())), None)

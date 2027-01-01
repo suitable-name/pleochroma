@@ -10,7 +10,7 @@
 //! numbers agree bit for bit.
 
 use super::{
-    shaped::parallel::{even_chunks, run_lanes},
+    parallel::{even_chunks, run_lanes},
     types::{CandidateDesign, PlanProgress, PlanSettings, RoughBlock},
 };
 
@@ -262,13 +262,16 @@ pub fn choose_grid(rough: &RoughBlock, settings: &PlanSettings) -> Grid {
     let usable = usable_rough(rough, settings.skin_mm);
     let geomean = cube_root(usable[0] * usable[1] * usable[2]);
     let per_axis = UNITS_PER_AXIS;
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "the rounded value is a non-negative length ratio and is clamped to 8..=48 immediately"
-    )]
     let cells = if geomean > 0.0 {
-        usable.map(|r| ((per_axis * r / geomean).round() as usize).clamp(8, 48))
+        usable.map(|r| {
+            // The rounded ratio clamped to 8..=48: the first count in that range that is not
+            // below it. A NaN (no count qualifies) takes the floor, as a saturating cast would.
+            let target = (per_axis * r / geomean).round();
+            let count = (8..=48_u8)
+                .find(|&n| f64::from(n) >= target)
+                .unwrap_or_else(|| if target.is_nan() { 8 } else { 48 });
+            usize::from(count)
+        })
     } else {
         [8usize; 3]
     };
@@ -372,7 +375,9 @@ pub fn build_piece_table_lanes(
             Some(part)
         },
         on_progress,
-    )?;
+    )
+    // A lane thread the system refused was reported to `on_progress` by `run_lanes`.
+    .ok()?;
     let total = nx * ny * nz;
     let mut table = PieceTable {
         cells: grid.cells,

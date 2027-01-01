@@ -6,7 +6,7 @@
 # source: Caltech Mineral Spectroscopy Server (G. R. Rossman), http://minerals.gps.caltech.edu/FILES/Visible/Beryl/beryl_226.a; downloaded 2026-10-27; wavelengths sorted ascending, duplicate wavelengths dropped, rows above 1300 nm dropped, values unchanged
 # caltech_header: Beryl, GRR226, yellow crystal from Caltech working collection, loc. unknown | 3.948 mm, E perp c
 # license: Caltech Mineral Spectroscopy Server, CC BY-NC 4.0 (home page https://minerals.gps.caltech.edu/, DOI 10.7907/jywr-qq57); attribution: G. R. Rossman, Caltech
-# note: sparse digitised trace (72 and 101 rows between 380 and 1300 nm); the two files start at different wavelengths (o-ray 358.7 nm, e-ray 387.5 nm); written by research lane R2 of the color variants campaign (docs/color_variants/R2_beryl_topaz_tourmaline_andalusite.md)
+# note: Retained E perpendicular c rows: 93 full; 88 in [380, 1300] nm inclusive. Upstream full count unverified. Prior local 380–1300 nm note quoted 72 parallel and 101 perpendicular. The two files start at different wavelengths (o-ray 358.7 nm, e-ray 387.5 nm); written by research lane R2 of the color variants campaign (docs/color_variants/R2_beryl_topaz_tourmaline_andalusite.md)
 lambda_nm,A
 358.70,1.21850
 365.40,1.11270

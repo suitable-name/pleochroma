@@ -1,30 +1,311 @@
-import { ComboBox, LineEdit } from "std-widgets.slint";
+import { ComboBox } from "std-widgets.slint";
 import { Theme } from "../../theme.slint";
 import { ViewportModel } from "../../models/viewport.slint";
-import { EditorModel } from "../../models/editor.slint";
-import { ColorVariantsModel } from "../../models/color_variants.slint";
+import { ColorVariantsModel, ColorVariantRow } from "../../models/color_variants.slint";
+import { LiveText } from "../live_text.slint";
 import { TipButton } from "../compact_controls.slint";
 import { TipBox, FieldCaption } from "../tip_box.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
+import { InlineEdit } from "@pleochroma-kit/components/kit/inline_edit.slint";
+
+// One row of the list. The rename field and the delete question of a saved variant stand in its
+// own row, in place of its buttons.
+component VariantRow inherits Rectangle {
+    in property <ColorVariantRow> variant;
+    // Raised by the section when the library refused the name typed here.
+    in property <int> refused_count;
+    // The button of this row that takes the keyboard back when it is built again.
+    in property <bool> takes_rename;
+    in property <bool> takes_delete;
+    // The flag of each says whether the keyboard is in the prompt.
+    callback ask_rename(string, bool);
+    callback ask_delete();
+    callback closed(bool);
+    callback prompt_opened();
+    callback keyboard_taken();
+
+    property <bool> mine: root.variant.key != "" && ColorVariantsModel.prompt_key == root.variant.key;
+    property <bool> renaming: root.mine && !ColorVariantsModel.prompt_deletes;
+    property <bool> deleting: root.mine && ColorVariantsModel.prompt_deletes;
+    property <bool> waits: ColorVariantsModel.prompt_key != "" || ColorVariantsModel.saving;
+    property <string> typed;
+    // Whether the rename field has the keyboard.
+    property <bool> field_held: true;
+
+    function open_prompt(deletes: bool) {
+        root.prompt_opened();
+        ColorVariantsModel.prompt_deletes = deletes;
+        ColorVariantsModel.prompt_token = root.variant.edit_token;
+        // Last: the row reads the two above once it is the prompt's.
+        ColorVariantsModel.prompt_key = root.variant.key;
+    }
+
+    background: Theme.surface-sunken;
+    border-radius: Theme.radius-sm;
+    border-width: 1px;
+    border-color: Theme.border-dialog;
+    height: row_layout.preferred-height + 8px;
+
+    row_layout := HorizontalLayout {
+        padding: 4px;
+        spacing: 8px;
+
+        // The face-up color; its tooltip names the color of each direction.
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 24px;
+                height: 24px;
+                border-radius: 3px;
+                border-width: 1px;
+                border-color: Theme.border-dialog;
+                background: root.variant.swatch;
+                accessible-role: AccessibleRole.image;
+                accessible-label: "Color of " + root.variant.label;
+                Tooltip { TooltipText { text: @markdown("\{root.variant.tip}"); } }
+            }
+        }
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            if !root.renaming: Text {
+                text: root.variant.label;
+                font-size: 11px;
+                color: Theme.text-primary;
+                overflow: elide;
+                accessible-role: AccessibleRole.text;
+            }
+            if root.renaming: Rectangle {
+                property <int> refused: root.refused_count;
+                property <bool> focused: name_edit.has_focus;
+                changed refused => { name_edit.reopen(); }
+                changed focused => { root.field_held = self.focused; }
+                height: name_edit.preferred-height;
+                name_edit := InlineEdit {
+                    width: 100%;
+                    height: 100%;
+                    initial: root.variant.label;
+                    label: "New Variant Name";
+                    placeholder: "Variant Name";
+                    hint: "The new name of this saved variant. Enter keeps it, Escape keeps the old one.";
+                    edited(text) => { root.typed = text; }
+                    // A prompt that a button already closed takes nothing from its field.
+                    committed(text) => {
+                        if root.renaming {
+                            root.ask_rename(text, name_edit.has_focus);
+                        }
+                    }
+                    cancelled => {
+                        if root.renaming {
+                            root.closed(name_edit.has_focus);
+                        }
+                    }
+                }
+            }
+            Text {
+                text: root.variant.detail;
+                font-size: 9px;
+                color: Theme.text-muted;
+                overflow: elide;
+                accessible-role: AccessibleRole.text;
+            }
+        }
+        // Built in and an estimate: said in the row, with the source in the tooltip.
+        if root.variant.estimated: VerticalLayout {
+            alignment: center;
+            Rectangle {
+                background: Theme.surface-info;
+                border-radius: Theme.radius-sm;
+                width: estimated_text.preferred-width + 12px;
+                height: 18px;
+                accessible-role: AccessibleRole.text;
+                accessible-label: "Estimated color. " + root.variant.tip;
+                Tooltip { TooltipText { text: @markdown("\{root.variant.tip}"); } }
+                estimated_text := Text {
+                    text: "Estimated";
+                    font-size: 9px;
+                    color: Theme.text-primary;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+        }
+
+        if root.renaming: TipButton {
+            enabled: root.typed != "" && !ColorVariantsModel.saving;
+            text: "Save";
+            hint: "Keep the new name.";
+            primary: true;
+            clicked => {
+                if root.typed == root.variant.label {
+                    root.closed(root.field_held);
+                } else {
+                    root.ask_rename(root.typed, root.field_held);
+                }
+            }
+        }
+        if root.renaming: TipButton {
+            text: "Cancel";
+            hint: "Close this rename prompt.";
+            clicked => { root.closed(root.field_held); }
+        }
+        if root.deleting: FocusScope {
+            focus-on-click: false;
+            focus-on-tab-navigation: false;
+            key-pressed(event) => {
+                if event.text == Key.Escape {
+                    root.closed(true);
+                    return accept;
+                }
+                return reject;
+            }
+
+            HorizontalLayout {
+                spacing: 8px;
+                Text {
+                    width: 130px;
+                    text: "Delete this variant for good?";
+                    font-size: 10px;
+                    color: Theme.danger;
+                    wrap: word-wrap;
+                    vertical-alignment: center;
+                    accessible-role: AccessibleRole.text;
+                }
+                TipButton {
+                    text: "Delete";
+                    hint: "Remove this saved variant for good. Designs that use it keep their own copy of its color.";
+                    primary: true;
+                    enabled: !ColorVariantsModel.saving;
+                    clicked => { root.ask_delete(); }
+                }
+                // The safe answer has the keyboard, so Enter cannot delete.
+                TipButton {
+                    text: "Keep";
+                    hint: "Close this question and keep the variant.";
+                    init => { self.focus(); }
+                    clicked => { root.closed(true); }
+                }
+            }
+        }
+
+        if root.variant.edit_token != "" && !root.mine: TipButton {
+            enabled: !root.waits;
+            text: "Rename";
+            hint: "Give this saved variant another name. Designs that use it keep their color.";
+            reason: ColorVariantsModel.saving ? "Wait until the library has stored the change." : "Finish the open rename or delete first.";
+            init => {
+                if root.takes_rename {
+                    self.focus();
+                    root.keyboard_taken();
+                }
+            }
+            clicked => {
+                root.typed = root.variant.label;
+                root.field_held = true;
+                root.open_prompt(false);
+            }
+        }
+        if !root.mine: TipButton {
+            text: "Duplicate";
+            hint: "Save an editable copy of this variant under a new name. A copy of a built-in variant is a saved variant of yours.";
+            // The names that are taken are not known before the saved variants are read.
+            enabled: !ColorVariantsModel.saving && !ColorVariantsModel.reading;
+            clicked => { ColorVariantsModel.duplicate_requested(root.variant.key); }
+        }
+        if root.variant.edit_token != "" && !root.mine: TipButton {
+            enabled: !root.waits;
+            text: "Delete";
+            hint: "Remove this saved variant. Designs that use it keep their own copy of its color.";
+            reason: ColorVariantsModel.saving ? "Wait until the library has stored the change." : "Finish the open rename or delete first.";
+            init => {
+                if root.takes_delete {
+                    self.focus();
+                    root.keyboard_taken();
+                }
+            }
+            clicked => { root.open_prompt(true); }
+        }
+    }
+}
 
 // The Color Variants area of the Gem Material Editor: the named colors of one material. The ones
 // that ship with the program are read-only and say where their numbers come from ("Estimated"
-// when they are an estimate, not a fit to measured spectra); the cutter's saved colors can be
+// when they are an estimate, not a fit to measured spectra); the cutter's saved variants can be
 // renamed and deleted. Duplicate makes an editable saved copy of any row. A design that picked a
 // variant keeps its own copy of the color, so deleting a saved variant never changes a design.
 // All state is `ColorVariantsModel` (`gui::optics::color_variants_section`).
 export component MaterialColorVariantsSection inherits VerticalLayout {
-    // The saved row being renamed (-1: none) and the name typed for it.
-    property <int> renaming: -1;
-    property <string> rename_text: "";
-    // The saved row whose deletion waits for a second click (-1: none).
-    property <int> confirming: -1;
-
+    // Raised when the library refused a name: the field of its row may be ended again.
+    property <int> refused_count: 0;
+    // A rename or a delete was asked and is not answered yet, at this count of stored ones.
+    property <bool> asked: false;
+    property <int> asked_at: 0;
+    property <bool> saving: ColorVariantsModel.saving;
+    // The row and button that take the keyboard back after a prompt closes.
+    property <string> return_to: "";
+    property <bool> return_to_delete: false;
+    // Whether the keyboard was in the prompt when it was answered.
+    property <bool> held: false;
     spacing: 6px;
 
+    changed saving => {
+        if !root.saving {
+            root.answered();
+        }
+    }
+
+    function close_prompt() {
+        if root.held {
+            root.return_to = ColorVariantsModel.prompt_key;
+            root.return_to_delete = ColorVariantsModel.prompt_deletes;
+        }
+        ColorVariantsModel.prompt_key = "";
+    }
+
+    // The library has answered a rename or a delete: a stored one closes the prompt, a refused
+    // name can be corrected.
+    function answered() {
+        if !root.asked {
+            return;
+        }
+        root.asked = false;
+        if ColorVariantsModel.edits_done != root.asked_at {
+            root.close_prompt();
+            return;
+        }
+        if ColorVariantsModel.prompt_key != "" && !ColorVariantsModel.prompt_deletes {
+            root.refused_count += 1;
+        }
+    }
+
+    // A stale target is refused at once and `saving` never changes, so it is answered here.
+    function ask_rename(name: string, keyboard_in_prompt: bool) {
+        root.held = keyboard_in_prompt;
+        root.asked_at = ColorVariantsModel.edits_done;
+        root.asked = true;
+        ColorVariantsModel.rename_requested(ColorVariantsModel.prompt_key, ColorVariantsModel.prompt_token, name);
+        if !ColorVariantsModel.saving {
+            root.answered();
+        }
+    }
+
+    function ask_delete() {
+        root.held = true;
+        root.asked_at = ColorVariantsModel.edits_done;
+        root.asked = true;
+        ColorVariantsModel.delete_requested(ColorVariantsModel.prompt_key, ColorVariantsModel.prompt_token);
+        if !ColorVariantsModel.saving {
+            root.answered();
+        }
+    }
+
     // The section opens on the material the live render shows (the one the dialog was opened for:
-    // its name field is filled from the same selection). The combo below picks any other.
+    // its name field is filled from the same selection). The combo below picks any other. The
+    // model outlives the dialog, so a prompt left open is closed.
     init => {
-        ColorVariantsModel.opened(ViewportModel.material_options[ViewportModel.selected_material_index]);
+        ColorVariantsModel.prompt_key = "";
+        ColorVariantsModel.opened(ViewportModel.view_material_name);
     }
 
     Text {
@@ -56,163 +337,32 @@ export component MaterialColorVariantsSection inherits VerticalLayout {
                 model: ColorVariantsModel.materials;
                 current-index <=> ColorVariantsModel.material_index;
                 accessible-label: "Material of the Color Variants";
-                selected => {
-                    root.renaming = -1;
-                    root.confirming = -1;
-                    ColorVariantsModel.material_selected(self.current-index);
-                }
+                selected => { ColorVariantsModel.material_selected(self.current-index); }
             }
         }
     }
 
-    if ColorVariantsModel.note != "": Text {
+    if ColorVariantsModel.note != "": LiveText {
         text: ColorVariantsModel.note;
+        urgent: ColorVariantsModel.note_urgent;
         font-size: 10px;
         color: Theme.text-muted;
         wrap: word-wrap;
-        accessible-role: AccessibleRole.text;
     }
 
-    for variant[index] in ColorVariantsModel.rows: Rectangle {
-        background: Theme.surface-sunken;
-        border-radius: Theme.radius-sm;
-        border-width: 1px;
-        border-color: Theme.border-dialog;
-        height: row_layout.preferred-height + 8px;
-
-        row_layout := HorizontalLayout {
-            padding: 4px;
-            spacing: 8px;
-
-            // The face-up color; its tooltip names the color of each direction.
-            VerticalLayout {
-                alignment: center;
-                Rectangle {
-                    width: 24px;
-                    height: 24px;
-                    border-radius: 3px;
-                    border-width: 1px;
-                    border-color: Theme.border-dialog;
-                    background: variant.swatch;
-                    accessible-role: AccessibleRole.image;
-                    accessible-label: "Color of " + variant.label;
-                    Tooltip { text: @markdown("\{variant.tip}"); }
-                }
-            }
-
-            if root.renaming != index: VerticalLayout {
-                horizontal-stretch: 1;
-                alignment: center;
-                Text {
-                    text: variant.label;
-                    font-size: 11px;
-                    color: Theme.text-primary;
-                    overflow: elide;
-                    accessible-role: AccessibleRole.text;
-                }
-                Text {
-                    text: variant.detail;
-                    font-size: 9px;
-                    color: Theme.text-muted;
-                    overflow: elide;
-                    accessible-role: AccessibleRole.text;
-                }
-            }
-            if root.renaming == index: TipBox {
-                horizontal-stretch: 1;
-                hint: "The new name of this variant. Enter saves it.";
-                LineEdit {
-                    min-width: 0px;
-                    text <=> root.rename_text;
-                    placeholder-text: "Variant Name";
-                    accessible-label: "New Variant Name";
-                    init => { self.focus(); self.select-all(); }
-                    changed has-focus => { EditorModel.text_focus = self.has-focus; }
-                    accepted => {
-                        if root.rename_text != "" && ColorVariantsModel.rename_requested(index, root.rename_text) {
-                            root.renaming = -1;
-                        }
-                    }
-                }
-            }
-
-            // Built in and an estimate: said in the row, with the source in the tooltip.
-            if variant.estimated: VerticalLayout {
-                alignment: center;
-                Rectangle {
-                    background: Theme.surface-info;
-                    border-radius: Theme.radius-sm;
-                    width: estimated_text.preferred-width + 12px;
-                    height: 18px;
-                    accessible-role: AccessibleRole.text;
-                    accessible-label: "Estimated color. " + variant.tip;
-                    Tooltip { text: @markdown("\{variant.tip}"); }
-                    estimated_text := Text {
-                        text: "Estimated";
-                        font-size: 9px;
-                        color: Theme.text-primary;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                    }
-                }
-            }
-
-            if variant.saved && root.renaming != index && root.confirming != index: TipButton {
-                text: "Rename";
-                hint: "Give this saved variant another name. Designs that use it keep their color.";
-                clicked => {
-                    root.confirming = -1;
-                    root.rename_text = variant.label;
-                    root.renaming = index;
-                }
-            }
-            if root.renaming == index: TipButton {
-                enabled: root.rename_text != "";
-                text: "Save";
-                hint: "Keep the new name.";
-                primary: true;
-                clicked => {
-                    if ColorVariantsModel.rename_requested(index, root.rename_text) {
-                        root.renaming = -1;
-                    }
-                }
-            }
-            if root.renaming == index: TipButton {
-                text: "Cancel";
-                hint: "Keep the old name.";
-                clicked => { root.renaming = -1; }
-            }
-            if root.renaming != index && root.confirming != index: TipButton {
-                text: "Duplicate";
-                hint: "Save an editable copy of this variant under a new name. A copy of a built-in variant is a saved variant of yours.";
-                clicked => { ColorVariantsModel.duplicate_requested(index); }
-            }
-            if variant.saved && root.renaming != index && root.confirming != index: TipButton {
-                text: "Delete";
-                hint: "Remove this saved variant. Designs that use it keep their own copy of its color.";
-                clicked => { root.confirming = index; }
-            }
-            if root.confirming == index: Text {
-                text: "Delete this variant?";
-                font-size: 10px;
-                color: Theme.danger;
-                vertical-alignment: center;
-                accessible-role: AccessibleRole.text;
-            }
-            if root.confirming == index: TipButton {
-                text: "Delete";
-                hint: "Remove this saved variant for good. Designs that use it keep their own copy of its color.";
-                primary: true;
-                clicked => {
-                    root.confirming = -1;
-                    ColorVariantsModel.delete_requested(index);
-                }
-            }
-            if root.confirming == index: TipButton {
-                text: "Keep";
-                hint: "Do not delete the variant.";
-                clicked => { root.confirming = -1; }
-            }
+    for variant in ColorVariantsModel.rows: VariantRow {
+        variant: variant;
+        refused_count: root.refused_count;
+        takes_rename: root.return_to != "" && root.return_to == variant.key && !root.return_to_delete;
+        takes_delete: root.return_to != "" && root.return_to == variant.key && root.return_to_delete;
+        ask_rename(name, keyboard_in_prompt) => { root.ask_rename(name, keyboard_in_prompt); }
+        ask_delete => { root.ask_delete(); }
+        closed(keyboard_in_prompt) => {
+            root.held = keyboard_in_prompt;
+            root.close_prompt();
         }
+        // An old key never takes the keyboard after another prompt was opened.
+        prompt_opened => { root.return_to = ""; }
+        keyboard_taken => { root.return_to = ""; }
     }
 }

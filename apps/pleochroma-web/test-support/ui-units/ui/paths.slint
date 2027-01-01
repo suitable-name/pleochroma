@@ -1,0 +1,17 @@
+// The test window of the page of one design path.
+import { PathDetail } from "../../../ui/editor/path_detail.slint";
+
+export component WebPathDetailUnit inherits Window {
+    // A test sizes the window through these: Slint does not move fixed values.
+    in property <length> unit_width: 700px;
+    in property <length> unit_height: 900px;
+    width: root.unit_width;
+    height: root.unit_height;
+    default-font-family: "FixedTestFont";
+    PathDetail {
+        width: 100%;
+        height: 100%;
+        gallery_w: root.width;
+        gallery_h: root.height;
+    }
+}

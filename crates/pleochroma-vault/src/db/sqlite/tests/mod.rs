@@ -41,6 +41,7 @@
 //!   `diagram_edge_abrasion`) -- round trip, replacing, cascade, migration and backfill.
 //! - [`provenance_migration`]: the `diagram_previews` material size and source columns,
 //!   and the one-off marking of design-file designs' cached results as outdated.
+//! - [`render_job_guarded`]: the writes that look at the rows they write over, and the batches.
 //! - [`render_job_guards`]: the revision, state and type guards on a render job's writes.
 //! - [`render_job_revision_migration`]: the `render_jobs.revision` column, fresh and migrated.
 //! - [`render_job_update`]: the guarded render-job update and its refusals.
@@ -48,21 +49,45 @@
 //! - [`pattern_store`]: the color pattern side tables (material pattern, zoning, presets).
 //! - [`color_variant_store`]: the color variant table.
 //! - [`stone_choice_store`]: the stone choice table (`stone_pose_choice`).
-//! - [`zoning_store`]: the rough-colour and material-zoning side tables.
+//! - [`zoning_store`]: the rough-color and material-zoning side tables.
 //! - [`import_identity`]: the hand-edit and file-field sets of an entry, the one-transaction
 //!   import, and the lookup of a local file name.
-//! - [`saved_rough_plans_replace`]: replacing a saved rough plan by name, in place.
+//! - [`import_store`]: `store_import`, which writes everything of one import in one
+//!   transaction.
+//! - [`unresolved_material`]: the mark of a design without a usable preview material, and the
+//!   one-time removal of stand-in previews.
+//! - [`saved_rough_plans_children`]: the rough color and stone choices of a deleted saved
+//!   rough plan, and the rollback of a failed delete.
+//! - [`inclusion_effects_text`]: the stored inclusion-effects text an older build wrote in
+//!   another form, rewritten when the library is opened for writing.
+//! - [`design_file_storage`]: a stored `.psdd` without the payloads its rows hold -- the save
+//!   chokepoint, the one-time repair of an older library and the `library_repairs` markers.
+//! - [`adopted_mark`]: the `adopted` mark of a material's zones, on a library from before it.
+//! - [`guarded_material`]: the checked writer of everything stored under a material's name.
+//! - [`blob_order_wiring`]: the child row count check that refuses a blob-last rebuild.
+//! - [`record_loaders`]: the record loaders of the entries, details and previews.
+//! - [`statement_trace`]: the statements the zoning, render-job and stone-choice readers run.
+//! - [`readme_tables`]: the README's table list against the tables a library really has.
+//! - [`small_costs`]: the small per-call costs of the read paths, pinned by mechanism.
+//! - [`timing_text_search`]: the timing tool for the library text search (what the `fold`
+//!   callback and the notes subquery cost per design), on synthetic in-memory libraries.
 
+mod adopted_mark;
+mod blob_order_wiring;
 mod color_variant_store;
 mod connection;
+mod design_file_storage;
 mod design_side_data;
 mod design_side_migrations;
 mod detail;
 mod entries;
 mod fingerprint_migration;
-pub(in crate::db::sqlite) mod fixtures;
+pub mod fixtures;
 mod frosting;
+mod guarded_material;
 mod import_identity;
+mod import_store;
+mod inclusion_effects_text;
 mod materials;
 mod materials_inclusions;
 mod materials_name_case;
@@ -72,17 +97,22 @@ mod pattern_store;
 mod performance;
 mod planner_exclusions;
 mod provenance_migration;
+mod readme_tables;
+mod record_loaders;
+mod render_job_guarded;
 mod render_job_guards;
 mod render_job_revision_migration;
 mod render_job_update;
 mod ri_ranges;
 mod saved_rough_plans_children;
-mod saved_rough_plans_replace;
 mod schema_compare;
 mod schema_migrations;
 mod search;
 mod shape_vocabulary_seed;
+mod small_costs;
+mod statement_trace;
 mod stone_choice_store;
 mod surface_finish;
 mod timing_text_search;
+mod unresolved_material;
 mod zoning_store;

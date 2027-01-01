@@ -14,7 +14,20 @@
 //! `diagram_entries.url`; a local `.asc` import gets a synthetic `local://...` URL so it
 //! can never collide with a real remote page URL, see `crate::local::import_asc`) --
 //! this table never needs its own "same design" decision.
+use crate::model::surface_finish::StoredSurfaceFinish;
 use serde::{Deserialize, Serialize};
+
+/// What a sync stores with a copied design, in the transaction of its row.
+#[derive(Debug, Clone, Copy)]
+pub struct MirroredRow<'a> {
+    /// The surface finish its design file states; it replaces the stored one.
+    pub surface_finish: &'a StoredSurfaceFinish,
+    /// The inclusion and play-of-color choice its design file states; `None` removes the
+    /// stored one.
+    pub inclusion_effects: Option<&'a str>,
+    /// The record of the sync. It tells the row from the owner's own designs.
+    pub state: &'a MirrorState,
+}
 
 /// One design's last-known remote version values, as of this database's most recent
 /// successful sync of it.
@@ -33,7 +46,7 @@ pub struct MirrorState {
     /// Which remote server this state was last synced from -- sibling convention to
     /// `crate::db::sqlite::LEGACY_SOURCE_ID`/`crate::local::LOCAL_SOURCE_ID`; a mirror
     /// sync's own `source_id` is `pleochroma_library_mirror::source_id` of a key for the remote:
-    /// Cut uses the worker's configured address, the Android app its pairing's CA tag.
+    /// the tag of its certificate authority.
     pub source_id: String,
     /// Version digest of the summary row.
     pub summary_version: [u8; 32],

@@ -287,33 +287,38 @@ export component CrystalAxisWatcher inherits Rectangle {
     width: 0px;
     height: 0px;
 
-    property <bool> axis_on: SettingsModel.c_axis_override_enabled;
-    property <float> tilt: SettingsModel.c_axis_tilt_deg;
-    property <float> azimuth: SettingsModel.c_axis_azimuth_deg;
-    property <bool> second_on: CrystalAxisModel.second_set;
-    property <float> second_turn: CrystalAxisModel.second_deg;
+    // The axis controls in one value, so a change of several of them in one turn asks once.
+    property <{ on: bool, tilt: float, azimuth: float, second_on: bool, second_turn: float }> controls: {
+        on: SettingsModel.c_axis_override_enabled,
+        tilt: SettingsModel.c_axis_tilt_deg,
+        azimuth: SettingsModel.c_axis_azimuth_deg,
+        second_on: CrystalAxisModel.second_set,
+        second_turn: CrystalAxisModel.second_deg,
+    };
     property <bool> available: SettingsModel.c_axis_override_available;
     property <string> material: ViewportModel.traced_material_name;
     property <bool> shown: CrystalAxisModel.show_axis;
     property <int> view_mode: SolidPreviewModel.view_mode;
-    property <int> live_mode: SolidPreviewModel.view_mode;
     property <length> live_width: SolidPreviewModel.viewport_width;
     property <length> live_height: SolidPreviewModel.viewport_height;
-    property <image> rendered_image: ViewportModel.render_image;
+    // The live marker reads the traced picture's size only (`live_crystal_axis::refresh`: the
+    // letterbox), so the watcher follows that size and not every progressive frame of the same size.
+    property <int> rendered_w: ViewportModel.render_image.width;
+    property <int> rendered_h: ViewportModel.render_image.height;
 
-    changed axis_on => { CrystalAxisModel.overlay_changed(); }
-    changed tilt => { CrystalAxisModel.overlay_changed(); }
-    changed azimuth => { CrystalAxisModel.overlay_changed(); }
-    changed second_on => { CrystalAxisModel.overlay_changed(); }
-    changed second_turn => { CrystalAxisModel.overlay_changed(); }
+    changed controls => { CrystalAxisModel.overlay_changed(); }
     changed available => { CrystalAxisModel.overlay_changed(); }
     changed material => { CrystalAxisModel.overlay_changed(); }
     changed shown => { CrystalAxisModel.overlay_changed(); }
     changed view_mode => { CrystalAxisModel.overlay_changed(); }
-    changed live_mode => { CrystalAxisModel.live_overlay_changed(); }
     changed live_width => { CrystalAxisModel.live_overlay_changed(); }
     changed live_height => { CrystalAxisModel.live_overlay_changed(); }
-    changed rendered_image => {
+    changed rendered_w => {
+        if (CrystalAxisModel.show_axis && SettingsModel.c_axis_override_available) {
+            CrystalAxisModel.live_overlay_changed();
+        }
+    }
+    changed rendered_h => {
         if (CrystalAxisModel.show_axis && SettingsModel.c_axis_override_available) {
             CrystalAxisModel.live_overlay_changed();
         }

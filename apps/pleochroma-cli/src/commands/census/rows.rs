@@ -73,7 +73,10 @@ pub(super) const CENSUS_VERSION: u32 = 9;
 /// (`look_options_kept`), and says whether no valid option kept the look, so that the search
 /// ran again without the look gate (`look_fallback`, 1 or 0), and whether its options come from
 /// a second start, the largest part of the Shift change that keeps the look, because the stone
-/// it started from changes the look and it found none that keeps it (`look_start`, 1 or 0).
+/// it started from changes the look and it found none that keeps it (`look_start`, 1 or 0), and
+/// whether its options come from the second start at the whole change of the critical angle,
+/// which a Shift that moves the pavilion only part of the way also tries (`whole_start`, 1 or
+/// 0).
 pub(super) const COLUMNS: &[&str] = &[
     "source",
     "key",
@@ -165,6 +168,7 @@ pub(super) const COLUMNS: &[&str] = &[
     "look_options_kept",
     "look_fallback",
     "look_start",
+    "whole_start",
 ];
 
 /// The columns that differ from run to run; printed only with `--timings`.

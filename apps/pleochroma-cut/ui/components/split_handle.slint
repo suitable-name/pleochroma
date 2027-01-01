@@ -1,4 +1,5 @@
 import { Theme } from "../theme.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
 
 // A thin drag handle between two resizable regions -- used for both the Design
 // place's viewport|panel split (`vertical: false`, the default: a narrow
@@ -7,12 +8,14 @@ import { Theme } from "../theme.slint";
 // `app.slint`'s edit-mode row and `editor_view.slint`'s table/inspector split
 // for the two instantiations.
 //
-// Purely a gesture source -- it never resizes anything itself. `dragged`
-// reports the pointer's INCREMENTAL movement (in the axis that resizes)
-// since the last event, not the cumulative distance from the initial press;
-// the caller is the one that clamps and writes the running total into
-// `EditorModel.dock_width`/`inspector_height` (see those call sites for the
-// clamp formulas).
+// The resized part lies right of or below the bar, so moving the bar left or up makes it
+// larger. The handle knows the part's `size` and its limits and reports a finished size
+// (`resized`), worked out from the size and the pointer at the press: the pointer's offset
+// from the press, held inside `smallest` and `largest`. So the bar waits at a limit until the
+// pointer is back. The handle never resizes anything itself: the host stores the size.
+//
+// It is a slider for the keyboard and a screen reader: the arrow keys along its axis step
+// the size, Home and End go to the limits.
 //
 // Its 6px thickness is a layout constraint of the enclosing row or column (see "Sizing
 // notes" in `app.slint`).
@@ -22,9 +25,36 @@ export component SplitHandle inherits Rectangle {
     // that resizes something horizontally (dragged left/right, cursor
     // `col-resize`).
     in property <bool> vertical: false;
-    callback dragged(length);
+    // The size of the part right of (or below) the bar, and its limits. The host stores it.
+    in property <length> size;
+    in property <length> smallest;
+    in property <length> largest;
+    // The accessible name, and the sentence of the tooltip.
+    in property <string> label;
+    in property <string> hint;
+    // The step of one key press.
+    property <length> step: 16px;
+    // The cutter set another size; it is inside the limits.
+    callback resized(length);
+    function resize_to(wanted: length) {
+        let next = max(root.smallest, min(root.largest, wanted));
+        if next != root.size { root.resized(next); }
+    }
 
-    background: (touch.pressed || touch.has-hover) ? Theme.accent-cyan : Theme.border-subtle;
+    accessible-role: slider;
+    accessible-label: root.label;
+    accessible-description: root.hint;
+    accessible-value: "\{Math.round(root.size / 1px)} px";
+    accessible-value-minimum: root.smallest / 1px;
+    accessible-value-maximum: root.largest / 1px;
+    accessible-value-step: root.step / 1px;
+    accessible-action-increment => { root.resize_to(root.size + root.step); }
+    accessible-action-decrement => { root.resize_to(root.size - root.step); }
+
+    // The bar is thin, so the filled bar is the focus mark.
+    background: keys.has-focus
+        ? Theme.accent-cyan-hover
+        : ((touch.pressed || touch.has-hover) ? Theme.accent-cyan : Theme.border-subtle);
     animate background { duration: 100ms; }
 
     // Only the thickness is pinned (min == max == 6px on the resizing axis);
@@ -36,27 +66,57 @@ export component SplitHandle inherits Rectangle {
     min-height: root.vertical ? 6px : 0px;
     max-height: root.vertical ? 6px : 1000000px;
 
-    // The pointer's last-seen position along the resizing axis, updated
-    // after every `moved` -- lets each `dragged` call report only the delta
-    // since the previous one rather than the cumulative distance from the
-    // press.
-    property <length> last_pos: 0px;
+    // The pointer and the size at the press of the left button.
+    property <length> press_pos: 0px;
+    property <length> press_size: 0px;
+    // The pointer along the resizing axis in window coordinates. The touch area's own
+    // `mouse-x` / `mouse-y` are local, and the caller moves the handle while it resizes, so
+    // successive equal pointer steps would stall or reverse.
+    property <length> pointer_pos: root.vertical
+        ? touch.absolute-position.y + touch.mouse-y
+        : touch.absolute-position.x + touch.mouse-x;
+
+    keys := FocusScope {
+        focus-on-click: false;
+        key-pressed(event) => {
+            if event.text == (root.vertical ? Key.UpArrow : Key.LeftArrow) {
+                root.resize_to(root.size + root.step);
+                return accept;
+            }
+            if event.text == (root.vertical ? Key.DownArrow : Key.RightArrow) {
+                root.resize_to(root.size - root.step);
+                return accept;
+            }
+            if event.text == Key.Home {
+                root.resize_to(root.smallest);
+                return accept;
+            }
+            if event.text == Key.End {
+                root.resize_to(root.largest);
+                return accept;
+            }
+            reject
+        }
+    }
 
     touch := TouchArea {
         mouse-cursor: root.vertical ? MouseCursor.row-resize : MouseCursor.col-resize;
         pointer-event(event) => {
-            if event.kind == PointerEventKind.down {
-                root.last_pos = root.vertical ? self.mouse-y : self.mouse-x;
+            if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                root.press_pos = root.pointer_pos;
+                root.press_size = root.size;
             }
         }
         moved => {
-            if root.vertical {
-                root.dragged(self.mouse-y - root.last_pos);
-                root.last_pos = self.mouse-y;
-            } else {
-                root.dragged(self.mouse-x - root.last_pos);
-                root.last_pos = self.mouse-x;
+            // `moved` also comes while another button is held, which stored no press.
+            if self.pressed {
+                // Read before `resized`: it moves the handle while `mouse-x` / `mouse-y` are
+                // still those of the old place, so a later read is off by the handle's own step.
+                // The argument is worked out before the call.
+                root.resize_to(root.press_size - (root.pointer_pos - root.press_pos));
             }
         }
     }
+
+    if root.hint != "": Tooltip { TooltipText { text: @markdown("\{root.hint}"); } }
 }

@@ -1,6 +1,6 @@
 //! Complete runner snapshots, committed by the CLI only after all payloads are durable.
 //!
-//! MessagePack retains NaN label masks and exact float bits. Replay is streamed separately
+//! `MessagePack` retains NaN label masks and exact float bits. Replay is streamed separately
 //! so a save does not duplicate its potentially large resident allocation. A recovery occurs
 //! at an iteration boundary: work after that boundary is deliberately repeated after a crash.
 
@@ -8,223 +8,47 @@ use std::{
     fs::File,
     io::{BufReader, BufWriter, Write},
     path::Path,
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 
 use pleochroma_ai::{
-    env::{EnvExecution, GemstoneObservation, OBS_LAYOUT_VERSION, recovery::EpisodeSnapshot},
-    model::{Checkpoint, GemstoneSetAttentionNetwork, Prng},
+    env::{
+        ENVIRONMENT_CONTRACT_REVISION, EnvExecution, GemstoneObservation, OBS_LAYOUT_VERSION,
+        recovery::EpisodeSnapshot,
+    },
+    model::{GemstoneSetAttentionNetwork, Prng},
     training::{buffer::ReturnNormalizer, imitation::IMITATION_OBJECTIVE_REVISION},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use super::{
-    DatasetSplit, DeviceChoice, MaterialLabel, RunConfig, RunnerError, RunnerStats, TrainingRunner,
-    draw_weights,
-    envs::{
-        EnvKind, EpisodePosition, Slot, build_env_from_episode, pick_target,
-        sampled_source_material,
-    },
+    DatasetSplit, DeviceChoice, RunConfig, RunnerError, RunnerStats, TrainingRunner, draw_weights,
+    envs::{EnvKind, EpisodePosition, Slot, pick_target, restore_training_env},
     eval::OracleCache,
-    imitation::LabelledStates,
+    imitation::{LabelledStates, SavedReplay},
     label_cache::{CacheSnapshot, LabelCache},
     pool,
     progress::TrainingProgress,
     recovery_identity::{self, SemanticIdentity},
     update::InstalledUpdate,
 };
+#[cfg(feature = "gui")]
+use super::{MaterialLabel, envs::sampled_source_material};
 
-const VERSION: u32 = 1;
-const ROLLOUT_SCHEDULER_REVISION: u32 = 2;
-const PPO_RETURN_REVISION: u32 = 1;
+#[path = "runner_recovery_models.rs"]
+mod models;
 
-#[derive(Serialize, Deserialize)]
-struct SlotState {
-    seed: u64,
-    pos: usize,
-    entry: usize,
-    rejected_steps: usize,
-    episode: EpisodeSnapshot,
-    observation: GemstoneObservation,
-    label_cache: Option<CacheSnapshot>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    scheduled_pos: Option<usize>,
-}
+const LEGACY_VERSION: u32 = 1;
+const SEMANTIC_VERSION: u32 = 2;
+const VERSION: u32 = 3;
+const ROLLOUT_SCHEDULER_REVISION: u32 = 3;
+const PPO_RETURN_REVISION: u32 = 2;
 
-/// Legacy slots recorded only the successfully built entry. All positions reachable by
-/// striding from this worker share its residue modulo gcd(workers, train_len). Rewind a
-/// displaced position to the closest preceding one on that cycle, including across wrap.
-const fn legacy_scheduled_pos(
-    selected: usize,
-    worker: usize,
-    workers: usize,
-    train_len: usize,
-) -> usize {
-    let (mut period, mut remainder) = (train_len, workers);
-    while remainder != 0 {
-        (period, remainder) = (remainder, period % remainder);
-    }
-    let rewind = (selected % period + period - worker % period) % period;
-    (selected + train_len - rewind) % train_len
-}
-
-impl SlotState {
-    fn capture(slot: &Slot) -> Result<Self, RunnerError> {
-        let episode = match &slot.env {
-            EnvKind::Optimizer(env) => env.snapshot_episode()?,
-            EnvKind::Retarget(env) => env.snapshot_episode()?,
-        };
-        Ok(Self {
-            seed: slot.seed,
-            pos: slot.position.selected,
-            entry: slot.entry,
-            rejected_steps: slot.rejected_steps,
-            episode,
-            observation: slot.obs.clone(),
-            label_cache: slot.label_cache.snapshot(slot.env.current_design())?,
-            scheduled_pos: Some(slot.position.scheduled),
-        })
-    }
-
-    fn restore(
-        self,
-        cfg: &RunConfig,
-        split: &DatasetSplit,
-        worker: usize,
-    ) -> Result<Slot, RunnerError> {
-        if !split.train.contains(&self.entry)
-            || self.pos >= split.train.len()
-            || (cfg.corpus_mode && split.train[self.pos] != self.entry)
-        {
-            return Err(RunnerError::Data(
-                "recovery slot is outside its training split".into(),
-            ));
-        }
-        let candidate = self.scheduled_pos.unwrap_or(self.pos);
-        if candidate >= split.train.len() {
-            return Err(RunnerError::Data(
-                "recovery slot is outside its training split".into(),
-            ));
-        }
-        let scheduled = if cfg.corpus_mode {
-            legacy_scheduled_pos(
-                candidate,
-                worker,
-                cfg.effective_workers(),
-                split.train.len(),
-            )
-        } else {
-            0
-        };
-        if self.scheduled_pos.is_some_and(|saved| saved != scheduled) {
-            return Err(RunnerError::Data(
-                "recovery slot has an invalid scheduled training position".into(),
-            ));
-        }
-        let item = split
-            .entries
-            .get(self.entry)
-            .ok_or_else(|| RunnerError::Data("recovery slot refers to a missing design".into()))?;
-        let design = &item.design;
-        let authored = item.authored_material.as_ref();
-        let target = pick_target(cfg, self.seed, design, authored)?;
-        let env = build_env_from_episode(
-            cfg,
-            design,
-            target.as_ref(),
-            draw_weights(cfg.objectives, self.seed),
-            self.seed,
-            authored,
-            &self.episode,
-        )?;
-        // Observations are the exact input consumed by the next forward pass, not a fresh
-        // re-measurement. Checking the recomputed structure catches incompatible code/data.
-        if env.build_observation() != self.observation {
-            return Err(RunnerError::Data(
-                "recovery observation differs from its reconstructed episode".into(),
-            ));
-        }
-        let label_cache = LabelCache::restore(self.label_cache, env.current_design())?;
-        let (source_name, _, _) = sampled_source_material(self.seed, design, authored)?;
-        let src = MaterialLabel {
-            name: source_name,
-            n_d: env.source_material().n_d,
-        };
-        let tgt = target.map_or_else(
-            || src.clone(),
-            |target| MaterialLabel {
-                name: target.name,
-                n_d: target.material.n_d,
-            },
-        );
-        Ok(Slot {
-            seed: self.seed,
-            env,
-            position: EpisodePosition {
-                scheduled,
-                selected: self.pos,
-            },
-            entry: self.entry,
-            src,
-            tgt,
-            obs: self.observation,
-            rejected_steps: self.rejected_steps,
-            label_cache,
-        })
-    }
-}
-
-fn restore_slots(
-    states: Vec<SlotState>,
-    cfg: &RunConfig,
-    split: &DatasetSplit,
-    execution: Option<&Arc<EnvExecution>>,
-    progress: &TrainingProgress,
-) -> Result<Vec<Slot>, RunnerError> {
-    let count = states.len();
-    let costs = states
-        .iter()
-        .map(|state| {
-            split
-                .entries
-                .get(state.entry)
-                .map_or(1, |entry| entry.design.tiers.len() as u64)
-        })
-        .collect::<Vec<_>>();
-    let mut pending = states.into_iter().map(Some).collect::<Vec<_>>();
-    progress.phase("restore episode geometry", count);
-    pool::run_items_ranked(
-        &mut pending,
-        &costs,
-        pool::pass_threads(count),
-        |index, state, _| {
-            let state = state
-                .take()
-                .expect("each saved slot is restored exactly once");
-            let task = progress.task(format!(
-                "restore slot {}/{} design {} (saved optical scores)",
-                index + 1,
-                count,
-                state.entry,
-            ));
-            let mut slot = state.restore(cfg, split, index)?;
-            if let Some(execution) = execution {
-                // Preparation stays in the bounded worker and inside this slot's task lifetime.
-                task.update_detail(format!(
-                    "restore slot {}/{} design {} (accelerator preparation)",
-                    index + 1,
-                    count,
-                    slot.entry,
-                ));
-                slot.env.set_execution(Arc::clone(execution));
-            }
-            Ok(slot)
-        },
-    )
-    .into_iter()
-    .collect()
-}
-
+#[path = "runner_recovery_slots.rs"]
+mod slots;
+#[cfg(test)]
+use slots::legacy_scheduled_pos;
+use slots::{SlotState, restore_slots};
 #[derive(Serialize, Deserialize)]
 struct RunnerState {
     version: u32,
@@ -243,7 +67,18 @@ struct RunnerState {
     rollout_network: GemstoneSetAttentionNetwork,
     installed_update: Option<InstalledUpdate>,
     slots: Vec<SlotState>,
-    label_phase: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    label_phase: Option<usize>,
+    #[serde(default)]
+    label_phases: Vec<usize>,
+    #[serde(default)]
+    environment_contract_revision: Option<u32>,
+    #[serde(default)]
+    holdout_lineage: crate::stats::HoldoutLineage,
+    #[serde(default)]
+    weight_source: Option<crate::stats::WeightSource>,
+    #[serde(default = "unknown_historical_counts")]
+    legacy_evaluation_counts: bool,
     normalizer: ReturnNormalizer,
     rng: Prng,
     focus_entry: usize,
@@ -271,10 +106,28 @@ const fn legacy_imitation_objective_revision() -> u32 {
     1
 }
 
+impl RunnerState {
+    fn environment_contract(&self) -> u32 {
+        self.environment_contract_revision.unwrap_or(1)
+    }
+}
+
+const fn unknown_historical_counts() -> bool {
+    true
+}
+
 fn legacy_environment_math() -> String {
     // Snapshots without this field do not say which arithmetic made their labels. Their labels
     // are not assumed to come from CPU arithmetic, even on a CPU resume.
     "legacy-unknown".to_owned()
+}
+
+fn historical_exposure(stats: &RunnerStats, split: &DatasetSplit) -> bool {
+    stats
+        .best
+        .iter()
+        .chain(stats.best_improvement.iter())
+        .any(|episode| split.is_holdout_entry(episode.entry))
 }
 
 fn error(context: &str, error: impl std::fmt::Display) -> RunnerError {
@@ -326,22 +179,32 @@ fn matches_legacy_config(saved: &str, cfg: &RunConfig) -> bool {
     matches_config_identity(saved, &format!("{config:?}"), cfg.label_memory_mib)
 }
 
-/// Accepts a saved identity when its `Debug` form matches or its field-level form has no
-/// changes; otherwise the refusal names the changed fields when the bundle recorded them.
+/// The field-level identity governs whenever it is present. Older files used exact Debug text.
 fn check_identity(
-    legacy_matches: bool,
+    version: u32,
+    legacy_matches: impl FnOnce() -> bool,
     saved: Option<&SemanticIdentity>,
-    current: impl FnOnce() -> SemanticIdentity,
+    current: impl FnOnce() -> Result<SemanticIdentity, RunnerError>,
     added: &[(&str, &str)],
     refusal: &str,
 ) -> Result<(), RunnerError> {
-    if legacy_matches {
-        return Ok(());
-    }
     let Some(saved) = saved else {
-        return Err(RunnerError::Data(refusal.to_owned()));
+        return if version == LEGACY_VERSION && legacy_matches() {
+            Ok(())
+        } else if version == LEGACY_VERSION {
+            Err(RunnerError::Data(refusal.to_owned()))
+        } else {
+            Err(RunnerError::Data(format!(
+                "{refusal}. Missing semantic identity"
+            )))
+        };
     };
-    let changes = saved.changes(&current(), added);
+    let migrations = if version == LEGACY_VERSION {
+        added
+    } else {
+        &[]
+    };
+    let changes = saved.changes(&current()?, migrations);
     if changes.is_empty() {
         return Ok(());
     }
@@ -408,7 +271,12 @@ impl TrainingRunner {
                 .iter()
                 .map(SlotState::capture)
                 .collect::<Result<_, _>>()?,
-            label_phase: self.label_phase,
+            label_phase: None,
+            label_phases: self.label_phases.clone(),
+            environment_contract_revision: Some(ENVIRONMENT_CONTRACT_REVISION),
+            holdout_lineage: self.holdout_lineage,
+            weight_source: self.weight_source.clone(),
+            legacy_evaluation_counts: self.legacy_evaluation_counts,
             normalizer: self.normalizer.clone(),
             rng: self.rng.clone(),
             focus_entry: self.focus_entry,
@@ -416,7 +284,7 @@ impl TrainingRunner {
             stats: self.stats.clone(),
             oracle_cache: self.oracle_cache.clone(),
             semantic_config: Some(recovery_identity::config_identity(&self.cfg)),
-            semantic_corpus: Some(recovery_identity::corpus_identity(&self.split)),
+            semantic_corpus: Some(self.corpus_identity.clone()),
             verifies_rollout_scale: true,
         };
         self.updater.save_training_state(directory)?;
@@ -441,13 +309,23 @@ impl TrainingRunner {
     /// environment arithmetic project actions differently: a bundle that carries any is refused
     /// unless [`Self::set_allow_environment_relabel`] allowed dropping them.
     ///
-    /// The configuration and the corpus must match either the bundle's `Debug` identities or its
-    /// field-level ones; a refusal names the differing fields when the bundle recorded them.
+    /// The configuration and the corpus must match the bundle's semantic identities, with
+    /// exact legacy comparison for historical files that predate those identities.
     ///
     /// # Errors
     /// Refuses changed data/configuration, a change of environment arithmetic that would drop
     /// labels without permission, incompatible state, or an unavailable backend.
+    #[cfg(test)]
     pub fn restore_recovery(&mut self, directory: &Path) -> Result<(), RunnerError> {
+        self.restore_recovery_at(directory, None)
+    }
+
+    pub(crate) fn restore_recovery_at(
+        &mut self,
+        directory: &Path,
+        expected_iteration: Option<usize>,
+    ) -> Result<(), RunnerError> {
+        let allow_environment_relabel = std::mem::take(&mut self.allow_environment_relabel);
         self.progress.phase("decode recovery state", 1);
         let state: RunnerState = {
             let _task = self.progress.task("read runner-state.mpk".into());
@@ -457,23 +335,112 @@ impl TrainingRunner {
         let validation = self
             .progress
             .task("compare original dataset, configuration and models".into());
-        if state.version != VERSION || state.obs_layout_version != OBS_LAYOUT_VERSION {
+        self.validate_recovery_state(&state)?;
+        if expected_iteration.is_some_and(|iteration| iteration != state.stats.iteration) {
+            return Err(RunnerError::Data(
+                "runner snapshot and resume manifest disagree on iteration".into(),
+            ));
+        }
+        drop(validation);
+        self.progress.begin(state.stats.iteration, 0);
+        self.progress.phase("restore replay", 2);
+        let saved: SavedReplay = {
+            let _task = self.progress.task("decode saved replay labels".into());
+            read_state(&directory.join("replay.mpk"))?
+        };
+        let aggregate = {
+            let _task = self.progress.task("validate saved replay labels".into());
+            saved.into_replay(
+                self.cfg.label_capacity,
+                self.split.max_tiers,
+                self.cfg.label_memory_mib * 1024 * 1024,
+            )?
+        };
+        let cached_labels = state
+            .slots
+            .iter()
+            .filter(|slot| slot.label_cache.is_some())
+            .count();
+        self.check_environment_relabel(
+            &state,
+            aggregate.len(),
+            cached_labels,
+            allow_environment_relabel,
+        )?;
+        let mut state = state;
+        self.normalize_legacy_focus(&mut state)?;
+        let slots = restore_slots(
+            std::mem::take(&mut state.slots),
+            &self.cfg,
+            &self.split,
+            self.execution.as_ref(),
+            &self.progress,
+        )?;
+        if let Some(execution) = &self.execution {
+            execution.check().map_err(RunnerError::Data)?;
+        }
+        self.progress.phase("restore training device", 2);
+        let legacy_inputs = if matches_legacy_config(&state.config, &self.cfg) {
+            Some((
+                state.config.clone(),
+                state.corpus.clone(),
+                recovery_identity::corpus_identity(&self.split)?,
+            ))
+        } else {
+            None
+        };
+        let (updater, rollout_trainer, ambiguous_decay) =
+            self.stage_recovery_models(directory, &state)?;
+        self.legacy_validation_inputs = legacy_inputs;
+        self.rollout_model = rollout_trainer.rollout_model();
+        self.rollout_trainer = rollout_trainer;
+        self.updater = updater;
+        self.install_recovery(state, slots, aggregate, cached_labels);
+        if ambiguous_decay {
+            self.warnings.push(
+                "The saved optimizer predates explicit Adam decay provenance. Future steps use the recorded decay configuration. Earlier moments and weights were retained.".into(),
+            );
+        }
+        Ok(())
+    }
+
+    pub(super) fn verified_legacy_validation_inputs(
+        &self,
+    ) -> Result<Option<(&str, &str)>, RunnerError> {
+        let Some((config, corpus, bound_corpus)) = &self.legacy_validation_inputs else {
+            return Ok(None);
+        };
+        Ok((matches_legacy_config(config, &self.cfg)
+            && recovery_identity::corpus_identity(&self.split)? == *bound_corpus)
+            .then_some((config.as_str(), corpus.as_str())))
+    }
+
+    fn validate_recovery_state(&self, state: &RunnerState) -> Result<(), RunnerError> {
+        if !state
+            .stats
+            .telemetry
+            .valid(&self.cfg.algo.to_string(), state.stats.iteration)
+        {
+            return Err(RunnerError::Data(
+                "recovery contains invalid run observations".into(),
+            ));
+        }
+        if !matches!(state.version, LEGACY_VERSION | SEMANTIC_VERSION | VERSION)
+            || state.obs_layout_version != OBS_LAYOUT_VERSION
+        {
             return Err(RunnerError::Data(
                 "unsupported runner recovery schema or observation layout".into(),
             ));
         }
-        if state.rollout_scheduler_revision > ROLLOUT_SCHEDULER_REVISION {
-            return Err(RunnerError::Data(format!(
-                "unsupported rollout scheduler revision {}",
-                state.rollout_scheduler_revision
-            )));
-        }
-        if state.rollout_scheduler_revision >= 2
-            && state.slots.iter().any(|slot| slot.scheduled_pos.is_none())
+        self.validate_scheduler(state)?;
+        let contract = state.environment_contract();
+        if contract == 0
+            || contract > ENVIRONMENT_CONTRACT_REVISION
+            || (state.version == VERSION && state.environment_contract_revision.is_none())
         {
-            return Err(RunnerError::Data(
-                "recovery slot is missing its scheduled training position".into(),
-            ));
+            return Err(RunnerError::Data(format!(
+                "unsupported environment contract revision {contract}"
+            )));
         }
         if self.cfg.algo == super::Algorithm::Ppo && state.ppo_return_revision > PPO_RETURN_REVISION
         {
@@ -483,7 +450,8 @@ impl TrainingRunner {
             )));
         }
         if self.cfg.algo == super::Algorithm::Imitation
-            && state.imitation_objective_revision > IMITATION_OBJECTIVE_REVISION
+            && !(legacy_imitation_objective_revision()..=IMITATION_OBJECTIVE_REVISION)
+                .contains(&state.imitation_objective_revision)
         {
             return Err(RunnerError::Data(format!(
                 "unsupported imitation objective revision {}",
@@ -491,21 +459,29 @@ impl TrainingRunner {
             )));
         }
         check_identity(
-            matches_legacy_config(&state.config, &self.cfg),
+            state.version,
+            || matches_legacy_config(&state.config, &self.cfg),
             state.semantic_config.as_ref(),
-            || recovery_identity::config_identity(&self.cfg),
+            || Ok(recovery_identity::config_identity(&self.cfg)),
             recovery_identity::ADDED_CONFIG_FIELDS,
             CHANGED_CONFIG,
         )?;
         check_identity(
-            state.corpus == self.split.recovery_identity(),
+            state.version,
+            || state.corpus == self.split.recovery_identity(),
             state.semantic_corpus.as_ref(),
-            || recovery_identity::corpus_identity(&self.split),
+            || {
+                if state.version == LEGACY_VERSION {
+                    Ok(recovery_identity::legacy_corpus_identity(&self.split))
+                } else {
+                    Ok(self.corpus_identity.clone())
+                }
+            },
             recovery_identity::ADDED_CORPUS_FIELDS,
             CHANGED_CORPUS,
         )?;
         if state.slots.len() != self.cfg.effective_workers()
-            || !self.split.train.contains(&state.focus_entry)
+            || !self.split.is_training_entry(state.focus_entry)
             || state
                 .installed_update
                 .as_ref()
@@ -515,59 +491,119 @@ impl TrainingRunner {
                 "invalid recovery slot count, focus or update iteration".into(),
             ));
         }
+        if state.version >= SEMANTIC_VERSION
+            && state
+                .slots
+                .iter()
+                .any(|slot| !slot.episode.has_complete_identity())
+        {
+            return Err(RunnerError::Data(
+                "current runner recovery contains an episode without complete identity".into(),
+            ));
+        }
         state.network.validate()?;
         state.rollout_network.validate()?;
-        drop(validation);
-        self.progress.begin(state.stats.iteration, 0);
-        self.progress.phase("restore replay", 2);
-        let mut aggregate: LabelledStates = {
-            let _task = self.progress.task("decode saved replay labels".into());
-            read_state(&directory.join("replay.mpk"))?
-        };
-        {
-            let _task = self.progress.task("validate saved replay labels".into());
-            aggregate.validate_recovery(
-                self.cfg.label_capacity,
-                self.split.max_tiers,
-                self.cfg.label_memory_mib * 1024 * 1024,
-            )?;
-            aggregate.enforce_budget();
+        Ok(())
+    }
+
+    fn normalize_legacy_focus(&self, state: &mut RunnerState) -> Result<(), RunnerError> {
+        if self.cfg.corpus_mode || state.rollout_scheduler_revision >= ROLLOUT_SCHEDULER_REVISION {
+            return Ok(());
         }
-        let cached_labels = state
-            .slots
+        let pos = self
+            .split
+            .train
             .iter()
-            .filter(|slot| slot.label_cache.is_some())
-            .count();
-        self.check_environment_relabel(&state.environment_math, aggregate.len(), cached_labels)?;
-        let slots = restore_slots(
-            state.slots,
-            &self.cfg,
-            &self.split,
-            self.execution.as_ref(),
-            &self.progress,
-        )?;
-        if let Some(execution) = &self.execution {
-            execution.check().map_err(RunnerError::Data)?;
+            .position(|&entry| entry == state.focus_entry)
+            .ok_or_else(|| {
+                RunnerError::Data("recovery focus is outside its training split".into())
+            })?;
+        for slot in &mut state.slots {
+            if slot.pos != 0 || slot.scheduled_pos.is_some_and(|saved| saved != 0) {
+                return Err(RunnerError::Data(
+                    "invalid historical single-stone position".into(),
+                ));
+            }
+            slot.pos = pos;
+            slot.scheduled_pos = Some(pos);
         }
-        self.recovery_safe = false;
-        self.sync_update()?;
-        self.progress.phase("restore training device", 2);
+        Ok(())
+    }
+
+    fn validate_scheduler(&self, state: &RunnerState) -> Result<(), RunnerError> {
+        let revision = state.rollout_scheduler_revision;
+        if revision > ROLLOUT_SCHEDULER_REVISION
+            || (state.version == VERSION && revision != ROLLOUT_SCHEDULER_REVISION)
         {
-            let _task = self.progress.task("install saved rollout weights".into());
-            self.rollout_trainer.load_weights(&state.rollout_network)?;
+            return Err(RunnerError::Data(format!(
+                "unsupported rollout scheduler revision {revision}"
+            )));
         }
+        if revision >= 2 && state.slots.iter().any(|slot| slot.scheduled_pos.is_none()) {
+            return Err(RunnerError::Data(
+                "recovery slot is missing its scheduled training position".into(),
+            ));
+        }
+        if !self.cfg.corpus_mode
+            && state
+                .slots
+                .iter()
+                .any(|slot| slot.entry != state.focus_entry)
         {
-            let _task = self
-                .progress
-                .task("restore optimizer state on training device".into());
-            self.updater.restore_training_state(directory)?;
+            return Err(RunnerError::Data(
+                "single-stone recovery slot does not match the saved focus".into(),
+            ));
         }
-        self.rollout_model = self.rollout_trainer.rollout_model();
+        if revision == ROLLOUT_SCHEDULER_REVISION {
+            if state.label_phases.len() != state.slots.len()
+                || state
+                    .label_phases
+                    .iter()
+                    .any(|&phase| phase >= self.cfg.label_every.max(1))
+                || state.label_phase.is_some()
+            {
+                return Err(RunnerError::Data("invalid recovery teacher phases".into()));
+            }
+        } else if state.label_phase.is_none() || !state.label_phases.is_empty() {
+            return Err(RunnerError::Data("invalid historical teacher phase".into()));
+        }
+        Ok(())
+    }
+
+    fn install_recovery(
+        &mut self,
+        state: RunnerState,
+        slots: Vec<Slot>,
+        aggregate: LabelledStates,
+        cached_labels: usize,
+    ) {
+        let environment_contract = state.environment_contract();
         self.net = state.network;
         self.installed_update = state.installed_update;
         self.slots = slots;
         self.aggregate = aggregate;
-        self.label_phase = state.label_phase;
+        self.label_phases = if let Some(pass) = state.label_phase {
+            (0..self.slots.len())
+                .map(|slot| super::teacher::slot_phase(self.cfg.label_every, pass, slot))
+                .collect()
+        } else {
+            state.label_phases
+        };
+        self.holdout_lineage = match state.holdout_lineage {
+            _ if self.split.is_shared_smoke_fixture() => {
+                crate::stats::HoldoutLineage::SharedSmokeFixture
+            }
+            crate::stats::HoldoutLineage::SharedSmokeFixture => {
+                crate::stats::HoldoutLineage::Unverified
+            }
+            _ if historical_exposure(&state.stats, &self.split) => {
+                crate::stats::HoldoutLineage::Exposed
+            }
+            _ if state.version < VERSION => crate::stats::HoldoutLineage::Unverified,
+            lineage => lineage,
+        };
+        self.weight_source = state.weight_source;
+        self.legacy_evaluation_counts = state.version < VERSION || state.legacy_evaluation_counts;
         self.normalizer = state.normalizer;
         self.rng = state.rng;
         self.focus_entry = state.focus_entry;
@@ -581,11 +617,13 @@ impl TrainingRunner {
         if self.cfg.algo == super::Algorithm::Imitation
             && state.imitation_objective_revision < IMITATION_OBJECTIVE_REVISION
         {
-            self.warnings.push(format!(
-                "Recovery imitation objective revision {} migrated to {}; subsequent gradients use per-sample component regression and measured action evidence. Learned weights and optimizer moments were retained. Earlier losses use their recorded objective revision.",
-                state.imitation_objective_revision,
-                IMITATION_OBJECTIVE_REVISION,
-            ));
+            let warning = format!(
+                "Recovery imitation objective revision {} migrated to {}; enabled supervision terms determine which replay rows contribute. Learned weights and optimizer moments were retained. Earlier losses use their recorded objective revision.",
+                state.imitation_objective_revision, IMITATION_OBJECTIVE_REVISION,
+            );
+            if !self.warnings.contains(&warning) {
+                self.warnings.push(warning);
+            }
         }
         if state.rollout_scheduler_revision < 1 && self.cfg.algo == super::Algorithm::Imitation {
             self.warnings.push(format!(
@@ -596,15 +634,33 @@ impl TrainingRunner {
         if state.rollout_scheduler_revision < 2 && self.cfg.corpus_mode {
             self.warnings.push("Recovery migrated the corpus schedule to revision 2. Each worker continues on its assigned cycle after a design fails to build. Current episodes and replay were retained.".into());
         }
+        if state.rollout_scheduler_revision < ROLLOUT_SCHEDULER_REVISION {
+            self.warnings.push("Historical teacher cadence used a scalar pass count. Each slot now starts at the saved pass staggered by slot index and advances on its own committed steps. Earlier attempts cannot be reconstructed.".into());
+        }
+        if self.legacy_evaluation_counts {
+            self.warnings.push("Historical candidate evaluation counts may have reached the previous per-step reporting limit. Earlier totals are preserved with unknown completeness.".into());
+        }
         self.stats = state.stats;
-        if self.cfg.algo == super::Algorithm::Ppo && state.ppo_return_revision < PPO_RETURN_REVISION
-        {
+        self.diagnostic_configuration_match = Mutex::default();
+        if self.cfg.algo == super::Algorithm::Ppo && state.ppo_return_revision == 0 {
             self.normalizer.reset();
             self.stats.reward_scale = self.normalizer.scale();
             self.warnings.push("PPO recovery retained weights, optimizer and episodes. The finite-horizon return and shape reward changed; the running return scale will be estimated from new rewards.".into());
         }
+        if self.cfg.algo == super::Algorithm::Ppo && state.ppo_return_revision == 1 {
+            self.warnings.push("PPO recovery retained the return scale and optimizer. Subsequent finite-horizon returns use higher-precision accumulation.".into());
+        }
+        if state.version == LEGACY_VERSION {
+            self.warnings.push(
+                "Historical episode endpoints were checked against their original geometry and scoring inputs. Earlier snapshots did not record the accepted projection request.".into(),
+            );
+        }
         self.oracle_cache = state.oracle_cache;
-        self.invalidate_changed_environment_labels(&state.environment_math, cached_labels);
+        self.invalidate_changed_environment_labels(
+            &state.environment_math,
+            environment_contract,
+            cached_labels,
+        );
         if !state.verifies_rollout_scale && self.cfg.line_search.first() != Some(&1.0) {
             self.aggregate.discard_behavior_targets();
             for slot in &mut self.slots {
@@ -619,7 +675,6 @@ impl TrainingRunner {
         // clears these on the next iteration as well. There is no partial PPO batch to resume.
         self.clear_rollout();
         self.recovery_safe = true;
-        Ok(())
     }
 
     /// Refuses, before anything changes, a resume whose environment arithmetic differs from
@@ -627,20 +682,23 @@ impl TrainingRunner {
     /// slot caches and [`Self::set_allow_environment_relabel`] did not allow it.
     fn check_environment_relabel(
         &self,
-        previous: &str,
+        state: &RunnerState,
         replay_labels: usize,
         cached_labels: usize,
+        allow: bool,
     ) -> Result<(), RunnerError> {
         let current = self.environment_math();
-        if previous == current
-            || self.allow_environment_relabel
+        let previous = &state.environment_math;
+        let old_revision = state.environment_contract();
+        if (previous == current && old_revision == ENVIRONMENT_CONTRACT_REVISION)
+            || allow
             || (replay_labels == 0 && cached_labels == 0)
         {
             return Ok(());
         }
         Err(RunnerError::Data(format!(
             "recovery was saved with environment arithmetic '{previous}', but this run on {} \
-             computes '{current}'. Resuming would discard {replay_labels} retained imitation \
+             computes '{current}' (environment contract {old_revision} to {ENVIRONMENT_CONTRACT_REVISION}). Resuming would discard {replay_labels} retained imitation \
              labels and {cached_labels} cached slot labels while the optimizer step count and \
              learning-rate schedule continue, so the rest of the run would train on a few fresh \
              labels at an already decayed learning rate. Resume on the original device, or pass \
@@ -651,9 +709,14 @@ impl TrainingRunner {
 
     /// Drops every label made with other environment arithmetic (permitted by
     /// [`Self::check_environment_relabel`]) and says how many were dropped.
-    fn invalidate_changed_environment_labels(&mut self, previous: &str, cached_labels: usize) {
+    fn invalidate_changed_environment_labels(
+        &mut self,
+        previous: &str,
+        revision: u32,
+        cached_labels: usize,
+    ) {
         let current = self.environment_math();
-        if previous == current {
+        if previous == current && revision == ENVIRONMENT_CONTRACT_REVISION {
             return;
         }
         let replay_labels = self.aggregate.len();
@@ -664,7 +727,7 @@ impl TrainingRunner {
         self.stats.labelled_samples = 0;
         self.oracle_cache = None;
         self.warnings.push(format!(
-            "Environment arithmetic changed from {previous} to {current}: dropped {replay_labels} retained imitation labels and {cached_labels} cached slot labels, which are relabelled with the new projection; the oracle cache is cleared too. Model, optimizer, RNG, accepted episodes, iteration and learning-rate schedule are retained, so the remaining iterations train on fresh labels only. Bitwise replay across revisions is not guaranteed.",
+            "Environment arithmetic changed from {previous} to {current} (contract {revision} to {ENVIRONMENT_CONTRACT_REVISION}): dropped {replay_labels} retained imitation labels and {cached_labels} cached slot labels, which are relabelled with the new projection; the oracle cache is cleared too. Model, optimizer, RNG, accepted episodes, iteration and learning-rate schedule are retained, so the remaining iterations train on fresh labels only. Bitwise replay across revisions is not guaranteed.",
         ));
     }
 
@@ -678,17 +741,7 @@ impl TrainingRunner {
                 "warm start requires a fresh runner".into(),
             ));
         }
-        let checkpoint = Checkpoint::load(path, OBS_LAYOUT_VERSION)?;
-        checkpoint.ensure_mode(self.cfg.mode)?;
-        if checkpoint.tier != self.cfg.tier {
-            return Err(RunnerError::Data(
-                "warm-start model tier differs from this run".into(),
-            ));
-        }
-        self.updater.load_weights(checkpoint.network.clone())?;
-        self.net = checkpoint.network;
-        self.refresh_rollout_model()?;
-        Ok(())
+        self.load_checkpoint(path)
     }
 }
 
@@ -697,10 +750,10 @@ pub(super) mod fidelity {
     use serde::{Deserialize, Deserializer, Serializer};
 
     pub fn serialize<S: Serializer>(
-        value: &ObjectiveFidelity,
+        value: &dyn std::borrow::Borrow<ObjectiveFidelity>,
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
-        serializer.serialize_bool(*value == ObjectiveFidelity::Full)
+        serializer.serialize_bool(*value.borrow() == ObjectiveFidelity::Full)
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(
@@ -721,25 +774,9 @@ pub(super) mod fidelity {
 mod tests;
 
 #[cfg(test)]
-mod config_identity_migration_tests {
-    use super::matches_config_identity;
+#[path = "runner_recovery_scheduler_tests.rs"]
+mod scheduler_tests;
 
-    #[test]
-    fn legacy_budget_migration_keeps_all_other_config_checks() {
-        let current =
-            "RunConfig { label_capacity: 50000, label_memory_mib: 512, explore_std: 0.3 }";
-        let legacy = "RunConfig { label_capacity: 50000, explore_std: 0.3 }";
-        assert!(matches_config_identity(legacy, current, 512));
-        assert!(!matches_config_identity(legacy, current, 4096));
-        assert!(!matches_config_identity(
-            &legacy.replace("50000", "50001"),
-            current,
-            512
-        ));
-        assert!(!matches_config_identity(
-            &current.replace("512", "513"),
-            current,
-            512
-        ));
-    }
-}
+#[cfg(test)]
+#[path = "runner_recovery_identity_tests.rs"]
+mod config_identity_migration_tests;

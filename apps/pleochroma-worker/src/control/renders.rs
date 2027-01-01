@@ -1,27 +1,36 @@
 //! The renders viewers asked for that this coordinator serves now.
 //!
 //! The durable job queue ([`super::jobs`]) knows stored jobs only. A viewer's live stream, a
-//! final picture, the tilt curves, a live pass, beam tiles and a batch of previews are answered
+//! final picture, the tilt curves, a live pass and a batch of previews are answered
 //! on the viewer's connection and leave no record there, so the Overview could not show them.
-//! This module is that record: a process-wide registry of [`ActiveRender`]s.
+//! This module is that record: a [`RenderBook`] of [`ActiveRender`]s. The book is an instance:
+//! the `LiveRender` of a `serve` owns one (next to its warm-up tracker), a `join` makes its own,
+//! and a test builds its own, so two coordinators in one process never list each other's renders.
 //!
-//! - **[`begin`]** adds an entry and returns a [`RenderGuard`]; dropping the guard removes it,
-//!   whatever ended the request (done, cancelled, the viewer left, an error, a panic).
+//! - **[`begin`]** adds an entry to the book the calling thread is bound to
+//!   ([`RenderBook::bind_thread`]: the connection threads of a coordinator are bound when they
+//!   start) and returns a [`RenderGuard`]; dropping the guard removes it, whatever ended the
+//!   request (done, cancelled, the viewer left, an error, a panic).
 //! - **The emitter** reports progress through [`note_progress`], on the connection thread that
 //!   owns the guard, so no guard has to be threaded through the render code. [`note_route`] does
-//!   the same for the route once the coordinator has planned the request.
-//! - **[`snapshot`]** copies the entries for the status. The registry is one short [`Mutex`]
-//!   that no one holds across work, so the status never waits for a render or for a GPU
-//!   renderer.
+//!   the same for the route once the coordinator has planned the request, and [`preparing`]
+//!   reads the warm-up of the book's tracker for the `PREPARING` event.
+//! - **[`RenderBook::snapshot`]** copies the entries for the status. The book is one short
+//!   [`Mutex`] that no one holds across work, so the status never waits for a render or for a
+//!   GPU renderer.
 
 use super::status::unix_now;
-use pleochroma_net::admin::status::{ActiveRender, DeviceStatus, RenderKind, fingerprint_short};
+use crate::serve::warmup::Tracker;
+use pleochroma_net::admin::status::{
+    ActiveRender, DeviceStatus, RenderKind, RouteKind, fingerprint_short,
+};
 use std::{
-    cell::Cell,
+    cell::RefCell,
     collections::HashMap,
+    fmt,
     hash::BuildHasher,
     sync::{
-        Mutex, MutexGuard, PoisonError,
+        Arc, Mutex, MutexGuard,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -29,6 +38,9 @@ use std::{
 
 /// The route text of a render this computer's own lane traces.
 pub const THIS_COMPUTER: &str = "This computer";
+
+/// The route text of a render that waits for a joined render computer and has no lane yet.
+pub const WAITING_FOR_COMPUTER: &str = "Waiting for a render computer";
 
 /// The activity a device shows while one of its renders runs.
 pub const RENDERING: &str = "Rendering";
@@ -45,6 +57,10 @@ pub const OPEN_ENDED_SAMPLES: u32 = 100_000;
 
 /// How long the rate is measured over before it is refreshed.
 const RATE_WINDOW: Duration = Duration::from_secs(2);
+
+/// How long a render may report no new sample before its rate is dropped: two windows. A rate
+/// of work that stopped would otherwise stay on the screen as if it still ran.
+const STALL_AFTER: Duration = Duration::from_secs(4);
 
 /// Everything static about a render when it begins.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,8 +80,56 @@ pub struct ActiveRenderStart {
     pub height: u32,
     /// The target samples per pixel; `None` for an open-ended live view.
     pub target: Option<u32>,
-    /// Who traces it (see [`route_text`]).
-    pub route: String,
+    /// Who traces it (see [`RenderRoute`]).
+    pub route: RenderRoute,
+}
+
+/// Who traces a render: the text the window shows and the same fact as a kind.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenderRoute {
+    /// "This computer", "2 render computers", "This computer + 1 render computer".
+    pub text: String,
+    /// The same fact as a kind, for code that decides on it.
+    pub kind: RouteKind,
+}
+
+impl RenderRoute {
+    /// The route of a render the own lane traces when `own`, together with `workers` joined
+    /// render computers. A render nothing can be said for falls back to this computer.
+    #[must_use]
+    pub fn new(own: bool, workers: usize) -> Self {
+        let kind = match (own, workers) {
+            (_, 0) => RouteKind::ThisComputer,
+            (true, _) => RouteKind::ThisComputerAndRenderComputers,
+            (false, _) => RouteKind::RenderComputers,
+        };
+        Self {
+            text: route_text(own, workers),
+            kind,
+        }
+    }
+
+    /// The route of a render on a coordinator without an own lane: the `workers` joined render
+    /// computers, or [`Self::waiting`] while none has joined. It never names this computer.
+    #[must_use]
+    pub fn without_own_lane(workers: usize) -> Self {
+        if workers == 0 {
+            Self::waiting()
+        } else {
+            Self::new(false, workers)
+        }
+    }
+
+    /// The route of a render that waits for joined render computers and has no own lane: no
+    /// lane has started yet, so nothing can be named, and it is not this computer's work.
+    /// The lanes that start replace it with the computers that ran.
+    #[must_use]
+    pub fn waiting() -> Self {
+        Self {
+            text: WAITING_FOR_COMPUTER.to_owned(),
+            kind: RouteKind::RenderComputers,
+        }
+    }
 }
 
 /// One registered render and the window its rate is measured over.
@@ -73,6 +137,8 @@ struct Entry {
     render: ActiveRender,
     /// When and at how many samples the rate was last refreshed.
     anchor: (Instant, u32),
+    /// When the samples last grew (or the render began or restarted).
+    progressed: Instant,
 }
 
 impl Entry {
@@ -94,21 +160,49 @@ impl Entry {
                 samples_done: 0,
                 samples_target: info.target,
                 started_unix: unix_now(),
-                route: info.route,
+                route: info.route.text,
+                route_kind: info.route.kind,
                 rate_mps: None,
                 preparing: None,
             },
             anchor: (now, 0),
+            progressed: now,
         }
     }
 
+    /// Whether no new sample has arrived for [`STALL_AFTER`] at `now`.
+    fn stalled(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.progressed) >= STALL_AFTER
+    }
+
+    /// The render as the status shows it at `now`: a rate measured before the work stopped is
+    /// not shown as current.
+    fn shown(&self, now: Instant) -> ActiveRender {
+        let mut render = self.render.clone();
+        if self.stalled(now) {
+            render.rate_mps = None;
+        }
+        render
+    }
+
     /// Records the samples per pixel traced so far and refreshes the rate once a window has
-    /// passed.
+    /// passed. A restart (fewer samples than the window began with) and a stall (no new sample
+    /// for [`STALL_AFTER`]) drop the old rate: it described work that no longer runs.
     fn record(&mut self, samples: u32, now: Instant) {
+        let previous = self.render.samples_done;
         self.render.samples_done = samples;
         let (since, base) = self.anchor;
         if samples < base {
             self.anchor = (now, samples);
+            self.progressed = now;
+            self.render.rate_mps = None;
+            return;
+        }
+        if samples > previous {
+            self.progressed = now;
+        } else if self.stalled(now) {
+            self.anchor = (now, samples);
+            self.render.rate_mps = None;
             return;
         }
         let elapsed = now.saturating_duration_since(since);
@@ -121,50 +215,190 @@ impl Entry {
     }
 }
 
-/// The registered renders, oldest first.
-static REGISTRY: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
-
-/// The next render id (0 is never used: it means "none").
-static NEXT_ID: AtomicU64 = AtomicU64::new(1);
-
-thread_local! {
-    /// The render the current thread serves (the one it began last), 0 for none.
-    static CURRENT: Cell<u64> = const { Cell::new(0) };
+/// The registered renders of one coordinator (oldest first) and the warm-up state they report.
+///
+/// An instance, not a process-wide list: `LiveRender` owns the book of its `serve`, so a second
+/// coordinator in the same process (or a test) lists only its own renders.
+pub struct RenderBook {
+    entries: Mutex<Vec<Entry>>,
+    /// The next render id (0 is never used: it means "none").
+    next_id: AtomicU64,
+    /// The warm-up of this computer's graphics card, with the joined computers' counts.
+    warmup: Arc<Tracker>,
 }
 
-/// The registry, whoever panicked while holding it.
-fn entries() -> MutexGuard<'static, Vec<Entry>> {
-    REGISTRY.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// Runs `apply` on the entry `id`, if it is still registered.
-fn update(id: u64, apply: impl FnOnce(&mut Entry)) {
-    let mut list = entries();
-    if let Some(entry) = list.iter_mut().find(|entry| entry.render.id == id) {
-        apply(entry);
+impl fmt::Debug for RenderBook {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RenderBook").finish_non_exhaustive()
     }
 }
 
-/// A registered render. Dropping it removes the render from the registry.
-///
-/// It is `Send` and `Sync` (it holds only the id), so it may be dropped on any thread.
-#[derive(Debug)]
-pub struct RenderGuard {
+/// What the current thread is bound to: the book its renders go to and the render it serves.
+#[derive(Default)]
+struct Context {
+    book: Option<Arc<RenderBook>>,
+    /// The render the thread serves (the one it began last), 0 for none.
     id: u64,
 }
 
-/// Registers a render and makes it the current one of this thread (see [`note_progress`]).
-#[must_use = "the render is listed only while the guard lives"]
-pub fn begin(info: ActiveRenderStart) -> RenderGuard {
-    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    let entry = Entry::new(id, info, Instant::now());
-    entries().push(entry);
-    let _ = CURRENT.try_with(|current| current.set(id));
-    RenderGuard { id }
+thread_local! {
+    static CONTEXT: RefCell<Context> = const { RefCell::new(Context { book: None, id: 0 }) };
 }
 
+/// The book and render the current thread is bound to (`None` and 0 for an unbound thread).
+fn context() -> (Option<Arc<RenderBook>>, u64) {
+    CONTEXT
+        .try_with(|context| {
+            let context = context.borrow();
+            (context.book.clone(), context.id)
+        })
+        .unwrap_or_default()
+}
+
+/// Binds the current thread to a book until dropped; the previous binding comes back then.
+#[derive(Debug)]
+#[must_use = "the thread is bound only while the binding lives"]
+pub struct ThreadBinding {
+    previous: Option<Context>,
+}
+
+impl fmt::Debug for Context {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Context")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for ThreadBinding {
+    fn drop(&mut self) {
+        let previous = self.previous.take().unwrap_or_default();
+        let _ = CONTEXT.try_with(|context| *context.borrow_mut() = previous);
+    }
+}
+
+impl RenderBook {
+    /// An empty book that reports the warm-up of `warmup`.
+    #[must_use]
+    pub fn new(warmup: Arc<Tracker>) -> Arc<Self> {
+        Arc::new(Self {
+            entries: Mutex::new(Vec::new()),
+            next_id: AtomicU64::new(1),
+            warmup,
+        })
+    }
+
+    /// The warm-up tracker of this book's computer.
+    #[must_use]
+    pub const fn warmup(&self) -> &Arc<Tracker> {
+        &self.warmup
+    }
+
+    /// Binds the calling thread to this book: [`begin`], [`note_progress`], [`note_route`],
+    /// [`route_sink`] and [`preparing`] on this thread then work on it. The connection threads
+    /// of a coordinator and the slot threads of a `join` bind at their start.
+    pub fn bind_thread(self: &Arc<Self>) -> ThreadBinding {
+        let bound = Context {
+            book: Some(Arc::clone(self)),
+            id: 0,
+        };
+        let previous = CONTEXT
+            .try_with(|context| std::mem::replace(&mut *context.borrow_mut(), bound))
+            .ok();
+        ThreadBinding { previous }
+    }
+
+    /// The entries, whoever panicked while holding them.
+    fn entries(&self) -> MutexGuard<'_, Vec<Entry>> {
+        crate::blocks::lock::lock(&self.entries)
+    }
+
+    /// Runs `apply` on the entry `id`, if it is still registered.
+    fn update(&self, id: u64, apply: impl FnOnce(&mut Entry)) {
+        let mut list = self.entries();
+        if let Some(entry) = list.iter_mut().find(|entry| entry.render.id == id) {
+            apply(entry);
+        }
+    }
+
+    /// Registers a render in this book and makes it the current one of this thread, which is
+    /// bound to the book too (see [`note_progress`]).
+    #[must_use = "the render is listed only while the guard lives"]
+    pub fn begin(self: &Arc<Self>, info: ActiveRenderStart) -> RenderGuard {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let entry = Entry::new(id, info, Instant::now());
+        self.entries().push(entry);
+        let _ = CONTEXT.try_with(|context| {
+            let mut context = context.borrow_mut();
+            context.book = Some(Arc::clone(self));
+            context.id = id;
+        });
+        RenderGuard {
+            book: Some(Arc::clone(self)),
+            id,
+        }
+    }
+
+    /// The registered renders, newest first. `preparing` is filled from the shader warm-up for
+    /// a render that has traced nothing yet. Never waits for a render.
+    #[must_use]
+    pub fn snapshot(&self) -> Vec<ActiveRender> {
+        self.snapshot_with(self.warmup.preparing())
+    }
+
+    /// [`Self::snapshot`] with the warm-up counts given.
+    fn snapshot_with(&self, preparing: Option<(u32, u32)>) -> Vec<ActiveRender> {
+        self.snapshot_at(preparing, Instant::now())
+    }
+
+    /// [`Self::snapshot_with`] at the moment `now`, which decides whether a rate is stale.
+    fn snapshot_at(&self, preparing: Option<(u32, u32)>, now: Instant) -> Vec<ActiveRender> {
+        let mut list: Vec<ActiveRender> = self
+            .entries()
+            .iter()
+            .map(|entry| entry.shown(now))
+            .collect();
+        list.reverse();
+        for render in &mut list {
+            render.preparing = if render.samples_done == 0 {
+                preparing
+            } else {
+                None
+            };
+        }
+        list
+    }
+}
+
+/// A registered render. Dropping it removes the render from its book.
+///
+/// It is `Send` and `Sync`, so it may be dropped on any thread.
+#[derive(Debug)]
+pub struct RenderGuard {
+    /// `None` for the guard of a thread that is bound to no book: it lists nothing.
+    book: Option<Arc<RenderBook>>,
+    id: u64,
+}
+
+/// Registers a render in the book the calling thread is bound to.
+///
+/// The book is the one [`RenderBook::bind_thread`] bound, and the render becomes the current one
+/// of this thread (see [`note_progress`]). On a thread bound to no book the guard lists nothing.
+#[must_use = "the render is listed only while the guard lives"]
+pub fn begin(info: ActiveRenderStart) -> RenderGuard {
+    context().0.map_or_else(
+        || RenderGuard { book: None, id: 0 },
+        |book| book.begin(info),
+    )
+}
+
+/// The guard's own handles on its entry. Production code reports through the thread-bound
+/// `note_progress` / `note_route` and the [`RouteSink`], which reach the same entry from the
+/// emitter's threads; these are the test seam that drives one entry directly, so a test sets the
+/// samples, the route and the rate of the render it began and finds it in the listing by id.
+#[cfg(test)]
 impl RenderGuard {
-    /// The render's id, as [`ActiveRender::id`] shows it.
+    /// The render's id, as [`ActiveRender::id`] shows it (0 for a guard that lists nothing).
     #[must_use]
     pub const fn id(&self) -> u64 {
         self.id
@@ -172,26 +406,36 @@ impl RenderGuard {
 
     /// Records the samples per pixel traced so far. Cheap: one short lock.
     pub fn progress(&self, samples_done: u32) {
-        update(self.id, |entry| entry.record(samples_done, Instant::now()));
+        if let Some(book) = &self.book {
+            book.update(self.id, |entry| entry.record(samples_done, Instant::now()));
+        }
     }
 
-    /// Replaces the route text once it is known.
-    pub fn route(&self, route: &str) {
-        update(self.id, |entry| route.clone_into(&mut entry.render.route));
+    /// Replaces the route once it is known.
+    pub fn route(&self, route: &RenderRoute) {
+        if let Some(book) = &self.book {
+            book.update(self.id, |entry| set_route(&mut entry.render, route));
+        }
     }
 
     /// Sets the measured rate, in millions of samples times pixels per second.
     pub fn rate(&self, rate_mps: f64) {
-        update(self.id, |entry| entry.render.rate_mps = Some(rate_mps));
+        if let Some(book) = &self.book {
+            book.update(self.id, |entry| entry.render.rate_mps = Some(rate_mps));
+        }
     }
 }
 
 impl Drop for RenderGuard {
     fn drop(&mut self) {
-        entries().retain(|entry| entry.render.id != self.id);
-        let _ = CURRENT.try_with(|current| {
-            if current.get() == self.id {
-                current.set(0);
+        let Some(book) = &self.book else {
+            return;
+        };
+        book.entries().retain(|entry| entry.render.id != self.id);
+        let _ = CONTEXT.try_with(|context| {
+            let mut context = context.borrow_mut();
+            if context.id == self.id {
+                context.id = 0;
             }
         });
     }
@@ -202,39 +446,67 @@ impl Drop for RenderGuard {
 /// The stream emitter calls it with the value it sends to the viewer; it does nothing on a thread
 /// that serves no registered render (a joined worker's connection).
 pub fn note_progress(samples_done: u32) {
-    let id = CURRENT.try_with(Cell::get).unwrap_or(0);
-    if id != 0 {
-        update(id, |entry| entry.record(samples_done, Instant::now()));
+    if let (Some(book), id) = context()
+        && id != 0
+    {
+        book.update(id, |entry| entry.record(samples_done, Instant::now()));
     }
 }
 
 /// Sets the route of the render this thread serves, as [`RenderGuard::route`] does.
-pub fn note_route(route: &str) {
-    let id = CURRENT.try_with(Cell::get).unwrap_or(0);
-    if id != 0 {
-        update(id, |entry| route.clone_into(&mut entry.render.route));
+pub fn note_route(route: &RenderRoute) {
+    if let (Some(book), id) = context()
+        && id != 0
+    {
+        book.update(id, |entry| set_route(&mut entry.render, route));
     }
 }
 
-/// The registered renders, newest first. `preparing` is filled from the shader warm-up for a
-/// render that has traced nothing yet. Never waits for a render.
+/// `Some((done, total))` while a request on this thread that has traced nothing should be told
+/// the graphics card is being prepared.
+///
+/// That is while the warm-up of the book the thread is bound to runs, or a joined computer
+/// reported `PREPARING` (see [`Tracker::preparing`]). `None` on an unbound thread. Never waits
+/// for a render.
 #[must_use]
-pub fn snapshot() -> Vec<ActiveRender> {
-    snapshot_with(crate::serve::warmup::preparing())
+pub fn preparing() -> Option<(u32, u32)> {
+    context().0.and_then(|book| book.warmup.preparing())
 }
 
-/// [`snapshot`] with the warm-up counts given.
-fn snapshot_with(preparing: Option<(u32, u32)>) -> Vec<ActiveRender> {
-    let mut list: Vec<ActiveRender> = entries().iter().map(|entry| entry.render.clone()).collect();
-    list.reverse();
-    for render in &mut list {
-        render.preparing = if render.samples_done == 0 {
-            preparing
-        } else {
-            None
-        };
+/// The way to set the route of the render the creating thread serves, from any thread.
+///
+/// The job's producer thread learns which lanes ran long after the connection thread
+/// registered the render ([`note_route`] only reaches the calling thread's render).
+#[derive(Debug, Clone, Default)]
+pub struct RouteSink {
+    book: Option<Arc<RenderBook>>,
+    id: u64,
+}
+
+impl RouteSink {
+    /// Sets the route of the render, as [`note_route`] does; nothing when the render is gone
+    /// or there was none.
+    pub fn set(&self, route: &RenderRoute) {
+        if let Some(book) = &self.book
+            && self.id != 0
+        {
+            book.update(self.id, |entry| set_route(&mut entry.render, route));
+        }
     }
-    list
+}
+
+/// The [`RouteSink`] of the render this thread serves (a sink that sets nothing on a thread
+/// that serves none).
+#[must_use]
+pub fn route_sink() -> RouteSink {
+    let (book, id) = context();
+    RouteSink { book, id }
+}
+
+/// Writes `route` into `render`: the text and the kind together.
+fn set_route(render: &mut ActiveRender, route: &RenderRoute) {
+    route.text.clone_into(&mut render.route);
+    render.route_kind = route.kind;
 }
 
 /// The device and fingerprint a viewer connection's identity key stands for.
@@ -276,8 +548,8 @@ pub const fn engine_text(is_ray: bool) -> &'static str {
 
 /// Whether the render's route includes this computer's own lane.
 #[must_use]
-pub fn uses_this_computer(render: &ActiveRender) -> bool {
-    render.route.starts_with(THIS_COMPUTER)
+pub const fn uses_this_computer(render: &ActiveRender) -> bool {
+    render.route_kind.uses_this_computer()
 }
 
 /// Whether the own render lane is busy: a job runs, or a render's route includes this computer.
@@ -316,276 +588,4 @@ pub fn mark_device_activity(devices: &mut [DeviceStatus], renders: &[ActiveRende
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use pleochroma_net::messages::PeerRole;
-    use std::sync::{Arc, Barrier};
-
-    fn start(device: &str) -> ActiveRenderStart {
-        ActiveRenderStart {
-            device: device.to_owned(),
-            fingerprint: "ab".repeat(32),
-            kind: RenderKind::Live,
-            engine: PATH_TRACED.to_owned(),
-            width: 640,
-            height: 360,
-            target: Some(512),
-            route: THIS_COMPUTER.to_owned(),
-        }
-    }
-
-    /// The registered renders of the devices whose name starts with `prefix`, newest first. The
-    /// registry is process-wide and the tests run in parallel, so each test owns a prefix.
-    fn mine(prefix: &str) -> Vec<ActiveRender> {
-        snapshot_with(None)
-            .into_iter()
-            .filter(|render| render.device.starts_with(prefix))
-            .collect()
-    }
-
-    #[test]
-    fn begin_progress_and_drop_update_the_snapshot() {
-        let guard = begin(start("t-life"));
-        let listed = mine("t-life");
-        assert_eq!(listed.len(), 1);
-        assert_eq!(listed[0].id, guard.id());
-        assert_eq!(listed[0].samples_done, 0);
-        assert_eq!(listed[0].samples_target, Some(512));
-        assert_eq!(listed[0].kind, RenderKind::Live);
-        assert!(listed[0].started_unix > 1_600_000_000);
-
-        guard.progress(128);
-        guard.route("2 render computers");
-        guard.rate(4.5);
-        let listed = mine("t-life");
-        assert_eq!(listed[0].samples_done, 128);
-        assert_eq!(listed[0].route, "2 render computers");
-        assert_eq!(listed[0].rate_mps, Some(4.5));
-
-        drop(guard);
-        assert_eq!(mine("t-life"), [] as [ActiveRender; 0]);
-    }
-
-    #[test]
-    fn the_thread_helpers_follow_the_current_render() {
-        note_progress(9);
-        note_route("nowhere");
-        assert!(mine("t-thread").is_empty(), "no render, nothing recorded");
-
-        let guard = begin(start("t-thread"));
-        note_progress(33);
-        note_route("This computer + 1 render computer");
-        let listed = mine("t-thread");
-        assert_eq!(listed[0].samples_done, 33);
-        assert_eq!(listed[0].route, "This computer + 1 render computer");
-
-        drop(guard);
-        note_progress(34);
-        assert!(mine("t-thread").is_empty(), "a finished render stays gone");
-    }
-
-    #[test]
-    fn the_newest_render_comes_first() {
-        let first = begin(start("t-order-a"));
-        let second = begin(start("t-order-b"));
-        let third = begin(start("t-order-c"));
-        let listed = mine("t-order");
-        let names: Vec<&str> = listed.iter().map(|r| r.device.as_str()).collect();
-        assert_eq!(names, ["t-order-c", "t-order-b", "t-order-a"]);
-        assert!(listed[0].id > listed[1].id && listed[1].id > listed[2].id);
-        drop(second);
-        let names: Vec<String> = mine("t-order").into_iter().map(|r| r.device).collect();
-        assert_eq!(names, ["t-order-c", "t-order-a"]);
-        drop((first, third));
-        assert_eq!(mine("t-order"), [] as [ActiveRender; 0]);
-    }
-
-    #[test]
-    fn guards_on_several_threads_are_listed_together() {
-        const THREADS: usize = 6;
-        let ready = Arc::new(Barrier::new(THREADS + 1));
-        let leave = Arc::new(Barrier::new(THREADS + 1));
-        let workers: Vec<_> = (0..THREADS)
-            .map(|n| {
-                let (ready, leave) = (Arc::clone(&ready), Arc::clone(&leave));
-                std::thread::spawn(move || {
-                    let guard = begin(start(&format!("t-conc-{n}")));
-                    guard.progress(u32::try_from(n).unwrap() + 1);
-                    ready.wait();
-                    leave.wait();
-                })
-            })
-            .collect();
-        ready.wait();
-        let listed = mine("t-conc");
-        assert_eq!(listed.len(), THREADS);
-        for n in 0..THREADS {
-            let render = listed
-                .iter()
-                .find(|r| r.device == format!("t-conc-{n}"))
-                .expect("every thread's render is listed");
-            assert_eq!(render.samples_done, u32::try_from(n).unwrap() + 1);
-        }
-        let mut ids: Vec<u64> = listed.iter().map(|r| r.id).collect();
-        ids.sort_unstable();
-        ids.dedup();
-        assert_eq!(ids.len(), THREADS, "ids are unique");
-        leave.wait();
-        for worker in workers {
-            worker.join().unwrap();
-        }
-        assert_eq!(mine("t-conc"), [] as [ActiveRender; 0]);
-    }
-
-    #[test]
-    fn a_panic_drops_the_entry() {
-        let result = std::panic::catch_unwind(|| {
-            let _guard = begin(start("t-panic"));
-            assert_eq!(mine("t-panic").len(), 1);
-            panic!("the request failed");
-        });
-        assert!(result.is_err());
-        assert_eq!(mine("t-panic"), [] as [ActiveRender; 0]);
-        // The registry still works after the unwind.
-        let again = begin(start("t-panic"));
-        assert_eq!(mine("t-panic").len(), 1);
-        drop(again);
-    }
-
-    #[test]
-    fn a_guard_may_be_dropped_on_another_thread() {
-        let guard = begin(start("t-move"));
-        std::thread::spawn(move || drop(guard)).join().unwrap();
-        assert_eq!(mine("t-move"), [] as [ActiveRender; 0]);
-    }
-
-    #[test]
-    fn preparing_shows_only_until_the_first_sample() {
-        let guard = begin(start("t-prep"));
-        let waiting = snapshot_with(Some((12, 40)))
-            .into_iter()
-            .find(|r| r.id == guard.id())
-            .unwrap();
-        assert_eq!(waiting.preparing, Some((12, 40)));
-        guard.progress(1);
-        let tracing = snapshot_with(Some((12, 40)))
-            .into_iter()
-            .find(|r| r.id == guard.id())
-            .unwrap();
-        assert_eq!(tracing.preparing, None);
-    }
-
-    #[test]
-    fn the_rate_is_measured_over_a_window() {
-        let now = Instant::now();
-        let mut entry = Entry::new(1, start("t-rate"), now);
-        entry.record(10, now + Duration::from_millis(500));
-        assert_eq!(entry.render.rate_mps, None, "too early for a rate");
-        entry.record(40, now + Duration::from_secs(2));
-        // 40 samples of 640 x 360 pixels in 2 s.
-        let rate = entry.render.rate_mps.expect("a window passed");
-        assert!(
-            (rate - 40.0 * 640.0 * 360.0 / 2.0 / 1.0e6).abs() < 1e-9,
-            "{rate}"
-        );
-        // A restart (fewer samples than before) begins a new window.
-        entry.record(5, now + Duration::from_secs(3));
-        assert_eq!(entry.render.samples_done, 5);
-        assert_eq!(entry.anchor.1, 5);
-    }
-
-    #[test]
-    fn identities_routes_and_engines_read_as_plain_words() {
-        let hex = "cd".repeat(32);
-        assert_eq!(
-            viewer_identity(&format!("certificate:{hex}")),
-            ("cdcdcdcd".to_owned(), hex)
-        );
-        assert_eq!(
-            viewer_identity("address:10.0.0.8"),
-            ("10.0.0.8".to_owned(), String::new())
-        );
-        assert_eq!(viewer_identity(""), ("Viewer".to_owned(), String::new()));
-
-        assert_eq!(route_text(true, 0), "This computer");
-        assert_eq!(route_text(false, 0), "This computer");
-        assert_eq!(route_text(false, 1), "1 render computer");
-        assert_eq!(route_text(false, 2), "2 render computers");
-        assert_eq!(route_text(true, 1), "This computer + 1 render computer");
-        assert_eq!(route_text(true, 3), "This computer + 3 render computers");
-        assert_eq!(engine_text(true), "Ray-Traced");
-        assert_eq!(engine_text(false), "Path-Traced");
-    }
-
-    #[test]
-    fn a_device_without_a_name_shows_its_short_fingerprint() {
-        let guard = begin(ActiveRenderStart {
-            device: String::new(),
-            fingerprint: "12345678".repeat(8),
-            ..start("")
-        });
-        let listed: Vec<ActiveRender> = snapshot_with(None)
-            .into_iter()
-            .filter(|r| r.id == guard.id())
-            .collect();
-        assert_eq!(listed[0].device, "12345678");
-    }
-
-    fn render_of(fingerprint: &str, route: &str) -> ActiveRender {
-        let mut entry = Entry::new(
-            1,
-            ActiveRenderStart {
-                fingerprint: fingerprint.to_owned(),
-                route: route.to_owned(),
-                ..start("short")
-            },
-            Instant::now(),
-        );
-        entry.record(1, Instant::now());
-        entry.render
-    }
-
-    #[test]
-    fn the_status_fill_names_devices_and_marks_their_activity() {
-        let phone = "aa".repeat(32);
-        let tablet = "bb".repeat(32);
-        let mut renders = vec![
-            render_of(&phone, THIS_COMPUTER),
-            render_of("", THIS_COMPUTER),
-        ];
-        let names = HashMap::from([(phone.clone(), "Phone 1".to_owned())]);
-        apply_device_names(&mut renders, &names);
-        assert_eq!(renders[0].device, "Phone 1");
-        assert_eq!(
-            renders[1].device, "short",
-            "no fingerprint, no name to look up"
-        );
-
-        let mut devices = vec![
-            DeviceStatus::new("Phone 1", phone.clone(), PeerRole::Viewer),
-            DeviceStatus::new("Tablet", tablet, PeerRole::Viewer),
-        ];
-        mark_device_activity(&mut devices, &renders);
-        assert_eq!(devices[0].activity, "Rendering");
-        assert_eq!(devices[1].activity, "");
-
-        // A job's own activity text is kept.
-        let mut busy = vec![DeviceStatus::new("Phone 1", phone, PeerRole::Viewer)];
-        "Rendering Final render".clone_into(&mut busy[0].activity);
-        mark_device_activity(&mut busy, &renders);
-        assert_eq!(busy[0].activity, "Rendering Final render");
-    }
-
-    #[test]
-    fn the_own_lane_is_busy_for_a_job_or_a_render_that_uses_it() {
-        let own = render_of("", "This computer + 1 render computer");
-        let remote = render_of("", "2 render computers");
-        assert!(uses_this_computer(&own));
-        assert!(!uses_this_computer(&remote));
-        assert!(!own_lane_busy(false, &[]));
-        assert!(own_lane_busy(true, &[]));
-        assert!(own_lane_busy(false, std::slice::from_ref(&own)));
-        assert!(!own_lane_busy(false, std::slice::from_ref(&remote)));
-        assert!(own_lane_busy(false, &[remote, own]));
-    }
-}
+mod tests;

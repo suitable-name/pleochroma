@@ -177,7 +177,7 @@ fn the_table_moves_the_way_the_change_asks() {
         .expect("the brilliant has a table");
     for seed in TableSize.seeds(&base, &SeedLimits::new(8)) {
         let change = seed.params.amount.expect("the change is recorded");
-        let Some(after) = BaseAnalysis::build(&seed.design, &diamond())
+        let Some(after) = BaseAnalysis::build(&seed.design, &diamond(), None)
             .and_then(|analysis| analysis.shape.table_width_pct)
         else {
             continue;
@@ -245,7 +245,7 @@ fn pointless_crown_base() -> BaseAnalysis {
         ScheduleMeta::standard_round_brilliant(),
         tiers,
     );
-    BaseAnalysis::build(&design, &diamond()).expect("the four pinned tiers solve and close")
+    BaseAnalysis::build(&design, &diamond(), None).expect("the four pinned tiers solve and close")
 }
 
 /// `SetSize` pins the table at the depth that gives the width, within the tolerance, keeps the tier
@@ -274,7 +274,7 @@ fn set_size_builds_the_asked_width() {
                 }
             }
             let target = before * (1.0 + change / 100.0);
-            let after = BaseAnalysis::build(&seed.design, &diamond())
+            let after = BaseAnalysis::build(&seed.design, &diamond(), None)
                 .and_then(|analysis| analysis.shape.table_width_pct)
                 .expect("the seed has a table");
             assert!(

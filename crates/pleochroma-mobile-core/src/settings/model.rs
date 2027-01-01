@@ -71,22 +71,9 @@ impl RenderBackend {
 }
 
 /// The surface the stone lies on: a tray lit by the lighting rig, seen around the stone and
-/// through its windows.
-///
-/// Mirrors `pleochroma::render_setup::Backdrop`, which has no serde support. Stored by
-/// variant name; new variants are appended so older files stay valid.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub enum Backdrop {
-    /// The environment's own ground, as lit.
-    AsLit,
-    /// An 18 % grey card.
-    Grey,
-    /// White paper, 90 % reflectance (the default, like the desktop's).
-    #[default]
-    White,
-    /// Black velvet, 2 % reflectance.
-    Black,
-}
+/// through its windows. The render crate's own enum, which derives serde: stored by variant
+/// name, new variants are appended so older files stay valid.
+pub use pleochroma::render_setup::Backdrop;
 
 /// How much of a remote render the phone receives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]

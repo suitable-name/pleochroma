@@ -36,26 +36,33 @@ pleochroma-formats = { workspace = true }
 pleochroma-vault = { workspace = true }
 # `--json` output. Object keys come out sorted, so the text is deterministic.
 serde_json = { workspace = true }
-# `--verbose`: the renderer's `tracing` debug events on standard error (in a `beam` build the beam
-# tracer's per-batch lines too). Without the flag no subscriber is installed.
+# `--verbose`: the renderer's `tracing` debug events on standard error. Without the flag no
+# subscriber is installed.
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 # The new-version notice `main.rs` prints to standard error before a command (skipped with
 # `--no-update-check` or PLEOCHROMA_NO_UPDATE_CHECK).
 pleochroma-update = { workspace = true }
 # `render` / `tilt-video`: the desktop app's own render core and remote client, so a job renders exactly
-# as it would in the app's render queue (spec C:\temp\mcp2\render_jobs_spec_2026-10-06.md §5.1).
+# as it would in the app's render queue.
 pleochroma-cut = { workspace = true }
 # The render job file, its codec and the progress line format.
 pleochroma-render-jobs = { workspace = true }
+# The font license text and the font's name and version, printed by `--licenses`.
+pleochroma-text = { workspace = true }
 # `Vec3`, the sample type of the renderer's own tone map (`image-compare`).
 glam = { workspace = true }
 
 [dev-dependencies]
+# The seam that refuses helper threads (`pleochroma::share_out::refuse_helpers`); only the
+# tests see it.
+pleochroma = { workspace = true, features = ["refuse-helpers"] }
 # The scene a test job is built from (`SceneState`); `render` is the feature the app already enables.
 pleochroma-net = { workspace = true, features = ["render"] }
 # Published designs the tests read from the design library at run time (skipped when missing).
 pleochroma-vault = { workspace = true, features = ["test-designs"] }
+# The source-tree rules that `tests/rules.rs` runs over this app.
+pleochroma-rules = { workspace = true }
 
 [features]
 # No optional features by default: every `--local` choice renders on the processor.
@@ -71,17 +78,10 @@ physical-color = ["pleochroma-cut/physical-color"]
 # `accel.adaptive` asks for it renders at its own samples per pixel with the note "Adaptive sampling
 # off: this build has no adaptive sampling.".
 adaptive-sampling = ["pleochroma-cut/adaptive-sampling"]
-# Beam tracing (off by default): the `--beam`, `--keep-beams` and `--beam-*` flags
-# of `render` and `tilt-video`, and the beam tracer itself (through the app's executor). Without it the
-# flags are unknown words, and a job file whose own `accel.beam` asks for beams renders without them
-# with the note "Beam tracing off: this build has no beam tracer.". Its tests compile only with
-# `RUSTFLAGS="--cfg beam_tests"` (scripts/run_beam_tests.sh). Beam tracing includes adaptive
-# sampling.
-beam = ["adaptive-sampling", "pleochroma/beam", "pleochroma-cut/beam"]
-# Experimental features bundle, as the desktop app's of the same name: physical color, beam
-# tracing and adaptive sampling. The PGO scripts' experimental switch turns it on in a quick
-# build, which builds this CLI with the desktop app.
-experimental = ["physical-color", "beam", "adaptive-sampling", "pleochroma-cut/experimental"]
+# Experimental features bundle, as the desktop app's of the same name: physical color and
+# adaptive sampling. The PGO scripts' experimental switch turns it on in a quick build, which
+# builds this CLI with the desktop app.
+experimental = ["physical-color", "adaptive-sampling", "pleochroma-cut/experimental"]
 
 [lints]
 workspace = true

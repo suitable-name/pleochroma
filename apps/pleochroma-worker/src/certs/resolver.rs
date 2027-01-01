@@ -14,7 +14,7 @@ use rustls::{
 };
 use std::{
     fmt,
-    sync::{Arc, PoisonError, RwLock},
+    sync::{Arc, RwLock},
 };
 
 /// A server certificate that can be replaced at run time.
@@ -34,13 +34,13 @@ impl SwappableCert {
     /// The certificate a handshake started now would present.
     #[must_use]
     pub fn current(&self) -> Arc<CertifiedKey> {
-        Arc::clone(&self.current.read().unwrap_or_else(PoisonError::into_inner))
+        Arc::clone(&crate::blocks::lock::read(&self.current))
     }
 
     /// Replaces the certificate. Handshakes that start after this call present `key`;
     /// established connections are not affected.
     pub fn swap(&self, key: CertifiedKey) {
-        *self.current.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(key);
+        *crate::blocks::lock::write(&self.current) = Arc::new(key);
     }
 }
 

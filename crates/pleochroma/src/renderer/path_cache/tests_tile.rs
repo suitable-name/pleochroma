@@ -23,7 +23,8 @@ fn position_counts(settings: BuildSettings) -> Vec<usize> {
         &prepared,
         (scene.max_bounces, CUTOFF),
         settings.dispersion_gate,
-    );
+    )
+    .expect("the rig's material is one the cache traces");
     let mut counts = Vec::new();
     for y in 0..SIZE {
         for x in 0..SIZE {
@@ -79,7 +80,7 @@ fn tile_layout_is_consistent_and_non_stone_pixels_have_no_positions() {
         k_max: 8,
         ..BuildSettings::default()
     };
-    let builder = TileBuilder::new(&scene, &prepared, &rig.soa, settings);
+    let builder = TileBuilder::new(&scene, &prepared, &rig.soa, settings).expect("traceable");
     assert_eq!(builder.tile_count(), 4);
 
     let mut any_stone = false;
@@ -125,31 +126,29 @@ fn building_a_tile_twice_gives_byte_identical_buffers() {
         k_max: 8,
         ..BuildSettings::default()
     };
-    let first = TileBuilder::new(&scene, &prepared, &rig.soa, settings).build_tile(3);
-    let second = super::build_tile(&scene, &prepared, &rig.soa, 3, &settings);
+    let first = TileBuilder::new(&scene, &prepared, &rig.soa, settings)
+        .expect("traceable")
+        .build_tile(3);
+    let second = super::build_tile(&scene, &prepared, &rig.soa, 3, &settings).expect("traceable");
     assert!(first.header().position_count > 0);
     assert_eq!(first.as_words(), second.as_words());
 }
 
 /// The word buffers of every tile of `builder`, built by `threads` workers that each take every
 /// `threads`-th tile.
-#[expect(
-    clippy::needless_collect,
-    reason = "every worker must be spawned before the first join, so the handles are collected first"
-)]
 fn all_tile_words(builder: &TileBuilder<'_, '_>, threads: u32) -> Vec<Vec<u32>> {
     let count = builder.tile_count();
     let parts: Vec<Vec<(u32, Vec<u32>)>> = std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..threads)
-            .map(|first| {
-                scope.spawn(move || {
-                    (first..count)
-                        .step_by(threads as usize)
-                        .map(|index| (index, builder.build_tile(index).as_words().to_vec()))
-                        .collect()
-                })
-            })
-            .collect();
+        // Every worker is spawned before the first join.
+        let mut handles = Vec::new();
+        for first in 0..threads {
+            handles.push(scope.spawn(move || {
+                (first..count)
+                    .step_by(threads as usize)
+                    .map(|index| (index, builder.build_tile(index).as_words().to_vec()))
+                    .collect()
+            }));
+        }
         handles
             .into_iter()
             .map(|handle| {
@@ -176,7 +175,7 @@ fn the_tile_buffers_do_not_depend_on_the_thread_count() {
         k_max: 8,
         ..BuildSettings::default()
     };
-    let builder = TileBuilder::new(&scene, &prepared, &rig.soa, settings);
+    let builder = TileBuilder::new(&scene, &prepared, &rig.soa, settings).expect("traceable");
     assert_eq!(builder.tile_count(), 9);
     let single = all_tile_words(&builder, 1);
     let four = all_tile_words(&builder, 4);
@@ -195,7 +194,8 @@ fn a_tile_past_the_last_one_is_empty() {
     let rig = Rig::cube_from_above(glass());
     let scene = rig.scene(SIZE, 8);
     let prepared = PreparedMaterial::new(&rig.material);
-    let tile = super::build_tile(&scene, &prepared, &rig.soa, 99, &BuildSettings::default());
+    let tile = super::build_tile(&scene, &prepared, &rig.soa, 99, &BuildSettings::default())
+        .expect("traceable");
     assert_eq!(tile.header().pixel_count, 0);
     assert_eq!(tile.header().position_count, 0);
     assert!(TileCache::from_words(tile.as_words().to_vec()).is_ok());
@@ -215,7 +215,8 @@ fn stone_positions_carry_energy_and_never_more_than_the_light_they_receive() {
             k_max: 8,
             ..BuildSettings::default()
         },
-    );
+    )
+    .expect("traceable");
     let tile = builder.build_tile(0);
     let mut checked = 0;
     for position in 0..tile.header().position_count as usize {

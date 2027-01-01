@@ -6,7 +6,9 @@ use crate::explore::{
     gate::check,
     moves::{
         BuildRefusal, Move, Seed, SeedLimits,
-        pavilion::{PAVILION_FACTORS, PavilionAngles, PavilionParams, build},
+        pavilion::{
+            PAVILION_CLEAR_OF_CRITICAL_DEG, PAVILION_FACTORS, PavilionAngles, PavilionParams, build,
+        },
     },
     types::{ExploreOptions, GirdleState, MoveFamily, WeaknessKind},
 };
@@ -193,6 +195,24 @@ fn the_floor_holds_a_shallower_pavilion_back() {
     );
     let steeper = build(&base, &PavilionParams { factor: 1.03 }).expect("steeper is allowed");
     assert!(steeper.design.tiers[PAVILION_MAIN].angle_deg.abs() > 41.0);
+}
+
+/// A pavilion just under the critical angle is steepened clear of it, not left within a cutting
+/// error of it, and the recorded factor is the one the angles moved by.
+#[test]
+fn a_pavilion_just_under_the_critical_angle_is_taken_clear_of_it() {
+    let mut base = brilliant_base();
+    let held = base.design.tiers[PAVILION_MAIN].angle_deg.abs();
+    base.material.critical_angle_deg = held + 0.5;
+    let seed = build(&base, &PavilionParams { factor: 1.01 }).expect("steeper is allowed");
+    let new = seed.design.tiers[PAVILION_MAIN].angle_deg.abs();
+    assert!(
+        new >= held + 0.5 + PAVILION_CLEAR_OF_CRITICAL_DEG - 0.006,
+        "{held} went to {new}"
+    );
+    let factor = seed.params.amount.expect("the factor is recorded");
+    let ratio = new.to_radians().tan() / held.to_radians().tan();
+    assert!((ratio - factor).abs() < 0.005, "{ratio} for {factor}");
 }
 
 /// `build` refuses what its row refuses.

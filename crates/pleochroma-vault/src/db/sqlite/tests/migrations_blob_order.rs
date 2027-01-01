@@ -23,7 +23,7 @@ use super::{
 /// before `Database::new` stays as seeded until `Database::migrate_blob_columns_last`
 /// rebuilds it. One design, with `entry_id` `1` in all three tables. Each
 /// `migrate_blob_columns_last_*` test asserts one aspect of the rebuild.
-pub(super) fn seed_blob_columns_last_fixture(label: &str) -> std::path::PathBuf {
+pub(super) fn seed_blob_columns_last_fixture(label: &str) -> super::fixtures::TempDbPath {
     let path = temp_db_path(label);
     seed_pre_migration_db(
         &path,
@@ -94,6 +94,14 @@ pub(super) fn seed_blob_columns_last_fixture(label: &str) -> std::path::PathBuf 
         [],
     )
     .unwrap();
+    conn.execute(
+        "INSERT INTO custom_gem_materials
+            (name, refractive_index, dispersion, birefringence,
+             absorption_r, absorption_g, absorption_b)
+         VALUES ('Old Quartz', 1.55, 0.013, 0.009, 0.25, 0.5, 0.75)",
+        [],
+    )
+    .unwrap();
     drop(conn);
     path
 }
@@ -117,7 +125,6 @@ fn migrate_blob_columns_last_moves_diagram_image_data_last() {
     let db = Database::new(Some(path.to_str().unwrap())).expect("open + migrate");
     let names = column_order(&db, "diagram_details");
     assert_eq!(names.last().map(String::as_str), Some("diagram_image_data"));
-    let _ = std::fs::remove_file(&path);
 }
 
 /// A blob-first `diagram_previews` ends up with `preview_material`/`preview_generated_at`
@@ -130,7 +137,6 @@ fn a_blob_first_previews_table_is_rebuilt_with_the_material_before_the_blobs() {
     let material_pos = names.iter().position(|n| n == "preview_material").unwrap();
     let front_pos = names.iter().position(|n| n == "preview_front").unwrap();
     assert!(material_pos < front_pos);
-    let _ = std::fs::remove_file(&path);
 }
 
 /// A blob-first `diagram_tilt_curves` ends up with `generated_at`/the derived `perf_*`
@@ -143,7 +149,6 @@ fn a_blob_first_tilt_curves_table_is_rebuilt_with_generated_at_before_the_blobs(
     let generated_pos = names.iter().position(|n| n == "generated_at").unwrap();
     let curves_pos = names.iter().position(|n| n == "curves").unwrap();
     assert!(generated_pos < curves_pos);
-    let _ = std::fs::remove_file(&path);
 }
 
 /// Every byte of every rebuilt row must survive: the preview images, material and timestamp,
@@ -172,8 +177,6 @@ fn migrate_blob_columns_last_preserves_every_rebuilt_row_byte_for_byte() {
         .parse()
         .unwrap();
     assert!((ri - 1.62).abs() < 1e-9);
-
-    let _ = std::fs::remove_file(&path);
 }
 
 /// Rebuilding `diagram_details` must never cascade-delete its `angle_settings` and
@@ -211,8 +214,6 @@ fn migrate_blob_columns_last_never_loses_child_rows() {
         .unwrap();
     assert_eq!(angle_count_before, angle_count_after);
     assert_eq!(attached_count_before, attached_count_after);
-
-    let _ = std::fs::remove_file(&path);
 }
 
 /// The rebuilt `diagram_details` must keep its `AUTOINCREMENT` sequence, so new ids are
@@ -288,8 +289,6 @@ fn migrate_blob_columns_last_preserves_the_autoincrement_sequence() {
         ADVANCED_SEQUENCE + 1,
         "the next insert must get the carried-over sequence + 1"
     );
-
-    let _ = std::fs::remove_file(&path);
 }
 
 /// Opening a database twice must not reorder anything the second time, and must not error.
@@ -308,8 +307,6 @@ fn migrate_blob_columns_last_is_idempotent_across_a_second_open() {
             .map(String::as_str),
         Some("diagram_image_data")
     );
-
-    let _ = std::fs::remove_file(&path);
 }
 
 /// Each `ALTER` of the proportions batch autocommits, so an interrupted run can leave only
@@ -330,7 +327,6 @@ fn a_partly_applied_proportions_migration_is_completed_on_open() {
         "{columns:?}"
     );
     assert_eq!(columns.len(), 29, "{columns:?}");
-    let _ = std::fs::remove_file(&path);
 }
 
 /// The raw tables every hand-built old-shape fixture below shares: the entries table and the two
@@ -365,8 +361,8 @@ const OLD_ENTRY_AND_CHILD_TABLES: &str = "
 /// A library that an earlier build already rebuilt with the image BLOB last, before concave
 /// tiers existed: `diagram_details` ends with `diagram_image_data` and has no `concave_*`
 /// columns, `angle_settings` has no `tool` columns. One design with a three-byte image and two
-/// angle rows.
-pub(super) fn seed_blob_last_without_concave(label: &str) -> std::path::PathBuf {
+/// angle rows and one attached file.
+pub(super) fn seed_blob_last_without_concave(label: &str) -> super::fixtures::TempDbPath {
     let path = temp_db_path(label);
     let conn = Connection::open(&path).unwrap();
     conn.execute_batch(OLD_ENTRY_AND_CHILD_TABLES).unwrap();
@@ -407,16 +403,17 @@ pub(super) fn seed_blob_last_without_concave(label: &str) -> std::path::PathBuf 
              diagram_image_data)
         VALUES (1, '', '55+6', 55, 6, 'Round', 3, X'AABBCC');
         INSERT INTO angle_settings (detail_id, order_idx, facet, angle, index_val, notes)
-        VALUES (1, 0, 'P1', '41', '0', ''), (1, 1, 'P2', '41', '24', '');",
+        VALUES (1, 0, 'P1', '41', '0', ''), (1, 1, 'P2', '41', '24', '');
+        INSERT INTO attached_files (detail_id, name, url, content)
+        VALUES (1, 'solo.asc', '', X'0A0B0C');",
     )
     .unwrap();
     path
 }
 
 /// A library already rebuilt blob-last gets the concave columns appended behind the image by
-/// `ALTER TABLE`. The marker test of the rebuild used to be satisfied by such a table, so it
-/// kept the columns behind the image BLOB and every list read walked the image's overflow
-/// pages. The rebuild now runs whenever the BLOB is not the last column.
+/// `ALTER TABLE`. With those columns behind the image BLOB every list read would walk the
+/// image's overflow pages, so the rebuild runs whenever the BLOB is not the last column.
 #[test]
 fn a_blob_last_table_without_concave_columns_ends_with_the_blob_last() {
     let path = seed_blob_last_without_concave("blob_last_no_concave");
@@ -451,7 +448,6 @@ fn a_blob_last_table_without_concave_columns_ends_with_the_blob_last() {
     assert!(Database::column_exists(&db.conn, "angle_settings", "tool").unwrap());
 
     drop(db);
-    let _ = std::fs::remove_file(&path);
 }
 
 /// A tilt-curve table in the older wide shape (36 per-radius columns) that already has its BLOBs
@@ -511,7 +507,7 @@ fn a_wide_blob_last_tilt_table_gets_its_fingerprint_before_the_blobs() {
         Some("curve_image"),
         "{names:?}"
     );
-    assert_eq!(names.len(), 11, "{names:?}");
+    assert_eq!(names.len(), 12, "{names:?}");
 
     let (min, max, curves, image): (f64, f64, Vec<u8>, Vec<u8>) = db
         .conn
@@ -527,7 +523,6 @@ fn a_wide_blob_last_tilt_table_gets_its_fingerprint_before_the_blobs() {
     assert_eq!(image, vec![7, 8]);
 
     drop(db);
-    let _ = std::fs::remove_file(&path);
 }
 
 /// An orphan child row (a tool with foreign keys off made it) in a table the rebuild does not
@@ -584,7 +579,21 @@ fn a_foreign_key_violation_that_was_already_there_does_not_stop_the_rebuild() {
     assert_eq!(enforced, 1, "foreign keys are enforced again afterwards");
 
     drop(db);
-    let _ = std::fs::remove_file(&path);
+}
+
+/// The rebuild refuses to commit when the child row counts differ from those taken before
+/// it, because the closing `foreign_key_check` reports orphans and not rows that vanished.
+#[test]
+fn a_rebuild_that_lost_child_rows_is_refused() {
+    assert!(Database::require_same_child_row_counts((2, 1), (2, 1)).is_ok());
+    for after in [(0, 1), (2, 0), (3, 1)] {
+        let error = Database::require_same_child_row_counts((2, 1), after)
+            .expect_err("a changed child count must be refused");
+        assert!(
+            error.to_string().contains("refusing to commit"),
+            "{after:?}: {error}"
+        );
+    }
 }
 
 /// The parent table is never dropped with `foreign_keys` on: the rebuild reads the pragma back
@@ -607,7 +616,6 @@ fn the_details_rebuild_refuses_to_run_with_foreign_keys_on() {
             .unwrap();
         assert_eq!(angles, 2, "no child row was deleted");
     }
-    let _ = std::fs::remove_file(&path);
 }
 
 /// A column this build does not know (a newer build wrote it) is never dropped by the rebuild:
@@ -640,7 +648,6 @@ fn a_details_table_with_an_unknown_column_is_not_rebuilt() {
             "the table is left blob-first rather than rebuilt without the column: {names:?}"
         );
     }
-    let _ = std::fs::remove_file(&path);
 }
 
 /// A rebuild that fails half-way leaves the old table, its row and its children in place, and
@@ -690,13 +697,12 @@ fn a_failed_rebuild_rolls_back_and_the_next_open_completes_it() {
         .unwrap();
     assert_eq!(enforced, 1);
     drop(db);
-    let _ = std::fs::remove_file(&path);
 }
 
 /// A `diagram_details` that an earlier, non-transactional build left half-way through the
-/// numeric step (the four columns retyped, `facets`/`girdle_facets` not added yet) used to be
-/// skipped for good, because only the first retyped column was checked. The next rebuild then
-/// failed on the missing column, on every open.
+/// numeric step (the four columns retyped, `facets`/`girdle_facets` not added yet) is finished
+/// by the next open: a check of the first retyped column alone would skip it, and the next rebuild
+/// would fail on the missing column, on every open.
 #[test]
 fn a_half_applied_numeric_migration_is_completed_on_open() {
     let path = temp_db_path("half_numeric");
@@ -740,5 +746,4 @@ fn a_half_applied_numeric_migration_is_completed_on_open() {
     assert!((ri - 1.62).abs() < 1e-9);
 
     drop(db);
-    let _ = std::fs::remove_file(&path);
 }

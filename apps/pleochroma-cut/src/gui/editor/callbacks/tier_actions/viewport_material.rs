@@ -1,36 +1,48 @@
 //! The Stone tab's design-side wiring.
 //!
-//! It covers "Back to design" after a material preview, the one
-//! stone width (the design's girdle diameter, one undoable edit), the per-design render effects
-//! (debounced commit, reset, one-shot migration of the legacy app-level values), and the
-//! printed-proportions panel.
+//! It covers "Back to Design" after a material preview, the one
+//! stone width (the design's girdle width, one undoable edit), the per-design render effects
+//! (debounced commit, reset, one-shot migration of the legacy app-level values).
 
+use crate::gui::messages::MessageKind;
 use std::{
-    cell::{Cell, RefCell},
+    cell::{Cell, Ref, RefCell, RefMut},
     collections::BTreeSet,
     rc::Rc,
-    sync::{Arc, Mutex, atomic::Ordering},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
 use pleochroma_cut_core::{Edit, StoneRenderEffects};
-use pleochroma_editor::guide::viewing_events as events;
+use pleochroma_editor::{
+    guide::viewing_events as events, scratch::ScratchGroups, stone_look::effects_edit,
+};
 use slint::{ComponentHandle, SharedString, Timer, TimerMode};
 
+use super::{
+    misc::refresh_after_size_edit,
+    settle::{BUSY_EDIT_TEXT, Settled},
+};
 use crate::{
     CrystalAxisModel, EditorModel, MainWindow, ParametersModel, SettingsModel, ViewportModel,
     bridge::render_thread::RenderContext,
     gui::{
         editor::{
             state::EditorState,
+            verdict::material_moved,
             view::{
-                SolidLastSolved, refresh_editor_panel_finish_only, refresh_editor_panel_stale,
-                submit_preview_replan, sync_viewport_material_link, traced_c_axis_available,
+                SolidLastSolved, push_stone_fields, refresh_design_settings,
+                refresh_editor_panel_finish_only, submit_preview_replan, sync_viewport_material_link,
+                traced_c_axis_available, traced_stone,
             },
         },
         render::{render_body_color, stone_effects},
         show_toast,
         solid_preview::preview_state::SolidPreviewState,
+        startup_settings::show_traced_material,
         tutorial_events::raise,
     },
     settings::SettingsPersister,
@@ -40,131 +52,166 @@ use crate::{
 const EFFECTS_COMMIT_DELAY: Duration = Duration::from_millis(350);
 /// How long to wait before trying again when the editor state is busy.
 const EFFECTS_RETRY_DELAY: Duration = Duration::from_millis(200);
-/// Shown when an action finds the editor state borrowed by another running action.
-const BUSY_MESSAGE: &str = "The design is busy right now. Try again in a moment.";
 
-/// Everything the effects commit needs, shared by its timer callbacks.
+struct EffectsRequest {
+    id: u64,
+    epoch: u64,
+    effects: stone_effects::CapturedEffects,
+}
+
 struct EffectsCommit {
     ui_weak: slint::Weak<MainWindow>,
     state: Rc<RefCell<EditorState>>,
     render_ctx: Arc<Mutex<RenderContext>>,
-    /// `EditorState::design_epoch` when the first uncommitted control change was made: a commit
-    /// whose design was replaced since then must not be written into the new design.
-    baseline_epoch: Cell<Option<u64>>,
+    epoch: Arc<AtomicU64>,
+    next_id: Cell<u64>,
+    pending: RefCell<Option<EffectsRequest>>,
 }
 
-/// Whether a pending commit still belongs to the design on screen. `captured` is the design
-/// epoch when the change was made (`None` = unknown, accept); `current` is the epoch now.
-fn commit_still_applies(captured: Option<u64>, current: u64) -> bool {
-    captured.is_none_or(|epoch| epoch == current)
+const fn commit_still_applies(captured: u64, current: u64) -> bool {
+    captured == current
 }
 
-/// Writes the Stone tab's effect controls into the design as ONE undoable edit (nothing when
-/// the design already has them) and refreshes the panel. Retries while the editor state is
-/// busy; the pending flag stays set meanwhile, so the controls keep their value. A commit
-/// whose design was replaced meanwhile is dropped and the new design's own values are shown.
-fn commit_effects(commit: Rc<EffectsCommit>) {
-    let Some(ui) = commit.ui_weak.upgrade() else {
-        commit.baseline_epoch.set(None);
-        stone_effects::clear_live_edit_pending();
-        return;
+/// Writes the effects a captured request asks for into `st`'s design, only while the request's
+/// document epoch is still `current_epoch`. `Ok(true)` when an edit was applied, `Ok(false)` when
+/// the request is stale or changes nothing.
+fn apply_effects_request(
+    st: &mut EditorState,
+    request_epoch: u64,
+    current_epoch: u64,
+    target: impl FnOnce(&StoneRenderEffects) -> StoneRenderEffects,
+) -> Result<bool, String> {
+    let before = st.design.render_effects;
+    let edit = commit_still_applies(request_epoch, current_epoch)
+        .then(|| effects_edit(&st.design, target(&before)))
+        .flatten();
+    edit.map_or(Ok(false), |edit| {
+        st.apply(edit)
+            .map(|()| true)
+            .map_err(|error| error.to_string())
+    })
+}
+
+/// Commits the values captured by the control callback.
+fn commit_effects(commit: &EffectsCommit, request_id: u64) -> Settled {
+    let pending = commit.pending.borrow();
+    let Some(request) = pending.as_ref().filter(|request| request.id == request_id) else {
+        return Settled::Done;
     };
-    // A library design took the viewport while the change waited: the controls now show that
-    // row's own view-only values and must not be written into the open design.
-    if !ui.global::<ViewportModel>().get_shows_editor_design() {
-        commit.baseline_epoch.set(None);
-        stone_effects::clear_live_edit_pending();
-        return;
-    }
-    // A Crystal Axis handle is still held: the whole drag is ONE undo step, so the commit waits
-    // for the release (or for Escape, which puts the controls back) however long it lasts.
+    let Some(ui) = commit.ui_weak.upgrade() else {
+        return Settled::Done;
+    };
     if ui.global::<CrystalAxisModel>().get_dragging() {
-        Timer::single_shot(EFFECTS_RETRY_DELAY, move || commit_effects(commit));
-        return;
+        return Settled::Busy;
     }
     let Ok(mut st) = commit.state.try_borrow_mut() else {
-        Timer::single_shot(EFFECTS_RETRY_DELAY, move || commit_effects(commit));
-        return;
+        return Settled::Busy;
     };
-    let captured = commit.baseline_epoch.take();
-    if !commit_still_applies(captured, st.design_epoch.load(Ordering::Relaxed)) {
-        // Another design was opened since the control moved: its own effects are shown.
-        stone_effects::clear_live_edit_pending();
-        refresh_editor_panel_stale(&ui, &commit.render_ctx, &st, &BTreeSet::new());
-        return;
-    }
-    let effects = stone_effects::effects_from_controls(&ui, &st.design.render_effects);
     let before = st.design.render_effects;
-    let edit = stone_effects::effects_edit(&st.design, effects);
-    // Cleared before the refresh so it may push the design's (now equal) values.
-    stone_effects::clear_live_edit_pending();
-    if let Some(edit) = edit {
-        let applied = match st.apply(edit) {
-            Ok(()) => true,
-            Err(error) => {
-                show_toast(&ui, &error.to_string(), "error");
-                false
-            }
-        };
-        // Effects never move a mast: a solved design stays solved.
-        refresh_editor_panel_finish_only(&ui, &commit.render_ctx, &mut st);
-        let after = st.design.render_effects;
-        drop(st);
-        if applied {
-            stone_effects::raise_effect_events(&ui, &before, &after);
+    let applied = apply_effects_request(
+        &mut st,
+        request.epoch,
+        commit.epoch.load(Ordering::Relaxed),
+        |base| request.effects.to_effects(base),
+    );
+    drop(pending);
+    land_effects(commit, &ui, st, &before, applied)
+}
+
+/// Ends the request with what the design answered: `Ok(true)` applied, `Ok(false)` nothing to
+/// change, `Err` refused. A request that changes nothing leaves the solve state alone.
+fn land_effects(
+    commit: &EffectsCommit,
+    ui: &MainWindow,
+    mut st: RefMut<'_, EditorState>,
+    before: &StoneRenderEffects,
+    applied: Result<bool, String>,
+) -> Settled {
+    commit.pending.borrow_mut().take();
+    stone_effects::clear_live_edit_pending(ui);
+    match applied {
+        Ok(true) => {
+            refresh_editor_panel_finish_only(ui, &commit.render_ctx, &mut st);
+            let after = st.design.render_effects;
+            drop(st);
+            stone_effects::raise_effect_events(ui, before, &after);
+            Settled::Done
+        }
+        Ok(false) => {
+            // Nothing was edited, or the design was replaced while the request waited: only
+            // the Stone tab and the picture follow the design.
+            push_stone_fields(ui, &commit.render_ctx, &st.design);
+            Settled::Done
+        }
+        Err(error) => {
+            // The design refused: the controls show what it holds again.
+            push_stone_fields(ui, &commit.render_ctx, &st.design);
+            drop(st);
+            show_toast(ui, &error, MessageKind::Error);
+            Settled::Refused
         }
     }
 }
 
-/// Sets the design's girdle diameter from the Stone tab's text (arithmetic allowed, blank
-/// clears): one undoable edit, nothing when it already is that value.
-fn apply_stone_width(
+/// Whether the answer ends a captured request; a busy one keeps it for another try.
+const fn ends_request(outcome: &Settled) -> bool {
+    matches!(outcome, Settled::Done | Settled::Refused)
+}
+
+fn commit_or_retry(commit: &Rc<EffectsCommit>, request_id: u64) {
+    let current_request = commit
+        .pending
+        .borrow()
+        .as_ref()
+        .is_some_and(|request| request.id == request_id);
+    let Some(ui) = commit.ui_weak.upgrade().filter(|_| current_request) else {
+        return;
+    };
+    let status = if super::nudge::flush_pending_nudges(&ui) {
+        commit_effects(commit, request_id)
+    } else {
+        Settled::Busy
+    };
+    if !ends_request(&status) {
+        let weak = Rc::downgrade(commit);
+        Timer::single_shot(EFFECTS_RETRY_DELAY, move || {
+            if let Some(commit) = weak.upgrade() {
+                commit_or_retry(&commit, request_id);
+            }
+        });
+    }
+}
+
+/// Sets the design's girdle width from a typed value (arithmetic allowed, blank clears): one
+/// undoable edit, nothing when it already is that value. `Err` is the sentence why not.
+fn set_stone_width(
     ui: &MainWindow,
     state: &Rc<RefCell<EditorState>>,
     render_ctx: &Arc<Mutex<RenderContext>>,
     preview_state: &Arc<SolidPreviewState>,
     solid_last_solved: &SolidLastSolved,
     text: &str,
-) {
+) -> Result<(), String> {
     let Ok(mut st) = state.try_borrow_mut() else {
-        show_toast(ui, BUSY_MESSAGE, "error");
-        return;
+        return Err(BUSY_EDIT_TEXT.to_owned());
     };
-    let girdle_diameter_mm =
-        match pleochroma_editor::material::parse_yield_form(text, 0, "", &st.design.material) {
-            Ok((mm, _)) => mm,
-            Err(message) => {
-                show_toast(ui, &message, "error");
-                return;
-            }
-        };
+    let (girdle_diameter_mm, _) =
+        pleochroma_editor::material::parse_yield_form(text, "", &st.design.material)?;
     if girdle_diameter_mm.map(f64::to_bits) == st.design.girdle_diameter_mm.map(f64::to_bits) {
-        return;
+        return Ok(());
     }
-    if let Err(error) = st.apply(Edit::SetGirdleDiameterMm { girdle_diameter_mm }) {
-        show_toast(ui, &error.to_string(), "error");
-        return;
-    }
-    // A girdle diameter never moves a tier's own mast.
-    refresh_editor_panel_stale(ui, render_ctx, &st, &BTreeSet::new());
-    submit_preview_replan(
-        ui,
-        render_ctx,
-        preview_state,
-        solid_last_solved,
-        &st,
-        BTreeSet::new(),
-        false,
-    );
+    st.apply(Edit::SetGirdleDiameterMm { girdle_diameter_mm })
+        .map_err(|error| error.to_string())?;
+    refresh_after_size_edit(ui, render_ctx, preview_state, solid_last_solved, &st);
     drop(st);
     if girdle_diameter_mm.is_some() {
         raise(ui, events::STONE_WIDTH_SET);
     }
+    Ok(())
 }
 
-/// The Stone tab's callbacks that need the open design: "Back to design", the girdle width, the
-/// effects commit and reset, and the one-shot migration. (The printed-proportions panel is
-/// [`setup_printed_proportions_callback`].)
+/// The Stone tab's callbacks that need the open design: "Back to Design", the girdle width, the
+/// effects commit and reset, and the one-shot migration.
 pub(in crate::gui::editor) fn setup_stone_tab_callbacks(
     ui: &MainWindow,
     state: &Rc<RefCell<EditorState>>,
@@ -173,19 +220,22 @@ pub(in crate::gui::editor) fn setup_stone_tab_callbacks(
     solid_last_solved: &SolidLastSolved,
 ) {
     setup_back_to_design_callback(ui, state, render_ctx);
-    setup_stone_width_callbacks(ui, state, render_ctx, preview_state, solid_last_solved);
+    setup_resync_material_callback(ui, state, render_ctx, preview_state, solid_last_solved);
+    setup_stone_width_callback(ui, state, render_ctx, preview_state, solid_last_solved);
     let commit = Rc::new(EffectsCommit {
         ui_weak: ui.as_weak(),
         state: Rc::clone(state),
         render_ctx: Arc::clone(render_ctx),
-        baseline_epoch: Cell::new(None),
+        epoch: Arc::clone(&state.borrow().design_epoch),
+        next_id: Cell::new(0),
+        pending: RefCell::new(None),
     });
     setup_effects_commit_callback(ui, &commit);
     setup_effects_reset_callback(ui, &commit);
-    setup_stone_migration_callback(ui, commit);
+    setup_stone_migration_callback(ui, commit, preview_state, solid_last_solved);
 }
 
-/// "Back to design": the view follows the design's material again and any preview colour is
+/// "Back to Design": the view follows the design's material again and any preview color is
 /// forgotten. The material sync runs at once so the picture does not wait for an edit.
 fn setup_back_to_design_callback(
     ui: &MainWindow,
@@ -200,35 +250,106 @@ fn setup_back_to_design_callback(
             let Some(ui) = ui_weak_back.upgrade() else {
                 return;
             };
-            ui.global::<ViewportModel>()
-                .set_viewport_material_linked(true);
-            render_body_color::clear_view_color(&render_ctx_back);
-            if let Ok(st) = state_back.try_borrow() {
-                let (selected_material_index, c_axis_available) = {
-                    let mut ctx = RenderContext::lock(&render_ctx_back);
-                    let index = sync_viewport_material_link(&ui, &mut ctx, &st.design);
-                    let c_axis_available = traced_c_axis_available(&ctx);
-                    drop(ctx);
-                    (index, c_axis_available)
-                };
-                drop(st);
-                ui.global::<SettingsModel>()
-                    .set_c_axis_override_available(c_axis_available);
-                // Set only after the `render_ctx` guard above is dropped -- see
-                // `sync_viewport_material_link`'s own doc comment.
-                if let Some(idx) = selected_material_index {
-                    ui.global::<ViewportModel>()
-                        .set_selected_material_index(idx);
-                }
+            let followed = with_free_state(&state_back, |st| {
+                // Linked first: the material sync does nothing while the view is not.
+                ui.global::<ViewportModel>()
+                    .set_viewport_material_linked(true);
+                render_body_color::clear_view_color(&render_ctx_back);
+                follow_design_material(&ui, st, &render_ctx_back);
+            });
+            if !followed {
+                show_toast(&ui, BUSY_EDIT_TEXT, MessageKind::Error);
+                return;
             }
             ui.global::<ViewportModel>().invoke_render_color_refresh();
-            show_toast(&ui, "Back to the design's own material.", "info");
+            show_toast(&ui, "Back to the design's own material.", MessageKind::Info);
         });
 }
 
-/// The one girdle width: the Stone tab's field and the Preform tab's Girdle Width are the
-/// same design value; the planner's adopt action sets it through `stone_width_changed`.
-fn setup_stone_width_callbacks(
+/// Runs `act` with the editor state, or answers `false` and runs nothing while it is in use.
+fn with_free_state(state: &RefCell<EditorState>, act: impl FnOnce(Ref<'_, EditorState>)) -> bool {
+    state.try_borrow().map(act).is_ok()
+}
+
+/// Publishes the open design's material to the view. The editor state is released before the
+/// panel models are set, whose handlers may borrow it.
+fn follow_design_material(
+    ui: &MainWindow,
+    st: Ref<'_, EditorState>,
+    render_ctx: &Arc<Mutex<RenderContext>>,
+) {
+    let custom = RenderContext::custom_catalog(render_ctx);
+    let stone = traced_stone(&st.design, &custom);
+    let (traced_name, c_axis_available) = {
+        let mut ctx = RenderContext::lock(render_ctx);
+        let traced_name = sync_viewport_material_link(ui, &mut ctx, &st.design, &stone);
+        let c_axis_available = traced_c_axis_available(&ctx);
+        drop(ctx);
+        (traced_name, c_axis_available)
+    };
+    drop(st);
+    ui.global::<SettingsModel>()
+        .set_c_axis_override_available(c_axis_available);
+    // Set only after the `render_ctx` guard above is dropped -- see
+    // `sync_viewport_material_link`'s own doc comment.
+    if let Some(name) = traced_name {
+        show_traced_material(ui, &name);
+    }
+}
+
+/// `EditorModel.resync_render_material`: derives the view's material and the Stone tab's
+/// material figures (refractive index, critical angle, Gem Data card) from the open design
+/// again, after the material lists changed. Nothing happens without an open design, and the
+/// sync itself leaves a preview, a library design and a job's stone alone. No form field is
+/// seeded again: the design did not change.
+///
+/// When the custom material the design is cut in changed, the design is also replanned: the
+/// weight, the margins, the chips, the verdict and the RI range come from that replan.
+fn setup_resync_material_callback(
+    ui: &MainWindow,
+    state: &Rc<RefCell<EditorState>>,
+    render_ctx: &Arc<Mutex<RenderContext>>,
+    preview_state: &Arc<SolidPreviewState>,
+    solid_last_solved: &SolidLastSolved,
+) {
+    let state = Rc::clone(state);
+    let render_ctx = Arc::clone(render_ctx);
+    let preview_state = Arc::clone(preview_state);
+    let solid_last_solved = Arc::clone(solid_last_solved);
+    let ui_weak = ui.as_weak();
+    ui.global::<EditorModel>()
+        .on_resync_render_material(move || {
+            let Some(ui) = ui_weak.upgrade() else {
+                return;
+            };
+            // Busy: the next refresh of the panel derives the material anyway.
+            let Ok(st) = state.try_borrow() else {
+                return;
+            };
+            if !st.has_design {
+                return;
+            }
+            let moved = material_moved(&st.design);
+            let _ = refresh_design_settings(&ui, &render_ctx, &st, ScratchGroups::default());
+            if moved {
+                submit_preview_replan(
+                    &ui,
+                    &render_ctx,
+                    &preview_state,
+                    &solid_last_solved,
+                    &st,
+                    BTreeSet::new(),
+                    false,
+                );
+            }
+            drop(st);
+            ui.global::<ViewportModel>().invoke_render_color_refresh();
+        });
+}
+
+/// The one girdle width: the fields of the Stone tab and the Preform tab commit it as text
+/// through `EditorModel.commit_stone_width`.
+fn setup_stone_width_callback(
     ui: &MainWindow,
     state: &Rc<RefCell<EditorState>>,
     render_ctx: &Arc<Mutex<RenderContext>>,
@@ -243,83 +364,71 @@ fn setup_stone_width_callbacks(
     );
     let ui_weak_width = ui.as_weak();
     ui.global::<EditorModel>()
-        .on_apply_stone_width(move |text: SharedString| {
-            if let Some(ui) = ui_weak_width.upgrade() {
-                apply_stone_width(
-                    &ui,
-                    &state_width,
-                    &ctx_width,
-                    &preview_width,
-                    &solved_width,
-                    &text,
-                );
+        .on_commit_stone_width(move |text: SharedString| -> SharedString {
+            let Some(ui) = ui_weak_width.upgrade() else {
+                return SharedString::default();
+            };
+            if !crate::gui::editor::drain_queued_edits(&ui) {
+                return BUSY_EDIT_TEXT.into();
             }
-        });
-    // `SettingsModel.stone_width_changed(mm)`: a positive width goes to the design; zero is
-    // ignored, since clearing the width is the field's blank text.
-    let (state_set, ctx_set, preview_set, solved_set) = (
-        Rc::clone(state),
-        Arc::clone(render_ctx),
-        Arc::clone(preview_state),
-        Arc::clone(solid_last_solved),
-    );
-    let ui_weak_set = ui.as_weak();
-    ui.global::<SettingsModel>()
-        .on_stone_width_changed(move |width_mm: f32| {
-            if width_mm <= 0.0 {
-                return;
-            }
-            if let Some(ui) = ui_weak_set.upgrade() {
-                apply_stone_width(
-                    &ui,
-                    &state_set,
-                    &ctx_set,
-                    &preview_set,
-                    &solved_set,
-                    &f64::from(width_mm).to_string(),
-                );
-            }
+            set_stone_width(
+                &ui,
+                &state_width,
+                &ctx_width,
+                &preview_width,
+                &solved_width,
+                &text,
+            )
+            .err()
+            .map_or_else(SharedString::default, SharedString::from)
         });
 }
 
-thread_local! {
-    /// The effects commit of this thread's editor, for [`flush_pending_effects_commit`].
-    static EFFECTS_COMMIT: RefCell<std::rc::Weak<EffectsCommit>> =
-        const { RefCell::new(std::rc::Weak::new()) };
+/// Commits the Stone tab edit `ui` has captured but not yet written to the design. A window
+/// without the handler has none captured.
+pub(super) fn flush_pending_effects_commit(ui: &MainWindow) -> Settled {
+    Settled::from_code(ui.global::<SettingsModel>().invoke_flush_pending_effects())
 }
 
-/// Writes a Stone-tab change that still waits for its debounced commit NOW. Undo and Redo call
-/// this first: otherwise a turn made just before Ctrl+Z is committed after the undo and the undo
-/// seems to do nothing (it took back the step before the turn instead).
-pub(super) fn flush_pending_effects_commit() {
-    if !stone_effects::live_edit_pending() {
-        return;
-    }
-    if let Some(commit) = EFFECTS_COMMIT.with(|slot| slot.borrow().upgrade()) {
-        commit_effects(commit);
-    }
+/// [`flush_pending_effects_commit`]'s handler: commits `commit`'s captured request now.
+fn flush_captured_effects(commit: &EffectsCommit) -> Settled {
+    let id = commit.pending.borrow().as_ref().map(|request| request.id);
+    id.map_or(Settled::Done, |id| commit_effects(commit, id))
 }
 
-/// Effects: a control changed the picture; write the design once it rests.
+/// The one place that decides what a changed control of the Stone tab means: with the open
+/// design on the picture the controls are held off the editor's refresh
+/// (`mark_live_edit_pending`) and the edit is committed after a short pause; a library design
+/// has nothing to write, its effects are view-only values of the session.
 fn setup_effects_commit_callback(ui: &MainWindow, commit: &Rc<EffectsCommit>) {
-    EFFECTS_COMMIT.with(|slot| *slot.borrow_mut() = Rc::downgrade(commit));
+    // The captured request is owned by this window's handlers, so a second window has its own.
+    let flush = Rc::clone(commit);
+    ui.global::<SettingsModel>()
+        .on_flush_pending_effects(move || flush_captured_effects(&flush).code());
     let timer = Timer::default();
-    let commit_edited = Rc::clone(commit);
+    let commit = Rc::clone(commit);
     ui.global::<SettingsModel>()
         .on_stone_effects_edited(move || {
-            // The design the change belongs to is the one on screen at the FIRST uncommitted
-            // change; later nudges of the same burst keep that baseline.
-            if commit_edited.baseline_epoch.get().is_none() {
-                let epoch = commit_edited
-                    .state
-                    .try_borrow()
-                    .ok()
-                    .map(|st| st.design_epoch.load(Ordering::Relaxed));
-                commit_edited.baseline_epoch.set(epoch);
+            let Some(ui) = commit.ui_weak.upgrade() else {
+                return;
+            };
+            if !ui.global::<ViewportModel>().get_shows_editor_design() {
+                return;
             }
-            let commit = Rc::clone(&commit_edited);
+            let epoch = commit.epoch.load(Ordering::Relaxed);
+            let id = commit.next_id.get().wrapping_add(1);
+            commit.next_id.set(id);
+            *commit.pending.borrow_mut() = Some(EffectsRequest {
+                id,
+                epoch,
+                effects: stone_effects::CapturedEffects::read(&ui),
+            });
+            stone_effects::mark_live_edit_pending(&ui);
+            let weak = Rc::downgrade(&commit);
             timer.start(TimerMode::SingleShot, EFFECTS_COMMIT_DELAY, move || {
-                commit_effects(Rc::clone(&commit));
+                if let Some(commit) = weak.upgrade() {
+                    commit_or_retry(&commit, id);
+                }
             });
         });
 }
@@ -333,26 +442,30 @@ fn setup_effects_reset_callback(ui: &MainWindow, commit: &Rc<EffectsCommit>) {
             let Some(ui) = reset.ui_weak.upgrade() else {
                 return;
             };
+            if ui.global::<CrystalAxisModel>().get_dragging() {
+                ui.global::<CrystalAxisModel>().invoke_drag_cancel();
+            }
+            if !super::nudge::flush_pending_nudges(&ui) {
+                show_toast(&ui, BUSY_EDIT_TEXT, MessageKind::Error);
+                return;
+            }
             let defaults = StoneRenderEffects::default();
             // A library design on the viewport has no design to write: its view-only effects
             // simply go back to the defaults below.
             if ui.global::<ViewportModel>().get_shows_editor_design() {
                 let Ok(mut st) = reset.state.try_borrow_mut() else {
-                    show_toast(&ui, BUSY_MESSAGE, "error");
+                    show_toast(&ui, BUSY_EDIT_TEXT, MessageKind::Error);
                     return;
                 };
-                stone_effects::clear_live_edit_pending();
-                reset.baseline_epoch.set(None);
-                if let Some(edit) = stone_effects::effects_edit(&st.design, defaults) {
+                stone_effects::clear_live_edit_pending(&ui);
+                reset.pending.borrow_mut().take();
+                if let Some(edit) = effects_edit(&st.design, defaults) {
                     if let Err(error) = st.apply(edit) {
-                        show_toast(&ui, &error.to_string(), "error");
+                        show_toast(&ui, &error.to_string(), MessageKind::Error);
                         return;
                     }
                     refresh_editor_panel_finish_only(&ui, &reset.render_ctx, &mut st);
                 }
-            } else {
-                stone_effects::clear_live_edit_pending();
-                reset.baseline_epoch.set(None);
             }
             // Also undo a drag that never reached the design.
             {
@@ -362,19 +475,26 @@ fn setup_effects_reset_callback(ui: &MainWindow, commit: &Rc<EffectsCommit>) {
                 }
             }
             stone_effects::push_effects_to_controls(&ui, &defaults);
-            show_toast(&ui, "Stone effects reset.", "info");
+            show_toast(&ui, "Stone effects reset.", MessageKind::Info);
         });
 }
 
 /// One-shot migration: carries the legacy app-level stone size and effects onto the first
 /// design opened, as one undoable edit. The settings flag then stops it from running again.
-fn setup_stone_migration_callback(ui: &MainWindow, migrate: Rc<EffectsCommit>) {
+fn setup_stone_migration_callback(
+    ui: &MainWindow,
+    migrate: Rc<EffectsCommit>,
+    preview_state: &Arc<SolidPreviewState>,
+    solid_last_solved: &SolidLastSolved,
+) {
+    let preview_state = Arc::clone(preview_state);
+    let solid_last_solved = Arc::clone(solid_last_solved);
     ui.global::<EditorModel>().on_stone_design_opened(move || {
         let Some(persister) = SettingsPersister::installed_for_this_thread() else {
             return;
         };
         let settings = persister.snapshot().settings;
-        if settings.migrated_stone_effects {
+        if settings.stone_flags.migrated_stone_effects {
             return;
         }
         let Some(ui) = migrate.ui_weak.upgrade() else {
@@ -387,110 +507,63 @@ fn setup_stone_migration_callback(ui: &MainWindow, migrate: Rc<EffectsCommit>) {
             return;
         }
         if let Some(legacy) = settings.legacy_stone_defaults() {
-            let edits = stone_effects::legacy_migration_edits(&st.design, &legacy);
-            if !edits.is_empty() && st.apply(Edit::Batch(edits)).is_ok() {
-                refresh_editor_panel_stale(&ui, &migrate.render_ctx, &st, &BTreeSet::new());
-                show_toast(
-                    &ui,
-                    "Your earlier stone size and effects were carried onto this design.",
-                    "info",
-                );
+            match migrate_legacy_settings(&mut st, &legacy) {
+                Ok(Some(carried)) => {
+                    match carried {
+                        Carried::Look => {
+                            refresh_editor_panel_finish_only(&ui, &migrate.render_ctx, &mut st);
+                        }
+                        Carried::Size => refresh_after_size_edit(
+                            &ui,
+                            &migrate.render_ctx,
+                            &preview_state,
+                            &solid_last_solved,
+                            &st,
+                        ),
+                    }
+                    show_toast(&ui, "Your earlier stone size and effects were carried onto this design.", MessageKind::Info);
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    show_toast(
+                        &ui,
+                        &format!("Could not migrate your earlier stone settings. They can be retried on the next open. {error}"),
+                        MessageKind::Error,
+                    );
+                    return;
+                }
             }
         }
         persister.update(|file| file.settings.mark_stone_effects_migrated());
     });
 }
 
-/// The printed-proportions panel. Wired to `EditorModel.apply_printed_proportions`
-/// (`ui/models/editor.slint`), called from `editor_design_settings.slint`.
-pub(in crate::gui::editor) fn setup_printed_proportions_callback(
-    ui: &MainWindow,
-    state: &Rc<RefCell<EditorState>>,
-    render_ctx: &Arc<Mutex<RenderContext>>,
-) {
-    let state_props = Rc::clone(state);
-    let render_ctx_props = Arc::clone(render_ctx);
-    let ui_weak_props = ui.as_weak();
-    ui.global::<EditorModel>().on_apply_printed_proportions(
-        move |vol_w3: SharedString,
-              lw: SharedString,
-              cw: SharedString,
-              pw: SharedString,
-              hw: SharedString| {
-            let Some(ui) = ui_weak_props.upgrade() else {
-                return;
-            };
-            let props = match parse_printed_proportions_form(&vol_w3, &lw, &cw, &pw, &hw) {
-                Ok(props) => props,
-                Err(e) => {
-                    show_toast(&ui, &e, "error");
-                    return;
-                }
-            };
-            let has_any = props.vol_w3.is_some()
-                || props.lw.is_some()
-                || props.cw.is_some()
-                || props.pw.is_some()
-                || props.hw.is_some();
-            let mut st = state_props.borrow_mut();
-            st.printed_proportions = has_any.then_some(props);
-            // A printed-proportions edit never moves a tier's own mast.
-            refresh_editor_panel_stale(&ui, &render_ctx_props, &st, &BTreeSet::new());
-            drop(st);
-            show_toast(
-                &ui,
-                if has_any {
-                    "Printed proportions saved -- Deep Solve can now verify against them."
-                } else {
-                    "Printed proportions cleared."
-                },
-                "success",
-            );
-        },
-    );
+/// What the earlier stone settings carried onto a design: only its look, or a new width too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Carried {
+    Look,
+    Size,
 }
 
-// The printed-proportions parsers live in `pleochroma_editor::printed_proportions`
-// (shared with the web design settings); the field parser is re-exported for `super::tests`.
-#[cfg(test)]
-pub(super) use pleochroma_editor::printed_proportions::parse_printed_proportions_field;
-pub(super) use pleochroma_editor::printed_proportions::parse_printed_proportions_form;
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_commit_with_an_unknown_baseline_or_the_same_design_applies() {
-        assert!(commit_still_applies(None, 7));
-        assert!(commit_still_applies(Some(7), 7));
+/// Writes the earlier stone settings into `state`'s design as one edit and says what it
+/// carried; `None` when there is nothing to write.
+fn migrate_legacy_settings(
+    state: &mut EditorState,
+    legacy: &crate::settings::model::LegacyStoneDefaults,
+) -> Result<Option<Carried>, pleochroma_cut_core::EditError> {
+    let edits = stone_effects::legacy_migration_edits(&state.design, legacy);
+    if edits.is_empty() {
+        return Ok(None);
     }
-
-    /// A slider nudge on one design, then another design opens before the debounce fires: the
-    /// commit must be dropped instead of writing the old slider values into the new design.
-    #[test]
-    fn a_stale_commit_is_dropped_after_a_design_switch() {
-        let mut state = EditorState::fresh();
-        let captured = state.design_epoch.load(Ordering::Relaxed);
-        assert!(commit_still_applies(
-            Some(captured),
-            state.design_epoch.load(Ordering::Relaxed)
-        ));
-        // An ordinary edit of the same design keeps the commit valid.
-        state
-            .apply(Edit::SetGirdleDiameterMm {
-                girdle_diameter_mm: Some(6.0),
-            })
-            .expect("the width applies");
-        assert!(commit_still_applies(
-            Some(captured),
-            state.design_epoch.load(Ordering::Relaxed)
-        ));
-        // Opening / loading / creating another design replaces the state wholesale.
-        state.replace_wholesale(EditorState::fresh());
-        assert!(!commit_still_applies(
-            Some(captured),
-            state.design_epoch.load(Ordering::Relaxed)
-        ));
-    }
+    let edit = Edit::Batch(edits);
+    let carried = if edit.keeps_masts() {
+        Carried::Look
+    } else {
+        Carried::Size
+    };
+    state.apply(edit)?;
+    Ok(Some(carried))
 }
+
+#[cfg(test)]
+mod tests;

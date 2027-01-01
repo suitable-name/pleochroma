@@ -14,7 +14,10 @@ use crate::{
     optics::raytracer::hdr_rgb_at_exposure,
     renderer::{
         env_map::{EnvRotation, EnvironmentMap, rgb_to_spectral_radiance},
-        gpu::compute,
+        gpu::{
+            compute,
+            self_check_error::{InCheck, SelfCheck},
+        },
     },
 };
 
@@ -156,12 +159,15 @@ pub fn build_hdr_env_cases() -> Vec<HdrEnvCase> {
 }
 
 /// Dispatches `hdr_env_radiance_main` once over `cases` with `params` and reads the results back.
+///
+/// `texels_and_dims` are the buffers bound at the map's texel and dims bindings: those of an
+/// uploaded map, or a dims buffer the caller built.
 fn dispatch_hdr_env(
     ctx: &crate::renderer::gpu::GpuContext,
-    hdr_env: &crate::renderer::env_map_gpu::HdrEnvGpuData,
+    texels_and_dims: (&wgpu::Buffer, &wgpu::Buffer),
     cases: &[HdrEnvCase],
     params: HdrEnvCheckParams,
-) -> Vec<f32> {
+) -> SelfCheck<Vec<f32>> {
     let total = cases.len();
     let params_buf = compute::upload(
         &ctx.device,
@@ -194,8 +200,8 @@ fn dispatch_hdr_env(
         &[
             (8, &in_buf),
             (9, &out_buf),
-            (10, &hdr_env.texels),
-            (11, &hdr_env.dims),
+            (10, texels_and_dims.0),
+            (11, texels_and_dims.1),
             (14, &params_buf),
         ],
     );
@@ -208,8 +214,9 @@ fn dispatch_hdr_env(
         &pipeline,
         &bind_group,
         (workgroups, 1, 1),
-    );
-    compute::readback(&ctx.device, &ctx.queue, &out_buf, total)
+    )
+    .in_check("environment_check::hdr_env")?;
+    ctx.checked_readback(&out_buf, total, "environment_check::hdr_env")
 }
 
 /// Runs the `hdr_env_radiance_at` ULP-budget self-test against a live GPU.
@@ -218,29 +225,35 @@ fn dispatch_hdr_env(
 /// with [`ROTATED_PASS_EXPOSURE`] and a [`ROTATED_PASS_YAW`] map yaw against
 /// `radiance_rgb_rotated` + `hdr_rgb_at_exposure` + `rgb_to_spectral_radiance`.
 ///
+/// # Errors
+///
+/// A [`SelfCheckError`](crate::renderer::gpu::self_check_error::SelfCheckError) naming the check
+/// when the dispatch or the readback fails or the context recorded a GPU failure.
+///
 /// # Panics
 ///
-/// Panics on `wgpu` API misuse (see [`crate::renderer::gpu::layout_check::run`]'s doc
-/// comment for the same rationale).
-#[must_use]
-pub fn run_hdr_env_radiance(ctx: &crate::renderer::gpu::GpuContext) -> UlpCheckResult<HdrEnvCase> {
+/// On `wgpu` API misuse (see [`crate::renderer::gpu::layout_check::run`]'s doc comment for the
+/// same rationale).
+pub fn run_hdr_env_radiance(
+    ctx: &crate::renderer::gpu::GpuContext,
+) -> SelfCheck<UlpCheckResult<HdrEnvCase>> {
     let map: EnvironmentMap = build_hdr_test_map();
     let cases = build_hdr_env_cases();
-    let hdr_env = crate::renderer::env_map_gpu::HdrEnvGpuData::upload(&ctx.device, &map);
+    let hdr_env = crate::renderer::env_map_gpu::HdrEnvGpuData::upload(&ctx.device, &map)?;
 
     let plain = dispatch_hdr_env(
         ctx,
-        &hdr_env,
+        (&hdr_env.texels, &hdr_env.dims),
         &cases,
         HdrEnvCheckParams::new(1.0, EnvRotation::IDENTITY),
-    );
+    )?;
     let rotation = EnvRotation::from_yaw(ROTATED_PASS_YAW);
     let turned = dispatch_hdr_env(
         ctx,
-        &hdr_env,
+        (&hdr_env.texels, &hdr_env.dims),
         &cases,
         HdrEnvCheckParams::new(ROTATED_PASS_EXPOSURE, rotation),
-    );
+    )?;
 
     let mut acc = UlpAccumulator::new("hdr_env_radiance_at", HDR_ENV_ULP_BUDGET, HDR_ENV_ABS_FLOOR);
     for (idx, case) in cases.iter().enumerate() {
@@ -257,5 +270,98 @@ pub fn run_hdr_env_radiance(ctx: &crate::renderer::gpu::GpuContext) -> UlpCheckR
             acc.record(case, "radiance rotated", cpu_turned, turned[idx]);
         }
     }
-    acc.finish()
+    Ok(acc.finish())
+}
+
+/// Height of the one-column map of [`run_hdr_env_zero_width`].
+const ZERO_WIDTH_MAP_HEIGHT: usize = 8;
+
+/// The kernel's lookup with a dims buffer that says width 0, against the CPU on the one-column
+/// map the kernel then reads.
+///
+/// `environment.wgsl` takes its width through `max(width, 1)`, so a map of width 0 reads column 0.
+/// The texel buffer holds a one-column map of [`ZERO_WIDTH_MAP_HEIGHT`] rows, the dims buffer
+/// says `0 x ZERO_WIDTH_MAP_HEIGHT`, and the CPU reference is `EnvironmentMap::radiance_at` of
+/// that one-column map: every direction reads column zero, as the CPU does.
+///
+/// # Errors
+///
+/// A [`SelfCheckError`](crate::renderer::gpu::self_check_error::SelfCheckError) naming the check
+/// when the dispatch or the readback fails or the context recorded a GPU failure.
+///
+/// # Panics
+///
+/// On `wgpu` API misuse.
+pub fn run_hdr_env_zero_width(
+    ctx: &crate::renderer::gpu::GpuContext,
+) -> SelfCheck<UlpCheckResult<HdrEnvCase>> {
+    let pixels: Vec<[f32; 3]> = (0..ZERO_WIDTH_MAP_HEIGHT)
+        .map(|y| {
+            let v = y as f32 / ZERO_WIDTH_MAP_HEIGHT as f32;
+            [
+                0.3f32.mul_add(v, 0.2),
+                0.6f32.mul_add(v, 0.1),
+                0.5f32.mul_add(-v, 0.9),
+            ]
+        })
+        .collect();
+    let map = EnvironmentMap::from_rgb(1, ZERO_WIDTH_MAP_HEIGHT, pixels)
+        .expect("a one-column map is self-consistent by construction");
+    let cases = build_hdr_env_cases();
+    let hdr_env = crate::renderer::env_map_gpu::HdrEnvGpuData::upload(&ctx.device, &map)?;
+    let zero_width_dims = compute::upload(
+        &ctx.device,
+        "hdr_env dims (width 0)",
+        &[
+            0_u32,
+            u32::try_from(ZERO_WIDTH_MAP_HEIGHT).expect("a small height"),
+            0,
+            0,
+        ],
+        wgpu::BufferUsages::UNIFORM,
+    );
+    let gpu = dispatch_hdr_env(
+        ctx,
+        (&hdr_env.texels, &zero_width_dims),
+        &cases,
+        HdrEnvCheckParams::new(1.0, EnvRotation::IDENTITY),
+    )?;
+    let mut acc = UlpAccumulator::new(
+        "hdr_env_radiance_at (width 0)",
+        HDR_ENV_ULP_BUDGET,
+        HDR_ENV_ABS_FLOOR,
+    );
+    for (idx, case) in cases.iter().enumerate() {
+        let dir = Vec3::from_array(case.dir);
+        let cpu = map.radiance_at(dir, case.lambda_nm);
+        if is_degenerate_direction(dir) {
+            acc.record_degenerate(case, "radiance", cpu, gpu[idx]);
+        } else {
+            acc.record(case, "radiance", cpu, gpu[idx]);
+        }
+    }
+    Ok(acc.finish())
+}
+
+/// The lookup on the 16 x 8 map, plain and turned, within its ULP budget. Its zero and NaN
+/// directions read the equator at u = 0 on both sides, as `Vec3::normalize_or_zero` makes them,
+/// and its poles read u = 0, where the GPU's `atan2(0, 0)` is undefined.
+#[test]
+fn the_hdr_lookup_and_its_degenerate_directions_match_the_cpu() {
+    let name = "the_hdr_lookup_and_its_degenerate_directions_match_the_cpu";
+    let Some(ctx) = crate::renderer::gpu::test_support::context_or_skip(name) else {
+        return;
+    };
+    let result = run_hdr_env_radiance(&ctx).expect("the hdr env radiance check runs");
+    assert!(result.passed(), "{result:?}");
+}
+
+#[test]
+fn a_zero_width_hdr_map_reads_column_zero_like_the_cpu() {
+    let name = "a_zero_width_hdr_map_reads_column_zero_like_the_cpu";
+    let Some(ctx) = crate::renderer::gpu::test_support::context_or_skip(name) else {
+        return;
+    };
+    let result = run_hdr_env_zero_width(&ctx).expect("the hdr env zero width check runs");
+    assert!(result.passed(), "{result:?}");
 }

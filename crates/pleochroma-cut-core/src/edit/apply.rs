@@ -9,7 +9,10 @@ use super::{
     check::{Mode, Rejected},
     edit_type::{Edit, EditError, RemapRounding},
 };
-use crate::design::{ConstraintTier, Design, TierId};
+use crate::{
+    design::{ConstraintTier, Design, TierId},
+    orbit::{SAME_POSITION_EPSILON, ring_distance},
+};
 use pleochroma::geometry::meet_solver::MeetConstraint;
 
 /// The factor an index-wheel position is scaled by when moving from `from_gear`
@@ -44,15 +47,6 @@ pub(super) fn remap_index(
     }
 }
 
-/// Two index-wheel positions closer than this on the gear ring are the same position.
-pub(super) const SAME_POSITION_EPSILON: f64 = 1e-6;
-
-/// The distance between two positions on a ring of `ring` teeth: the shorter way round.
-pub(super) fn ring_gap(a: f64, b: f64, ring: f64) -> f64 {
-    let d = (a - b).abs().rem_euclid(ring);
-    d.min(ring - d)
-}
-
 /// `positions` without the entries that repeat an earlier one on a ring of `teeth` teeth
 /// (position `0` and position `teeth` are the same tooth). The first of each group stays, in its
 /// place and with its value.
@@ -61,7 +55,7 @@ fn merge_ring_positions(positions: Vec<f64>, teeth: f64) -> Vec<f64> {
     for position in positions {
         if !kept
             .iter()
-            .any(|&earlier| ring_gap(earlier, position, teeth) < SAME_POSITION_EPSILON)
+            .any(|&earlier| ring_distance(earlier, position, teeth) < SAME_POSITION_EPSILON)
         {
             kept.push(position);
         }
@@ -75,7 +69,7 @@ pub(super) fn has_repeated_ring_position(positions: &[f64], teeth: f64) -> bool 
         && positions.iter().enumerate().any(|(i, &a)| {
             positions[..i]
                 .iter()
-                .any(|&b| ring_gap(a, b, teeth) < SAME_POSITION_EPSILON)
+                .any(|&b| ring_distance(a, b, teeth) < SAME_POSITION_EPSILON)
         })
 }
 
@@ -166,11 +160,10 @@ impl Design {
             Edit::SetRenderEffects { effects } => self.apply_set_render_effects(effects, mode),
             Edit::SetCrystalAxisPlan { plan } => self.apply_set_crystal_axis_plan(plan, mode),
             Edit::SetRiRangeChoice { choice } => self.apply_set_ri_range_choice(choice),
-            Edit::SetMeta {
-                headers,
-                footnotes,
-                gear_reference_angle,
-            } => self.apply_set_meta(headers, footnotes, gear_reference_angle),
+            Edit::SetDesignText { headers, footnotes } => {
+                self.apply_set_design_text(headers, footnotes)
+            }
+            Edit::SetGearIndexOffset { teeth } => self.apply_set_gear_index_offset(teeth),
             Edit::SetSchedule {
                 gear_teeth,
                 symmetry_order,
@@ -551,16 +544,14 @@ impl Design {
         // Picked corners name their facets by index-wheel position too, so they move the same
         // way; empty for every design without a pick.
         facet_inverse.extend(self.remap_meet_picks(from_gear, to_gear, rounding));
-        // The gear reference is counted in teeth of the old wheel, so it scales with the wheel
-        // and every facet keeps its azimuth. A zero reference needs no step.
+        // The gear index offset is counted in teeth of the old wheel, so it scales with the
+        // wheel and every facet keeps its azimuth. A zero offset needs no step.
         let ratio = remap_ratio(from_gear, to_gear);
-        let previous_reference = self.meta.gear_reference_angle;
-        if previous_reference != 0.0 && previous_reference.is_finite() && merges {
-            self.meta.gear_reference_angle = previous_reference * ratio;
-            facet_inverse.push(Edit::SetMeta {
-                headers: self.meta.headers.clone(),
-                footnotes: self.meta.footnotes.clone(),
-                gear_reference_angle: previous_reference,
+        let previous_offset = self.meta.gear_index_offset;
+        if previous_offset != 0.0 && previous_offset.is_finite() && merges {
+            self.meta.gear_index_offset = previous_offset * ratio;
+            facet_inverse.push(Edit::SetGearIndexOffset {
+                teeth: previous_offset,
             });
         }
         // A gear change must carry concave placements along too, or they keep their old
@@ -622,5 +613,27 @@ impl Design {
         // Undo in reverse for a tier named twice, as in `apply_restore_indices`.
         inverse.reverse();
         Edit::RetargetAngles { changes: inverse }
+    }
+}
+
+#[cfg(test)]
+mod ring_position_tests {
+    use super::{has_repeated_ring_position, merge_ring_positions};
+
+    /// The edit apply step decides "the same position" with the shared
+    /// `orbit::ring_distance` and `SAME_POSITION_EPSILON`: a pair just inside the epsilon (also
+    /// across the wrap) is one position, a pair just outside it is two.
+    #[test]
+    fn the_apply_step_uses_the_shared_same_position_verdict() {
+        let gear = 100.0;
+        assert!(has_repeated_ring_position(&[0.0, 5e-7], gear));
+        assert!(has_repeated_ring_position(&[0.0, gear - 5e-7], gear));
+        assert!(!has_repeated_ring_position(&[0.0, 2e-6], gear));
+        assert!(!has_repeated_ring_position(&[0.0, gear - 2e-6], gear));
+        assert_eq!(merge_ring_positions(vec![0.0, gear - 5e-7], gear), [0.0]);
+        assert_eq!(
+            merge_ring_positions(vec![0.0, gear - 2e-6], gear),
+            [0.0, gear - 2e-6]
+        );
     }
 }

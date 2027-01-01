@@ -1,0 +1,102 @@
+import { Theme } from "../../theme.slint";
+import { CuttingModeModel } from "../../models/cutting_mode.slint";
+import { CmButton } from "cm_button.slint";
+
+// The footer row of Cutting Mode: Previous, the done button and Next in the middle, Reset
+// Progress at the right end. While the reset question shows, the row holds the question and its
+// two answers instead. The keyboard ring follows `CuttingModeModel.focus_index`, which stays on
+// its button when the page changes (the slots are described at `slot_of` there).
+export component CmFooterRow inherits HorizontalLayout {
+    spacing: 12px;
+
+    Rectangle {
+        horizontal-stretch: 1;
+        min-width: 0px;
+    }
+    if !CuttingModeModel.confirm_reset: HorizontalLayout {
+        horizontal-stretch: 0;
+        spacing: 12px;
+        CmButton {
+            text: "Previous";
+            hint: CuttingModeModel.has_previous
+                ? "Go back to the previous step. The Left arrow or Page Up does the same."
+                : "This is the first step.";
+            icon: @image-url("../../icons/chevron-right.svg");
+            icon_rotation: 180deg;
+            focused: CuttingModeModel.focus_index == CuttingModeModel.footer_base();
+            enabled: CuttingModeModel.has_previous;
+            clicked => { CuttingModeModel.previous(); }
+        }
+        cm-button-step-state := CmButton {
+            text: CuttingModeModel.saving ? "Saving..."
+                : CuttingModeModel.step_state == 1 ? "Mark Not Done"
+                : CuttingModeModel.tier_name + (CuttingModeModel.has_next ? " Done · Next" : " Done");
+            access_label: CuttingModeModel.step_state == 1 ? "Mark Not Done" : "Mark Step Done";
+            hint: CuttingModeModel.step_state == 1
+                ? "Take the done mark back from this step, for example when you have to cut it again."
+                : "Mark this step as cut and remember it, then go on to the next step. Space or D does the same.";
+            icon: @image-url("../../icons/check.svg");
+            focused: CuttingModeModel.focus_index == CuttingModeModel.footer_base() + 1;
+            primary: CuttingModeModel.step_state != 1;
+            clicked => {
+                if CuttingModeModel.step_state == 1 {
+                    CuttingModeModel.toggle_done();
+                } else {
+                    CuttingModeModel.mark_done_and_next();
+                }
+            }
+        }
+        CmButton {
+            text: "Next";
+            hint: CuttingModeModel.has_next
+                ? "Go on to the next step without marking this one. The Right arrow or Page Down does the same."
+                : "This is the last step.";
+            icon: @image-url("../../icons/chevron-right.svg");
+            icon_after: true;
+            focused: CuttingModeModel.focus_index == CuttingModeModel.footer_base() + 2;
+            enabled: CuttingModeModel.has_next;
+            clicked => { CuttingModeModel.next(); }
+        }
+    }
+    if CuttingModeModel.confirm_reset: HorizontalLayout {
+        horizontal-stretch: 0;
+        spacing: 12px;
+        VerticalLayout {
+            alignment: center;
+            Text {
+                text: "Remove every mark for this design?";
+                font-size: 16px;
+                font-weight: 600;
+                color: Theme.danger;
+                vertical-alignment: center;
+            }
+        }
+        CmButton {
+            text: "Reset";
+            hint: "Yes, remove every done mark of this design.";
+            danger: true;
+            focused: CuttingModeModel.focus_index == 0;
+            clicked => { CuttingModeModel.answer_reset(true); }
+        }
+        CmButton {
+            text: "Keep My Marks";
+            hint: "Do not reset. Esc does the same.";
+            focused: CuttingModeModel.focus_index == 1;
+            clicked => { CuttingModeModel.answer_reset(false); }
+        }
+    }
+    Rectangle {
+        horizontal-stretch: 1;
+        min-width: 0px;
+    }
+    // A layout child of its own, at the right end of the row: its width is the layout's
+    // minimum, so on a narrow window it never slides under Next.
+    if !CuttingModeModel.confirm_reset: CmButton {
+        horizontal-stretch: 0;
+        text: "Reset Progress";
+        hint: "Remove every done mark of this design. You are asked to confirm first.";
+        icon: @image-url("../../icons/rotate-ccw.svg");
+        focused: CuttingModeModel.focus_index == CuttingModeModel.footer_base() + 3;
+        clicked => { CuttingModeModel.ask_reset(false); }
+    }
+}

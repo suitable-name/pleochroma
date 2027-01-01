@@ -6,7 +6,7 @@
 //! the white-frame level at the pixel `q` projects to in that view's camera, relative to the level
 //! at the pixel the camera ray started from (so the prediction is a transmittance relative to the
 //! empty rig, like the photos). Panel points the camera never saw (outside the image) get the mean
-//! level, and are flagged. The levels are kept per colour channel: an edge-lit panel is bluer at
+//! level, and are flagged. The levels are kept per color channel: an edge-lit panel is bluer at
 //! its edges, and the ratio of an exit ray is taken channel by channel, as the transmittance
 //! images divide.
 //!
@@ -26,13 +26,37 @@
 //! path that meets it is dark.
 
 use glam::{DVec2, DVec3};
+use pleochroma::cast::{f64_to_f32, f64_to_usize};
 
 use super::ForwardError;
 use crate::rough_plan::{
-    locate::{CameraBasis, Projection, RigProfile, ViewPose},
+    locate::{CameraFrame, RigProfile, ViewPose},
     photometry::{LinearImage, ViewCalibration},
     shape::RoughMesh,
 };
+
+#[cfg(test)]
+thread_local! {
+    /// Panel axes this thread has built.
+    static PANEL_AXES_BUILDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Camera rays this thread has built from a [`ViewFrame`].
+    static PIXEL_RAYS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn count_build(counter: &'static std::thread::LocalKey<std::cell::Cell<u64>>) {
+    counter.with(|count| count.set(count.get() + 1));
+}
+
+/// How many panel axes and camera rays this thread has built so far, as `(panel axes, camera
+/// rays)`: the mechanism a test counts.
+#[cfg(test)]
+pub(super) fn light_builds() -> (u64, u64) {
+    (
+        PANEL_AXES_BUILDS.with(std::cell::Cell::get),
+        PIXEL_RAYS.with(std::cell::Cell::get),
+    )
+}
 
 /// A diffuse backlight panel behind one view, in the rig frame.
 #[derive(Debug, Clone, PartialEq)]
@@ -63,6 +87,8 @@ impl PanelGeom {
 
     /// The unit axes `(across, up, normal)`, or `None` for a zero normal.
     fn axes(&self) -> Option<(DVec3, DVec3, DVec3)> {
+        #[cfg(test)]
+        count_build(&PANEL_AXES_BUILDS);
         let normal = DVec3::from_array(self.normal).try_normalize()?;
         let up_raw = DVec3::from_array(self.up);
         let up = (up_raw - normal * up_raw.dot(normal))
@@ -126,15 +152,12 @@ impl PanelAxes {
     }
 }
 
-/// The constants of one rig view that every path of the trace needs: the camera basis and
-/// the panel axes. Built once per view, with the same arithmetic as [`ViewPose::pixel_ray`] and
-/// [`ViewPose::project`], which rebuild the basis at every call.
+/// The constants of one rig view that every path of the trace needs: the camera frame and
+/// the panel axes. Built once per view. The camera arithmetic is that of [`ViewPose::pixel_ray`]
+/// and [`ViewPose::project`] itself (one [`CameraFrame`]), which those rebuild at every call.
 #[derive(Debug, Clone, Copy)]
 pub struct ViewFrame {
-    basis: CameraBasis,
-    position: DVec3,
-    principal: DVec2,
-    projection: Projection,
+    camera: CameraFrame,
     panel: Option<PanelAxes>,
 }
 
@@ -149,48 +172,29 @@ impl ViewFrame {
             LightModel::UniformSurround => None,
         };
         Some(Self {
-            basis: pose.basis(),
-            position: pose.position_vec(),
-            principal: DVec2::from_array(pose.principal_point),
-            projection: pose.projection,
+            camera: pose.frame(),
             panel,
         })
     }
 
     /// The ray through `pixel` in the rig frame (as [`ViewPose::pixel_ray`]).
     pub(super) fn pixel_ray(&self, pixel: DVec2) -> (DVec3, DVec3) {
-        let offset = pixel - self.principal;
-        let lateral = self.basis.right * offset.x + self.basis.down * offset.y;
-        match self.projection {
-            Projection::Pinhole { focal_px } => (
-                self.position,
-                (lateral + self.basis.forward * focal_px).normalize(),
-            ),
-            Projection::Orthographic { px_per_mm } => {
-                (self.position + lateral / px_per_mm, self.basis.forward)
-            }
-        }
+        #[cfg(test)]
+        count_build(&PIXEL_RAYS);
+        self.camera.pixel_ray(pixel)
     }
 
     /// The pixel a rig-frame point lands on (as [`ViewPose::project`]).
-    fn project(&self, point: DVec3) -> Option<DVec2> {
-        let rel = point - self.position;
-        let lateral = DVec2::new(rel.dot(self.basis.right), rel.dot(self.basis.down));
-        match self.projection {
-            Projection::Pinhole { focal_px } => {
-                let depth = rel.dot(self.basis.forward);
-                (depth > 1e-9).then(|| self.principal + lateral * (focal_px / depth))
-            }
-            Projection::Orthographic { px_per_mm } => Some(self.principal + lateral * px_per_mm),
-        }
+    pub(super) fn project(&self, point: DVec3) -> Option<DVec2> {
+        self.camera.project(point)
     }
 }
 
-/// The corrected white frame of one view as a relative level image, one level per colour channel.
+/// The corrected white frame of one view as a relative level image, one level per color channel.
 ///
 /// Built from the empty-rig photo (white minus dark) divided, channel by channel, by the
 /// backlight's camera RGB, so that the level of an unobstructed pixel is about 1 in every channel
-/// and only ratios matter. The channels are kept apart: an edge-lit panel changes colour
+/// and only ratios matter. The channels are kept apart: an edge-lit panel changes color
 /// across the frame, and the transmittance images divide per channel. Stored at a reduced
 /// resolution (a box average of `scale x scale` photo pixels) to keep memory small.
 #[derive(Debug, Clone, PartialEq)]
@@ -231,13 +235,8 @@ impl WhiteFrame {
         }
         let mut mean = [0.0_f32; 3];
         for (c, slot) in mean.iter_mut().enumerate() {
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "f32 is the level image storage precision; the mean level is a small non-negative ratio"
-            )]
-            let channel_mean =
-                (level.iter().map(|v| f64::from(v[c])).sum::<f64>() / level.len() as f64) as f32;
-            *slot = channel_mean;
+            *slot =
+                f64_to_f32(level.iter().map(|v| f64::from(v[c])).sum::<f64>() / level.len() as f64);
         }
         Ok(Self {
             full_size,
@@ -255,7 +254,7 @@ impl WhiteFrame {
     /// `BacklightSpectrum::camera_rgb`), reduced so that its longer side has at most `max_side`
     /// cells.
     ///
-    /// The level of channel `c` of a pixel is `max(p_c, 0) / reference_c`, so the colour of the
+    /// The level of channel `c` of a pixel is `max(p_c, 0) / reference_c`, so the color of the
     /// panel across the frame is kept.
     ///
     /// # Errors
@@ -313,16 +312,12 @@ impl WhiteFrame {
                 count[cell] += 1;
             }
         }
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "f32 is the level image storage precision; levels are small non-negative ratios"
-        )]
         let level = sum
             .iter()
             .zip(&count)
             .map(|(s, &c)| {
                 let n = f64::from(c.max(1));
-                [(s[0] / n) as f32, (s[1] / n) as f32, (s[2] / n) as f32]
+                [s[0] / n, s[1] / n, s[2] / n].map(f64_to_f32)
             })
             .collect();
         Self::from_levels([w, h], factor as f64, nw, nh, level)
@@ -395,12 +390,7 @@ impl WhiteFrame {
         }
         let x = (u / self.scale - 0.5).clamp(0.0, (self.width - 1) as f64);
         let y = (v / self.scale - 0.5).clamp(0.0, (self.height - 1) as f64);
-        #[expect(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "x and y are clamped to 0..=(size - 1) above"
-        )]
-        let (x0, y0) = (x.floor() as usize, y.floor() as usize);
+        let (x0, y0) = (f64_to_usize(x.floor()), f64_to_usize(y.floor()));
         let (x1, y1) = ((x0 + 1).min(self.width - 1), (y0 + 1).min(self.height - 1));
         let (fx, fy) = (x - x0 as f64, y - y0 as f64);
         let mut out = [0.0_f64; 3];
@@ -443,7 +433,7 @@ pub struct RigLighting {
 /// The light an exit ray finds.
 #[derive(Debug, Clone, Copy)]
 pub struct ExitLight {
-    /// The level of each colour channel relative to the level of the same channel at the
+    /// The level of each color channel relative to the level of the same channel at the
     /// camera-ray pixel; all 0 when dark.
     pub ratio: [f64; 3],
     /// Whether the level is the Lambertian mean (the exit point was never seen by the camera).
@@ -529,12 +519,9 @@ impl RigLighting {
 
     /// Whether the holder blocks the ray before distance `max_t` (rig frame).
     pub(super) fn blocked(&self, origin: DVec3, dir: DVec3, max_t: f64) -> bool {
-        self.holder.as_ref().is_some_and(|holder| {
-            let (lo, hi) = holder.bounds();
-            holder
-                .first_hit(origin, dir, 1e-7 * (hi - lo).length())
-                .is_some_and(|hit| hit.t < max_t)
-        })
+        self.holder
+            .as_ref()
+            .is_some_and(|holder| holder.blocks_ray(origin, dir, max_t))
     }
 
     /// Checks that every white frame of the requested views describes a photo of the size of

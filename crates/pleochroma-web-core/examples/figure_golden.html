@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Figure golden evidence</title>
+<h1>Figure golden evidence</h1>
+<p>Run the six reviewed fixtures or select one deliberate comparator failure.</p>
+<button id="compare" disabled>Compare all six fixtures</button>
+<label>Control fixture <select id="fixture" disabled></select></label>
+<button id="control" disabled>Run this control</button>
+<a id="download" hidden>Download JSON evidence</a>
+<p id="status" role="status">Loading the local browser reader.</p>
+<script type="module">
+const status = document.querySelector("#status");
+const compare = document.querySelector("#compare");
+const control = document.querySelector("#control");
+const fixture = document.querySelector("#fixture");
+const download = document.querySelector("#download");
+const buttons = [compare, fixture, control];
+
+function enable(allowed) {
+    for (const button of buttons) button.disabled = !allowed;
+}
+
+function record(raw, name, mode) {
+    const evidence = JSON.parse(raw);
+    if (evidence.run_target !== "wasm32-unknown-unknown") {
+        throw new Error("Expected evidence from wasm32-unknown-unknown.");
+    }
+    const runtime = JSON.stringify({ browser: navigator.userAgent, entry_point: mode });
+    if (download.href) URL.revokeObjectURL(download.href);
+    download.href = URL.createObjectURL(new Blob(
+        [`{"runtime":${runtime},"evidence":${raw}}\n`],
+        { type: "application/json" },
+    ));
+    download.download = name;
+    download.hidden = false;
+    return evidence;
+}
+
+function run(work) {
+    return async () => {
+        enable(false);
+        download.hidden = true;
+        status.textContent = "Reading fixtures in WebAssembly.";
+        // Let the browser paint the busy state before the measurement uses the main thread.
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        try {
+            work();
+        } catch (error) {
+            status.textContent = String(error);
+        } finally {
+            enable(true);
+        }
+    };
+}
+
+try {
+    if (!["localhost", "127.0.0.1", "[::1]"].includes(location.hostname)) {
+        throw new Error("Serve this reader on the local loopback address.");
+    }
+    const wasm = await import("./figure_golden_web.js");
+    await wasm.default();
+    for (const id of JSON.parse(wasm.figure_golden_cases())) fixture.add(new Option(id, id));
+    compare.addEventListener("click", run(() => {
+        const mode = "figure_golden_evidence";
+        const report = record(wasm.figure_golden_evidence(), "figure-golden-browser.json", mode);
+        const count = report.executed_case_ids.length;
+        status.textContent = report.passes
+            ? `${count} cases compared within tolerance.`
+            : `${count} cases measured. Download the evidence to see the failures.`;
+    }));
+    control.addEventListener("click", run(() => {
+        const id = fixture.value;
+        const mode = "figure_golden_control";
+        const report = record(wasm.figure_golden_control(id), `figure-golden-control-${id}.json`, mode);
+        status.textContent = `${report.fixture.id}: only ${report.field.name} failed, as expected.`;
+    }));
+    enable(true);
+    status.textContent = "Browser reader ready.";
+} catch (error) {
+    status.textContent = String(error);
+}
+</script>
+</html>

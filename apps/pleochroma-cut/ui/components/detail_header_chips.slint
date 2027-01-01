@@ -1,0 +1,77 @@
+import { Theme } from "../theme.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
+
+// A single "label: value" metric chip, 20px tall, for the one-row header. `DesignChipsRow` uses
+// it for every chip except Shape, which has its own edit pencil and combo. `hint` says in plain
+// words what the figure is.
+export component MetricChip inherits Rectangle {
+    in property <string> label;
+    in property <string> value;
+    in property <string> hint;
+    in property <color> value_color: Theme.text-primary;
+    height: 20px;
+    background: Theme.bg-input;
+    border-radius: Theme.radius-sm;
+    border-width: 1px;
+    border-color: Theme.border-subtle;
+    // One text item for a screen reader, not a label and a value.
+    accessible-role: AccessibleRole.text;
+    accessible-label: root.label + " " + root.value;
+    accessible-description: root.hint;
+    if root.hint != "": Tooltip { TooltipText { text: @markdown("\{root.hint}"); } }
+    HorizontalLayout {
+        padding-left: 6px;
+        padding-right: 6px;
+        spacing: 3px;
+        Text { text: root.label; font-size: 11px; color: Theme.text-muted; vertical-alignment: center; accessible-role: AccessibleRole.none; }
+        Text {
+            max-width: 160px;
+            text: root.value;
+            font-size: 11px;
+            font-weight: 600;
+            color: root.value_color;
+            vertical-alignment: center;
+            overflow: elide;
+            accessible-role: AccessibleRole.none;
+        }
+    }
+}
+
+// The smaller chip of the one-line (compact) header. The chip is 22 px tall and centred in the row;
+// the component itself fills the row's height, so it sits on the row's centre line.
+export component CompactChip inherits Rectangle {
+    in property <string> label;
+    in property <string> value;
+    in property <string> hint;
+    in property <color> value_color: Theme.text-primary;
+    in property <bool> italic: false;
+    preferred-width: chip_layout.preferred-width;
+    max-width: chip_layout.preferred-width;
+    horizontal-stretch: 0;
+    accessible-role: AccessibleRole.text;
+    accessible-label: root.label + " " + root.value;
+    accessible-description: root.hint;
+    if root.hint != "": Tooltip { TooltipText { text: @markdown("\{root.hint}"); } }
+    Rectangle {
+        y: (parent.height - self.height) / 2;
+        height: 22px;
+        background: Theme.bg-input;
+        border-radius: Theme.radius-sm;
+        border-width: 1px;
+        border-color: Theme.border-subtle;
+        chip_layout := HorizontalLayout {
+            padding-left: 6px; padding-right: 6px; spacing: 3px;
+            Text { text: root.label; font-size: 10px; color: Theme.text-muted; vertical-alignment: center; accessible-role: AccessibleRole.none; }
+            Text {
+                text: root.value;
+                font-size: 10px;
+                font-italic: root.italic;
+                font-weight: 600;
+                color: root.value_color;
+                vertical-alignment: center;
+                overflow: elide;
+                accessible-role: AccessibleRole.none;
+            }
+        }
+    }
+}

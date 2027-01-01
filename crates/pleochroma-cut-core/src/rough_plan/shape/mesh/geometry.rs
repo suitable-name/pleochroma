@@ -13,6 +13,32 @@ pub(super) fn index_u32(index: usize) -> u32 {
     u32::try_from(index).expect("mesh element indices fit u32")
 }
 
+/// `x` truncated toward zero as an `i64`, saturating at the ends of the range, with NaN as `0`:
+/// the result of `x as i64`, made from the bits of `x` so that no cast is involved.
+pub(super) fn saturating_i64(x: f64) -> i64 {
+    if x.is_nan() {
+        return 0;
+    }
+    let bits = x.to_bits();
+    let negative = bits >> 63 == 1;
+    let field = u16::try_from((bits >> 52) & 0x7ff).unwrap_or(0x7ff);
+    let exponent = i64::from(field) - 1023;
+    if exponent < 0 {
+        return 0;
+    }
+    if exponent >= 63 {
+        return if negative { i64::MIN } else { i64::MAX };
+    }
+    let mantissa = (bits & ((1_u64 << 52) - 1)) | (1_u64 << 52);
+    let magnitude = if exponent <= 52 {
+        mantissa >> (52 - exponent)
+    } else {
+        mantissa << (exponent - 52)
+    };
+    let value = i64::try_from(magnitude).unwrap_or(i64::MAX);
+    if negative { -value } else { value }
+}
+
 /// The minimum and maximum corner of `points`.
 pub(super) fn bounds_of(points: impl Iterator<Item = DVec3>) -> (DVec3, DVec3) {
     points.fold(
@@ -21,9 +47,17 @@ pub(super) fn bounds_of(points: impl Iterator<Item = DVec3>) -> (DVec3, DVec3) {
     )
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread built a BVH: tests count builds with it.
+    pub(super) static BVH_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The BVH over `tris`: a median split on the longest axis of the centroids, ties by
 /// triangle index.
 pub(super) fn build_bvh(verts: &[DVec3], tris: &[[u32; 3]]) -> (Vec<BvhNode>, Vec<u32>) {
+    #[cfg(test)]
+    BVH_BUILDS.with(|count| count.set(count.get() + 1));
     let boxes: Vec<(DVec3, DVec3)> = tris
         .iter()
         .map(|tri| bounds_of(tri.iter().map(|&v| verts[v as usize])))
@@ -106,9 +140,19 @@ pub(super) fn walk_with<S: Copy>(
 ) {
     let mut stack = [(0_u32, root); STACK];
     let mut top = 1;
-    while top > 0 {
-        top -= 1;
-        let (index, parent) = stack[top];
+    // Entries pushed while the fixed stack is full. Once it holds any, every later push
+    // goes there too and it is popped first, so the visiting order is the one of an
+    // unbounded stack; it never allocates for a balanced tree.
+    let mut spill: Vec<(u32, S)> = Vec::new();
+    loop {
+        let (index, parent) = if let Some(entry) = spill.pop() {
+            entry
+        } else if top > 0 {
+            top -= 1;
+            stack[top]
+        } else {
+            break;
+        };
         let node = &bvh[index as usize];
         let Some(state) = enter(node, parent) else {
             continue;
@@ -120,17 +164,14 @@ pub(super) fn walk_with<S: Copy>(
                 }
             }
         } else {
-            // A full stack would drop both children: a missed triangle, which reads as `Clear`
-            // instead of `Crossing`. The median split keeps the depth far below it.
-            debug_assert!(
-                top + 2 <= STACK,
-                "the BVH is deeper than the traversal stack"
-            );
-            if top + 2 <= STACK {
-                // The left child is popped first.
-                stack[top] = (node.first + 1, state);
-                stack[top + 1] = (node.first, state);
-                top += 2;
+            // The left child is popped first.
+            for entry in [(node.first + 1, state), (node.first, state)] {
+                if spill.is_empty() && top < STACK {
+                    stack[top] = entry;
+                    top += 1;
+                } else {
+                    spill.push(entry);
+                }
             }
         }
     }
@@ -176,33 +217,29 @@ pub(super) fn ray_meets_box(origin: DVec3, inv: DVec3, min: DVec3, max: DVec3) -
 
 /// The `t` at which the line `origin + t dir` meets the triangle (Moller-Trumbore, both
 /// sides), or `None` when it misses. `t` may be negative; the caller filters.
-#[expect(
-    clippy::many_single_char_names,
-    reason = "Moller-Trumbore's own variable names"
-)]
 pub(super) fn ray_triangle_distance(
     origin: DVec3,
     dir: DVec3,
-    [a, b, c]: [DVec3; 3],
+    [first, second, third]: [DVec3; 3],
 ) -> Option<f64> {
-    let (e1, e2) = (b - a, c - a);
-    let p = dir.cross(e2);
-    let det = e1.dot(p);
-    if det.abs() <= 1e-18 * e1.length() * e2.length() * dir.length() {
+    let (edge1, edge2) = (second - first, third - first);
+    let pvec = dir.cross(edge2);
+    let det = edge1.dot(pvec);
+    if det.abs() <= 1e-18 * edge1.length() * edge2.length() * dir.length() {
         return None;
     }
     let inv = 1.0 / det;
-    let s = origin - a;
-    let u = s.dot(p) * inv;
-    if !(0.0..=1.0).contains(&u) {
+    let tvec = origin - first;
+    let along_u = tvec.dot(pvec) * inv;
+    if !(0.0..=1.0).contains(&along_u) {
         return None;
     }
-    let q = s.cross(e1);
-    let v = dir.dot(q) * inv;
-    if v < 0.0 || u + v > 1.0 {
+    let qvec = tvec.cross(edge1);
+    let along_v = dir.dot(qvec) * inv;
+    if along_v < 0.0 || along_u + along_v > 1.0 {
         return None;
     }
-    Some(e2.dot(q) * inv)
+    Some(edge2.dot(qvec) * inv)
 }
 
 /// Whether the ray `origin + t dir`, `t > 0`, meets the triangle (both sides). A hit exactly

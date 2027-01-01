@@ -7,17 +7,35 @@
 //! PNG per scenario. One scenario is one screenshot and is named after the file stem; the app is
 //! relaunched on a fresh copy of the library before each one.
 //!
-//! Run (the library is required: the shots photograph the owner's real catalogue, which is
-//! copied into the profile and never opened by the harness itself):
+//! Run (the library is required: the shots photograph the owner's real catalogue; a snapshot
+//! is taken into the throw-away profile; the file itself is opened read-only for it and never
+//! written):
 //!
 //! ```text
 //! PLEOCHROMA_HARNESS_LIBRARY=C:\path\to\facet_diagrams.sqlite cargo ui-screens
 //! PLEOCHROMA_HARNESS_LIBRARY=... cargo ui-screens -- main cad   (only these shots)
-//! PLEOCHROMA_HARNESS_LIBRARY=... cargo ui-screens --features gpu (faster live renders)
 //! ```
+//!
+//! To verify specific shots in isolation from a terminal in the workspace:
+//!
+//! ```sh
+//! PLEOCHROMA_HARNESS_LIBRARY=/absolute/path/to/facet_diagrams.sqlite \
+//!   cargo test -p pleochroma-cut --features=ui-harness,gpu --profile quick-release \
+//!     --test ui_screens -- --verify main look_figures_card_640
+//! ```
+//!
+//! Verification uses exact registered shot IDs, takes a private library snapshot and runs
+//! each shot serially. A skipped or incomplete shot fails the run. Its pictures and reports go
+//! into a fresh directory under `target/capture-verification/ui-screens`. Ordinary runs publish
+//! to the configured screenshot destination.
+//!
+//! The alias builds with the `gpu` feature.
 //!
 //! Arguments that do not start with `-` select shots by name substring. Without the library the
 //! run aborts. The run needs Slint debug info (the `cargo ui-screens` alias sets it).
+//!
+//! With `PLEOCHROMA_SCREENS_LOOK=1` the run takes the pictures of `look_shots::LOOK_SHOTS`
+//! instead, surfaces to look at by eye, and writes them to the workspace's `work/screens/desktop`.
 //!
 //! Environment variables:
 //!
@@ -26,22 +44,21 @@
 //!   before the profile moves the working directory).
 //! - `PLEOCHROMA_SCREENS_SPP`: the sample count a live render must reach (default 1024, a power
 //!   of two from 8 to 1024).
-//! - `PLEOCHROMA_SCREENS_RENDER_TIMEOUT`: seconds a shot waits for a render (default 120). A
-//!   render that has not settled by then is photographed anyway and noted in the report; it is
-//!   not a finding.
+//! - `PLEOCHROMA_SCREENS_RENDER_TIMEOUT`: how many seconds long work (a render, a comparison,
+//!   the pictures of the paths) may stand still, default 120. A shot whose state is not reached
+//!   is refused: the old file stays, the report has a finding `shot` and the run fails.
 //! - `PLEOCHROMA_SCREENS_REMOTE`: a `settings.toml` (the owner's own) whose `[settings.remote]`
 //!   the live renders use, with Live Compute on Local + Remote. Only that table is copied, under
-//!   the neutral label "Render Server"; the owner's label and the remote's host join the private
-//!   words. The shots that show the remote choices themselves (`parameters_render`, `design_render`,
+//!   the neutral label "Render Server"; the owner's label and the hosts of all saved addresses join
+//!   the private words. The shots that show the remote choices themselves (`parameters_render`, `design_render`,
 //!   `emerald_export_settings_4k`, `tilt_performance_export`, `remote_coordinator`) stay local.
-//!   An unusable file, or a remote that does not accept a connection within three seconds, is
+//!   An unusable file, or a remote that does not accept a connection on any of them within three seconds, is
 //!   said once and the run renders locally.
 //!
 //! Only the PNG files named below are written, and only when their shot succeeded: a shot whose
 //! steps fail leaves the old file in place and reports a finding `shot` with the reason. No file
-//! is ever deleted or renamed. Every written file is announced as
-//! `ui-screens: wrote assets/<name>.png (<w> x <h>)`. The report is in
-//! `target/ui-screens/report.md`.
+//! is ever deleted or renamed. Every written file is announced with the folder it was written
+//! to, relative to the workspace. The report is in `target/ui-screens/report.md`.
 //!
 //! The shots are the entries of `SHOTS` below, one PNG each, named by the file stem.
 //!
@@ -62,11 +79,20 @@
 //! temp folder, so the Export dialog's Output Location and the Preferences dialog's path cache
 //! folder are set to neutral texts before their shots, and every shot's visible labels, values
 //! and placeholders are scanned for the user's name and for profile path fragments; a hit fails
-//! the shot instead of writing it.
+//! the shot instead of writing it. The copy of the library holds the designs with their pictures
+//! and figures, and nothing the owner saved for himself: no jobs, plans, variants, materials,
+//! tags or marks. They must not satisfy a wait, take a click or appear in a picture.
 //!
 //! Look: the software renderer draws with the system fonts and draws no window frame, so a shot
-//! shows the window content only. The main window is 1920 x 1152 logical pixels and the Rough
-//! Planner 1280 x 820, both at scale 2.0.
+//! shows the window content only. Every window is captured at scale 2.0. The main window is
+//! 1920 x 1152 logical pixels, 640 x 480 in the `_640` shots and 1440 x 900 in the `paths_*`
+//! shots. The secondary windows have the size named in their shot file.
+
+macro_rules! shot_list {
+    ($(($name:literal, $callback:path $(,)?)),* $(,)?) => {
+        [$(crate::ShotSpec::new($name, stringify!($callback), $callback)),*]
+    };
+}
 
 mod axis_shots;
 mod color_shots;
@@ -75,33 +101,45 @@ mod design_shots;
 mod dialog_shots;
 mod editor_shots;
 mod explore_shots;
+mod frame;
 mod job_shots;
 mod kit;
 mod library_shots;
+mod look_paths;
+mod look_shots;
 mod manual_shots;
 mod nav;
+mod optical_poses;
 mod paths_real;
 mod physics_shots;
 mod ri_shots;
-#[path = "../ui_harness/support/mod.rs"]
-mod support;
+mod verification;
 mod window_shots;
 
 use config::{Config, MISSING_LIBRARY};
 use kit::Sc;
+use pleochroma_cut::harness_kit as support;
+use pleochroma_cut_test_support::{
+    capture_verification::{Target, Verification},
+    screens_gate,
+};
 use std::{
     cell::{Cell, RefCell},
     process::ExitCode,
     rc::Rc,
 };
-use support::{Ctx, HarnessApp, profile::print_shutdown_summary};
+use support::{
+    Ctx, HarnessApp, ScenarioEnd,
+    privacy::{owner_homes, scrub_report},
+    profile::print_shutdown_summary,
+    run::{ScenarioSetup, run_scenario},
+};
 use uiprobe::{
     Harness, Jobs,
     backend::{Renderer, require_debug_info},
     profile::{Profile as HarnessProfile, request_abort},
     report::{Finding, Format},
     screenshot::Shot,
-    take_panics,
 };
 
 /// The app, shared by the scenario closures and the teardown (one UI thread).
@@ -109,9 +147,10 @@ type SharedApp = Rc<RefCell<HarnessApp>>;
 
 /// A shot: drives the app (already on the library copy) to its state and captures it.
 type ShotFn = fn(&mut Sc<'_, '_>) -> Result<Shot, String>;
+type ShotSpec = verification::RegisteredShot<ShotFn>;
 
 /// Every shot, in the order it is taken: the file stem and the function that makes it.
-const SHOTS: [(&str, ShotFn); 131] = [
+const SHOTS: &[ShotSpec] = &shot_list![
     ("main", library_shots::main_window),
     ("solid_rendering", library_shots::solid_rendering),
     ("cutting_instructions", library_shots::cutting_instructions),
@@ -150,6 +189,14 @@ const SHOTS: [(&str, ShotFn); 131] = [
     ),
     ("rough_planner", window_shots::rough_planner),
     ("rough_planner_result", window_shots::rough_planner_result),
+    (
+        "rough_planner_narrow_photos",
+        window_shots::rough_planner_narrow_photos,
+    ),
+    (
+        "rough_planner_narrow_stones",
+        window_shots::rough_planner_narrow_stones,
+    ),
     ("parameters_stone", library_shots::parameters_stone),
     ("parameters_lighting", library_shots::parameters_lighting),
     ("parameters_render", library_shots::parameters_render),
@@ -330,13 +377,62 @@ const SHOTS: [(&str, ShotFn); 131] = [
 ];
 
 fn main() -> ExitCode {
-    // The app's stone estimator, so the harness renders what the app renders (every process,
-    // the parent and each worker, runs this `main`).
+    let registry = match verification::canonical_registry(SHOTS, &look_shots::LOOK_SHOTS) {
+        Ok(registry) => registry,
+        Err(reason) => {
+            eprintln!("ui-screens: {reason}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let registry = match verification::canonical_registry(&registry, optical_poses::OPTICAL_SHOTS) {
+        Ok(registry) => registry,
+        Err(reason) => {
+            eprintln!("ui-screens: {reason}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let registered: Vec<String> = registry.iter().map(|shot| shot.name.to_owned()).collect();
+    let verification = match Verification::from_args(Target::Screens, &registered) {
+        Ok(proof) => proof,
+        Err(reason) => {
+            eprintln!("ui-screens: {reason}");
+            return ExitCode::FAILURE;
+        }
+    };
+    // The app's stone estimator, set for the parent and each worker before taking any shot.
     pleochroma::optics::raytracer::set_default_estimator(
         pleochroma::optics::raytracer::Estimator::APP_DEFAULT,
     );
     // Read before the profile moves the working directory and redirects the user variables.
-    let config = Rc::new(Config::from_env());
+    run_screens(Config::from_env(verification), &registry)
+}
+
+fn selected_shots<'a>(
+    config: &'a Config,
+    registry: &'a [ShotSpec],
+) -> impl Iterator<Item = (&'static str, ShotFn)> + 'a {
+    let source = if config.verification.is_some() {
+        registry
+    } else if config.look {
+        &look_shots::LOOK_SHOTS
+    } else {
+        SHOTS
+    };
+    source.iter()
+        .filter(move |shot| {
+            let name = shot.name;
+            config.verification.as_ref().is_none_or(|proof| proof.includes(name))
+        })
+        .map(|shot| (shot.name, shot.run))
+}
+
+fn run_screens(config: Config, registry: &[ShotSpec]) -> ExitCode {
+    let config = Rc::new(config);
+    let homes = owner_homes();
+    let report_dir = config.verification.as_ref().map_or_else(
+        || uiprobe::target_dir!().join("ui-screens"),
+        |proof| proof.dir().to_path_buf(),
+    );
     if let Some(note) = &config.remote_note {
         println!("ui-screens: {note}");
     }
@@ -354,46 +450,88 @@ fn main() -> ExitCode {
         .renderer(Renderer::Software)
         // Worker processes while cores are idle (each its own profile and library copy); the
         // shots are independent. `UIPROBE_JOBS=serial` runs them one after another.
-        .jobs(Jobs::Auto)
-        .report_dir(uiprobe::target_dir!().join("ui-screens"))
+        .jobs(if config.verification.is_some() { Jobs::Serial } else { Jobs::Auto })
+        .report_dir(report_dir.clone())
         .formats([Format::Markdown]);
 
     let app: SharedApp = Rc::new(RefCell::new(HarnessApp::empty()));
     let checked = Rc::new(Cell::new(false));
     let mut harness = harness;
-    for (name, shot) in SHOTS {
+    for (name, shot) in selected_shots(&config, registry) {
         harness = register(harness, &app, &checked, &config, name, shot);
     }
     let teardown_app = Rc::clone(&app);
-    harness
-        .teardown(move || {
-            teardown_app.borrow_mut().shutdown();
-            print_shutdown_summary();
-        })
-        .run()
+    let teardown_ok = Rc::new(Cell::new(false));
+    let finished_teardown = Rc::clone(&teardown_ok);
+    let harness = harness.teardown(move || {
+        let mut app = teardown_app.borrow_mut();
+        app.shutdown();
+        let problems = app.take_shutdown_problems();
+        finished_teardown.set(problems.is_empty());
+        for problem in problems {
+            eprintln!("ui-screens: shutdown problem: {problem}");
+        }
+        drop(app);
+        print_shutdown_summary();
+    });
+    let status = if config.verification.is_some() {
+        if harness.run_to_report().is_empty() && teardown_ok.get() {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        }
+    } else {
+        harness.run()
+    };
+    if let Err(why) = scrub_report(&report_dir, &homes) {
+        eprintln!("ui-screens: could not clean the report: {why}");
+        return ExitCode::FAILURE;
+    }
+    if status == ExitCode::SUCCESS
+        && let Some(proof) = &config.verification
+        && let Err(reason) = proof.finish()
+    {
+        eprintln!("ui-screens: {reason}");
+        return ExitCode::FAILURE;
+    }
+    status
 }
 
 /// Saves the picture as `<out>/<name>.png` and announces it.
 fn write_shot(config: &Config, name: &str, shot: &Shot) -> Result<(), String> {
-    let file = config.out_dir.join(format!("{name}.png"));
-    shot.save_png(&file)?;
+    if let Some(proof) = &config.verification {
+        verification::publish_verification_png(proof.dir(), name, (shot.width(), shot.height()), |stage| {
+            shot.save_png(stage)
+        })?;
+        proof.passed(name)?;
+    } else {
+        let file = config.out_dir.join(format!("{name}.png"));
+        shot.save_png(&file)?;
+    }
     println!(
-        "ui-screens: wrote assets/{name}.png ({} x {})",
+        "ui-screens: wrote {}/{name}.png ({} x {})",
+        config.shown_out,
         shot.width(),
         shot.height()
     );
     Ok(())
 }
 
-/// Launches the app on the library copy, takes the shot and writes it.
+/// Launches the app on the library copy and takes the shot; nothing is written yet
+/// (the picture is staged until the health check has passed).
 fn take_shot(
     ctx: &mut Ctx<'_>,
     config: &Config,
-    name: &str,
     shot: ShotFn,
     checked: &Cell<bool>,
-) -> Result<(), String> {
-    let mut sc = Sc { ctx, cfg: config };
+) -> Result<Shot, String> {
+    let mut sc = Sc {
+        ctx,
+        cfg: config,
+        opening: std::cell::Cell::default(),
+        quality_raised: std::cell::Cell::default(),
+        first_resolution: std::cell::Cell::default(),
+    };
     sc.prepare()?;
     if !checked.get() {
         checked.set(true);
@@ -403,8 +541,7 @@ fn take_shot(
             return Err(message);
         }
     }
-    let picture = shot(&mut sc)?;
-    write_shot(config, name, &picture)
+    shot(&mut sc)
 }
 
 /// Registers one shot as a scenario.
@@ -420,6 +557,10 @@ fn register(
     let checked = Rc::clone(checked);
     let config = Rc::clone(config);
     harness.scenario(name, move |cx| {
+        if let Some(message) = &config.out_error {
+            request_abort(message.clone());
+            return Err(Finding::simple("launch", message.clone()));
+        }
         if config.library.is_none() {
             let note = config.library_note.as_deref().unwrap_or_default();
             let message = format!("{MISSING_LIBRARY} ({note})");
@@ -428,11 +569,14 @@ fn register(
         }
         let seed = config.seed_for(name);
         let mut guard = app.borrow_mut();
-        let _ = take_panics();
         // The toast readers serve the crate's own end-of-scenario `check_health`.
         let reader = Rc::clone(&app);
+        let words = config.private_words.clone();
         cx.on_error_notice("MainWindow", move || {
-            reader.try_borrow().ok().and_then(|a| a.error_notice())
+            reader
+                .try_borrow()
+                .ok()
+                .and_then(|a| a.error_notice(&words))
         });
         let clearer = Rc::clone(&app);
         cx.clear_notice_with(move || {
@@ -441,15 +585,30 @@ fn register(
             }
         });
         let (report, profile) = cx.parts();
-        let mut ctx = Ctx {
-            app: &mut guard,
-            profile,
+        let setup = ScenarioSetup { name, seed, part: None, private_words: &config.private_words };
+        let mut staged = None;
+        let end = run_scenario(
             report,
-            seed,
-        };
-        let outcome = take_shot(&mut ctx, &config, name, shot, &checked);
-        ctx.check_health(name);
-        guard.clear_notice();
-        outcome.map_err(|reason| Finding::simple("shot", format!("{name}: {reason}")))
+            profile,
+            &mut guard,
+            &setup,
+            &mut |ctx| {
+                staged = Some(take_shot(ctx, &config, shot, &checked));
+                Ok(())
+            },
+            &mut |_, _| (),
+        );
+        match (staged, &end) {
+            (_, ScenarioEnd::Skipped(_)) if config.verification.is_some() => {
+                Err(Finding::simple("shot", format!("{name}: verification shot was skipped")))
+            }
+            (None, _) if config.verification.is_some() => {
+                Err(Finding::simple("shot", format!("{name}: verification shot was not captured")))
+            }
+            (None, _) | (_, ScenarioEnd::Skipped(_)) => Ok(()),
+            (Some(staged), _) => screens_gate::publishable(staged, end == ScenarioEnd::Passed)
+                .and_then(|picture| write_shot(&config, name, &picture))
+                .map_err(|reason| Finding::simple("shot", format!("{name}: {reason}"))),
+        }
     })
 }

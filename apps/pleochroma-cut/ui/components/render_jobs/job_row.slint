@@ -3,11 +3,12 @@ import { RenderJobsModel, RenderJobRow } from "../../models/render_jobs.slint";
 import { GuideModel } from "../../models/guide.slint";
 import { ActionButton } from "../chip_toggle.slint";
 import { JobRowMenu } from "job_row_menu.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
 
-// One button of a job row: small, so three buttons and the "..." button fit the 600 px card
-// of a 640 px window.
+// One button of a job row. Small, so that three buttons and the "..." button fit the card at the
+// smallest window.
 component RowButton inherits ActionButton {
-    width: 74px;
+    width: max(74px, self.natural_width);
     height: 26px;
     font_size: 10px;
     ink: Theme.text-secondary;
@@ -48,21 +49,58 @@ component RowBadge inherits Rectangle {
 // are off and a click on the row loads that job's view.
 export component JobRowCard inherits Rectangle {
     in property <RenderJobRow> job;
-    // The height of the window, for the placement of the "..." menu.
-    in property <length> window_h: 480px;
+    // Pause, Resume, Show, Restart, Cancel and Edit take each other's place: the button that
+    // comes takes the keyboard when the one that went held it. With none coming, the window
+    // takes it back.
+    property <bool> primary_held;
+    property <bool> cancel_held;
+    property <int> primary_shown: root.job.primary_action;
+    property <bool> cancel_shown: root.job.show_cancel;
+    property <bool> edit_held;
+    property <bool> edit_shown: root.job.can_edit;
+    property <bool> any_held: root.primary_held || root.cancel_held || root.edit_held;
+    changed any_held => {
+        if self.any_held {
+            RenderJobsModel.held_job = root.job.id;
+        } else if RenderJobsModel.held_job == root.job.id {
+            RenderJobsModel.held_job = -1;
+        }
+    }
+    // A job that starts loses Edit... while its other buttons may stay as they are.
+    changed edit_shown => {
+        if !self.edit_shown && self.edit_held {
+            self.edit_held = false;
+            RenderJobsModel.keys_pulse += 1;
+        }
+    }
+    changed primary_shown => {
+        if self.primary_held && root.job.primary_action == 0 {
+            self.primary_held = false;
+            RenderJobsModel.keys_pulse += 1;
+        }
+    }
+    changed cancel_shown => {
+        if !self.cancel_shown && self.cancel_held && root.job.primary_action == 0 && !root.job.can_edit {
+            self.cancel_held = false;
+            RenderJobsModel.keys_pulse += 1;
+        }
+    }
 
     property <bool> pick: RenderJobsModel.pick_view_mode;
-    // A state this version does not know: shown plainly, in the waiting grey.
-    property <bool> unknown: root.job.unknown_state;
 
-    // The state colour: running cyan, done green, failed red, waiting and paused in the
-    // quiet text colour, cancelled in the muted one.
+    // The state color: running cyan, done green, failed red, waiting and paused in the
+    // quiet text color, cancelled in the muted one.
     property <color> state_color: root.job.state_word == "running" ? Theme.accent-cyan
         : (root.job.state_word == "done" ? Theme.accent-emerald
         : (root.job.state_word == "failed" ? Theme.danger
         : (root.job.state_word == "cancelled" ? Theme.text-muted : Theme.text-secondary)));
 
-    height: content.preferred-height;
+    // One fixed height for every job card, so the queue is a virtualized list. A failure's full
+    // text is the tooltip of its one elided line.
+    height: 132px;
+    // Names the card, so that its buttons and menu can be told from another job's.
+    accessible-role: AccessibleRole.groupbox;
+    accessible-label: "Card of Job " + root.job.id;
     background: Theme.bg-card;
     border-radius: Theme.radius-sm;
     border-width: 1px;
@@ -74,6 +112,7 @@ export component JobRowCard inherits Rectangle {
     content := VerticalLayout {
         padding: 10px;
         spacing: 6px;
+        alignment: start;
 
         // Line 1: number, name, compute badge, state badge. A stretching layout, not
         // `alignment: center`: the centred one ignores the name's stretch and floats number, name
@@ -82,17 +121,18 @@ export component JobRowCard inherits Rectangle {
             spacing: 8px;
 
             Text {
-                width: 26px;
+                min-width: 34px;
                 horizontal-alignment: left;
-                text: root.job.number_text;
+                text: "" + root.job.id;
                 font-size: 12px;
                 font-weight: 700;
                 color: Theme.text-muted;
                 vertical-alignment: center;
                 accessible-role: AccessibleRole.text;
+                accessible-label: "Job " + root.job.id;
             }
 
-            // The name elides; the whole of it is the tooltip when it does.
+            // The name elides; its tooltip always holds the whole of it.
             Rectangle {
                 horizontal-stretch: 1;
                 min-width: 0px;
@@ -107,18 +147,18 @@ export component JobRowCard inherits Rectangle {
                     overflow: elide;
                     accessible-role: AccessibleRole.text;
                 }
-                if root.job.label_tooltip != "": Tooltip { text: @markdown("\{root.job.label_tooltip}"); }
+                if root.job.label_tooltip != "": Tooltip { TooltipText { text: @markdown("\{root.job.label_tooltip}"); } }
             }
 
-            if root.job.compute_label != "" && !root.unknown: RowBadge {
+            if root.job.compute_label != "": RowBadge {
                 text: root.job.compute_label;
                 label: "Compute: " + root.job.compute_label;
                 ink: Theme.text-secondary;
             }
 
             RowBadge {
-                text: root.unknown ? "Unknown" : root.job.state_text;
-                label: "State: " + (root.unknown ? "Unknown" : root.job.state_text);
+                text: root.job.state_text;
+                label: "State: " + root.job.state_text;
                 ink: root.state_color;
             }
         }
@@ -163,12 +203,19 @@ export component JobRowCard inherits Rectangle {
         }
 
         // A failure, or the note left when the app closed under the job.
-        if root.job.error_text != "": Text {
-            text: root.job.error_text;
-            font-size: 11px;
-            color: Theme.danger;
-            wrap: word-wrap;
-            accessible-role: AccessibleRole.text;
+        if root.job.error_text != "": Rectangle {
+            height: 16px;
+            Text {
+                width: parent.width;
+                height: parent.height;
+                text: root.job.error_text;
+                font-size: 11px;
+                color: Theme.danger;
+                vertical-alignment: center;
+                overflow: elide;
+                accessible-role: AccessibleRole.text;
+            }
+            Tooltip { TooltipText { text: @markdown("\{root.job.error_text}"); } }
         }
 
         // The buttons: the row's own action, Cancel (while it runs or waits) or Edit..., the menu.
@@ -181,6 +228,16 @@ export component JobRowCard inherits Rectangle {
                 hint: "Stop this job. A tilt video keeps its finished frames.";
                 enabled: !root.pick;
                 clicked => { RenderJobsModel.pause_job(root.job.id); }
+                init => {
+                    if root.primary_held || root.edit_held || (root.cancel_held && !root.job.show_cancel) {
+                        root.cancel_held = false;
+                        root.edit_held = false;
+                        self.focus();
+                        // A focus taken during creation runs no change handler.
+                        root.primary_held = true;
+                    }
+                }
+                changed held => { root.primary_held = self.held; }
             }
             if root.job.primary_action == 2: RowButton {
                 text: "Resume";
@@ -188,34 +245,72 @@ export component JobRowCard inherits Rectangle {
                 enabled: !root.pick;
                 highlighted: GuideModel.highlight_target == "job_resume_button";
                 clicked => { RenderJobsModel.resume_job(root.job.id); }
+                init => {
+                    if root.primary_held || root.edit_held || (root.cancel_held && !root.job.show_cancel) {
+                        root.cancel_held = false;
+                        root.edit_held = false;
+                        self.focus();
+                        // A focus taken during creation runs no change handler.
+                        root.primary_held = true;
+                    }
+                }
+                changed held => { root.primary_held = self.held; }
             }
             if root.job.primary_action == 3: RowButton {
                 text: "Show";
                 hint: "Open the folder with the finished file.";
                 enabled: !root.pick;
                 clicked => { RenderJobsModel.show_result(root.job.id); }
+                init => {
+                    if root.primary_held || root.edit_held || (root.cancel_held && !root.job.show_cancel) {
+                        root.cancel_held = false;
+                        root.edit_held = false;
+                        self.focus();
+                        // A focus taken during creation runs no change handler.
+                        root.primary_held = true;
+                    }
+                }
+                changed held => { root.primary_held = self.held; }
             }
             if root.job.primary_action == 4: RowButton {
                 text: "Restart";
                 hint: "Render this job again from the beginning.";
                 enabled: !root.pick;
                 clicked => { RenderJobsModel.restart_job(root.job.id); }
+                init => {
+                    if root.primary_held || root.edit_held || (root.cancel_held && !root.job.show_cancel) {
+                        root.cancel_held = false;
+                        root.edit_held = false;
+                        self.focus();
+                        // A focus taken during creation runs no change handler.
+                        root.primary_held = true;
+                    }
+                }
+                changed held => { root.primary_held = self.held; }
             }
             if root.job.show_cancel: RowButton {
                 text: "Cancel";
                 hint: "Stop this job for good. Restart can bring it back.";
                 enabled: !root.pick;
                 clicked => { RenderJobsModel.cancel_job(root.job.id); }
+                changed held => { root.cancel_held = self.held; }
             }
             if root.job.can_edit: RowButton {
-                text: "Edit\u{2026}";
+                text: "Edit...";
                 hint: "Change this job: its size, quality, compute, material and output.";
                 enabled: !root.pick;
                 clicked => { RenderJobsModel.edit_job(root.job.id); }
+                init => {
+                    if root.cancel_held && root.job.primary_action == 0 {
+                        root.cancel_held = false;
+                        self.focus();
+                        root.edit_held = true;
+                    }
+                }
+                changed held => { root.edit_held = self.held; }
             }
             if root.job.has_menu: JobRowMenu {
                 job: root.job;
-                window_h: root.window_h;
                 enabled: !root.pick;
             }
         }
@@ -234,9 +329,29 @@ export component JobRowCard inherits Rectangle {
         }
     }
 
+    // The keyboard picks a view too: in pick mode the row is a Tab stop, Return or Space loads
+    // the view, and a ring shows which row has the keys.
+    if root.pick && root.job.can_load_view: pick_keys := FocusScope {
+        // Lies over `pick_touch`: a press must reach it at the first click.
+        focus-on-click: false;
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == " " {
+                RenderJobsModel.pick_view_mode = false;
+                RenderJobsModel.load_job_view(root.job.id);
+                return accept;
+            }
+            return reject;
+        }
+        Rectangle {
+            border-width: pick_keys.has-focus ? 2px : 0px;
+            border-color: Theme.accent-cyan-hover;
+            border-radius: Theme.radius-sm;
+        }
+    }
+
     if root.pick && root.job.can_load_view: Rectangle {
         accessible-role: AccessibleRole.button;
-        accessible-label: "Load the view of job " + root.job.number_text;
+        accessible-label: "Load the view of job " + root.job.id;
         accessible-description: "Show this job's view in the live view.";
         accessible-action-default => {
             RenderJobsModel.pick_view_mode = false;

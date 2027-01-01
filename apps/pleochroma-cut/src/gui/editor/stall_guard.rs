@@ -1,8 +1,9 @@
 //! UI-thread stall detector. [`stall_guard`] logs a `tracing::warn!` naming the callback
 //! when its body runs longer than [`STALL_THRESHOLD`].
 //!
-//! The threshold is one frame of a 60 Hz UI. The app's `tracing` subscriber writes
-//! `pleochroma-cut.log` beside the executable, so a stall shows up there with no new UI.
+//! The threshold is one frame of a 60 Hz UI. The app's `tracing` subscriber writes to stderr
+//! and, when the app was started with `--log`, to `pleochroma-cut.log`. A stall shows up there
+//! with no new UI.
 //!
 //! # Why a plain wrapper function
 //!

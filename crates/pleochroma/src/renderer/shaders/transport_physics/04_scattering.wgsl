@@ -4,10 +4,10 @@
 // megakernel and the standalone kernels call the same functions (see
 // `03_dispersion_absorption_frosted.wgsl`).
 //
-// `maybe_scatter_or_extinguish` takes the per-channel absorption coefficients (`alphas`)
-// as an explicit `array<f32, 8>`, like `dispersion_evaluate`. The caller has already
-// computed them (`spectral_absorption` and `pleochroic_channel_alpha`). The CPU function's
-// doc comment has the estimator derivation. This is a line-for-line translation of its body.
+// `maybe_scatter_or_extinguish` reads the per-channel absorption coefficients from `SEG_ALPHAS`.
+// The caller has already computed them (`segment_alphas`, or a check kernel's case copy). The
+// CPU function's doc comment has the estimator derivation. This is a line-for-line translation
+// of its body.
 // ---------------------------------------------------------------------------------
 
 // optics::raytracer::{DISTANCE_SAMPLE_STREAM, PHASE_DIR_U_STREAM, PHASE_DIR_V_STREAM}.
@@ -20,8 +20,7 @@ const PHASE_DIR_V_STREAM: u32 = 0x1ce4e5b9u;
 // probe's origin lies that far INSIDE the material, so every in-material length it reports
 // is that much short of the path a phase-sampled continuation from the scattering point
 // itself travels; the NEE twins add it back (`nee_contribution_hg_scatter` and
-// `hg_walk_exits` in `transport_bounce/06_nee_sampling.wgsl`, `tf_nee_contribution_hg_scatter`
-// in `transport_functions/08_nee_and_intersect.wgsl`).
+// `hg_walk_exits` in `transport_bounce/06_nee_sampling.wgsl`).
 const HG_SHADOW_PROBE_OFFSET: f32 = 1e-4;
 
 // scattering::hg::{MAX_ASYMMETRY, MAX_SIGMA_S}: the bounds the CPU applies where it reads the
@@ -74,7 +73,7 @@ fn sample_henyey_greenstein_direction(u1: f32, u2: f32, g: f32, forward: vec3<f3
 // reduction, same `fma` placement, same polynomial order. GPU and CPU then agree up to the
 // difference between a hardware transcendental unit and `libm`.
 // Used where the CPU twin calls `exp_f32x8`: Beer-Lambert transmittance
-// (`maybe_scatter_or_extinguish` below, the NEE medium transmittance, `apply_absorption`
+// (`maybe_scatter_or_extinguish` below, the NEE medium transmittance, `apply_absorption_solved`
 // in `transport_bounce/`).
 // NOT used where the CPU calls `f32::exp()`, such as `spectral_absorption`'s Gaussian band
 // shape or the blackbody spectrum. Those stay on the `exp()` builtin, and their small ULP gap
@@ -120,11 +119,9 @@ struct ScatterOrExtinguishResult {
     new_dir: vec3<f32>,
 }
 
-// optics::raytracer::maybe_scatter_or_extinguish. `stokes`/`path_pdf` are
-// `ptr<function, ...>`, mirroring `apply_frosted_bounce`'s identical in-place-mutation
-// convention above.
+// optics::raytracer::maybe_scatter_or_extinguish. `RAY_STOKES`/`RAY_PATH_PDF` are updated in
+// place, as the CPU updates its Stokes vectors and path pdfs.
 fn maybe_scatter_or_extinguish(
-    alphas: array<f32, 8>,
     sigma_s_raw: f32,
     g_raw: f32,
     ray_dir: vec3<f32>,
@@ -132,19 +129,17 @@ fn maybe_scatter_or_extinguish(
     path_scale: f32,
     rng_seed: u32,
     bounce: u32,
-    stokes: ptr<function, array<vec4<f32>, 8>>,
-    path_pdf: ptr<function, array<f32, 8>>,
 ) -> ScatterOrExtinguishResult {
     // The material's raw values, limited as the CPU limits them where it reads the material.
     let sigma_s_model = hg_clamped_sigma_s(sigma_s_raw);
     let g = hg_clamped_asymmetry(g_raw);
-    // `sigma_s_model` is per MODEL unit (size-independent); `alphas` are per absorption-length
+    // `sigma_s_model` is per MODEL unit (size-independent); `SEG_ALPHAS` are per absorption-length
     // unit. Same conversion as the CPU twin: `sigma_s * (hit_t * path_scale) == sigma_s_model *
     // hit_t`. `path_scale == 1.0` is an exact no-op division.
     let sigma_s = sigma_s_model / path_scale;
-    let sigma_t_hero = alphas[0] + sigma_s;
+    let sigma_t_hero = SEG_ALPHAS[0] + sigma_s;
 
-    let dist_rand = f32(hash_u32(rng_seed ^ hash_u32(bounce ^ DISTANCE_SAMPLE_STREAM))) / 4294967295.0;
+    let dist_rand = unit_from_u32(hash_u32(rng_seed ^ hash_u32(bounce ^ DISTANCE_SAMPLE_STREAM)));
     let one_minus_u = max(1.0 - dist_rand, 1e-7);
     let t_free = -(log(one_minus_u)) / sigma_t_hero;
 
@@ -157,15 +152,15 @@ fn maybe_scatter_or_extinguish(
     if (t_free < hit_t_scaled) {
         let pdf_hero = sigma_t_hero * one_minus_u;
         for (var k: u32 = 0u; k < 8u; k = k + 1u) {
-            let sigma_t_k = alphas[k] + sigma_s;
+            let sigma_t_k = SEG_ALPHAS[k] + sigma_s;
             let tr_k = exp_poly(-sigma_t_k * t_free);
             let weight = tr_k * sigma_s / pdf_hero;
-            let intensity = max((*stokes)[k].x, 0.0) * weight;
-            (*stokes)[k] = vec4<f32>(intensity, 0.0, 0.0, 0.0);
-            (*path_pdf)[k] = (*path_pdf)[k] * (sigma_t_k * tr_k);
+            let intensity = max(RAY_STOKES[k].x, 0.0) * weight;
+            RAY_STOKES[k] = vec4<f32>(intensity, 0.0, 0.0, 0.0);
+            RAY_PATH_PDF[k] = RAY_PATH_PDF[k] * (sigma_t_k * tr_k);
         }
-        let u1 = f32(hash_u32(rng_seed ^ hash_u32(bounce ^ PHASE_DIR_U_STREAM))) / 4294967295.0;
-        let u2 = f32(hash_u32(rng_seed ^ hash_u32(bounce ^ PHASE_DIR_V_STREAM))) / 4294967295.0;
+        let u1 = unit_from_u32(hash_u32(rng_seed ^ hash_u32(bounce ^ PHASE_DIR_U_STREAM)));
+        let u2 = unit_from_u32(hash_u32(rng_seed ^ hash_u32(bounce ^ PHASE_DIR_V_STREAM)));
         result.scattered = 1u;
         // Convert the sampled free-path distance back to MODEL units -- see the CPU
         // function's own doc comment for why this unit conversion preserves the
@@ -177,10 +172,10 @@ fn maybe_scatter_or_extinguish(
 
     let survive_hero = exp_poly(-sigma_t_hero * hit_t_scaled);
     for (var k: u32 = 0u; k < 8u; k = k + 1u) {
-        let sigma_t_k = alphas[k] + sigma_s;
+        let sigma_t_k = SEG_ALPHAS[k] + sigma_s;
         let survive_k = exp_poly(-sigma_t_k * hit_t_scaled);
-        (*stokes)[k] = (*stokes)[k] * (survive_k / max(survive_hero, 1e-30));
-        (*path_pdf)[k] = (*path_pdf)[k] * survive_k;
+        RAY_STOKES[k] = RAY_STOKES[k] * (survive_k / max(survive_hero, 1e-30));
+        RAY_PATH_PDF[k] = RAY_PATH_PDF[k] * survive_k;
     }
     result.scattered = 0u;
     result.t_free = 0.0;

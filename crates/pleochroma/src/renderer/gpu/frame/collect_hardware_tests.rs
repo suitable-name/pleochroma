@@ -8,13 +8,12 @@ use glam::Vec3;
 use crate::{
     geometry::{cuts::StandardGemCuts, tool::StoneGeometry},
     optics::{
-        fluorescence::Fluorescence,
         materials::GemMaterial,
         raytracer::{
             Camera, Estimator, LightingPreset, add_finite_sample, build_plane_soa,
             intersect_polyhedron, pixel_rotations, sample_draws,
             surface::SurfaceScene,
-            transport::{PreparedMaterial, trace_spectral_ray_prepared},
+            transport::{PreparedMaterial, TraceRay, TraceRequest, trace_spectral_ray_prepared},
         },
     },
     renderer::gpu::merge_tests::renderer_or_skip,
@@ -47,19 +46,23 @@ fn cpu_frame(scene: &GpuFrameScene<'_>, estimator: Estimator) -> Vec<Vec3> {
                     d.jitter_y,
                 );
                 let xyz = trace_spectral_ray_prepared(
-                    ray,
-                    StoneGeometry {
-                        planes: scene.planes,
-                        tools: &[],
-                    },
-                    &plane_soa,
-                    &[],
+                    TraceRequest::new(
+                        TraceRay {
+                            initial_ray: ray,
+                            max_bounces: scene.max_bounces,
+                            environment: scene.environment,
+                            rng_seed: d.seed,
+                            hero_rand: d.hero_rand,
+                        },
+                        StoneGeometry {
+                            planes: scene.planes,
+                            tools: &[],
+                        },
+                        &plane_soa,
+                        crate::geometry::tool::PreparedTools::none(),
+                        &[],
+                    ),
                     &prepared,
-                    Fluorescence::none(),
-                    scene.max_bounces,
-                    scene.environment,
-                    d.seed,
-                    d.hero_rand,
                     None,
                     SurfaceScene::IDEAL,
                 );
@@ -110,6 +113,11 @@ fn paired_light_difference(a: &[Vec3], b: &[Vec3], stone: &[bool]) -> (f64, f64)
 /// for sample (its median difference is under a quarter of the difference between a collected
 /// and a branching frame, which is the branching estimator's noise), the collected pair must
 /// too: a GPU that lost a leaf, a weight or the glare scale would differ on every stone pixel.
+/// Whether the branching pair agrees sample for sample depends on the adapter (the GPU and CPU
+/// random streams are not the same), so the scene cannot assert it. When the branching pair
+/// differs by noise already, the check is not skipped: the collected pair, whose estimator has
+/// the lower variance, must then differ by no more than a collected frame differs from a
+/// branching one.
 /// The switch must change the GPU frame, and the light of the two GPU frames on the stone must
 /// differ by at most four standard deviations of the paired per-pixel differences (both are
 /// unbiased).
@@ -118,7 +126,7 @@ fn the_megakernel_collects_the_cpu_leaves() {
     let Some(mut renderer) = renderer_or_skip("the_megakernel_collects_the_cpu_leaves") else {
         return;
     };
-    let camera = Camera::new(0.35, 0.28, 5.0, 18.0);
+    let camera = Camera::new(0.35, 0.28, 5.0, 18.0).expect("a fixed pose is a valid camera");
     let planes = StandardGemCuts::standard_round_brilliant();
     let stone: Vec<bool> = (0..SIZE * SIZE)
         .map(|pixel| {
@@ -196,9 +204,11 @@ fn the_megakernel_collects_the_cpu_leaves() {
                  ({twin_collect:.3e})"
             );
         } else {
-            println!(
-                "collect twin -- {name}: the branching GPU and CPU frames differ by Monte Carlo \
-                 noise already; the sample-for-sample check is skipped"
+            assert!(
+                twin_collect <= crossed,
+                "{name}: the branching frames differ by Monte Carlo noise already \
+                 ({twin_branching:.3e} against {crossed:.3e}), and the collected frames differ \
+                 by {twin_collect:.3e}, more than a collected frame from a branching one"
             );
         }
     }

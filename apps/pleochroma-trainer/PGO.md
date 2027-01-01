@@ -2,7 +2,7 @@
 
 `scripts/pgo-bolt-trainer.sh` builds the headless trainer with Rust/LLVM PGO and,
 optionally, BOLT. Run it from a checkout on the **Linux machine that can actually
-run the chosen training backend**. It supports native GNU x86-64 and AArch64 PGO;
+run the chosen training backend**. Commands start from the repository root. It supports native GNU x86-64 and AArch64 PGO;
 the optional BOLT path is limited to GNU x86-64. Run the script on the GPU server
 itself for a CUDA profile. It does not cross-compile, build the trainer GUI, or use
 an existing training run. After all requested stages succeed, it publishes the
@@ -12,11 +12,9 @@ PGO can improve branch prediction, inlining and code layout in CPU-side proposal
 projection, meet certification, data preparation, teacher scheduling, validation,
 and training orchestration. BOLT can improve the linked CPU executable's layout.
 Neither rewrites CUDA kernels, Burn/CubeCL runtime-generated kernels, NVIDIA's
-driver, or dynamically loaded libraries. This cannot fix a serial algorithm or
-make a GPU busy while it waits for CPU proposals. A throughput improvement is
-plausible for the current CPU-bound pipeline, but is not established until measured.
-GPU memory occupancy is not the success metric; completed useful training work
-per second is.
+driver, or dynamically loaded libraries. Use a paired measurement with the same host, device, binary features and workload to
+quantify any benefit. Record time to completed rollout, validation and recovery boundaries.
+The earlier CPU bottleneck observations are from the [historical A100 run](A100_OPTIMIZATION_BLUEPRINT.md#baseline-on-the-native-a100-run).
 
 ## Build on the A100 training host
 
@@ -136,7 +134,7 @@ The exact committed manifest and payloads are retained, without editing the
 phase, iteration, model, optimizer, RNG, replay, arguments or hashes. After the
 first process finishes, its JSON outputs and entire recovery directory are
 archived inside this private profiling case. The captured generation is restored
-at the same private prefix and the CLI is invoked with only `--device --resume`.
+at the same private prefix and the CLI is invoked with the selected `--device` and the saved `--resume` prefix.
 The trainer validates all original payload hashes and restores its ordinary
 state. A fresh recovery tree prevents later-model validation journals from being
 reused after the rewind. The resumed process must finish the remaining training

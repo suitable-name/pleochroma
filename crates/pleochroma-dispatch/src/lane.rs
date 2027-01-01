@@ -2,32 +2,62 @@
 
 use crate::CancelToken;
 use glam::Vec3;
-use pleochroma_net::SceneState;
+use pleochroma_net::{SceneState, messages::LostLight};
 
 /// A contiguous absolute sample range `[first_sample, first_sample + samples)`, named
 /// like the protocol's `RenderRequest` fields.
+///
+/// The fields are private outside this crate and every constructor checks that the end
+/// fits `u32`, so every `SampleRange` is valid: [`Self::end`] and [`Self::after_prefix`]
+/// can never overflow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SampleRange {
     /// The first absolute sample index.
-    pub first_sample: u32,
+    pub(crate) first_sample: u32,
     /// How many samples, starting at `first_sample`.
-    pub samples: u32,
+    pub(crate) samples: u32,
 }
 
 impl SampleRange {
-    /// `[first_sample, first_sample + samples)`.
+    /// `[first_sample, first_sample + samples)`, or `None` when `first_sample + samples`
+    /// does not fit `u32` (the range would run past the last sample index).
     #[must_use]
-    pub const fn new(first_sample: u32, samples: u32) -> Self {
+    pub const fn new(first_sample: u32, samples: u32) -> Option<Self> {
+        match first_sample.checked_add(samples) {
+            Some(_) => Some(Self {
+                first_sample,
+                samples,
+            }),
+            None => None,
+        }
+    }
+
+    /// A range cut down to what fits: `samples` is limited so that the end is at most
+    /// `u32::MAX`. For ranges a cursor handed out, which already end below its target.
+    pub(crate) const fn clamped(first_sample: u32, samples: u32) -> Self {
+        let room = u32::MAX - first_sample;
         Self {
             first_sample,
-            samples,
+            samples: if samples > room { room } else { samples },
         }
+    }
+
+    /// The first absolute sample index.
+    #[must_use]
+    pub const fn first_sample(self) -> u32 {
+        self.first_sample
+    }
+
+    /// How many samples the range holds.
+    #[must_use]
+    pub const fn samples(self) -> u32 {
+        self.samples
     }
 
     /// One past the last sample index.
     #[must_use]
     pub const fn end(self) -> u32 {
-        self.first_sample + self.samples
+        self.first_sample.saturating_add(self.samples)
     }
 
     /// Whether the range holds no samples.
@@ -45,7 +75,10 @@ impl SampleRange {
         } else {
             done
         };
-        Self::new(self.first_sample + done, self.samples - done)
+        Self {
+            first_sample: self.first_sample + done,
+            samples: self.samples - done,
+        }
     }
 }
 
@@ -71,9 +104,20 @@ pub struct ChunkResult {
     /// Why the chunk ended short, when it did. `None` together with `done` short of
     /// the range is reported as "ended early".
     pub error: Option<String>,
+    /// What the `done` samples lost to failed field solves. It is told on only with the
+    /// merge of those samples ([`WorkerLane::chunk_merged`]), so a range that is traced
+    /// again is not counted twice.
+    pub lost: LostLight,
 }
 
 impl ChunkResult {
+    /// This result, saying what its `done` samples lost.
+    #[must_use]
+    pub const fn with_lost(mut self, lost: LostLight) -> Self {
+        self.lost = lost;
+        self
+    }
+
     /// Every sample of the range was traced.
     #[must_use]
     pub const fn complete(sum: Vec<Vec3>, done: u32, rate: Option<f64>) -> Self {
@@ -82,6 +126,7 @@ impl ChunkResult {
             done,
             rate,
             error: None,
+            lost: LostLight::NONE,
         }
     }
 
@@ -93,6 +138,7 @@ impl ChunkResult {
             done,
             rate: None,
             error: Some(error),
+            lost: LostLight::NONE,
         }
     }
 
@@ -104,6 +150,7 @@ impl ChunkResult {
             done: 0,
             rate: None,
             error: Some(error),
+            lost: LostLight::NONE,
         }
     }
 }
@@ -140,4 +187,46 @@ pub trait WorkerLane: Send + Sync {
     fn lost(&self) -> bool {
         false
     }
+
+    /// Why this lane's last chunk failed in a way no retry can fix (a backend that refused the
+    /// job itself, so every other backend would refuse it the same way): the pool then ends the
+    /// whole run at once with this text, like a merge that can never succeed, instead of
+    /// retrying the range through the failure schedule. The pool asks after every chunk that
+    /// did not complete, and a lane reports a reason once. Defaults to `None`.
+    fn fatal(&self) -> Option<String> {
+        None
+    }
+
+    /// Whether the lane's owner wants its resource back now (a joined worker's connection that
+    /// another request is waiting for). The pool asks between chunks, after one that
+    /// completed, and only then: when it answers `true` and another lane remains, the lane
+    /// leaves the run with [`PoolEvent::LaneYielded`](crate::PoolEvent::LaneYielded), no chunk
+    /// held and nothing counted as a failure. The last lane of a run never yields, so a run
+    /// is never left without a lane. Defaults to `false`.
+    fn should_yield(&self) -> bool {
+        false
+    }
+
+    /// Called by the pool when the merger accepted the chunk this lane returned for
+    /// `range`: `done` samples, summed in `sum` (the validated buffer the merger folds,
+    /// `width * height` long), which lost `lost` to failed field solves
+    /// ([`ChunkResult::lost`]). Defaults to doing nothing.
+    ///
+    /// This is the merge-time hook: the lane reads what it needs from the buffer here
+    /// (forwarding the chunk to a viewer, say) instead of keeping a copy of every chunk
+    /// until a [`PoolEvent::ChunkMerged`](crate::PoolEvent::ChunkMerged) arrives. The
+    /// call comes from the lane's own thread, after [`Self::render_chunk`] returned and
+    /// before the next one starts, and before the event; it runs while the merger's lock
+    /// is held, so it must be short and must not wait for another lane. It sees the
+    /// chunk before the merger folds it, the first chunk of a run included (the merger
+    /// adopts that buffer as the frame only afterwards). A panic in it is contained like
+    /// a panic of the event observer: the run goes on. A chunk the merger refuses, or
+    /// that a lane gives up under the progress rule, never reaches it, and a chunk the
+    /// merger accepted reaches it once.
+    fn chunk_merged(&self, range: SampleRange, done: u32, sum: &[Vec3], lost: LostLight) {
+        let _ = (range, done, sum, lost);
+    }
 }
+
+#[cfg(test)]
+mod tests;

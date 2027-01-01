@@ -1,11 +1,16 @@
-import { ScrollView } from "std-widgets.slint";
+import { ListView } from "std-widgets.slint";
+import { KeyboardModel } from "@pleochroma-kit/components/kit/keyboard.slint";
+import { TierTableRowKind } from "../types.slint";
 import { Theme } from "../theme.slint";
 import { SectionHeader } from "section_header.slint";
-import { EditorModel } from "../models/editor.slint";
-import { SolidPreviewModel } from "../models/solid_preview.slint";
+import { EditorModel, LayoutPart } from "../models/editor.slint";
 import { GuideModel } from "../models/guide.slint";
+import { TierTableModel } from "../models/tier_table.slint";
+import { EscapeLadder } from "../models/escape_ladder.slint";
+import { TierCellEdit } from "editor_tier_table/tier_angle_cell.slint";
 import { TierTableToolbar } from "editor_tier_table/tier_table_toolbar.slint";
 import { TierTableRow } from "editor_tier_table/tier_table_row.slint";
+import { TierDelegate, TierDelegateProbe } from "@tier-delegate";
 // The Tiers tab's tier list -- a working faceting-design editor over
 // `pleochroma_cut_core::Design`/`History`, wired from Rust in `gui::editor`.
 //
@@ -24,6 +29,25 @@ import { TierTableRow } from "editor_tier_table/tier_table_row.slint";
 // A click or Enter on a row reports the tier through `tier_selected`. `EditorView` sets
 // `EditorModel.selected_tier_index` from it. The viewport and the Duplicate action can only set that
 // global, not call into this component, so the global is the hand-off point.
+// A block's heading row of the tier table: one row high like every row, the text at its foot.
+component TierBlockHeading inherits Rectangle {
+    in property <string> text;
+    in property <string> announcement;
+    height: 52px;
+    accessible-role: AccessibleRole.text;
+    accessible-label: self.announcement;
+    Text {
+        x: 10px;
+        y: 28px;
+        height: 20px;
+        text: root.text;
+        font-size: 10px;
+        font-weight: 700;
+        color: Theme.text-muted;
+        vertical-alignment: center;
+    }
+}
+
 export component EditorTierTable inherits Rectangle {
     // Collapsed: only the 40px header row; expanded: preserve the natural minimum of the toolbar
     // and the visible row area below. `clip` hides the body.
@@ -50,8 +74,9 @@ export component EditorTierTable inherits Rectangle {
     property <bool> select_mode: false;
 
     property <int> keyboard_focus_index: -1;
-    property <int> inline_edit_target: -1;
-    property <int> inline_edit_pulse: 0;
+
+    // A request for an editor that no row answered ends with the table that made it.
+    init => { TierCellEdit.requested = ""; }
 
     // Mirrors `EditorModel.tiers.length` so the `changed` below can clamp `keyboard_focus_index`
     // when a removal or undo shrinks the list.
@@ -62,14 +87,43 @@ export component EditorTierTable inherits Rectangle {
         }
     }
 
+    out property <length> row_h: 52px;
+
+    // Bring a row into the inner list by its row number, whether or not its delegate exists.
+    // Its resulting window position also lets the enclosing dock reveal that same row.
+    public function reveal_row(index: int) -> length {
+        if index < 0 || index >= EditorModel.tiers.length {
+            return tier_scroll.absolute-position.y;
+        }
+        let ry = EditorModel.tiers[index].table_row * root.row_h;
+        if -tier_scroll.content-y > ry {
+            tier_scroll.content-y = -ry;
+        } else if (-tier_scroll.content-y + tier_scroll.visible-height) < (ry + root.row_h) {
+            tier_scroll.content-y = -max(0px, ry + root.row_h - tier_scroll.visible-height);
+        }
+        return tier_scroll.absolute-position.y + tier_scroll.content-y + ry;
+    }
+
+    function reveal_cursor() {
+        root.reveal_row(root.keyboard_focus_index);
+    }
+    // A request for another tier ends when the cursor moves. This runs in a later pass, after an
+    // F2 that came right after the move: so the request is compared, not simply cleared.
+    changed keyboard_focus_index => {
+        root.reveal_cursor();
+        if TierCellEdit.requested != EditorModel.tier_form_identities[root.keyboard_focus_index] {
+            TierCellEdit.requested = "";
+        }
+    }
+
     /// Moves the keyboard cursor to `idx`. `EditorView` calls it when the selection changes from
     /// outside this table (a viewport click, or Duplicate), so the cursor follows it. The row is
-    /// scrolled into view by its own `reveal`.
+    /// scrolled into view by the table (`reveal_cursor`).
     public function focus_row(idx: int) {
         root.keyboard_focus_index = idx;
     }
 
-    // Ctrl+F focuses the tier filter box, which lives on `TierTableToolbar` (`tier_toolbar`).
+    // Ctrl+Shift+F focuses the tier filter box, which lives on `TierTableToolbar` (`tier_toolbar`).
     public function focus_filter() {
         tier_toolbar.focus_filter();
     }
@@ -77,13 +131,6 @@ export component EditorTierTable inherits Rectangle {
     // Mirrors the global so a `changed` handler can watch it.
     property <int> tracked_filter_focus_pulse: EditorModel.filter_focus_pulse;
     changed tracked_filter_focus_pulse => { self.focus_filter(); }
-
-    // A global's `changed` handler must live in the file that declares it, so the clicked tooth is
-    // mirrored here as a plain property.
-    property <int> tracked_clicked_tooth: SolidPreviewModel.diagram_clicked_tooth;
-    changed tracked_clicked_tooth => {
-        EditorModel.highlight_tooth(root.tracked_clicked_tooth);
-    }
 
     table_layout := VerticalLayout {
         padding: 8px;
@@ -93,7 +140,10 @@ export component EditorTierTable inherits Rectangle {
             title: "TIERS (\{EditorModel.tiers.length})";
             hint: "Show or hide the tier table; the inspector then takes the space.";
             collapsed: root.collapsed;
-            toggled => { EditorModel.tier_table_collapsed = !EditorModel.tier_table_collapsed; }
+            toggled => {
+                EditorModel.tier_table_collapsed = !EditorModel.tier_table_collapsed;
+                EditorModel.layout_edited(LayoutPart.tier-table-fold);
+            }
         }
 
         // The table body stays mounted (the public `focus_filter`/`focus_row` reference elements in
@@ -115,10 +165,11 @@ export component EditorTierTable inherits Rectangle {
                 vertical-stretch: 1;
                 // Room for up to three rows, however full the toolbar above is: the dock scrolls
                 // rather than squashing the list to a sliver.
-                // A row is 52px and each block's first row carries a 24px heading on top, so
-                // the room counts both: three rows then show whole even when every one starts
-                // a block (Pavilion, Girdle, Crown).
-                min-height: Math.max(60px, Math.min(EditorModel.tiers.length, 3) * 76px + 8px);
+                // Every row, a block heading included, is 52px: the room is three tiers and the
+                // heading above them.
+                min-height: Math.max(60px, (Math.min(EditorModel.tiers.length, 3) + 1) * 52px + 8px);
+                // Only the harness defect control extends the list past its viewport.
+                clip: TierDelegateProbe.viewport_extension > 0px;
 
                 // Keyboard navigation for the tier list: Up, Down, Home, End, PageUp, PageDown,
                 // Enter, Space, Escape, Delete, Ctrl+D, F2, Alt+Up and Alt+Down. Every branch
@@ -136,15 +187,17 @@ export component EditorTierTable inherits Rectangle {
                     accessible-description: "Up and Down move through the tiers, Home and End jump to the first and last, Alt with Up or Down moves the tier in the cutting order, Space adds the tier to the selection, F2 edits its angle and Delete removes it. Tab then walks the buttons of the tier you are on.";
 
                     // Sets the focus ring, and seeds the keyboard cursor from the current selection
-                    // whenever the list gains focus.
+                    // when the list gains focus and the cursor points nowhere. The cursor follows
+                    // every change of the selection (`focus_row`), so one that stands on a row stays.
                     changed has-focus => {
                         root.table_focused = self.has-focus;
-                        if self.has-focus {
+                        if self.has-focus && root.keyboard_focus_index < 0 {
                             root.keyboard_focus_index = EditorModel.selected_tier_index;
                         }
                     }
 
                     key-pressed(event) => {
+                        if !self.enabled { return reject; }
                         // Alt+Up/Alt+Down, Delete, Ctrl+D and F2 change the design, so they honour
                         // the worked-example guide's tier-table lock (the key is still consumed);
                         // plain navigation always works.
@@ -200,15 +253,21 @@ export component EditorTierTable inherits Rectangle {
                                 EditorModel.remove_tier(root.keyboard_focus_index);
                             }
                             return accept;
-                        } else if (event.modifiers.control || event.modifiers.meta) && event.text == "d" {
+                        } else if KeyboardModel.chord(event, "d", false) {
                             if root.keyboard_focus_index >= 0 && root.keyboard_focus_index < EditorModel.tiers.length && GuideModel.allows_tier_table() {
                                 EditorModel.duplicate_tier(root.keyboard_focus_index);
                             }
                             return accept;
                         } else if event.text == Key.F2 {
                             if root.keyboard_focus_index >= 0 && root.keyboard_focus_index < EditorModel.tiers.length && GuideModel.allows_tier_table() {
-                                root.inline_edit_target = root.keyboard_focus_index;
-                                root.inline_edit_pulse += 1;
+                                // The row may be scrolled away: bring it back first.
+                                root.reveal_cursor();
+                                // A concave tier's angle is set in its form: say so.
+                                if EditorModel.tiers[root.keyboard_focus_index].kind == 1 {
+                                    TierTableModel.explain_concave_angle();
+                                } else {
+                                    TierCellEdit.requested = EditorModel.tier_form_identities[root.keyboard_focus_index];
+                                }
                             }
                             return accept;
                         } else if event.text == Key.Space {
@@ -219,42 +278,46 @@ export component EditorTierTable inherits Rectangle {
                             }
                             return accept;
                         } else if event.text == Key.Escape {
-                            // Clear the selection from the keyboard, matching the viewport's
-                            // click-on-empty-space behavior.
-                            EditorModel.selected_tier_index = -1;
-                            return accept;
+                            // The same order as the picture's Escape: what lies over it, then
+                            // the selection. An idle key goes on to the window.
+                            if (EscapeLadder.close_overlay() || EscapeLadder.clear_selection()) {
+                                return accept;
+                            }
+                            return reject;
                         }
                         reject
                     }
 
-                    tier_scroll := ScrollView {
+                    // A virtualized list: only the rows in view exist. Every row (a block heading
+                    // or a tier) is `TierTableRow.row_height` tall, so a row's place is its number
+                    // times that height. The inline angle edit belongs to a tier, not to a row
+                    // (`TierAngleCell`), so it outlives the row scrolling out of view.
+                    tier_scroll := ListView {
                         x: 0px;
                         y: 0px;
                         width: parent.width;
-                        height: parent.height;
-                        horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
-                        VerticalLayout {
-                            spacing: 4px;
-                            // Room for the overlaid vertical scroll bar (14px in Fluent), so the end
-                            // of a row stays clear of it and can be clicked.
-                            padding-right: 14px;
-                            for row in EditorModel.tiers: tier-table-row-l383 := TierTableRow {
-                                item: row;
-                                group_start: row.index == 0 || (row.index > 0 && EditorModel.tiers[row.index - 1].block != row.block);
+                        height: parent.height + TierDelegateProbe.viewport_extension;
+                        for entry in EditorModel.table_rows: TierDelegate {
+                            height: 52px;
+                            probe_identity: TierDelegateProbe.observing
+                                && entry.kind == TierTableRowKind.Tier && entry.tier >= 0
+                                && entry.tier < EditorModel.tier_form_identities.length
+                                ? EditorModel.tier_form_identities[entry.tier] : "";
+                            if entry.kind == TierTableRowKind.Heading: TierBlockHeading {
+                                text: entry.heading;
+                                announcement: entry.announcement;
+                                x: 0px;
+                                width: parent.width - 14px;
+                            }
+                            if entry.kind == TierTableRowKind.Tier: tier-table-row-l383 := TierTableRow {
+                                // Room for the overlaid vertical scroll bar (14px in Fluent), so the
+                                // end of a row stays clear of it and can be clicked.
+                                x: 0px;
+                                width: parent.width - 14px;
+                                item: EditorModel.tiers[entry.tier];
                                 keyboard_focus_index <=> root.keyboard_focus_index;
                                 table_focused: root.table_focused;
                                 select_mode: root.select_mode;
-                                inline_edit_target: root.inline_edit_target;
-                                inline_edit_pulse: root.inline_edit_pulse;
-                                reveal(ry, rh) => {
-                                    // Brings the cursor row whole into view; nothing moves when it
-                                    // already is.
-                                    if -tier_scroll.content-y > ry {
-                                        tier_scroll.content-y = -ry;
-                                    } else if (-tier_scroll.content-y + tier_scroll.visible-height) < (ry + rh) {
-                                        tier_scroll.content-y = -max(0px, ry + rh - tier_scroll.visible-height);
-                                    }
-                                }
                                 tier_selected(idx) => { root.tier_selected(idx); }
                                 request_focus_return => { table_focus.focus(); }
                             }
@@ -266,7 +329,7 @@ export component EditorTierTable inherits Rectangle {
                     x: 0px;
                     y: 4px;
                     width: parent.width;
-                    text: "No tiers yet. Open the Tiers tab below to add one.";
+                    text: "No tiers yet. Press + Add Tier to add the first one.";
                     font-size: 11px;
                     color: Theme.text-muted;
                     horizontal-alignment: center;

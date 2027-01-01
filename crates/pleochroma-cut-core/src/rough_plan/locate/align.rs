@@ -19,6 +19,7 @@
 //! (see [`MIN_VIEW_ANGLE_DEG`]), because the translation along it is then undetermined.
 
 use glam::{DVec2, DVec3};
+use pleochroma::cast::f64_to_usize;
 
 use super::{
     rig::{RigError, RigProfile, Rigid, ViewPose},
@@ -29,8 +30,9 @@ use crate::rough_plan::shape::RoughMesh;
 /// The smallest angle, in degrees, between the viewing lines of two outlined views that fix the
 /// translation.
 ///
-/// Below it the outlines no longer fix the translation along both lines: views that look along one line (the same
-/// direction or opposite ones) leave the translation along it to the start value.
+/// Below it the outlines no longer fix the translation along both lines: views that look along
+/// one line (the same direction or opposite ones) leave the translation along it to the start
+/// value.
 pub const MIN_VIEW_ANGLE_DEG: f64 = 15.0;
 
 /// The residual of a vertex that cannot be projected (behind the camera) or of a degenerate
@@ -236,12 +238,7 @@ fn resample_outline(outline: &[DVec2], target: usize) -> Vec<DVec2> {
     let mut samples = Vec::new();
     for i in 0..count {
         let (from, to) = (outline[i], outline[(i + 1) % count]);
-        #[expect(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "ceil of a non-negative edge length over the spacing, floored at 1.0; a small piece count"
-        )]
-        let pieces = ((to - from).length() / spacing).ceil().max(1.0) as usize;
+        let pieces = f64_to_usize(((to - from).length() / spacing).ceil().max(1.0));
         for piece in 0..pieces {
             samples.push(from + (to - from) * (piece as f64 / pieces as f64));
         }
@@ -251,7 +248,7 @@ fn resample_outline(outline: &[DVec2], target: usize) -> Vec<DVec2> {
 
 /// The mesh vertices the silhouette is fitted to: an even stride through them plus the most
 /// extreme vertex along thirteen fixed directions, sorted and without duplicates.
-fn sample_vertices(mesh: &RoughMesh, max_vertices: usize) -> Vec<DVec3> {
+pub(super) fn sample_vertices(mesh: &RoughMesh, max_vertices: usize) -> Vec<DVec3> {
     let verts = mesh.vertices();
     let stride = verts.len().div_ceil(max_vertices.max(1)).max(1);
     let mut picks: Vec<usize> = (0..verts.len()).step_by(stride).collect();

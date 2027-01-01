@@ -23,7 +23,7 @@
 //!   stamps one), which re-files the marks without moving anything.
 //! - [`with_mode`] gives the open [`CuttingMode`] to a closure: the reads
 //!   ([`CuttingMode::page`], [`CuttingMode::wheel`], [`CuttingMode::axis_picture`],
-//!   [`CuttingMode::progress_line`], ...), the moves ([`CuttingMode::next`], ...) and the
+//!   [`CuttingMode::done_line`], [`CuttingMode::changed_line`], ...), the moves ([`CuttingMode::next`], ...) and the
 //!   marks ([`CuttingMode::toggle_done`], ...). [`close`] drops the model.
 //!
 //! # Marks
@@ -34,13 +34,15 @@
 //! hash of its native text. The marks live in this browser only (a different browser, a
 //! private window or cleared site data starts without them); the screen says so. A storage
 //! that refuses the write does not stop the screen: the mark stays in memory and
-//! [`MarkOutcome::saved`] is `false`.
+//! [`MarkOutcome::stored`] says so. Automatic fingerprint upgrades instead keep the
+//! original marks until the primary slot confirms the replacement. A change of marks that
+//! another tab has replaced since is refused, and the newer ones are shown.
 //!
 //! # The stone picture
 //!
 //! [`CuttingMode::cut_steps`] is the `cut_steps` of the step showing (`position + 1`, cutting
 //! order, concave tiers included) for
-//! `pleochroma_solid::preview::view::plan_job_with_cut_steps`;
+//! `pleochroma_solid::preview::view::ReplanInputs::cut_steps`;
 //! [`CuttingMode::table_row`] is the tier-table row of that step for the selection.
 //!
 //! The tutorial event `CUTTING_STEP_MARKED` is raised by the screen (`screen::mark`) when
@@ -60,20 +62,21 @@ use crate::{
     },
     storage::marks,
 };
-use pleochroma::geometry::meet_solver::SolvedTier;
 use pleochroma_editor::cutting_mode::{
-    CuttingPlan, CuttingStep,
+    CuttingPlan, CuttingStep, PlanRefusal,
     axis_picture::AxisPicture,
     build_plan_with_default,
     dial::IndexWheel,
-    display::{StepPage, progress_fraction, progress_line, stone_caption, wheel_caption},
+    display::{
+        StepPage, changed_line, done_line, progress_fraction, stone_caption, wheel_caption,
+    },
     progress::{MarkChange, Progress, next_position, previous_position},
 };
 use pleochroma_web_core::{
-    custom_material::stored_default_orientation,
+    cutting_progress::{Commit, CuttingProgress, MarkStore, Marks, Slot},
     storage_keys::{MarkKeys, mark_keys},
 };
-use std::{cell::RefCell, collections::BTreeMap};
+use std::cell::{Cell, RefCell};
 
 /// What the page tells the user after the design changed under an open Cutting Mode.
 pub const DESIGN_CHANGED_MESSAGE: &str = "The design changed; Cutting Mode restarted";
@@ -91,7 +94,7 @@ pub enum Unavailable {
     /// The design has no usable solve; carries the solver's own message.
     SolveFailed(String),
     /// The steps cannot be listed for the solve the design has.
-    NoPlan,
+    NoPlan(PlanRefusal),
 }
 
 impl Unavailable {
@@ -104,7 +107,7 @@ impl Unavailable {
             Self::SolveFailed(message) => {
                 format!("Cutting Mode needs a solved design: {message}")
             }
-            Self::NoPlan => "The cutting steps cannot be listed for this design.".to_owned(),
+            Self::NoPlan(refusal) => refusal.sentence(),
         }
     }
 }
@@ -131,9 +134,9 @@ pub struct MarkOutcome {
     /// Whether the number of steps that are done went up: the moment for the tutorial event
     /// `CUTTING_STEP_MARKED`. Taking a mark back, or ticking one index of several, does not.
     pub newly_done: bool,
-    /// Whether the browser storage took the new marks. `false` means they last until the
-    /// page closes; the screen should say so.
-    pub saved: bool,
+    /// What the browser storage did with the change; the screen says so when it is not
+    /// [`Commit::Saved`].
+    pub stored: Commit,
 }
 
 impl MarkOutcome {
@@ -141,7 +144,7 @@ impl MarkOutcome {
     const NONE: Self = Self {
         changed: false,
         newly_done: false,
-        saved: true,
+        stored: Commit::Saved,
     };
 }
 
@@ -156,14 +159,28 @@ pub struct CuttingMode {
     /// The current step, an index into the plan's steps.
     position: usize,
     keys: MarkKeys,
-    /// The stored form of the marks, kept in step with [`Self::progress`].
-    marks: BTreeMap<String, String>,
-    progress: Progress,
+    stored: CuttingProgress,
 }
 
 thread_local! {
+    /// Counts the opens and closes, so a late answer for an older one is dropped.
+    static TICKET: Cell<u64> = const { Cell::new(0) };
     /// The open model; `None` while Cutting Mode is closed.
     static MODE: RefCell<Option<CuttingMode>> = const { RefCell::new(None) };
+}
+
+/// Starts a new generation of the model's work and returns its ticket.
+fn next_ticket() -> u64 {
+    TICKET.with(|cell| {
+        let ticket = cell.get().wrapping_add(1);
+        cell.set(ticket);
+        ticket
+    })
+}
+
+/// Whether `ticket` is still the current one.
+fn is_current(ticket: u64) -> bool {
+    TICKET.with(Cell::get) == ticket
 }
 
 /// Whether Cutting Mode can open for the current design, judged without solving.
@@ -191,7 +208,8 @@ pub fn availability(app: &WebApp) -> Result<(), Unavailable> {
     }
 }
 
-/// Opens Cutting Mode on the design's current solve.
+/// Opens Cutting Mode on the design's current solve. Closing or opening it again cancels
+/// a pending request, including its callback.
 ///
 /// It starts at step `start` when that is a valid step, else at the first step not done (the
 /// last step when everything is done). `then` runs once the model is built (at once when the
@@ -201,14 +219,19 @@ pub fn open(
     start: Option<usize>,
     then: impl FnOnce(&Ctx, Result<(), Unavailable>) + 'static,
 ) {
+    let ticket = next_ticket();
     if let Err(unavailable) = availability(&ctx.state.borrow()) {
         then(ctx, Err(unavailable));
         return;
     }
     with_solved(ctx, move |ctx, solved| {
+        // Building the model can now write upgraded marks. Discard late solves first.
+        if !is_current(ticket) {
+            return;
+        }
         let result = solved
             .map_err(Unavailable::SolveFailed)
-            .and_then(|solved| CuttingMode::build(&ctx.state.borrow(), &solved, start))
+            .and_then(|_| CuttingMode::build(&ctx.state.borrow(), start))
             .map(|built| MODE.with(|mode| *mode.borrow_mut() = Some(built)));
         then(ctx, result);
     });
@@ -230,6 +253,7 @@ pub fn restart(ctx: &Ctx, then: impl FnOnce(&Ctx, Result<(), Unavailable>) + 'st
 
 /// Closes Cutting Mode by dropping the model. The marks stay stored.
 pub fn close() {
+    next_ticket();
     MODE.with(|mode| *mode.borrow_mut() = None);
 }
 
@@ -276,49 +300,59 @@ pub fn with_mode<R>(f: impl FnOnce(&mut CuttingMode) -> R) -> Option<R> {
     MODE.with(|slot| slot.borrow_mut().as_mut().map(f))
 }
 
-/// The marks stored for `keys`: the primary slot, else the text-hash slot (`keys.legacy`).
-///
-/// `None` when neither holds any.
-fn stored_marks(keys: &MarkKeys) -> Option<BTreeMap<String, String>> {
-    marks::load_marks(&keys.primary).or_else(|| keys.legacy.as_deref().and_then(marks::load_marks))
+struct BrowserMarks;
+
+impl MarkStore for BrowserMarks {
+    fn load(&mut self, stone: &str) -> Slot {
+        marks::load_marks(stone)
+    }
+
+    fn save(&mut self, stone: &str, marks: &Marks) -> bool {
+        marks::save_marks(stone, marks)
+    }
 }
 
 impl CuttingMode {
-    /// The model of `app`'s design from its solved masts `solved`.
+    /// The model of `app`'s design from its current solved masts.
     ///
     /// It starts at `start` when that is a valid step, else at the first step not done.
-    fn build(
-        app: &WebApp,
-        solved: &[SolvedTier],
-        start: Option<usize>,
-    ) -> Result<Self, Unavailable> {
+    fn build(app: &WebApp, start: Option<usize>) -> Result<Self, Unavailable> {
         let state = app.design.as_ref().ok_or(Unavailable::NoDesign)?;
         let design = &state.session.design;
         if design.tiers.is_empty() && design.concave_tiers.is_empty() {
             return Err(Unavailable::NoTiers);
         }
-        let plan = build_plan_with_default(
-            design,
-            solved,
-            &app.custom_materials,
-            stored_default_orientation(state.custom_snapshot()),
-        )
-        .ok_or(Unavailable::NoPlan)?;
-        let keys = mark_keys(&state.metadata.id, design);
-        let marks = stored_marks(&keys).unwrap_or_default();
-        let progress = Progress::from_marks(marks.clone());
-        let position = match start {
-            Some(wanted) if wanted < plan.steps.len() => wanted,
-            _ => progress.resume_position(&plan.steps),
+        // Another solve waiter may have edited the design. Only use the solve stamped
+        // for the generation we are about to file marks under. Concaves need no flat solve.
+        let solved = if design.tiers.is_empty() {
+            &[][..]
+        } else {
+            app.current_solved()
+                .ok_or(Unavailable::NoPlan(PlanRefusal::SolveMismatch))?
         };
+        let named = state.native_named_design();
+        // A carried material this build cannot use has no catalogue entry and no stored
+        // default; the cutting steps do not need either.
+        let plan = match app.printed_material(state) {
+            Ok(printed) => build_plan_with_default(
+                &printed.design,
+                solved,
+                &printed.custom,
+                printed.default_orientation,
+            ),
+            Err(_) => build_plan_with_default(&named, solved, &app.custom_materials, None),
+        }
+        .map_err(Unavailable::NoPlan)?;
+        let keys = mark_keys(&state.metadata.id, &named, &state.compat_color);
+        let (stored, position) =
+            CuttingProgress::open(&keys, &plan.steps, start, &mut BrowserMarks);
         Ok(Self {
             generation: state.session.current_generation(),
             id: state.metadata.id.clone(),
             plan,
             position,
             keys,
-            marks,
-            progress,
+            stored,
         })
     }
 
@@ -327,15 +361,14 @@ impl CuttingMode {
     /// The marks held here stay: a design that just got its id still has the text it had, and
     /// a stored copy under the new keys only wins when there is one.
     fn rebind(&mut self, state: &DesignState) {
-        self.keys = mark_keys(&state.metadata.id, &state.session.design);
+        self.keys = mark_keys(
+            &state.metadata.id,
+            &state.native_named_design(),
+            &state.compat_color,
+        );
         self.id.clone_from(&state.metadata.id);
-        if let Some(stored) = stored_marks(&self.keys) {
-            self.progress = Progress::from_marks(stored.clone());
-            self.marks = stored;
-        } else if !self.marks.is_empty() {
-            // Held in memory only because storage refused them: file them now.
-            marks::save_marks(&self.keys.primary, &self.marks);
-        }
+        self.stored
+            .rebind(&self.keys, &self.plan.steps, &mut BrowserMarks);
     }
 
     // ---- reads ------------------------------------------------------------------------
@@ -349,7 +382,7 @@ impl CuttingMode {
     /// The marks, for the shared page builders.
     #[must_use]
     pub const fn progress(&self) -> &Progress {
-        &self.progress
+        self.stored.progress()
     }
 
     /// The current step, counting from 0.
@@ -373,7 +406,7 @@ impl CuttingMode {
     /// Everything the page shows about the current step.
     #[must_use]
     pub fn page(&self) -> Option<StepPage> {
-        StepPage::new(&self.plan.steps, self.position, &self.progress)
+        StepPage::new(&self.plan.steps, self.position, self.progress())
     }
 
     /// The index wheel with the current step's indices marked.
@@ -382,7 +415,7 @@ impl CuttingMode {
         Some(IndexWheel::new(
             self.plan.gear_teeth,
             self.step()?,
-            &self.progress,
+            self.progress(),
         ))
     }
 
@@ -407,16 +440,25 @@ impl CuttingMode {
         }
     }
 
-    /// `4 of 12 steps done`, with the steps that changed since they were marked.
+    /// How many steps are done: `4 of 12 steps done`.
     #[must_use]
-    pub fn progress_line(&self) -> String {
-        progress_line(&self.plan.steps, &self.progress)
+    pub fn done_line(&self) -> String {
+        done_line(
+            self.progress().counts(&self.plan.steps),
+            self.plan.steps.len(),
+        )
+    }
+
+    /// How many marked steps changed since they were marked, as a sentence; empty for none.
+    #[must_use]
+    pub fn changed_line(&self) -> String {
+        changed_line(self.progress().counts(&self.plan.steps))
     }
 
     /// How much of the progress bar is full, from 0 to 1.
     #[must_use]
     pub fn progress_fraction(&self) -> f32 {
-        progress_fraction(&self.plan.steps, &self.progress)
+        progress_fraction(&self.plan.steps, self.progress())
     }
 
     /// The caption under the stone picture.
@@ -434,7 +476,7 @@ impl CuttingMode {
     /// How many steps are done.
     #[must_use]
     pub fn done_count(&self) -> usize {
-        self.progress.done_count(&self.plan.steps)
+        self.progress().done_count(&self.plan.steps)
     }
 
     /// Whether anything is marked.
@@ -443,13 +485,13 @@ impl CuttingMode {
     /// to clear exactly when this is true.
     #[must_use]
     pub fn has_marks(&self) -> bool {
-        !self.marks.is_empty()
+        !self.stored.marks().is_empty()
     }
 
     /// The `cut_steps` of the stone picture of the current step.
     ///
     /// The number of steps cut so far, this one included, in cutting order (concave tiers
-    /// included). For `plan_job_with_cut_steps(inputs, Some(mode.cut_steps()))`.
+    /// included). For `ReplanInputs::cut_steps: Some(mode.cut_steps())`.
     #[must_use]
     pub const fn cut_steps(&self) -> usize {
         self.position + 1
@@ -499,7 +541,7 @@ impl CuttingMode {
         let Some(step) = self.step() else {
             return MarkOutcome::NONE;
         };
-        let changes = self.progress.toggle_done(step);
+        let changes = self.progress().toggle_done(step);
         self.commit(&changes)
     }
 
@@ -511,7 +553,7 @@ impl CuttingMode {
         let Some(step) = self.step() else {
             return MarkOutcome::NONE;
         };
-        let changes = self.progress.mark_done(step);
+        let changes = self.progress().mark_done(step);
         self.commit(&changes)
     }
 
@@ -522,15 +564,14 @@ impl CuttingMode {
         let Some(step) = self.step() else {
             return MarkOutcome::NONE;
         };
-        let changes = self.progress.toggle_chip(step, chip);
+        let changes = self.progress().toggle_chip(step, chip);
         self.commit(&changes)
     }
 
     /// Removes every mark of the design (both stored slots) and goes back to the first step.
     pub fn reset(&mut self) -> MarkOutcome {
-        let had_marks = !self.marks.is_empty();
-        self.marks.clear();
-        self.progress.clear();
+        let had_marks = !self.stored.marks().is_empty();
+        self.stored.clear();
         for stem in self.keys.clone().into_stems() {
             marks::remove(&stem);
         }
@@ -538,32 +579,22 @@ impl CuttingMode {
         MarkOutcome {
             changed: had_marks,
             newly_done: false,
-            saved: true,
+            stored: Commit::Saved,
         }
     }
 
-    /// Applies `changes` to the marks held here and stores the result.
+    /// Applies `changes` to the marks held here and stores the result, unless the stored
+    /// marks were changed elsewhere.
     fn commit(&mut self, changes: &[MarkChange]) -> MarkOutcome {
         if changes.is_empty() {
             return MarkOutcome::NONE;
         }
         let before = self.done_count();
-        self.progress.apply(changes);
-        for change in changes {
-            match change {
-                MarkChange::Mark { key, signature } => {
-                    self.marks.insert(key.clone(), signature.clone());
-                }
-                MarkChange::Unmark { key } => {
-                    self.marks.remove(key);
-                }
-            }
-        }
-        let saved = marks::save_marks(&self.keys.primary, &self.marks);
+        let stored = self.stored.commit(&self.keys, changes, &mut BrowserMarks);
         MarkOutcome {
             changed: true,
-            newly_done: self.done_count() > before,
-            saved,
+            newly_done: stored.made() && self.done_count() > before,
+            stored,
         }
     }
 }

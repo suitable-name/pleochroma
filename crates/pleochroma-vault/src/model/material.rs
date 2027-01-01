@@ -1,3 +1,12 @@
+/// The key of a custom material's name in a map.
+///
+/// Folds ASCII letters like the material tables' `COLLATE NOCASE`. Names
+/// that differ in the case of another letter remain distinct.
+#[must_use]
+pub fn material_name_key(name: &str) -> String {
+    name.to_ascii_lowercase()
+}
+
 /// A user-defined custom gemstone material, exactly as stored in the
 /// `custom_gem_materials` table.
 ///
@@ -63,13 +72,13 @@ pub struct CustomMaterialRow {
     /// exactly as before. With a model present those two scalars still hold its `n_d` and
     /// `n_F - n_C`.
     pub dispersion_model_json: Option<String>,
-    /// The body colour as seven-band absorption rows (`[centre_nm, width_nm,
+    /// The body color as seven-band absorption rows (`[centre_nm, width_nm,
     /// amplitude_per_mm]`), as the JSON text the desktop app writes (the path-aware L*C*h
     /// editor's result); opaque to this crate. `None` is "no bands": a row saved before this
-    /// field existed or one coloured from a preset or the three-band picker -- the caller then
-    /// colours the material from [`Self::absorption_rgb`] as before. With bands present
+    /// field existed or one colored from a preset or the three-band picker -- the caller then
+    /// colors the material from [`Self::absorption_rgb`] as before. With bands present
     /// `absorption_rgb` still holds the nearest legacy triple, so an older build shows a close
-    /// colour.
+    /// color.
     pub absorption_bands_json: Option<String>,
     /// The default tilt (degrees, 0 to 90) of the material's crystal axis from the stone's
     /// vertical, with [`Self::c_axis_azimuth_deg`]. `None` (both unset) is the material's

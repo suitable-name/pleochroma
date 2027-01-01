@@ -46,7 +46,7 @@ enum Mode {
 
 /// How a run ended.
 enum Done {
-    Picture(Result<Vec<u8>, String>),
+    Picture(Result<render::Exported, String>),
     Job(Result<JobInfo, String>),
 }
 
@@ -485,8 +485,8 @@ fn finished(window: &AppWindow, run: u64, name: String, result: Done, cancelled:
             return;
         }
     };
-    let bytes = match result {
-        Ok(bytes) => bytes,
+    let (bytes, warning) = match result {
+        Ok(exported) => exported,
         Err(message) => {
             model.set_export_problem(message.as_str().into());
             toast::show(window, &message);
@@ -505,7 +505,11 @@ fn finished(window: &AppWindow, run: u64, name: String, result: Done, cancelled:
     };
     // The copy is written before the share sheet opens, so the picture stays on the device
     // when the user backs out of sharing.
-    let kept = keep_copy(&shared, &file);
+    let mut kept = keep_copy(&shared, &file);
+    if let Some(warning) = warning {
+        toast::show(window, &warning);
+        kept = format!("{kept} {warning}.");
+    }
     model.set_export_result(
         format!(
             "Picture ready: {} ({}). {kept}",

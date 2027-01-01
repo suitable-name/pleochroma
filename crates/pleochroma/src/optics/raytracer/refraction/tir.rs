@@ -21,7 +21,7 @@ use glam::Vec3;
 /// through the bounce loop: `S` (== `Ray::dir` / `current_ray.dir` in `transport`)
 /// for intersection/advancement and path length, `k` (== `current_k` in `transport`)
 /// for every index lookup, `cos_i`/`sin_i`, Snell refraction, Fresnel coefficients, the
-/// TIR decision and phase, and the Stokes plane-of-incidence frame. [`poynting_dir_for_mode`]
+/// TIR decision and phase, and the Stokes plane-of-incidence frame. `poynting_dir_for_mode`
 /// recovers `S` from a freshly-reflected/refracted `k`.
 ///
 /// Total Internal Reflection phase retardation delta = `delta_p` - `delta_s` (Fresnel
@@ -37,6 +37,24 @@ pub(crate) fn tir_phase_delta(n1k: f32, cos_i: f32, sin_i: f32) -> f32 {
     2.0 * tan_half_delta_k.atan()
 }
 
+/// What [`apply_tir_bounce`] reads about the bounce: the context, the refraction geometry and the
+/// optics tables, the incoming mode and wave normal, and the facet normal.
+#[derive(Clone, Copy)]
+pub(in crate::optics::raytracer) struct TirBounce<'a> {
+    /// The material context of the ray.
+    pub(in crate::optics::raytracer) ctx: &'a RayMaterialContext<'a>,
+    /// The refraction geometry of this bounce.
+    pub(in crate::optics::raytracer) geo: &'a BounceRefractionGeometry,
+    /// The render's optics lookup tables (`None` uses the closed forms).
+    pub(in crate::optics::raytracer) tables: Option<&'a OpticsTableSet>,
+    /// Whether the incoming eigenmode is the extraordinary one.
+    pub(in crate::optics::raytracer) is_extraordinary: bool,
+    /// The incoming wave normal.
+    pub(in crate::optics::raytracer) k_hat: Vec3,
+    /// The facet normal.
+    pub(in crate::optics::raytracer) normal: Vec3,
+}
+
 /// Total Internal Reflection for the hero channel forces a deterministic reflect for
 /// the shared path (probability 1, no pdf division needed). Each channel still gets its
 /// own physically-correct outcome for that reflect event: if channel k is itself past
@@ -49,29 +67,23 @@ pub(crate) fn tir_phase_delta(n1k: f32, cos_i: f32, sin_i: f32) -> f32 {
 /// importance-sampling division from whichever earlier decision had a nontrivial hero
 /// probability. The reflection law acts on the wave normal `k_hat`, not `S` -- returns
 /// the reflected wave normal `k'`; the caller derives the reflected Poynting direction
-/// `S'` via [`poynting_dir_for_mode`] and sets `current_ray.origin` itself.
+/// `S'` via `poynting_dir_for_mode` and sets `current_ray.origin` itself.
 ///
 /// `tables` is the render's optics lookup tables (`None` computes the reflection amplitudes of a
 /// channel below its own critical angle by the closed forms).
-#[expect(
-    clippy::similar_names,
-    reason = "n_o/n_e are the established ordinary/extraordinary index names; ro_pow/re_pow are the established ordinary/extraordinary reflected-power names; r_s_k/r_p_k are the established s/p polarisation Fresnel names"
-)]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the bounce's context (ctx, geo, tables), its incoming mode and wave normal, the \
-              facet normal, and the two per-channel accumulators it updates"
-)]
 pub(in crate::optics::raytracer) fn apply_tir_bounce(
-    ctx: &RayMaterialContext,
-    geo: &BounceRefractionGeometry,
-    tables: Option<&OpticsTableSet>,
-    is_extraordinary: bool,
-    k_hat: Vec3,
-    normal: Vec3,
+    bounce: TirBounce<'_>,
     stokes: &mut [StokesVector; NUM_CHANNELS],
     path_pdf: &mut [f32; NUM_CHANNELS],
 ) -> (Vec3, Option<f32>) {
+    let TirBounce {
+        ctx,
+        geo,
+        tables,
+        is_extraordinary,
+        k_hat,
+        normal,
+    } = bounce;
     // Degenerate wave normal parallel to the optic axis (`k x c_axis ~ 0`): the closed-form
     // boundary system is singular there, so this falls through to the scalar per-channel
     // loop below, as `dispatch::try_dispatch_uniaxial_bounce` does for internal events.
@@ -91,7 +103,7 @@ pub(in crate::optics::raytracer) fn apply_tir_bounce(
         // `apply_internal_mode_coupling`'s own Poynting-weighted relabeling probability
         // for the next bounce.
         //
-        // The hero channel's own `R_o`/`R_e` split (`ro_pow`/`re_pow` below) is also
+        // The hero channel's own `R_o`/`R_e` split (`pow_ord`/`pow_ext` below) is also
         // the exact o<->e relabeling probability `transport::apply_internal_mode_coupling`
         // needs for the path's next bounce (`p_o = R_o / (R_o + R_e)`, both
         // Poynting-flux-weighted) -- captured here from the same closed-form solve this
@@ -105,20 +117,20 @@ pub(in crate::optics::raytracer) fn apply_tir_bounce(
                 continue;
             }
             let n_inc = geo.n1_ch[k];
-            let n_o_k = geo.n_o_ch[k];
-            let n_e_k = geo.n_e_ch[k];
+            let n_ord_k = geo.n_o_ch[k];
+            let n_ext_k = geo.n_e_ch[k];
             let sol = uniaxial_fresnel::internal_solve(
                 n_inc,
-                n_o_k,
-                n_e_k,
+                n_ord_k,
+                n_ext_k,
                 ctx.c_axis,
                 &frame,
                 !is_extraordinary,
             );
             let flux_inc = sol.flux_inc.max(1e-12);
-            let ro_pow = sol.r_o.norm_sqr() * sol.flux_ro;
-            let re_pow = sol.r_e.norm_sqr() * sol.flux_re;
-            let r_total_k = ((ro_pow + re_pow) / flux_inc).min(1.0);
+            let pow_ord = sol.r_o.norm_sqr() * sol.flux_ro;
+            let pow_ext = sol.r_e.norm_sqr() * sol.flux_re;
+            let r_total_k = ((pow_ord + pow_ext) / flux_inc).min(1.0);
             if geo.sin2_t_ch[k] <= 1.0 {
                 // Channel k is genuinely below its own critical angle here even though
                 // the hero forced a reflect -- under k's own technique, reflecting has
@@ -127,7 +139,7 @@ pub(in crate::optics::raytracer) fn apply_tir_bounce(
                 path_pdf[k] *= r_total_k.clamp(R_UNPOL_PDF_MIN, R_UNPOL_PDF_MAX);
             }
             if k == ctx.hero_idx {
-                exact_p_o = Some(ro_pow / (ro_pow + re_pow).max(1e-12));
+                exact_p_o = Some(pow_ord / (pow_ord + pow_ext).max(1e-12));
             }
         }
         return (k_hat - 2.0 * k_hat.dot(normal) * normal, exact_p_o);
@@ -146,8 +158,8 @@ pub(in crate::optics::raytracer) fn apply_tir_bounce(
             // here is exactly 1, a no-op left unwritten.
         } else {
             let cos_t_k = (1.0 - geo.sin2_t_ch[k]).max(0.0).sqrt();
-            let (r_s_k, r_p_k) = reflection_amplitudes(tables, n1k, n2k, geo.cos_i, cos_t_k);
-            let refl_matrix_k = MuellerMatrix::fresnel_reflection(r_s_k, r_p_k);
+            let (r_perp_k, r_par_k) = reflection_amplitudes(tables, n1k, n2k, geo.cos_i, cos_t_k);
+            let refl_matrix_k = MuellerMatrix::fresnel_reflection(r_perp_k, r_par_k);
             stokes[k] = stokes[k].apply_matrix(&refl_matrix_k);
             // Channel k is genuinely below its own critical angle here even though
             // the hero forced a reflect -- under k's own technique, reflecting (the
@@ -155,8 +167,8 @@ pub(in crate::optics::raytracer) fn apply_tir_bounce(
             // reflectance. Direction still matches trivially (reflection is never
             // dispersive), so no chromatic-termination check applies at a reflect
             // event.
-            let r_unpol_k =
-                (0.5 * r_p_k.mul_add(r_p_k, r_s_k * r_s_k)).clamp(R_UNPOL_PDF_MIN, R_UNPOL_PDF_MAX);
+            let r_unpol_k = (0.5 * r_par_k.mul_add(r_par_k, r_perp_k * r_perp_k))
+                .clamp(R_UNPOL_PDF_MIN, R_UNPOL_PDF_MAX);
             path_pdf[k] *= r_unpol_k;
         }
     }
@@ -180,7 +192,7 @@ mod tests {
         let (sin_i, cos_i) = 70.0f32.to_radians().sin_cos();
         let k_hat = Vec3::new(sin_i, 0.0, cos_i);
         let normal = Vec3::new(0.0, 0.0, -1.0);
-        let frame = UniaxialFrame::build(k_hat, normal, c_axis, cos_i, sin_i);
+        let frame = UniaxialFrame::build(k_hat, normal, c_axis, cos_i);
         let ctx = RayMaterialContext {
             material: &zircon,
             lambdas: [589.3f32; NUM_CHANNELS],
@@ -204,12 +216,14 @@ mod tests {
         let mut stokes = [start; NUM_CHANNELS];
         let mut path_pdf = [0.7f32; NUM_CHANNELS];
         let (new_k, p_o) = apply_tir_bounce(
-            &ctx,
-            &geo,
-            None,
-            false,
-            k_hat,
-            normal,
+            TirBounce {
+                ctx: &ctx,
+                geo: &geo,
+                tables: None,
+                is_extraordinary: false,
+                k_hat,
+                normal,
+            },
             &mut stokes,
             &mut path_pdf,
         );
@@ -223,5 +237,77 @@ mod tests {
             assert_eq!(stokes[k].v.to_bits(), start.v.to_bits(), "channel {k} v");
             assert_eq!(path_pdf[k].to_bits(), 0.7f32.to_bits(), "channel {k} pdf");
         }
+    }
+
+    /// With the tables on, a channel below its own critical angle gets its reflectance from
+    /// `reflection_amplitudes(tables, ..)` in the hero-TIR bounce, the same function the
+    /// partial-reflect path uses, not from an inline closed form.
+    #[test]
+    fn tir_companion_channel_reflectance_comes_from_the_tables() {
+        use crate::optics::tables::closed_form_reflection;
+
+        let zircon = GemMaterial::by_name("Zircon").expect("Zircon must be a built-in material");
+        let tables = OpticsTableSet::for_index_range(1.4, 1.6);
+        assert!(
+            tables.exit().is_some(),
+            "test premise: the exit branch is built"
+        );
+        // Hero index 2.0 is past its critical angle (30 degrees) at 35 degrees, a channel of
+        // index 1.5 (critical angle 41.8 degrees) is not. The hero never looks up a table, so
+        // its index stays out of the range: a range wider than about 0.69 builds no Fresnel
+        // branch and the closed form would run.
+        let (sin_i, cos_i) = 35.0f32.to_radians().sin_cos();
+        let (n_hero, n_companion) = (2.0f32, 1.5f32);
+        let mut n1_ch = [n_companion; NUM_CHANNELS];
+        n1_ch[0] = n_hero;
+        let sin2_t_ch = n1_ch.map(|n| n * n * sin_i * sin_i);
+        assert!(sin2_t_ch[0] > 1.0 && sin2_t_ch[1] < 1.0, "test premise");
+        let ctx = RayMaterialContext {
+            material: &zircon,
+            lambdas: [589.3f32; NUM_CHANNELS],
+            hero_idx: 0,
+            c_axis: Vec3::Y,
+            is_anisotropic: false,
+            enable_internal_mode_coupling: false,
+        };
+        let geo = BounceRefractionGeometry {
+            cos_i,
+            sin_i,
+            n1_ch,
+            n2_ch: [1.0; NUM_CHANNELS],
+            sin2_t_ch,
+            ..BounceRefractionGeometry::default()
+        };
+        let cos_t = (1.0 - sin2_t_ch[1]).max(0.0).sqrt();
+        let (r_s, r_p) = reflection_amplitudes(Some(&tables), n_companion, 1.0, cos_i, cos_t);
+        let closed = closed_form_reflection(n_companion, 1.0, cos_i, cos_t);
+        assert!(
+            r_s.to_bits() != closed.0.to_bits() || r_p.to_bits() != closed.1.to_bits(),
+            "test premise: the table result differs from the closed form"
+        );
+
+        let start = StokesVector::new(1.0, 0.5, 0.25, 0.1);
+        let mut stokes = [start; NUM_CHANNELS];
+        let mut path_pdf = [1.0f32; NUM_CHANNELS];
+        let k_hat = Vec3::new(sin_i, 0.0, cos_i);
+        let normal = Vec3::new(0.0, 0.0, -1.0);
+        let _ = apply_tir_bounce(
+            TirBounce {
+                ctx: &ctx,
+                geo: &geo,
+                tables: Some(&tables),
+                is_extraordinary: false,
+                k_hat,
+                normal,
+            },
+            &mut stokes,
+            &mut path_pdf,
+        );
+
+        let expected = start.apply_matrix(&MuellerMatrix::fresnel_reflection(r_s, r_p));
+        let r_unpol = (0.5 * r_p.mul_add(r_p, r_s * r_s)).clamp(R_UNPOL_PDF_MIN, R_UNPOL_PDF_MAX);
+        assert_eq!(path_pdf[1].to_bits(), r_unpol.to_bits());
+        assert_eq!(stokes[1].i.to_bits(), expected.i.to_bits());
+        assert_eq!(stokes[1].q.to_bits(), expected.q.to_bits());
     }
 }

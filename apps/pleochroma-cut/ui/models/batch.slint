@@ -1,8 +1,8 @@
 export global BatchModel {
     in-out property <bool> preview_visible: false;
     in property <bool> preview_confirming: false;
+    // The designs of the open question; -1 while they are still being counted.
     in property <int> preview_offer_count: 0;
-    in property <[int]> preview_offer_ids: [];
     in property <bool> preview_batch_running: false;
     in property <int> preview_design_index: 0;
     in property <int> preview_design_total: 0;
@@ -10,13 +10,13 @@ export global BatchModel {
     // `gui::progress_eta::batch_eta_label`.
     in property <string> preview_eta: "";
     in property <int> preview_local_active: 0;
-    // The local lane total (Legacy lanes, or the producer count in Stream); 0 means no local
-    // side (`RemoteOnly`), which hides the local row.
+    // How many threads of this computer draw; 0 means no local side (`RemoteOnly`), which hides
+    // the local row.
     in property <int> preview_local_lane_total: 0;
-    // Whether the local side runs the Stream pipeline (`preview_local_active` is then the number
-    // of pictures in flight on the GPU) rather than the Legacy lanes.
+    // Whether a graphics card stream is open. Then `preview_local_active` is its pictures in
+    // flight, else the threads at work.
     in property <bool> preview_stream_mode: false;
-    // The GPU's busy share in whole percent while `preview_stream_mode` is on, else 0.
+    // The card's busy share in whole percent while `preview_stream_mode` is on, else 0.
     in property <int> preview_gpu_busy_percent: 0;
     // The title of the picture a remote dispatcher started most recently (or a pause
     // notice while the remote is being waited out). `preview_remote_active` is whether
@@ -27,20 +27,26 @@ export global BatchModel {
     in property <int> preview_remote_in_flight: 0;
     in property <bool> preview_done: false;
     in property <string> preview_summary: "";
+    // The heading over the summary: how the batch ended.
+    in property <string> preview_heading: "";
     // The confirm step offers to REGENERATE designs that may already have previews
     // (Library menu, filter panel) rather than to fill in missing ones.
     in property <bool> preview_offer_regenerate: false;
-    // The regenerate confirm step's scope choice (`gui::batch::regenerate_all`): the
-    // ids behind "Missing or outdated only", their count (-1 while the scan runs), the
-    // two pill labels, and whether that pill is the chosen one (the default).
-    in property <[int]> preview_offer_missing_ids: [];
+    // The exact row ids of the open preview offer and of its missing subset, as decimal text:
+    // `int` cannot hold an id above 2147483647, and the batch must start the offered ids
+    // (`gui::batch::regenerate_all`). Per window, being a property of this window's global.
+    in property <[string]> preview_offer_exact_ids: [];
+    in property <[string]> preview_offer_exact_missing_ids: [];
+    // The regenerate confirm step's scope choice (`gui::batch::regenerate_all`): how many
+    // designs are missing or outdated (-1 while the scan runs), the two pill labels, and
+    // whether that pill is the chosen one (the default).
     in property <int> preview_offer_missing_count: -1;
     in property <string> preview_offer_missing_label: "";
     in property <string> preview_offer_all_label: "";
     in-out property <bool> preview_offer_missing_only: true;
     // The confirm step was opened by an import: it then also offers fast solid previews
     // and a "remember my choice" box. `preview_import_choice` mirrors
-    // `AppSettings::import_preview_choice` (0 ask, 1 full, 2 solid, 3 skip).
+    // `AppSettings::import_preview_choice` (0 ask, 1 full, 2 solid, 3 skip, 4 ray).
     in property <bool> preview_offer_from_import: false;
     // True from a picture-quality slider change in the confirm step until the re-count for
     // the new values lands (`gui::batch::preview::offer_quality`); Generate stays off meanwhile.
@@ -54,11 +60,14 @@ export global BatchModel {
     callback preview_generate_confirmed();
     callback preview_generate_solid_confirmed();
     callback preview_generate_ray_confirmed();
+    // Preferences: the answer to later imports was changed to this code.
+    callback import_choice_picked(int);
 
     in-out property <bool> tilt_visible: false;
     in property <bool> tilt_confirming: false;
+    // The designs of the open question; -1 while they are still being counted, for both kinds
+    // of question.
     in property <int> tilt_offer_count: 0;
-    in property <[int]> tilt_offer_ids: [];
     in property <bool> tilt_batch_running: false;
     in property <int> tilt_design_index: 0;
     in property <int> tilt_design_total: 0;
@@ -72,21 +81,39 @@ export global BatchModel {
     in property <int> tilt_remote_in_flight: 0;
     in property <bool> tilt_done: false;
     in property <string> tilt_summary: "";
+    // The heading over the summary: how the batch ended.
+    in property <string> tilt_heading: "";
     // Same as `preview_offer_regenerate`, for the tilt confirm step.
     in property <bool> tilt_offer_regenerate: false;
+    // Same exact ids as `preview_offer_exact_ids`, for the tilt confirm step.
+    in property <[string]> tilt_offer_exact_ids: [];
+    in property <[string]> tilt_offer_exact_missing_ids: [];
+    // Per-window state of the Library menu's regeneration offers (`gui::batch::regenerate_all`):
+    // whether "Regenerate Both" offers the tilt half once the preview dialog closes, and one
+    // counter per confirm step, bumped each time that step opens (and when the tilt question
+    // is closed) so a slow scan that lands afterwards is dropped. Kept here, not in
+    // thread-locals, so a released window takes its pending offer and its scans' tickets with it.
+    in property <bool> pending_tilt: false;
+    in property <int> preview_scope_generation: 0;
+    in property <int> tilt_scope_generation: 0;
     // Same scope choice as `preview_offer_missing_*`, for the tilt confirm step.
-    in property <[int]> tilt_offer_missing_ids: [];
     in property <int> tilt_offer_missing_count: -1;
     in property <string> tilt_offer_missing_label: "";
     in property <string> tilt_offer_all_label: "";
     in-out property <bool> tilt_offer_missing_only: true;
-    // The dialog is showing the open design's single-design sweep ("Tilt Curves" on the
+    // The dialog is showing the open design's single-design sweep ("Tilt Batch..." on the
     // command bar) rather than a catalogue batch: one bar driven by
     // `tilt_single_fraction`, `tilt_single_stage` above it, and Cancel goes to
     // `tilt_single_cancel`.
     in property <bool> tilt_single: false;
     in property <float> tilt_single_fraction: 0.0;
     in property <string> tilt_single_stage: "";
+
+    // What this computer does for a tilt batch now: `busy` designs at once, `total` at most.
+    public pure function lanes_text(busy: int, total: int) -> string {
+        return busy == 0 ? "This computer: no design right now"
+            : "This computer: computing " + busy + (busy == 1 ? " design, " : " designs, ") + total + " at most";
+    }
 
     callback tilt_single_cancel();
     callback tilt_cancel();

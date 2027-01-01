@@ -1,0 +1,33 @@
+[package]
+name = "pleochroma-cut-test-support"
+version = { workspace = true }
+edition = { workspace = true }
+rust-version = { workspace = true }
+authors = { workspace = true }
+description = "Internal test support of the desktop app: readers for sources and documents, and the pure helpers of the screenshot run and the video harness. Not published."
+license = { workspace = true }
+repository = { workspace = true }
+homepage = { workspace = true }
+publish = false
+
+# No dependency on `pleochroma-cut`: the app dev-depends on this crate, and anything that needs
+# the app lives in the app's own `harness_kit` module behind the `ui-harness` feature.
+[dependencies]
+pleochroma = { workspace = true }
+pleochroma-cut-core = { workspace = true }
+pleochroma-editor = { workspace = true }
+pleochroma-net = { workspace = true }
+pleochroma-rules = { workspace = true }
+# `local::search` only: `default-features = false` leaves the SQLite store out.
+pleochroma-vault = { path = "../../../crates/pleochroma-vault", version = "0.13.0", default-features = false }
+serde = { workspace = true }
+serde_json = { workspace = true }
+toml = { workspace = true }
+
+[dev-dependencies]
+pleochroma-editor = { workspace = true, features = ["test-fixtures"] }
+pleochroma-net = { workspace = true, features = ["test-support"] }
+pleochroma-ui-kit = { workspace = true }
+
+[lints]
+workspace = true

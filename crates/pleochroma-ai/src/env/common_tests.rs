@@ -253,3 +253,287 @@ fn objective_score_falls_back_to_the_optics() {
         plain.score(&components)
     );
 }
+
+/// P1-15: `to_gpu_planes` refuses the whole plane arrangement with a typed error when one
+/// plane is degenerate, instead of dropping it or handing the scorer a NaN normal.
+#[test]
+fn to_gpu_planes_propagates_refused_planes_all_or_none() {
+    let good = (glam::DVec3::Y, 0.5);
+    assert_eq!(to_gpu_planes(&[good]).map(|planes| planes.len()), Ok(1));
+    assert_eq!(
+        to_gpu_planes(&[good, (glam::DVec3::ZERO, 1.0)]),
+        Err(FacetPlaneError::ZeroNormal)
+    );
+    assert_eq!(
+        to_gpu_planes(&[good, (glam::DVec3::Y, f64::MAX)]),
+        Err(FacetPlaneError::NonFinite)
+    );
+}
+
+/// P2-17: one live CUDA service refuses an unsupported Fast request without losing valid work,
+/// and the environment routes unsupported geometry and unsupported optics to the counted CPU
+/// reference instead of latching a service failure.
+#[cfg(feature = "cuda")]
+mod p2_17 {
+    use super::*;
+    use crate::{
+        env::EnvExecution,
+        gpu_optics::{CudaOpticalScorer, OpticalError, ScoredOptics},
+    };
+    use pleochroma::{
+        color::metrics::FinishedStone,
+        geometry::{cuts::StandardGemCuts, tool::StoneGeometry},
+        optics::absorption::{AbsorptionBand, AbsorptionTensor},
+    };
+    use std::sync::atomic::AtomicBool;
+
+    fn assert_same_optics(actual: &ScoredOptics, expected: &ScoredOptics) {
+        assert_eq!(actual.poses, expected.poses);
+        assert_eq!(actual.measurement, expected.measurement);
+        let values = |score: &ScoredOptics| {
+            [
+                score.components.tilt_brilliance_pct,
+                score.components.extinction_pct,
+                score.components.windowing_pct,
+                score.tone.l_star,
+                score.tone.chroma,
+                score.tone.hue_deg,
+                score.tone.returned_fraction,
+                score.tone.mean_path_units,
+            ]
+            .map(f32::to_bits)
+        };
+        assert_eq!(values(actual), values(expected));
+    }
+
+    /// P2-17: valid Fast candidates coalescing on one live scorer keep their results while one
+    /// unsupported 4091-plane request returns `Unsupported` without latching a first error.
+    #[test]
+    #[ignore = "requires explicitly authorized NVIDIA CUDA/NVRTC execution"]
+    fn unsupported_geometry_does_not_poison_a_live_optical_service() {
+        let scorer = CudaOpticalScorer::new(0, 128).expect("CUDA optical scorer");
+        let material = GemMaterial::diamond();
+        let valid = [
+            StandardGemCuts::standard_round_brilliant(),
+            StandardGemCuts::emerald_cut(),
+        ];
+        let unsupported: Vec<GpuFacetPlane> = (0..4091)
+            .map(|i| {
+                let phi = std::f32::consts::TAU * i as f32 / 4091.0;
+                GpuFacetPlane::try_new(glam::Vec3::new(0.6 * phi.cos(), 0.8, 0.6 * phi.sin()), -1.0)
+                    .expect("valid ring normal")
+            })
+            .collect();
+        let evaluate = |planes: &[GpuFacetPlane]| {
+            scorer.evaluate(
+                FinishedStone::polished(StoneGeometry::planes_only(planes)),
+                &material,
+                ObjectiveFidelity::Fast,
+                LightingPreset::RingLights,
+                &AtomicBool::new(false),
+            )
+        };
+        let references: Vec<_> = valid
+            .iter()
+            .map(|planes| evaluate(planes.as_slice()).expect("valid Fast reference"))
+            .collect();
+        let (valid_results, unsupported_results) = std::thread::scope(|scope| {
+            let valid_handles: Vec<_> = (0..4)
+                .map(|_| {
+                    let evaluate = &evaluate;
+                    let valid = &valid;
+                    scope.spawn(move || {
+                        let mut results = Vec::new();
+                        for _ in 0..4 {
+                            for planes in valid {
+                                results.push(evaluate(planes.as_slice()));
+                            }
+                        }
+                        results
+                    })
+                })
+                .collect();
+            let unsupported_handle = {
+                let evaluate = &evaluate;
+                let unsupported = &unsupported;
+                scope.spawn(move || {
+                    (0..4)
+                        .map(|_| evaluate(unsupported.as_slice()))
+                        .collect::<Vec<_>>()
+                })
+            };
+            let valid_results: Vec<_> = valid_handles
+                .into_iter()
+                .map(|handle| handle.join().expect("valid worker thread"))
+                .collect();
+            let unsupported_results = unsupported_handle
+                .join()
+                .expect("unsupported worker thread");
+            (valid_results, unsupported_results)
+        });
+        for thread in valid_results {
+            assert_eq!(thread.len(), valid.len() * 4);
+            for (repeat, result) in thread.into_iter().enumerate() {
+                assert_same_optics(
+                    &result.expect("valid Fast result"),
+                    &references[repeat % valid.len()],
+                );
+            }
+        }
+        assert_eq!(unsupported_results.len(), 4);
+        for result in unsupported_results {
+            match result {
+                Err(OpticalError::Unsupported(reason)) => {
+                    assert!(
+                        reason.contains("4091") && reason.contains("4090"),
+                        "{reason}"
+                    );
+                }
+                Err(error) => panic!("expected Unsupported, got {error}"),
+                Ok(_) => panic!("a 4091-plane request must not be scored"),
+            }
+        }
+        let diagnostics = scorer.diagnostics();
+        assert!(
+            diagnostics.first_error.is_none(),
+            "{:?}",
+            diagnostics.first_error
+        );
+    }
+
+    /// P2-17: on one live `EnvExecution`, an unsupported candidate geometry is counted as a
+    /// CPU fallback before any native solid call, and valid candidates before and after keep
+    /// bitwise equal native results without latching a service failure.
+    #[test]
+    #[ignore = "requires explicitly authorized NVIDIA CUDA/NVRTC execution"]
+    fn env_execution_counts_unsupported_geometry_as_cpu_fallback() {
+        use pleochroma::geometry::meet_solver::MeetConstraint;
+        let execution = EnvExecution::new_cuda(0).expect("CUDA environment execution");
+        let settings = fixture_settings();
+        let mut valid = Design::concave_fixture();
+        valid.concave_tiers.clear();
+        valid.concave_tier_ids.clear();
+        let gem = design_source_material(&valid).gem;
+        let volume = preform_volume(&valid);
+        let before = crate::env::evaluation::evaluate_configured(
+            &valid,
+            &gem,
+            &settings,
+            volume,
+            Some(&execution),
+        )
+        .expect("valid candidate on the native route");
+        let snapshot = execution.snapshot();
+        assert_eq!(snapshot.cuda_optical_requests, 1);
+        assert_eq!(snapshot.cpu_optical_fallbacks, 0);
+        assert!(snapshot.failure.is_none(), "{:?}", snapshot.failure);
+
+        // 4091 distinct facet planes exceed the native solid limit before any native call.
+        let mut oversized = Design::concave_fixture();
+        oversized.concave_tiers.clear();
+        oversized.concave_tier_ids.clear();
+        oversized.meta.gear_teeth = 4096;
+        for tier in &mut oversized.tiers {
+            for index in &mut tier.indices {
+                *index *= 256.0;
+            }
+        }
+        let base_planes = oversized
+            .planes_from_solved(&oversized.solve().expect("base solve"))
+            .len();
+        let mut broad = oversized.tiers[0].clone();
+        broad.name = "Broad".to_owned();
+        broad.angle_deg = 60.0;
+        broad.indices = (0..(4091 - base_planes)).map(|i| i as f64).collect();
+        broad.constraint = MeetConstraint::ScaleReference(100.0);
+        broad.detached.clear();
+        broad.imported_meet = None;
+        broad.original_notes = None;
+        oversized.tiers.push(broad);
+        oversized.ensure_tier_ids();
+        let solved = oversized
+            .solve()
+            .expect("oversized design keeps its given masts");
+        assert_eq!(oversized.planes_from_solved(&solved).len(), 4091);
+        let oversized_gem = design_source_material(&oversized).gem;
+        let refused = crate::env::evaluation::evaluate_configured(
+            &oversized,
+            &oversized_gem,
+            &settings,
+            preform_volume(&oversized),
+            Some(&execution),
+        );
+        assert!(matches!(refused, Err(EvalFailure::NotClosed)));
+        let snapshot = execution.snapshot();
+        assert_eq!(snapshot.cpu_optical_fallbacks, 1);
+        let reason = snapshot
+            .last_fallback
+            .as_deref()
+            .expect("geometry fallback reason");
+        assert!(
+            reason.contains("4091") && reason.contains("4090"),
+            "{reason}"
+        );
+        assert!(snapshot.failure.is_none(), "{:?}", snapshot.failure);
+
+        let after = crate::env::evaluation::evaluate_configured(
+            &valid,
+            &gem,
+            &settings,
+            volume,
+            Some(&execution),
+        )
+        .expect("valid candidate after refusals");
+        assert_eq!(after.score.to_bits(), before.score.to_bits());
+        assert_eq!(after.components, before.components);
+        assert_eq!(
+            after.tone.returned_fraction.to_bits(),
+            before.tone.returned_fraction.to_bits()
+        );
+        let snapshot = execution.snapshot();
+        assert_eq!(snapshot.cpu_optical_fallbacks, 1);
+        assert_eq!(snapshot.cuda_optical_requests, 2);
+        assert!(snapshot.failure.is_none(), "{:?}", snapshot.failure);
+        assert!(execution.check().is_ok(), "{:?}", execution.check().err());
+    }
+
+    /// P2-17: an optical request the native path cannot serve (absorption band limit) is
+    /// refused at `prepare_optics`, counted as a CPU fallback, and served by the reference
+    /// without latching a service failure.
+    #[test]
+    #[ignore = "requires explicitly authorized NVIDIA CUDA/NVRTC execution"]
+    fn env_execution_counts_unsupported_absorption_material_as_cpu_fallback() {
+        let execution = EnvExecution::new_cuda(0).expect("CUDA environment execution");
+        let settings = fixture_settings();
+        let mut valid = Design::concave_fixture();
+        valid.concave_tiers.clear();
+        valid.concave_tier_ids.clear();
+        let volume = preform_volume(&valid);
+        let mut banded = design_source_material(&valid).gem;
+        banded.absorption =
+            AbsorptionTensor::isotropic(vec![AbsorptionBand::new(540.0, 30.0, 0.7)]);
+        banded.absorption.o_ray = vec![AbsorptionBand::new(540.0, 30.0, 0.7); 4097];
+        let evaluated = crate::env::evaluation::evaluate_configured(
+            &valid,
+            &banded,
+            &settings,
+            volume,
+            Some(&execution),
+        )
+        .expect("counted CPU reference serves the band-limited material");
+        assert!(evaluated.score.is_finite());
+        let snapshot = execution.snapshot();
+        assert_eq!(snapshot.cpu_optical_fallbacks, 1);
+        assert_eq!(snapshot.cuda_optical_requests, 0);
+        let reason = snapshot
+            .last_fallback
+            .as_deref()
+            .expect("optical fallback reason");
+        assert!(
+            reason.contains("o_ray") && reason.contains("4096"),
+            "{reason}"
+        );
+        assert!(snapshot.failure.is_none(), "{:?}", snapshot.failure);
+        assert!(execution.check().is_ok(), "{:?}", execution.check().err());
+    }
+}

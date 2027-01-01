@@ -1,10 +1,7 @@
-//! The editor-side `pleochroma_cut_core::MaterialLookup`.
+//! Resolve the stone once against the editor catalog, then prepare it for each geometry.
 //!
-//! Built-ins plus whatever custom catalogue materials the render context currently has
-//! loaded -- and the small pure helpers built on top of it: a `GemMaterial` that actually
-//! reflects an RI override (for the optimizer and, later, the tilt curve), and the
-//! "nearest built-in to this refractive index" search the catalogue-load suggestion and
-//! the linked-viewport-material fallback both need.
+//! [`design_stone_material`] handles the design's own selection. A separate target uses
+//! [`resolve_stone_material`] with the same catalog and the original schedule index.
 //!
 //! # Per-axis dispersion is not authored yet
 //!
@@ -21,29 +18,31 @@
 //! Material Editor, a Sellmeier or Cauchy model of their own
 //! (`GemMaterial::new_custom_with_dispersion`). Either way the curve is the material's
 //! `dispersion` field, and every function here returns it unchanged. The one thing that
-//! replaces it is a design's refractive-index override (`MaterialSelection::
-//! apply_overrides`), which flattens any material to a non-dispersive index.
+//! changes it is a design's refractive-index override (`MaterialSelection::
+//! apply_overrides`), which moves the curve to the typed index and keeps its dispersion.
 
-use crate::stone_orientation::{orientation_override, oriented_for_effects};
-use pleochroma::{geometry::GpuFacetPlane, optics::materials::GemMaterial, render_setup};
-use pleochroma_cut_core::{
-    Design, StoneRenderEffects,
-    material::{
-        BuiltinMaterials, MaterialLookup, MaterialSelection,
-        pattern::{ColorPattern, PatternError, follow_noted_pattern},
-    },
+mod resolution;
+
+pub use resolution::{
+    MaterialProblem, MaterialSource, StoneMaterial, design_host_material, design_stone_material,
+    resolve_stone_material,
 };
-use std::{
-    collections::hash_map::DefaultHasher,
-    hash::{Hash, Hasher},
-    sync::Mutex,
+pub(crate) use resolution::{explicit_name, inferred_material, usable_refractive_index};
+
+use pleochroma::{optics::materials::GemMaterial, render_setup::find_material};
+use pleochroma_cut_core::{
+    Design, MaterialSelection,
+    material::{BuiltinMaterials, MaterialLookup},
+    native::CustomMaterialSnapshot,
 };
 
 /// Built-ins plus whatever custom catalogue materials the caller hands in.
 ///
 /// Custom materials take precedence over built-ins, as in
-/// `pleochroma::render_setup::resolve_material`, so a design resolves the same way in the
-/// editor as in the live render.
+/// `pleochroma::render_setup::find_material`, so a design resolves the same way in the
+/// editor as in the live render. Custom names are reserved
+/// ([`crate::material::custom_material_name_problem`]), so a custom material and a built-in
+/// cannot share a name.
 pub struct EditorMaterialLookup<'a> {
     custom: &'a [GemMaterial],
     /// Opt-in source for a CUSTOM material's specific gravity. `None` unless a caller opts in
@@ -71,15 +70,17 @@ impl<'a> EditorMaterialLookup<'a> {
         self.specific_gravity_source = Some(entries);
         self
     }
+
+    /// Borrows a custom or built-in catalog entry.
+    #[must_use]
+    pub fn lookup_borrowed(&self, name: &str) -> Option<&'a GemMaterial> {
+        find_material(self.custom, name)
+    }
 }
 
 impl MaterialLookup for EditorMaterialLookup<'_> {
     fn lookup(&self, name: &str) -> Option<GemMaterial> {
-        self.custom
-            .iter()
-            .find(|m| m.name.eq_ignore_ascii_case(name))
-            .cloned()
-            .or_else(|| BuiltinMaterials.lookup(name))
+        self.lookup_borrowed(name).cloned()
     }
 
     /// Custom-over-built-in, matching [`Self::lookup`]'s own precedence: a custom
@@ -100,149 +101,76 @@ impl MaterialLookup for EditorMaterialLookup<'_> {
     }
 }
 
-/// Resolves `selection` to the real [`GemMaterial`] a consumer that needs actual optics
-/// (the optimizer's objective, the tilt curve) should score against.
+/// The catalogue materials and their specific gravities the cutting sheet and the yield
+/// readouts resolve against, passed as one value.
 ///
-/// Unlike [`MaterialSelection::resolve`] alone, this makes `refractive_index_override`
-/// actually show up in the returned material's own dispersion, not just in the
-/// caller-visible `n_d` scalar, and applies `body_color_override` to its absorption.
-///
-/// When no override is set, this is exactly `selection.resolve(lookup).gem` -- the
-/// resolved material's own real dispersion curve and color, unchanged. Otherwise the
-/// overrides are applied by [`MaterialSelection::apply_overrides`], the one shared
-/// resolution point every "selection -> `GemMaterial`" path in this crate goes
-/// through: an RI override replaces the dispersion with a flat (non-dispersive)
-/// `DispersionModel::Cauchy { a: n_d, b: 0.0, c: 0.0 }` fit at exactly the override
-/// value, and a body color replaces the absorption with the isotropic band set of
-/// that color (`GemMaterial::with_body_color`) -- everything else about the
-/// resolved material (name, crystal system, birefringence, c-axis) is left untouched.
-#[must_use]
-pub fn resolved_gem_material(
-    selection: &MaterialSelection,
-    lookup: &dyn MaterialLookup,
-) -> GemMaterial {
-    selection.apply_overrides(selection.resolve(lookup).gem)
+/// [`Self::lookup`] is the crate's one carat entry: the sheet, the yield readouts and any
+/// text sheet rate a design's carat weight through it, so a custom material's recorded
+/// specific gravity reaches every estimate the same way. A per-design specific-gravity
+/// override still wins, as in [`EditorMaterialLookup`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SheetMaterials<'a> {
+    /// The caller's custom catalogue materials, consulted for the refractive index, the
+    /// orientation and the carat estimate alike.
+    pub custom: &'a [GemMaterial],
+    /// The recorded specific gravities of custom materials, as `(name, sg)` pairs.
+    pub specific_gravity: &'a [(String, f64)],
 }
 
-/// [`resolved_gem_material`] with the design's own Crystal Axis applied.
-///
-/// See [`crate::stone_orientation::oriented_for_effects`]: the material a scoring scene (a sweep,
-/// Tune, Baseline, Trials, Retarget, the Verdict) traces for the stone the design describes.
-/// `effects` is the design's `render_effects`; one that sets no axis gives exactly
-/// [`resolved_gem_material`]'s material.
-#[must_use]
-pub fn resolved_gem_material_for_design(
-    selection: &MaterialSelection,
-    lookup: &dyn MaterialLookup,
-    effects: &StoneRenderEffects,
-) -> GemMaterial {
-    oriented_for_effects(resolved_gem_material(selection, lookup), effects)
-}
-
-/// `material` sized for the design's real stone, for a run that works out the face-up
-/// colour (the Optimize tone objective).
-///
-/// The renderer's own size rule, `render_setup::material_for_stone_oriented` (the stone-size
-/// step of `render_setup::apply_material_overrides`), with [`Design::girdle_diameter_mm`] as the
-/// width: a per-model-unit material (the built-ins, legacy colour triples) gets `mm / 7`, a
-/// per-mm one (band colours, physics recipes) gets `mm / w` for the planes' model width `w`
-/// ([`pleochroma::render_setup::measure_model_width`]), and 7 mm when the design has no girdle
-/// diameter. A per-model-unit material with no girdle diameter gets the face-up calibration
-/// `1 / K`, rescaled by the planes' model width, so the objective sees the colour the render
-/// shows. The stone is oriented as the design orients it
-/// (`Design::render_effects`, see [`crate::stone_orientation`]).
-#[must_use]
-pub fn sized_material_for_optimize(
-    material: GemMaterial,
-    design: &Design,
-    planes: &[GpuFacetPlane],
-) -> GemMaterial {
-    let mm = design_girdle_mm(design);
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "f32 is the GPU/render precision; a girdle diameter in mm is a small value"
-    )]
-    let mm_f32 = mm as f32;
-    let material = with_design_pattern(material, design);
-    let orientation = orientation_override(&design.render_effects, &material);
-    let mut sized =
-        render_setup::material_for_stone_oriented(material, mm_f32, planes, orientation);
-    // A pattern that follows the Crystal Axis takes the stone's axis here too (the design's, or
-    // the material's own); the mode is read off the zones, so any other material is untouched.
-    follow_noted_pattern(&mut sized);
-    sized
-}
-
-/// The design's girdle diameter in millimetres, `0.0` when it has none (or a useless one).
-fn design_girdle_mm(design: &Design) -> f64 {
-    design
-        .girdle_diameter_mm
-        .filter(|mm| *mm > 0.0 && mm.is_finite())
-        .unwrap_or(0.0)
-}
-
-/// `material` with the stone's own color pattern applied, when the design carries one that
-/// applies; otherwise `material` unchanged.
-///
-/// A pattern replaces the absorption with its per-mm zone colors, so it also changes which size
-/// rule the material gets: see [`optimize_needs_model_width`].
-///
-/// A pattern that cannot apply leaves `material` as it is and logs a warning with the reason, so
-/// the plain color is never silent; [`design_pattern_problem`] gives callers the same reason as a
-/// sentence for the screen.
-fn with_design_pattern(material: GemMaterial, design: &Design) -> GemMaterial {
-    let Some(pattern) = design.material.color_pattern_override.as_ref() else {
-        return material;
-    };
-    match pleochroma_cut_core::material::pattern::apply_color_pattern(
-        material.clone(),
-        pattern,
-        design_girdle_mm(design),
-    ) {
-        Ok(patterned) => patterned,
-        Err(error) => {
-            if first_report_of(pattern, &error) {
-                tracing::warn!(
-                    design = design_label(design).unwrap_or("(unnamed)"),
-                    %error,
-                    "the stone's color pattern cannot be applied; rendering the material's own color"
-                );
-            }
-            material
-        }
+impl<'a> SheetMaterials<'a> {
+    /// The lookup this value stands for: `custom` materials with `specific_gravity` as
+    /// their specific-gravity source.
+    #[must_use]
+    pub const fn lookup(&self) -> EditorMaterialLookup<'a> {
+        EditorMaterialLookup::new(self.custom).with_specific_gravity(self.specific_gravity)
     }
 }
 
-/// Whether this pattern and error pair has not been logged yet in this process; records it.
+/// The `(name, specific gravity)` pairs of the custom materials that record one, in the
+/// shape [`EditorMaterialLookup::with_specific_gravity`] and the yield readouts take.
 ///
-/// Optimize resolves the material many times per run, so the warning is logged once per distinct
-/// pattern and error, not on every call.
-fn first_report_of(pattern: &ColorPattern, error: &PatternError) -> bool {
-    static SEEN: Mutex<Vec<u64>> = Mutex::new(Vec::new());
-    let mut hasher = DefaultHasher::new();
-    format!("{pattern:?}|{error:?}").hash(&mut hasher);
-    let key = hasher.finish();
-    let mut seen = SEEN
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if seen.contains(&key) {
-        false
-    } else {
-        seen.push(key);
-        true
-    }
+/// `snapshots` is an iterator of `(name, snapshot)` pairs (a keyed map's entries or a
+/// list's items). A snapshot without a specific gravity is left out, so the result names
+/// only the materials a carat estimate can rate. The pairs keep the caller's order, so
+/// the list is deterministic.
+#[must_use]
+pub fn custom_specific_gravity<'a>(
+    snapshots: impl IntoIterator<Item = (&'a str, &'a CustomMaterialSnapshot)>,
+) -> Vec<(String, f64)> {
+    snapshots
+        .into_iter()
+        .filter_map(|(name, snapshot)| {
+            snapshot
+                .specific_gravity
+                .map(|specific_gravity| (name.to_owned(), specific_gravity))
+        })
+        .collect()
 }
 
-/// The first non-empty header line of the design's schedule, the nearest thing a design has to a
-/// name.
-fn design_label(design: &Design) -> Option<&str> {
-    design
-        .meta
-        .headers
-        .iter()
-        .map(String::as_str)
-        .map(str::trim)
-        .find(|line| !line.is_empty())
+/// The specific gravity a stone of `selection` weighs at.
+///
+/// It is the design's own override, else the figure of the named material, `custom`
+/// (`(name, gravity)` pairs, as [`custom_specific_gravity`] gives them) before the built-ins.
+/// `None` without either.
+///
+/// What a caller that needs only the figure hands on, such as a Design Paths run.
+#[must_use]
+pub fn selection_specific_gravity(
+    selection: &MaterialSelection,
+    custom: &[(String, f64)],
+) -> Option<f64> {
+    selection.effective_specific_gravity_with(
+        &EditorMaterialLookup::new(&[]).with_specific_gravity(custom),
+    )
+}
+
+/// The design's girdle width in millimetres when it is usable: positive and finite.
+///
+/// A non-finite or non-positive width reads as no width set.
+/// [`crate::lch_color::stone_width_mm`] takes its stone width through this filter.
+#[must_use]
+pub fn usable_girdle_mm(girdle_diameter_mm: Option<f64>) -> Option<f64> {
+    girdle_diameter_mm.filter(|mm| mm.is_finite() && *mm > 0.0)
 }
 
 /// Why the design's color pattern cannot be applied, as a sentence for the screen; `None` when the
@@ -252,17 +180,12 @@ fn design_label(design: &Design) -> Option<&str> {
 /// stone then renders in the material's own color, which the sentence says.
 #[must_use]
 pub fn design_pattern_problem(design: &Design) -> Option<String> {
-    let pattern = design.material.color_pattern_override.as_ref()?;
-    let error = pleochroma_cut_core::material::pattern::apply_color_pattern(
+    // Pattern validity is independent of the catalog. This probe cannot select a trace material.
+    resolution::pattern_problem(
         GemMaterial::diamond(),
-        pattern,
-        design_girdle_mm(design),
+        design.material.color_pattern_override.as_ref()?,
+        design.girdle_diameter_mm.unwrap_or_default(),
     )
-    .err()?;
-    Some(format!(
-        "The stone's color pattern cannot be applied ({}); it renders in the material's own color.",
-        error.to_string().trim_end_matches('.')
-    ))
 }
 
 /// `message` with the design's color-pattern problem ([`design_pattern_problem`]) appended as a
@@ -278,77 +201,23 @@ pub fn with_pattern_notice(message: &str, design: &Design) -> (String, bool) {
     )
 }
 
-/// Whether [`sized_material_for_optimize`] needs the planes' model width for `material`.
-///
-/// Always, since every material reads it (a per-model-unit one for the reference-width
-/// rescale, a per-mm one for millimetres per model unit), see
-/// [`render_setup::needs_model_width`].
-///
-/// Decided on the material after the stone's color pattern is applied, not on the base: a
-/// pattern can turn a per-model-unit base into a per-mm one, and deciding on the base would
-/// size it with no model width.
-#[must_use]
-pub fn optimize_needs_model_width(material: &GemMaterial, design: &Design) -> bool {
-    render_setup::needs_model_width(&with_design_pattern(material.clone(), design))
-}
-
 /// How close a design's own refractive index must sit to a built-in preset's for that
 /// preset to stand in for an unnamed material.
 ///
-/// 0.02 is roughly the gap between neighbouring species in the built-in table, so a match
-/// this close is the same stone by any practical reading. A design between two presets is
-/// refused rather than rounded to the nearer one. Shared by [`traced_material_for`] and
-/// [`material_for_refractive_index`] (a catalogue row), so the two agree on what matches.
+/// Both the resolver and the library badge use [`material_for_refractive_index`].
+/// A schedule outside this tolerance gets no automatic match.
 pub const MATERIAL_MATCH_TOLERANCE: f64 = 0.02;
 
-/// The built-in material a design carrying `n_d` and no species name should be rendered as.
+/// Infer a built-in from the schedule's `n_d` only when the selection has neither
+/// a material name nor a typed refractive index.
 ///
-/// The nearest preset within [`MATERIAL_MATCH_TOLERANCE`], resolved to a real [`GemMaterial`],
-/// or `None` when nothing built in is that close. A library row records a refractive index but
-/// never a species, so this is how it is named. It refuses rather than substituting, since a
-/// design rendered as another species gives wrong optics with no sign on screen.
+/// The nearest candidate within [`MATERIAL_MATCH_TOLERANCE`] wins. Ties keep the first
+/// preset in candidate order. Returns `None` if no candidate is close enough.
 #[must_use]
 pub fn material_for_refractive_index(n_d: f64) -> Option<(String, GemMaterial)> {
     let (name, _) = nearest_built_in_material(n_d, MATERIAL_MATCH_TOLERANCE)?;
     let gem = BuiltinMaterials.lookup(&name)?;
     Some((name, gem))
-}
-
-/// The [`GemMaterial`] a design is rendered as, given the traced material name (see
-/// [`traced_material_for`]). `None` when nothing in this catalogue answers to that name.
-///
-/// Unlike [`resolved_gem_material`], this keys off the traced name rather than
-/// `MaterialSelection::name`, and refuses instead of substituting. `MaterialSelection::resolve`
-/// falls back to diamond for an unnamed selection, whose empty absorption would render the stone
-/// colorless. `RenderContext::material_override` takes precedence over the by-name lookup and
-/// must follow the same rule.
-///
-/// `selection` supplies its overrides, applied as in [`resolved_gem_material`] (through
-/// [`MaterialSelection::apply_overrides`]), so a design's color reaches the render, the tilt
-/// sweep, the hover preview and the export.
-#[must_use]
-pub fn traced_gem_material(
-    traced_name: &str,
-    selection: &MaterialSelection,
-    lookup: &dyn MaterialLookup,
-) -> Option<GemMaterial> {
-    traced_gem_material_at_width(traced_name, selection, lookup, 7.0)
-}
-
-/// Resolves the traced material and this stone's pattern at its current width in mm.
-///
-/// Relative pattern geometry is rebuilt from the saved pattern at this width, before
-/// render setup computes absorption scale from the actual model geometry.
-#[must_use]
-pub fn traced_gem_material_at_width(
-    traced_name: &str,
-    selection: &MaterialSelection,
-    lookup: &dyn MaterialLookup,
-    stone_width_mm: f64,
-) -> Option<GemMaterial> {
-    lookup
-        .lookup(traced_name)
-        .map(|gem| selection.apply_overrides_at_width(gem, stone_width_mm))
 }
 
 /// The built-in species [`nearest_built_in_material`] guesses for a nameless design, from its
@@ -379,18 +248,19 @@ const RI_INFERENCE_CANDIDATES: [&str; 13] = [
 /// Ties keep the first match in list order, so the result is deterministic.
 #[must_use]
 pub fn nearest_built_in_material(n_d: f64, tolerance: f64) -> Option<(String, f64)> {
+    matching_materials(n_d, tolerance)
+        .min_by(|a, b| a.2.total_cmp(&b.2))
+        .map(|(name, ri, _)| (name.to_owned(), ri))
+}
+
+fn matching_materials(n_d: f64, tolerance: f64) -> impl Iterator<Item = (&'static str, f64, f64)> {
     RI_INFERENCE_CANDIDATES
-        .iter()
-        .filter_map(|&name| {
+        .into_iter()
+        .filter_map(|name| {
             pleochroma_cut_core::built_in_refractive_index(name).map(|ri| (name, ri))
         })
-        .map(|(name, ri)| {
-            let diff = (ri - n_d).abs();
-            (name, ri, diff)
-        })
-        .filter(|&(_, _, diff)| diff <= tolerance)
-        .min_by(|a, b| a.2.total_cmp(&b.2))
-        .map(|(name, ri, _)| (name.to_string(), ri))
+        .map(move |(name, ri)| (name, ri, (ri - n_d).abs()))
+        .filter(move |&(_, _, diff)| diff <= tolerance)
 }
 
 /// Every [`RI_INFERENCE_CANDIDATES`] preset within `tolerance` of `n_d`, nearest first. The guess
@@ -398,14 +268,7 @@ pub fn nearest_built_in_material(n_d: f64, tolerance: f64) -> Option<(String, f6
 /// nearest name.
 #[must_use]
 pub fn material_guess_candidates(n_d: f64, tolerance: f64) -> Vec<(String, f64)> {
-    let mut matches: Vec<(&'static str, f64, f64)> = RI_INFERENCE_CANDIDATES
-        .iter()
-        .filter_map(|&name| {
-            pleochroma_cut_core::built_in_refractive_index(name).map(|ri| (name, ri))
-        })
-        .map(|(name, ri)| (name, ri, (ri - n_d).abs()))
-        .filter(|&(_, _, diff)| diff <= tolerance)
-        .collect();
+    let mut matches: Vec<_> = matching_materials(n_d, tolerance).collect();
     matches.sort_by(|a, b| a.2.total_cmp(&b.2));
     matches
         .into_iter()
@@ -413,65 +276,19 @@ pub fn material_guess_candidates(n_d: f64, tolerance: f64) -> Vec<(String, f64)>
         .collect()
 }
 
-/// The material name the tracer should use for `design`, or the reason it must not trace.
-///
-/// A design from an `.asc`, or a new one, may carry no material name, since the schedule
-/// records only a refractive index. Substituting `"Diamond"` would trace a quartz design at
-/// n=2.417 while the critical angle and MARGIN beside it use its real n=1.5442.
-///
-/// The design's own material is used when the catalogue (`custom` plus the built-ins, the lookup
-/// [`EditorMaterialLookup`] resolves through) has it. Otherwise the nearest built-in within
-/// [`MATERIAL_MATCH_TOLERANCE`] of the design's refractive index is used. When nothing is that
-/// close, a `Some(reason)` is returned instead, and the reason is shown in place of a trace.
-#[must_use]
-pub fn traced_material_for(design: &Design, custom: &[GemMaterial]) -> (String, Option<String>) {
-    if let Some(name) = &design.material.name {
-        // Checked against the SAME catalogue `EditorMaterialLookup` resolves
-        // through, so this can never disagree with what actually gets traced: a
-        // design naming a since-deleted custom material (or an old `.asc`'s typo)
-        // must not read as "resolved".
-        return if EditorMaterialLookup::new(custom).lookup(name).is_some() {
-            (name.clone(), None)
-        } else {
-            (
-                String::new(),
-                Some(format!(
-                    "This design's material '{name}' is not a built-in preset or a \
-                     saved custom material, so there is nothing to trace -- pick a \
-                     material in Design Settings, or re-save the missing custom \
-                     material, rather than rendering it as something else."
-                )),
-            )
-        };
-    }
-    let n_d = design.effective_refractive_index();
-    if let Some((name, _)) = nearest_built_in_material(n_d, MATERIAL_MATCH_TOLERANCE) {
-        return (name, None);
-    }
-    // The name is left empty deliberately: nothing should trace, so there is no
-    // material to name, and a plausible-looking placeholder here is exactly the bug.
-    (
-        String::new(),
-        Some(format!(
-            "This design names no material, and its refractive index ({n_d:.4}) matches \
-             no built-in preset within {MATERIAL_MATCH_TOLERANCE:.2}. Pick a material in \
-             Design Settings -- rendering it as something else would give you the optics \
-             of a different stone."
-        )),
-    )
-}
-
 /// The inferred-material badge for a design that names no material.
 ///
 /// Returns the guess label (`"Sapphire? (from RI 1.76)"`), the guessed name, and a tooltip
-/// listing the other close candidates (`""` when there are none). `None` when a material name
-/// is set, or when nothing built in is close enough to `n_d`.
+/// listing the other close candidates (`""` when there are none). A named or typed
+/// selection, even an invalid one, never gets a guess.
 #[must_use]
 pub fn material_guess(design: &Design, n_d: f64) -> Option<(String, String, String)> {
-    if design.material.name.is_some() {
-        return None;
-    }
-    let (name, _) = material_for_refractive_index(n_d)?;
+    let (name, _) = inferred_material(design, n_d)?;
+    Some(material_guess_label(name, n_d))
+}
+
+/// Format a guess already checked against the library's custom catalog.
+pub(crate) fn material_guess_label(name: String, n_d: f64) -> (String, String, String) {
     let text = format!("{name}? (from RI {n_d:.2})");
     let others: Vec<String> = material_guess_candidates(n_d, MATERIAL_MATCH_TOLERANCE)
         .into_iter()
@@ -483,7 +300,7 @@ pub fn material_guess(design: &Design, n_d: f64) -> Option<(String, String, Stri
     } else {
         format!("Also within tolerance: {}", others.join(", "))
     };
-    Some((text, name, others_text))
+    (text, name, others_text)
 }
 
 /// The inferred-material badge for a material the editor applied when a library design opened
@@ -511,5 +328,4 @@ pub fn applied_material_guess(
 }
 
 #[cfg(test)]
-#[path = "material_lookup/tests.rs"]
 mod tests;

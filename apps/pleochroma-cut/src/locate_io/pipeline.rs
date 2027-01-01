@@ -21,8 +21,19 @@ use super::{
 
 /// The least miss distance, in mm, that keeps a predicted ghost image.
 ///
-/// The prediction widens it to three times the point's RMS when that is larger.
+/// The prediction widens it to three times the point's spread (the larger of the ray residual and
+/// the position uncertainty, as the margin of the inclusion does) when that is larger.
 const GHOST_MISS_FLOOR_MM: f64 = 0.25;
+
+/// How far a ghost's ray may pass from `located`'s point and still be listed, in mm.
+///
+/// The ray residual alone says only how well the rays agree: two views at a small angle meet
+/// exactly whatever the click error along them, so their residual is near zero while the point
+/// is poorly fixed. The position uncertainty is what widens the threshold then, the same
+/// spread [`Located::suggested_margin_mm`] uses.
+fn ghost_miss_mm(located: &Located) -> f64 {
+    (3.0 * located.rms_mm.max(located.uncertainty_mm)).max(GHOST_MISS_FLOOR_MM)
+}
 
 /// What was located.
 #[derive(Debug, Clone, PartialEq)]
@@ -34,7 +45,8 @@ pub enum Found {
 }
 
 impl Found {
-    /// The margin the uncertainty asks for, in mm (`max(0.3, 2 * rms)`).
+    /// The margin the located place asks for, in mm: `max(0.3, 2 * u)`, with `u` the larger of
+    /// the ray residual and the position uncertainty.
     #[must_use]
     pub fn margin_mm(&self) -> f64 {
         match self {
@@ -93,20 +105,19 @@ pub fn solve(
     alignment: Rigid,
     marks: &MarkSet,
 ) -> Result<Solution, String> {
-    rig.validate().map_err(|error| error.to_string())?;
+    let scene = Scene::try_new(mesh, rig, alignment).map_err(|error| error.to_string())?;
     let names: Vec<String> = rig.views.iter().map(|view| view.name.clone()).collect();
-    let scene = Scene::new(mesh, rig, alignment);
     let options = LocateOptions::default();
     let views = rig.views.len();
-    if marks.kind == MarkKind::Point {
-        let point_marks = marks.point_marks();
+    if marks.kind() == MarkKind::Point {
+        let point_marks = marks.point_marks(&rig.views);
         if point_marks.len() < 2 {
             return Err("Mark the inclusion in at least two views.".to_owned());
         }
         let located = locate_point(&scene, &point_marks, &options)
             .map_err(|error| locate_error_text(&error, &names))?;
         let target = located.point_vec();
-        let miss_mm = (3.0 * located.rms_mm).max(GHOST_MISS_FLOOR_MM);
+        let miss_mm = ghost_miss_mm(&located);
         let overlays = (0..views)
             .map(|view| {
                 let marked = point_marks
@@ -133,14 +144,14 @@ pub fn solve(
     if let Some(problem) = marks.vertex_count_problem(&names) {
         return Err(problem);
     }
-    let lines = marks.polylines();
+    let lines = marks.polylines(&rig.views);
     if lines.len() < 2 {
         return Err(format!(
             "Mark the {} in at least two views.",
-            marks.kind.word()
+            marks.kind().word()
         ));
     }
-    let located = locate_polyline(&scene, &lines, marks.kind.closed(), &options)
+    let located = locate_polyline(&scene, &lines, marks.kind().closed(), &options)
         .map_err(|error| locate_error_text(&error, &names))?;
     let overlays = (0..views)
         .map(|view| {
@@ -201,9 +212,38 @@ fn locate_error_text(error: &LocateError, names: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::locate_io::marks::ClickMode;
+    use crate::locate_io::marks::MarkLayer;
     use glam::DVec3;
-    use pleochroma_cut_core::rough_plan::locate::{Projection, box_mesh};
+    use pleochroma_cut_core::rough_plan::locate::{InsideState, Projection, box_mesh};
+
+    /// A located point of two views with the given residual and position uncertainty.
+    fn located(rms_mm: f64, uncertainty_mm: f64) -> Located {
+        Located {
+            point: [0.0; 3],
+            rms_mm,
+            sigma_mm: rms_mm,
+            used_views: 2,
+            inside: InsideState::Inside,
+            views: Vec::new(),
+            uncertainty_mm,
+        }
+    }
+
+    #[test]
+    fn the_margin_follows_the_uncertainty_when_the_rays_agree() {
+        for (rms_mm, uncertainty_mm, margin_mm) in [
+            (0.0, 0.5, 1.0),
+            (0.4, 0.1, 0.8),
+            (0.0, 0.0, 0.3),
+            (0.0, 0.15, 0.3),
+        ] {
+            let got = Found::Point(located(rms_mm, uncertainty_mm)).margin_mm();
+            assert!(
+                (got - margin_mm).abs() < 1e-12,
+                "{rms_mm} {uncertainty_mm}: {got}"
+            );
+        }
+    }
 
     /// A cube of 10 mm around the origin, a rig of eight cameras, and the stone's index equal
     /// to the surrounding index so the rays do not bend: the located point is then the
@@ -224,10 +264,19 @@ mod tests {
     fn mark_point(rig: &RigProfile, point: DVec3, views: &[usize]) -> MarkSet {
         let mut marks = MarkSet::new(rig.views.len());
         for &view in views {
-            let pixel = rig.views[view].project(point).expect("in front");
-            marks.click(view, ClickMode::Mark(MarkKind::Point), pixel.to_array());
+            marks.click(view, MarkLayer::Inclusion, seen_at(rig, view, point));
         }
         marks
+    }
+
+    /// Where `point` shows in the photo of `view`, as fractions of the picture.
+    fn seen_at(rig: &RigProfile, view: usize, point: DVec3) -> [f64; 2] {
+        let pose = &rig.views[view];
+        let [x, y] = pose.project(point).expect("in front").to_array();
+        [
+            x / f64::from(pose.image_size[0]),
+            y / f64::from(pose.image_size[1]),
+        ]
     }
 
     #[test]
@@ -264,17 +313,14 @@ mod tests {
     fn a_line_needs_the_same_vertices_in_every_view() {
         let (mesh, rig) = fixture();
         let mut marks = MarkSet::new(8);
-        let line = ClickMode::Mark(MarkKind::Line);
+        marks.set_kind(MarkKind::Line);
+        let line = MarkLayer::Inclusion;
         for point in [DVec3::new(-1.0, 0.0, 0.0), DVec3::new(1.0, 0.5, 0.0)] {
             for view in [0, 2] {
-                let pixel = rig.views[view].project(point).expect("in front");
-                marks.click(view, line, pixel.to_array());
+                marks.click(view, line, seen_at(&rig, view, point));
             }
         }
-        let extra = rig.views[2]
-            .project(DVec3::new(2.0, 0.5, 0.0))
-            .expect("in front");
-        marks.click(2, line, extra.to_array());
+        marks.click(2, line, seen_at(&rig, 2, DVec3::new(2.0, 0.5, 0.0)));
         let message = solve(&mesh, &rig, Rigid::IDENTITY, &marks).unwrap_err();
         assert!(message.contains("same line vertices"), "{message}");
     }
@@ -283,12 +329,12 @@ mod tests {
     fn a_line_is_located_vertex_by_vertex() {
         let (mesh, rig) = fixture();
         let mut marks = MarkSet::new(8);
-        let line = ClickMode::Mark(MarkKind::Line);
+        marks.set_kind(MarkKind::Line);
+        let line = MarkLayer::Inclusion;
         let ends = [DVec3::new(-1.0, 0.0, 0.0), DVec3::new(1.0, 0.5, 0.2)];
         for point in ends {
             for view in [0, 2, 4, 6] {
-                let pixel = rig.views[view].project(point).expect("in front");
-                marks.click(view, line, pixel.to_array());
+                marks.click(view, line, seen_at(&rig, view, point));
             }
         }
         let solution = solve(&mesh, &rig, Rigid::IDENTITY, &marks).expect("solved");
@@ -306,14 +352,71 @@ mod tests {
     fn a_mark_that_misses_the_stone_is_explained_by_view_name() {
         let (mesh, rig) = fixture();
         let mut marks = MarkSet::new(8);
-        let point = ClickMode::Mark(MarkKind::Point);
+        let point = MarkLayer::Inclusion;
         // Far outside the stone's image in two views.
-        marks.click(0, point, [10.0, 10.0]);
-        marks.click(1, point, [10.0, 10.0]);
+        marks.click(0, point, [0.0025, 0.0025]);
+        marks.click(1, point, [0.0025, 0.0025]);
         let message = solve(&mesh, &rig, Rigid::IDENTITY, &marks).unwrap_err();
         assert!(message.contains("Only 0 of the marks"), "{message}");
         assert!(message.contains("+X upper"), "{message}");
         assert!(message.contains("misses the stone"), "{message}");
+    }
+
+    /// The ghost-miss threshold follows the position uncertainty too, not the
+    /// ray residual alone: a point fixed by rays that agree (residual near zero) but cross at a
+    /// small angle keeps the ghosts its uncertainty allows, as its margin does.
+    #[test]
+    fn the_ghost_miss_threshold_widens_with_the_position_uncertainty() {
+        // Rays that agree, poorly fixed point: the uncertainty sets the threshold.
+        assert!((ghost_miss_mm(&located(0.0, 0.5)) - 1.5).abs() < 1e-12);
+        // Well fixed and agreeing: the floor.
+        assert!((ghost_miss_mm(&located(0.01, 0.02)) - GHOST_MISS_FLOOR_MM).abs() < 1e-12);
+        // Rays that disagree more than the point is uncertain: three times the residual.
+        assert!((ghost_miss_mm(&located(0.4, 0.1)) - 1.2).abs() < 1e-12);
+    }
+
+    /// Two cameras on the same side 0.6 degrees apart give rays that
+    /// agree exactly (residual near zero) yet fix the depth poorly. The solve reports a position
+    /// uncertainty far above its residual, a pair at right angles reports a small one, and the
+    /// headline the report shows carries both figures, so a zero residual is never read as a
+    /// well-fixed point.
+    #[test]
+    fn near_parallel_rays_have_a_zero_residual_and_a_large_uncertainty_in_the_report() {
+        let mesh = box_mesh(DVec3::splat(5.0)).expect("a box");
+        let views = RigProfile::side_layout(
+            150.0,
+            0.3,
+            Projection::Pinhole { focal_px: 4000.0 },
+            [4000, 3000],
+        );
+        let mut rig = RigProfile::new("near parallel", views, 1.5);
+        rig.surround_n = 1.5;
+        let point = DVec3::new(0.8, -0.5, 0.3);
+        let located = |views: &[usize]| {
+            let marks = mark_point(&rig, point, views);
+            let solution = solve(&mesh, &rig, Rigid::IDENTITY, &marks).expect("solved");
+            let Found::Point(located) = &solution.found else {
+                panic!("a point");
+            };
+            (
+                located.clone(),
+                crate::locate_io::report::found_summary(&solution.found),
+            )
+        };
+        // Views 0 and 1 are +X upper and +X lower: the rays are 0.6 degrees apart.
+        let (parallel, headline) = located(&[0, 1]);
+        // Views 0 and 4 are +X upper and +Y upper: the rays are at right angles.
+        let (crossing, _) = located(&[0, 4]);
+        assert!(parallel.rms_mm < 1e-3, "the rays agree: {parallel:?}");
+        assert!(
+            parallel.uncertainty_mm > 10.0 * crossing.uncertainty_mm,
+            "near-parallel rays leave the point poorly fixed: {} vs {}",
+            parallel.uncertainty_mm,
+            crossing.uncertainty_mm
+        );
+        assert!(parallel.uncertainty_mm > parallel.rms_mm);
+        assert!(headline.contains("RMS"), "{headline}");
+        assert!(headline.contains("position uncertainty"), "{headline}");
     }
 
     #[test]

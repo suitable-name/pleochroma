@@ -1,0 +1,245 @@
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { AppModel } from "../models/app_model.slint";
+import { KitIconButton, KitIcons } from "@pleochroma-kit/components/kit/kit.slint";
+import { KitPress } from "@pleochroma-kit/components/kit/press.slint";
+import { SolidModel } from "solid_model.slint";
+import { UserGuideModel } from "user_guide_dialog.slint";
+import { KitButton, KitChip, PleoLight, PleoLightBudget, PleoLightState } from "@pleochroma-kit/components/kit/kit.slint";
+
+// A wrapped paragraph whose height is the measured height of its own wrapped text at the width the
+// layout gives it, so the popover has no dead gaps and the text never overlaps what follows.
+component FitNote inherits Text {
+    wrap: word-wrap;
+    height: self.preferred-height;
+}
+
+// One definition: the term in bold and its wrapped text beside it, a two-column list in the
+// `KitLabelRow` style (12 px, a fixed label column). Read aloud, and found by the page tests, as
+// "term: body".
+component DefRow inherits Rectangle {
+    in property <string> term;
+    in property <string> body;
+    height: body_text.height + 1px;
+    accessible-role: AccessibleRole.text;
+    accessible-label: root.term + ": " + root.body;
+    Text { x: 0px; y: 0px; width: 84px; text: root.term; font-size: 12px; font-weight: 700; color: Theme.text-primary; }
+    body_text := FitNote { x: 94px; y: 0px; width: parent.width - 94px; text: root.body; font-size: 12px; color: Theme.text-secondary; }
+}
+
+// A side view of the hemisphere above the plane across your line of sight, with the stone in the
+// middle and the eye straight above it. Green 0-45, red 45-75 and blue 75-90 degrees above that
+// plane on each side; dark below it. Every zone is named once, outside the arc, with a leader line;
+// the angle ranges are in the legend under the diagram. The viewbox is 400 x 180; the
+// half-circle's centre is (200, 150), its radius 112.
+component ZoneDiagram inherits Rectangle {
+    height: 180px;
+    Path {
+        width: 100%; height: 100%;
+        viewbox-x: 0; viewbox-y: 0; viewbox-width: 400; viewbox-height: 180;
+        fill: Theme.aset-green.with-alpha(0.55);
+        MoveTo { x: 200; y: 150; } LineTo { x: 88; y: 150; }
+        ArcTo { x: 120.8; y: 70.8; radius-x: 112; radius-y: 112; sweep: true; }
+        Close { }
+    }
+    Path {
+        width: 100%; height: 100%;
+        viewbox-x: 0; viewbox-y: 0; viewbox-width: 400; viewbox-height: 180;
+        fill: Theme.aset-green.with-alpha(0.55);
+        MoveTo { x: 200; y: 150; } LineTo { x: 312; y: 150; }
+        ArcTo { x: 279.2; y: 70.8; radius-x: 112; radius-y: 112; sweep: false; }
+        Close { }
+    }
+    Path {
+        width: 100%; height: 100%;
+        viewbox-x: 0; viewbox-y: 0; viewbox-width: 400; viewbox-height: 180;
+        fill: Theme.aset-red.with-alpha(0.6);
+        MoveTo { x: 200; y: 150; } LineTo { x: 120.8; y: 70.8; }
+        ArcTo { x: 171.0; y: 41.8; radius-x: 112; radius-y: 112; sweep: true; }
+        Close { }
+    }
+    Path {
+        width: 100%; height: 100%;
+        viewbox-x: 0; viewbox-y: 0; viewbox-width: 400; viewbox-height: 180;
+        fill: Theme.aset-red.with-alpha(0.6);
+        MoveTo { x: 200; y: 150; } LineTo { x: 279.2; y: 70.8; }
+        ArcTo { x: 229.0; y: 41.8; radius-x: 112; radius-y: 112; sweep: false; }
+        Close { }
+    }
+    Path {
+        width: 100%; height: 100%;
+        viewbox-x: 0; viewbox-y: 0; viewbox-width: 400; viewbox-height: 180;
+        fill: Theme.aset-blue.with-alpha(0.7);
+        MoveTo { x: 200; y: 150; } LineTo { x: 171.0; y: 41.8; }
+        ArcTo { x: 229.0; y: 41.8; radius-x: 112; radius-y: 112; sweep: true; }
+        Close { }
+    }
+    // Below the plane across your line of sight.
+    Rectangle { x: parent.width * 20 / 400; y: parent.height * 150 / 180; width: parent.width * 360 / 400; height: parent.height * 26 / 180; background: Theme.aset-dark.with-alpha(0.5); }
+    // The plane across your line of sight.
+    Rectangle { x: parent.width * 20 / 400; y: parent.height * 150 / 180 - 0.5px; width: parent.width * 360 / 400; height: 1px; background: Theme.text-secondary; }
+    // The stone, a small brilliant in profile.
+    Path {
+        width: 100%; height: 100%;
+        viewbox-x: 0; viewbox-y: 0; viewbox-width: 400; viewbox-height: 180;
+        fill: Theme.bg-elevated;
+        stroke: Theme.text-secondary;
+        stroke-width: 1px;
+        MoveTo { x: 188; y: 142; } LineTo { x: 212; y: 142; } LineTo { x: 220; y: 149; }
+        LineTo { x: 200; y: 167; } LineTo { x: 180; y: 149; } Close { }
+    }
+    // Leader lines from each zone to its label, and from the eye to the arc.
+    Path {
+        width: 100%; height: 100%;
+        viewbox-x: 0; viewbox-y: 0; viewbox-width: 400; viewbox-height: 180;
+        stroke: Theme.text-muted;
+        stroke-width: 1px;
+        fill: transparent;
+        MoveTo { x: 200; y: 17; } LineTo { x: 200; y: 38; }
+        MoveTo { x: 215; y: 40; } LineTo { x: 233; y: 24; }
+        MoveTo { x: 256; y: 54; } LineTo { x: 276; y: 42; }
+        MoveTo { x: 97; y: 107; } LineTo { x: 79; y: 100; }
+    }
+    // The eye, at the apex, straight above the stone.
+    Rectangle { x: parent.width * 196 / 400; y: parent.height * 8 / 180; width: 8px; height: 8px; border-radius: 4px; background: Theme.text-primary; }
+    Text { x: parent.width * 150 / 400; y: parent.height * 5 / 180; width: parent.width * 42 / 400; text: "eye"; font-size: 10px; color: Theme.text-primary; horizontal-alignment: right; }
+    Text { x: parent.width * 236 / 400; y: parent.height * 8 / 180; text: "Blue"; font-size: 11px; font-weight: 700; color: Theme.aset-blue; }
+    Text { x: parent.width * 280 / 400; y: parent.height * 33 / 180; text: "Red"; font-size: 11px; font-weight: 700; color: Theme.aset-red; }
+    Text { x: parent.width * 20 / 400; y: parent.height * 92 / 180; width: parent.width * 56 / 400; text: "Green"; font-size: 11px; font-weight: 700; color: Theme.aset-green; horizontal-alignment: right; }
+    // The two labels of the dark band share its width and wrap in a narrow popover.
+    Text { x: parent.width * 26 / 400; y: parent.height * 153 / 180; width: parent.width * 160 / 400; text: "Dark: below that plane"; wrap: word-wrap; font-size: 10px; color: Theme.text-primary; }
+    Text { x: parent.width * 192 / 400; y: parent.height * 153 / 180; width: parent.width * 184 / 400; text: "plane across your line of sight (0\u{b0})"; wrap: word-wrap; font-size: 10px; color: Theme.text-primary; horizontal-alignment: right; }
+}
+
+// "How the Figures Are Measured": the popover the figures card's "?" button opens
+// (`SolidModel.figures-help-open`). Its owner places it beside the card and hands it that card's
+// caption. One scroll area holds everything, the trademark note included; the footer holds only
+// the manual link and Close. `content_height` is the height that fits the content, so the owner
+// can cap it. The texts are the desktop's
+// (`apps/pleochroma-cut/ui/components/gem_viewport/figures_help.slint`).
+export component FiguresHelp inherits Rectangle {
+    // The card's line under its title ("Under ..., head shadow 16 degrees").
+    in property <string> caption;
+    // That card's block "Where the light goes", shown in both interfaces.
+    in property <PleoLight> light;
+    out property <length> content_height: 14px + 22px + 9px + body_lay.preferred-height + 9px + 32px + 14px;
+    property <length> cw: root.width - 28px - 16px;
+
+    background: Theme.surface-dialog;
+    border-color: Theme.border-subtle;
+    border-width: 1px;
+    border-radius: Theme.radius-md;
+    clip: true;
+    accessible-role: AccessibleRole.groupbox;
+    accessible-label: "How the Figures Are Measured";
+
+    // Takes the keyboard focus when it opens, so Escape closes it like the other popovers.
+    init => { help_keys.focus(); }
+    help_keys := FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                SolidModel.figures-help-open = false;
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    // The manual link opens the browser's User Guide dialog at its figures explanation.
+    function open_manual() {
+        SolidModel.figures-help-open = false;
+        UserGuideModel.open = true;
+    }
+
+    // Clicks on the popover stay here: it may lie over the card, whose whole face copies.
+    TouchArea { }
+
+    VerticalLayout {
+        padding: 14px;
+        spacing: 9px;
+        HorizontalLayout {
+            height: 22px;
+            spacing: 8px;
+            Text { horizontal-stretch: 1; text: "How the Figures Are Measured"; font-size: 14px; font-weight: 700; color: Theme.text-primary; vertical-alignment: center; overflow: elide; }
+            KitIconButton {
+                d: KitIcons.close;
+                size: 22px;
+                icon-size: 12px;
+                label: "Close";
+                hint: "Close the explanation.";
+                clicked => {
+                    if self.held { AppModel.restore-focus-pulse += 1; }
+                    SolidModel.figures-help-open = false;
+                }
+            }
+        }
+        ScrollView {
+            vertical-stretch: 1;
+            min-height: 0px;
+            body_lay := VerticalLayout {
+                x: 0px;
+                width: root.cw;
+                spacing: 9px;
+                FitNote { text: "The stone is looked at along one line of sight through a grid of 48 by 48 spots laid over its whole outline. From each spot on the stone one ray goes in. At every facet it meets, part of the light leaves and part is reflected, and both parts are followed until less than a thousandth is left. So each spot ends with a list: this much light comes from that direction."; font-size: 12px; color: Theme.text-primary; }
+                FitNote { text: "The figures add up those lists." + (root.caption == "" ? "" : " This card: " + root.caption + "."); font-size: 12px; color: Theme.text-primary; }
+                FitNote { text: "The tray is not rated: on white paper and on black velvet a stone has the same figures. Glare is counted in full, whatever the Surface Glare control shows in the picture."; font-size: 12px; color: Theme.text-primary; }
+                FitNote { text: "The figures describe the cut as a clear stone: body color and inclusions are not part of them."; font-size: 12px; color: Theme.text-primary; }
+                Rectangle { height: 1px; background: Theme.border-subtle; }
+                DefRow { term: "Brilliance"; body: "Light that went through the stone and comes from a lit direction your head does not hide."; }
+                DefRow { term: "Glare"; body: "Light the first surface reflects to you."; }
+                DefRow { term: "Head shadow"; body: "Light that would reach you if your head were not in the way."; }
+                DefRow { term: "Leak"; body: "Light that goes through the stone and out of the pavilion."; }
+                DefRow { term: "Dark sky"; body: "Light that leaves through the crown toward the dark half of the room. The reflection off a pavilion facet you see directly, at a steep tilt, counts here too: a setting covers that side of the stone, so it is dark."; }
+                DefRow { term: "Windowing"; body: "Spots where at least half the light leaks: see-through."; }
+                DefRow { term: "Extinction"; body: "Spots where less light than middle gray comes through the stone, and that are not windows."; }
+                DefRow { term: "Fire"; body: "Light that comes back able to show a spectral color under a small lamp."; }
+                DefRow { term: "Scintillation"; body: "How much a spot of the face changes between bright and dark when the stone rocks by 3\u{b0}."; }
+                DefRow { term: "Contrast"; body: "How strongly neighboring spots differ in lightness, 0 to 100. A checkerboard of light and dark spots would read 100. This is this program's own measure, not an AGS or GIA figure; high means a finely broken-up pattern, not a better grade."; }
+                DefRow { term: "Zones"; body: "Where the strongest light of each spot of the face comes from. Red, Green and Blue are heights above the plane across your line of sight."; }
+                DefRow { term: "Dark"; body: "Leak (the strongest light of the spot leaves through the pavilion or comes from below that plane; ASET's leakage) plus Lost (a spot whose light is not followed to an exit). Lost is not an ASET zone. The card shows the split."; }
+                if root.light.state != PleoLightState.unavailable: PleoLightBudget { light: root.light; }
+                Rectangle { height: 1px; background: Theme.border-subtle; }
+                Text { text: "ZONES (ASET-STYLE)  \u{b7}  the same zones as the Contrast view"; font-size: 10px; font-weight: 700; letter-spacing: 0.6px; color: Theme.text-muted; overflow: elide; }
+                ZoneDiagram { }
+                HorizontalLayout {
+                    alignment: center;
+                    spacing: 6px;
+                    KitChip { text: "Green 0\u{2013}45\u{b0}"; ink: Theme.aset-green; }
+                    KitChip { text: "Red 45\u{2013}75\u{b0}"; ink: Theme.aset-red; }
+                    KitChip { text: "Blue 75\u{2013}90\u{b0}"; ink: Theme.aset-blue; }
+                }
+                FitNote { text: "The shares are the same under any lighting. Each spot of the face counts in the zone its strongest light comes from, measured as height above the plane across your line of sight. The edges are this program's blended edges (the published ranges are sharp, about 45\u{b0} and 75\u{b0}): 43.4\u{b0} to 46.6\u{b0} and 71.1\u{b0} to 80.4\u{b0}, as the Contrast view blends them, so a spot on an edge counts partly in both zones. To see the zones on the stone, choose the lighting Contrast View (ASET-Style)."; font-size: 12px; color: Theme.text-secondary; }
+                Rectangle { height: 1px; background: Theme.border-subtle; }
+                FitNote { text: "ASET is a registered trademark of GIA. Pleochroma is not affiliated with GIA or the American Gem Society."; font-size: 10px; color: Theme.text-muted; }
+            }
+        }
+        HorizontalLayout {
+            height: 32px;
+            spacing: 8px;
+            Rectangle {
+                width: manual_text.preferred-width;
+                accessible-role: AccessibleRole.button;
+                accessible-label: "Open in the Manual";
+                accessible-action-default => { root.open_manual(); }
+                accessible-description: manual_press.said;
+                border-width: manual_press.held ? 2px : 0px;
+                border-color: Theme.accent-cyan-hover;
+                manual_text := Text { height: 100%; text: "Open in the Manual"; font-size: 12px; color: manual_press.has_hover ? Theme.accent-cyan-hover : Theme.accent-cyan; vertical-alignment: center; }
+                manual_press := KitPress {
+                    hint: "Read the full explanation in the User Guide.";
+                    pressed => { root.open_manual(); }
+                }
+            }
+            Rectangle { horizontal-stretch: 1; }
+            KitButton {
+                text: "Close";
+                h: 28px;
+                hint: "Close the explanation.";
+                clicked => {
+                    if self.held { AppModel.restore-focus-pulse += 1; }
+                    SolidModel.figures-help-open = false;
+                }
+            }
+        }
+    }
+}

@@ -285,6 +285,68 @@ fn zone_lengths_in_records_equal_the_kernel_for_a_straight_path() {
     assert!(checked >= 32);
 }
 
+/// Pins the premise: the zones do not change where the paths go: the same samples, status
+/// and clear-stone statistics come out bit for bit with or without zones, and the same total
+/// weight per pixel, so a zone refinement can only differ in the per-zone lengths it traces
+/// again. It passes on the current code by design and is not a fix test.
+#[test]
+fn zones_do_not_change_where_the_paths_go() {
+    let mut fixture = cube_fixture(DVec3::new(-60.0, 30.0, 20.0), 1.6, 1.0);
+    fixture.surfaces = SurfaceMap::frosted(0.15);
+    fixture.options.samples = 24;
+    fixture.options.max_sample_factor = 2;
+    let plain = fixture.trace();
+    assert_eq!(plain.n_zones, 1);
+    let mut shifted = bicolour();
+    shifted.zones[0].shape = ZoneShape::HalfSpace {
+        normal: DVec3::X,
+        offset: 1.5,
+    };
+    let traced_bins = plain.spectral.traced_bins;
+    let total_weight = |view: &super::ViewRecords, p: usize| -> f64 {
+        (0..traced_bins)
+            .map(|bin| {
+                let list = view.pixel_records(p, bin, traced_bins);
+                (0..list.len())
+                    .map(|i| f64::from(list.get(i).weight))
+                    .sum::<f64>()
+            })
+            .sum()
+    };
+    for zoned in [bicolour(), shifted] {
+        fixture.zones = Some(zoned);
+        let zoned_records = fixture.trace();
+        assert_eq!(zoned_records.n_zones, 2);
+        let (a, b) = (&plain.views[0], &zoned_records.views[0]);
+        assert_eq!(a.samples, b.samples);
+        assert_eq!(a.status, b.status);
+        for (x, y) in a.mc_mean_clear.iter().zip(&b.mc_mean_clear) {
+            assert_eq!(x.to_bits(), y.to_bits());
+        }
+        for (x, y) in a.mc_variance_clear.iter().zip(&b.mc_variance_clear) {
+            assert_eq!(x.to_bits(), y.to_bits());
+        }
+        let mut cut = 0;
+        for p in (0..a.pixel_count()).filter(|&p| a.is_valid(p)) {
+            let (wa, wb) = (total_weight(a, p), total_weight(b, p));
+            // Only the compression rounds differently.
+            assert!(
+                (wa - wb).abs() <= 1e-5 * wa.abs().max(1e-12),
+                "pixel {p}: weight {wa} against {wb}"
+            );
+            let zone_one = (0..traced_bins).any(|bin| {
+                let list = b.pixel_records(p, bin, traced_bins);
+                (0..list.len()).any(|i| list.get(i).lengths[1] > 0.0)
+            });
+            cut += usize::from(zone_one);
+        }
+        assert!(
+            cut >= 1,
+            "the zoning cuts no path: the test would be vacuous"
+        );
+    }
+}
+
 #[test]
 fn records_are_bitwise_identical_for_any_thread_count() {
     let position = DVec3::new(-60.0, 30.0, 20.0);

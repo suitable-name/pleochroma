@@ -22,10 +22,10 @@
 //!    well-conditioned vertex that reaches `stone_metrics`' blank box (64 times
 //!    the largest offset) means the planes do not close a solid inside it:
 //!    [`BrepError::UnboundedRegion`], naming the smallest escaping plane. Of the
-//!    feasible triples, only those that are vertices of the exact polytope (within
-//!    `1e-9`, far tighter than the slack; see `INCIDENCE_EPS`) are kept.
-//! 5. **Weld** the triple solutions into vertices: union-find over every pair
-//!    closer than `VERTEX_WELD_EPS_REL` (`1e-4`) times the largest solution radius.
+//!    feasible triples, only those satisfying the residual error bounds are kept.
+//! 5. **Weld** the triple solutions into vertices: union-find over spatial cells,
+//!    testing strict distance across cells and collapsing exact coincident witnesses.
+//!    The radius is `VERTEX_WELD_EPS_REL` (`1e-4`) times the largest solution radius.
 //!    Connected components do not depend on visiting order. A vertex's incident
 //!    planes are the sorted union of its triples; its position is the solution of
 //!    its best-conditioned triple (largest `|det|`, ties to the lexicographically
@@ -43,8 +43,9 @@
 //!
 //! # Determinism
 //!
-//! The output is a pure function of the input planes. There is no hashing and no
-//! randomised iteration (`BTreeMap` and sorted `Vec`s only); all geometry is `f64`
+//! The output is a pure function of the input planes. Exact-point lookups use
+//! hashing, while every geometric traversal has a sorted or lexicographic order.
+//! All geometry is `f64`
 //! with `total_cmp` ordering; and the triple solves go through `crate::simd`'s
 //! batch kernels, which are bit-identical to the scalar `glam` sequence at every
 //! dispatch level. Two calls with the same planes produce byte-identical vertices,
@@ -60,24 +61,37 @@
 //! well-conditioned one against all `P` planes, so the worst case is `O(P^4)` in the plane
 //! count. A conservative pair prune skips every pair whose intersection line misses the solid,
 //! which removes the whole inner loop of a skipped pair; it bounds nothing in the worst case,
-//! since a design whose pairs all pass still pays the full cost. Nothing calls `from_planes` on
+//! since a design whose pairs all pass still pays the full cost. The walk and
+//! weld refuse inputs that exhaust their configured work or storage budgets.
+//! Nothing calls `from_planes` on
 //! a hot path (the tracer intersects raw planes and the CAD preview uses
 //! `stone_metrics::build_solid_mesh`).
 
 mod helpers;
+mod probe;
+mod weld;
 
+pub use probe::{DistinctCorner, distinct_corners_checked};
+pub use weld::{BrepLimits, BrepWork};
+
+use crate::cast::f64_to_f32;
 use glam::{DVec3, Vec3};
 use helpers::{
     check_conditioning, check_euler, check_feasible, facet_rings, mesh_volume, output_vertices,
-    triangulate_polygons, weld_candidates,
+    triangulate_polygons,
 };
-use std::fmt;
+use std::{fmt, mem::size_of};
+use weld::{CandidatePoints, Phase};
+
+#[cfg(test)]
+use super::stone_metrics::for_each_feasible_triple;
 
 use super::{
     plane::GpuFacetPlane,
+    predicates::{BoundedPoint, WorkBudget},
     stone_metrics::{
-        MIN_TRIPLE_DET, escaping_plane_indices, for_each_feasible_triple, max_abs_offset,
-        pow2_scale_norm,
+        MIN_TRIPLE_DET, TripleWalkFailure, escaping_planes_with_budget, max_abs_offset,
+        pow2_scale_norm, walk_feasible_triples,
     },
 };
 
@@ -103,7 +117,7 @@ pub enum BrepError {
     },
     /// A plane's normal or offset is NaN or infinite. `GpuFacetPlane`'s fields are
     /// public (and serde-deserialisable), so planes built without
-    /// [`GpuFacetPlane::new`] are checked here rather than trusted.
+    /// [`GpuFacetPlane::try_new`] are checked here rather than trusted.
     NonFinitePlane {
         /// Index of the first non-finite plane in the input.
         index: usize,
@@ -177,6 +191,18 @@ pub enum BrepError {
         /// The vertex in input units, before narrowing.
         vertex: DVec3,
     },
+    /// The bounding radius cannot be represented in the output precision.
+    NonFiniteBoundingRadius {
+        /// Radius in input units, before narrowing.
+        radius: f64,
+    },
+    /// Reconstruction exhausted a configured resource budget.
+    ResourceLimit {
+        /// Work stage where the limit was exceeded.
+        phase: &'static str,
+    },
+    /// A caller cancelled before a complete reconstruction was ready.
+    Cancelled,
     /// The reconstructed mesh is non-manifold: some edge is not shared by exactly two
     /// facets. The smallest such edge is reported.
     NonManifoldEdge {
@@ -232,7 +258,7 @@ impl fmt::Display for BrepError {
             ),
             Self::UnboundedRegion { plane } => write!(
                 f,
-                "planes do not bound a finite region: the solid reaches the blank box (smallest escaping plane {plane:?}); the half-space schedule is unbounded"
+                "planes do not bound a finite region: the solid reaches the blank box (smallest escaping plane {plane:?}); the half-spaces have no common bound"
             ),
             Self::IllConditionedTriple { a, b, c, det } => write!(
                 f,
@@ -251,6 +277,11 @@ impl fmt::Display for BrepError {
                 f,
                 "planes {a}, {b}, {c} produced a vertex outside f32 range ({vertex:?})"
             ),
+            Self::NonFiniteBoundingRadius { radius } => {
+                write!(f, "bounding radius {radius:.3e} is outside f32 range")
+            }
+            Self::ResourceLimit { phase } => write!(f, "resource limit reached during {phase}"),
+            Self::Cancelled => f.write_str("polyhedron reconstruction cancelled"),
             Self::NonManifoldEdge { edge, count } => write!(
                 f,
                 "reconstructed mesh is non-manifold: edge {edge:?} is shared by {count} facets (expected exactly 2)"
@@ -266,7 +297,7 @@ impl fmt::Display for BrepError {
             ),
             Self::DegenerateVolume { volume } => write!(
                 f,
-                "reconstructed polyhedron has non-finite or ~zero volume ({volume}); the half-space schedule does not bound a proper 3D solid"
+                "reconstructed polyhedron has non-finite or ~zero volume ({volume}); the half-spaces do not bound a proper 3D solid"
             ),
         }
     }
@@ -275,45 +306,21 @@ impl fmt::Display for BrepError {
 impl std::error::Error for BrepError {}
 
 /// How far a plane normal's length may be from 1 before
-/// [`BrepError::NonUnitNormal`]. `GpuFacetPlane::new` normalises in `f32`, which
+/// [`BrepError::NonUnitNormal`]. `GpuFacetPlane::try_new` normalises in `f32`, which
 /// leaves errors around `1e-7`; this only rejects normals that were never
 /// normalised at all.
 const UNIT_NORMAL_TOLERANCE: f64 = 1e-4;
+
+/// Two planes are coincident ([`BrepError::CoincidentPlanes`]) when their polar dual points
+/// `n / -d` (offsets already normalised) are closer than this fraction of the longer dual
+/// point's length. Purely relative, so the verdict does not depend on the design's scale.
+const COINCIDENT_PLANE_EPS: f64 = 1e-7;
 
 /// The largest plane count [`GemPolyhedron::from_planes`] accepts.
 ///
 /// The corpus maximum is 105 tier rows per design; the coincidence test is quadratic and the
 /// triple walk, with its per-triple feasibility test, quartic in the plane count.
 pub const MAX_PLANES: usize = 1024;
-
-/// Relative distance below which two planes' polar dual points `q = n / m` count as
-/// the same half-space: `|q_i - q_j| < COINCIDENT_PLANE_EPS * max(|q_i|, |q_j|)`.
-/// Purely relative, with no absolute floor, so the verdict does not depend on the
-/// design's scale.
-///
-/// A parallel plane farther out than this is well above [`INCIDENCE_EPS`], so it
-/// never touches a vertex and is reported by [`GemPolyhedron::untouched_planes`].
-const COINCIDENT_PLANE_EPS: f64 = 1e-7;
-
-/// A feasible triple counts as a vertex of the exact polytope (and so contributes
-/// its planes to a vertex's incident set) only if its point violates no plane by
-/// more than this, in the normalised frame, plus its own solve-residual bound
-/// (`SOLVE_RESIDUAL_BOUND / |det|`, see [`SOLVE_RESIDUAL_BOUND`]).
-///
-/// Much tighter than the arrangement walk's `1e-5` feasibility slack, which is harmless for
-/// positions but smears as an *incidence* test: two nearly parallel planes (angle `a`) both
-/// lie within `1e-5` of each other along a band `1e-5 / a` wide, so a vertex in that band
-/// "touches" both. Planes stored as `f32` are exact in `f64`, so true vertices solve to about
-/// `1e-15`; `1e-9` keeps a wide margin over that. Vertices that rounding splits apart are
-/// merged by the weld ([`VERTEX_WELD_EPS_REL`]).
-const INCIDENCE_EPS: f64 = 1e-9;
-
-/// Bound on `|residual| * |det|` for one triple solve (about `4e-13` for unit
-/// normals and normalised offsets; `stone_metrics`' walk derives it), so an
-/// ill-conditioned but genuine vertex is not rejected by [`INCIDENCE_EPS`] for its
-/// own rounding.
-const SOLVE_RESIDUAL_BOUND: f64 = 1e-12;
-
 /// Smallest `|det|` a plane triple may have and still be solved and considered.
 /// Lower than `MIN_TRIPLE_DET` on purpose: a vertex whose *best* triple lies in
 /// between is reported as [`BrepError::IllConditionedTriple`] instead of silently
@@ -376,6 +383,7 @@ pub struct GemPolyhedron {
 
 /// One feasible plane-triple intersection from the arrangement walk, in the
 /// normalised frame.
+#[derive(Clone, Copy, Debug)]
 struct MeetCandidate {
     /// The triple's plane indices, ascending.
     planes: [usize; 3],
@@ -410,6 +418,24 @@ impl GemPolyhedron {
     /// or (in input units) beyond `f32` range; or the reconstruction fails its own
     /// feasibility, manifoldness, Euler or volume checks. See [`BrepError`].
     pub fn from_planes(planes: Vec<GpuFacetPlane>) -> Result<Self, BrepError> {
+        Self::from_planes_with_limits(planes, BrepLimits::default(), || false).map(|(hull, _)| hull)
+    }
+
+    /// Reconstructs with explicit budgets and a cancellation poll.
+    ///
+    /// The callback is polled during enumeration and candidate welding. The
+    /// returned counters cover a complete reconstruction.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same validation errors as [`Self::from_planes`], a
+    /// resource-limit error on exhaustion, or a cancellation error when
+    /// `cancelled` returns true.
+    pub fn from_planes_with_limits(
+        planes: Vec<GpuFacetPlane>,
+        limits: BrepLimits,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<(Self, BrepWork), BrepError> {
         if planes.len() < 4 {
             return Err(BrepError::TooFewPlanes {
                 count: planes.len(),
@@ -425,9 +451,13 @@ impl GemPolyhedron {
         let (halfspaces, scale) = normalised_halfspaces(&planes);
         check_coincident(&halfspaces)?;
 
-        let candidates = enumerate_candidates(&halfspaces)?;
-        let weld_radius = VERTEX_WELD_EPS_REL * max_length(candidates.iter().map(|c| c.v));
-        let welded = weld_candidates(&candidates, weld_radius);
+        let budget = WorkBudget::new(limits.enumeration_work);
+        let points =
+            enumerate_candidates(&halfspaces, limits.candidate_bytes, &budget, &cancelled)?;
+        let weld_radius = VERTEX_WELD_EPS_REL * points.max_length();
+        let (candidates, welded, mut work) =
+            points.weld(weld_radius, limits.weld_work, &cancelled)?;
+        work.enumeration_work = budget.used();
         if welded.len() < 4 {
             return Err(BrepError::DegenerateVolume { volume: 0.0 });
         }
@@ -440,7 +470,7 @@ impl GemPolyhedron {
             FEASIBILITY_GATE_WELDS * weld_radius,
             scale,
         )?;
-        let facet_polygons = facet_rings(&halfspaces, &positions, &welded);
+        let facet_polygons = facet_rings(&halfspaces, &positions, &welded)?;
         check_euler(positions.len(), &facet_polygons)?;
         let triangle_indices = triangulate_polygons(&facet_polygons);
 
@@ -453,18 +483,24 @@ impl GemPolyhedron {
         }
         let vertices = output_vertices(&candidates, &welded, scale)?;
 
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "f32 is the GPU/storage precision of the bounding radius"
-        )]
-        let bounding_radius = (radius * scale) as f32;
-        Ok(Self {
-            vertices,
-            facet_planes: planes,
-            facet_polygons,
-            triangle_indices,
-            bounding_radius,
-        })
+        // f32 is the GPU/storage precision of the bounding radius.
+        let radius_in_input_units = radius * scale;
+        let bounding_radius = f64_to_f32(radius_in_input_units);
+        if !bounding_radius.is_finite() {
+            return Err(BrepError::NonFiniteBoundingRadius {
+                radius: radius_in_input_units,
+            });
+        }
+        Ok((
+            Self {
+                vertices,
+                facet_planes: planes,
+                facet_polygons,
+                triangle_indices,
+                bounding_radius,
+            },
+            work,
+        ))
     }
 
     /// Indices of input planes that contributed no facet to the reconstructed hull.
@@ -495,10 +531,6 @@ impl GemPolyhedron {
     ///
     /// Panics if `facet_idx` is out of range.
     #[must_use]
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "f32 is the storage precision of a facet area; the f64 sum is in the normal float range"
-    )]
     pub fn facet_area(&self, facet_idx: usize) -> f32 {
         let poly = &self.facet_polygons[facet_idx];
         if poly.len() < 3 {
@@ -509,7 +541,8 @@ impl GemPolyhedron {
         let cross_sum = poly.windows(2).skip(1).fold(DVec3::ZERO, |acc, pair| {
             acc + (at(pair[0]) - origin).cross(at(pair[1]) - origin)
         });
-        (cross_sum.length() * 0.5) as f32
+        // f32 is the storage precision of a facet area.
+        f64_to_f32(cross_sum.length() * 0.5)
     }
 
     /// Areas of every facet, indexed the same way as `facet_planes` / `facet_polygons`.
@@ -529,13 +562,10 @@ impl GemPolyhedron {
     /// Panics only if internal invariants are violated (should not happen for a
     /// `GemPolyhedron` returned by [`Self::from_planes`]).
     #[must_use]
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "f32 is the storage precision of the volume; the f64 sum is in the normal float range"
-    )]
     pub fn volume(&self) -> f32 {
         let positions: Vec<DVec3> = self.vertices.iter().map(|v| v.as_dvec3()).collect();
-        mesh_volume(&positions, &self.triangle_indices) as f32
+        // f32 is the storage precision of the volume.
+        f64_to_f32(mesh_volume(&positions, &self.triangle_indices))
     }
 
     /// The girdle outline: the polyhedron's silhouette viewed from directly above
@@ -643,27 +673,114 @@ fn check_coincident(halfspaces: &[(DVec3, f64)]) -> Result<(), BrepError> {
     Ok(())
 }
 
-/// Every plane triple of the normalised arrangement that is a vertex of the exact
-/// polytope (see [`INCIDENCE_EPS`]), in lexicographic order, or
-/// [`BrepError::UnboundedRegion`] if the arrangement escapes to the blank.
-fn enumerate_candidates(halfspaces: &[(DVec3, f64)]) -> Result<Vec<MeetCandidate>, BrepError> {
+/// Streams feasible plane triples in lexicographic order, stopping on
+/// exhaustion or when the region escapes to the blank.
+fn enumerate_candidates(
+    halfspaces: &[(DVec3, f64)],
+    byte_limit: usize,
+    budget: &WorkBudget,
+    cancelled: &impl Fn() -> bool,
+) -> Result<CandidatePoints, BrepError> {
     let real = halfspaces.len();
-    let mut candidates = Vec::new();
-    let closed =
-        for_each_feasible_triple(halfspaces, ENUMERATION_DET_FLOOR, true, |planes, det, v| {
-            // A triple using a blank-box plane is never a vertex of a closed solid (the
-            // walk only lets ill-conditioned ones through, and drops those at the blank).
-            let tolerance = INCIDENCE_EPS + SOLVE_RESIDUAL_BOUND / det.abs();
-            if planes[2] < real && halfspaces.iter().all(|&(n, m)| n.dot(v) - m <= tolerance) {
-                candidates.push(MeetCandidate { planes, det, v });
+    let scratch_bytes = 2 * real * size_of::<bool>();
+    let byte_limit = byte_limit
+        .checked_sub(scratch_bytes)
+        .ok_or_else(|| Phase::Candidates.exhausted())?;
+    let (mut current, mut cached) = (active_scratch(real)?, active_scratch(real)?);
+    let mut cached_point = (DVec3::ZERO, false, 0);
+    let mut candidates = CandidatePoints::default();
+    let charge = |cost| {
+        if cancelled() {
+            return Err(BrepError::Cancelled);
+        }
+        budget
+            .charge(cost)
+            .ok_or_else(|| Phase::Enumeration.exhausted())
+    };
+    let walked = walk_feasible_triples(
+        halfspaces,
+        ENUMERATION_DET_FLOOR,
+        true,
+        || Phase::Enumeration.exhausted(),
+        charge,
+        |planes, det, v| {
+            if planes[2] >= real {
+                return Ok(());
             }
-        });
-    if closed.is_none() {
-        return Err(BrepError::UnboundedRegion {
-            plane: escaping_plane_indices(halfspaces).first().copied(),
-        });
+            let candidate = MeetCandidate { planes, det, v };
+            if planes.iter().all(|&index| cached[index]) {
+                // Three independent rows in the cached exact active set prove
+                // equality of the intersections, even if the solves rounded differently.
+                return candidates.insert(candidate, cached_point.0, cached_point.1, byte_limit);
+            }
+            let point = BoundedPoint::from_triple(halfspaces, planes, det, v);
+            let exact = point.is_exact_axis();
+            let witness = if exact { point.value } else { v };
+            if exact && candidates.contains_exact(witness) {
+                return candidates.insert(candidate, witness, true, byte_limit);
+            }
+            if let Some(active) =
+                classify_candidate(halfspaces, candidate, point, &mut current, charge)?
+            {
+                candidates.insert(candidate, witness, exact, byte_limit)?;
+                // Keep the most concurrent witness when enumeration briefly
+                // visits an ordinary neighboring vertex between its triples.
+                if active > cached_point.2 {
+                    std::mem::swap(&mut current, &mut cached);
+                    cached_point = (witness, exact, active);
+                }
+            }
+            Ok(())
+        },
+    );
+    match walked {
+        Ok(()) => {
+            candidates.work.candidate_peak_bytes += scratch_bytes;
+            Ok(candidates)
+        }
+        Err(TripleWalkFailure::Unbounded) => Err(BrepError::UnboundedRegion {
+            plane: escaping_planes_with_budget(halfspaces, charge)?
+                .first()
+                .copied(),
+        }),
+        Err(TripleWalkFailure::Interrupted(error)) => Err(error),
     }
-    Ok(candidates)
+}
+
+fn classify_candidate(
+    halfspaces: &[(DVec3, f64)],
+    candidate: MeetCandidate,
+    point: BoundedPoint,
+    active: &mut [bool],
+    charge: impl Fn(usize) -> Result<(), BrepError>,
+) -> Result<Option<usize>, BrepError> {
+    use std::cmp::Ordering;
+    let defining = candidate.planes.map(|i| halfspaces[i]);
+    let mut count = 0;
+    for (index, &plane) in halfspaces.iter().enumerate() {
+        let side = if candidate.planes.contains(&index) {
+            Ordering::Equal
+        } else {
+            charge(1)?;
+            point.side(plane, defining, candidate.det)
+        };
+        if side == Ordering::Greater {
+            return Ok(None);
+        }
+        let binding = side == Ordering::Equal;
+        active[index] = binding;
+        count += usize::from(binding);
+    }
+    Ok(Some(count))
+}
+
+fn active_scratch(size: usize) -> Result<Vec<bool>, BrepError> {
+    let mut active = Vec::new();
+    active
+        .try_reserve_exact(size)
+        .map_err(|_| Phase::Candidates.exhausted())?;
+    active.resize(size, false);
+    Ok(active)
 }
 
 /// Largest length among `points` (`0.0` for none).
@@ -673,3 +790,5 @@ fn max_length(points: impl Iterator<Item = DVec3>) -> f64 {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod weld_tests;

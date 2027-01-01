@@ -1,0 +1,25 @@
+// The first opening may still run (`checking`) while the cutter chooses a temporary library;
+// startup asks for permission before it opens one.
+export global LibrarySessionModel {
+    in property <bool> visible;
+    in property <bool> blocked;
+    in property <bool> temporary;
+    in property <bool> busy;
+    in property <bool> restart_available;
+    // The original library is being tried; a second try waits.
+    in property <bool> checking;
+    // The temporary library is being made.
+    in property <bool> preparing;
+    in property <string> message;
+    // What the temporary library and its export said last.
+    in property <string> result;
+    // Whether `result` reports a success.
+    in property <bool> result_ok;
+    // What the last try of the original library said.
+    in property <string> original_result;
+
+    callback acknowledge();
+    callback retry();
+    callback export_copy();
+    callback restart();
+}

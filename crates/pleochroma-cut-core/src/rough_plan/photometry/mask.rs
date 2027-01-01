@@ -11,6 +11,7 @@
 //! `predict_ghosts` lists for a located inclusion.
 
 use glam::{DVec2, DVec3};
+use pleochroma::cast::{f64_to_i32, f64_to_usize};
 
 use super::{linear::PhotometryError, resample::WorkingGrid};
 use crate::rough_plan::{
@@ -50,17 +51,47 @@ pub struct PixelMask {
 }
 
 impl PixelMask {
-    /// A clear mask.
+    /// A clear mask of `width` x `height` pixels. It cannot panic: a size that overflows or
+    /// cannot be allocated is an error. Where an image or mask of the size exists already, use
+    /// [`LinearImage::clear_mask`](super::LinearImage::clear_mask) or
+    /// [`cleared_like`](Self::cleared_like), which need no check.
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// When `width * height` overflows `usize` (the allocation then fails).
+    /// [`PhotometryError::Invalid`] when `width * height` overflows `usize` or the mask cannot
+    /// be allocated.
+    pub fn new(width: usize, height: usize) -> Result<Self, PhotometryError> {
+        let too_large =
+            || PhotometryError::Invalid(format!("a {width}x{height} mask is too large"));
+        let count = width.checked_mul(height).ok_or_else(too_large)?;
+        let mut bits = Vec::new();
+        bits.try_reserve_exact(count).map_err(|_| too_large())?;
+        bits.resize(count, 0);
+        Ok(Self {
+            width,
+            height,
+            bits,
+        })
+    }
+
+    /// A clear mask of the size of `other`: the size exists already, so nothing can fail.
     #[must_use]
-    pub fn new(width: usize, height: usize) -> Self {
+    pub fn cleared_like(other: &Self) -> Self {
+        Self {
+            width: other.width,
+            height: other.height,
+            bits: vec![0; other.bits.len()],
+        }
+    }
+
+    /// A clear mask of `width` x `height` pixels for an image that holds `len` pixels.
+    #[must_use]
+    pub(super) fn of_len(width: usize, height: usize, len: usize) -> Self {
+        debug_assert_eq!(width.checked_mul(height), Some(len));
         Self {
             width,
             height,
-            bits: vec![0; width.saturating_mul(height)],
+            bits: vec![0; len],
         }
     }
 
@@ -210,14 +241,9 @@ impl Default for MeshMaskOptions {
 /// `None` when a corner is behind the camera, the view does not exist, or the rectangle is
 /// empty.
 #[must_use]
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "each coordinate is clamped to 0..=image size and floored/ceiled before the cast"
-)]
 pub fn stone_region(scene: &Scene<'_>, view: usize, margin: f64) -> Option<[usize; 4]> {
-    let pose = scene.rig.views.get(view)?;
-    let (lo, hi) = scene.mesh.bounds();
+    let pose = scene.rig().views.get(view)?;
+    let (lo, hi) = scene.mesh().bounds();
     let mut min = DVec2::splat(f64::INFINITY);
     let mut max = DVec2::splat(f64::NEG_INFINITY);
     for corner in 0..8_u32 {
@@ -227,17 +253,18 @@ pub fn stone_region(scene: &Scene<'_>, view: usize, margin: f64) -> Option<[usiz
             pick((corner >> 1) & 1, lo.y, hi.y),
             pick((corner >> 2) & 1, lo.z, hi.z),
         );
-        let pixel = pose.project(scene.alignment.to_rig(point))?;
+        let pixel = pose.project(scene.alignment().to_rig(point))?;
         min = min.min(pixel);
         max = max.max(pixel);
     }
     let grow = (max - min) * margin;
     let (min, max) = (min - grow, max + grow);
     let clip = |v: f64, limit: u32| v.clamp(0.0, f64::from(limit));
-    let x0 = clip(min.x, pose.image_size[0]).floor() as usize;
-    let y0 = clip(min.y, pose.image_size[1]).floor() as usize;
-    let x1 = clip(max.x, pose.image_size[0]).ceil() as usize;
-    let y1 = clip(max.y, pose.image_size[1]).ceil() as usize;
+    // Each coordinate is clamped to 0..=image size and floored or ceiled before the cast.
+    let x0 = f64_to_usize(clip(min.x, pose.image_size[0]).floor());
+    let y0 = f64_to_usize(clip(min.y, pose.image_size[1]).floor());
+    let x1 = f64_to_usize(clip(max.x, pose.image_size[0]).ceil());
+    let y1 = f64_to_usize(clip(max.y, pose.image_size[1]).ceil());
     (x1 > x0 && y1 > y0).then_some([x0, y0, x1, y1])
 }
 
@@ -247,14 +274,18 @@ pub fn stone_region(scene: &Scene<'_>, view: usize, margin: f64) -> Option<[usiz
 /// cannot enter the stone (a miss, a hit from behind or a total reflection at entry) gets
 /// [`flag::OUTSIDE_OUTLINE`]; inside pixels within `edge_band_px` (Euclidean) of such a pixel get
 /// [`flag::EDGE_BAND`]; the rest are tested against each marker.
-#[must_use]
+///
+/// # Errors
+///
+/// [`PhotometryError::Invalid`] when the mask of the grid's size cannot exist (see
+/// [`PixelMask::new`]).
 pub fn mesh_masks(
     scene: &Scene<'_>,
     view: usize,
     grid: &WorkingGrid,
     inclusions: &[InclusionMarker],
     options: &MeshMaskOptions,
-) -> PixelMask {
+) -> Result<PixelMask, PhotometryError> {
     mesh_masks_with_holder(scene, view, grid, inclusions, options, None)
 }
 
@@ -267,23 +298,24 @@ fn holder_in_front(
     holder: &RoughMesh,
     entry: DVec3,
 ) -> bool {
-    let Some(pose) = scene.rig.views.get(view) else {
+    let Some(pose) = scene.rig().views.get(view) else {
         return false;
     };
     let (origin, dir) = pose.pixel_ray(centre);
-    let to_stone = (scene.alignment.to_rig(entry) - origin).dot(dir);
-    let (lo, hi) = holder.bounds();
-    holder
-        .first_hit(origin, dir, 1e-7 * (hi - lo).length())
-        .is_some_and(|hit| hit.t < to_stone)
+    let to_stone = (scene.alignment().to_rig(entry) - origin).dot(dir);
+    holder.blocks_ray(origin, dir, to_stone)
 }
 
 /// [`mesh_masks`] that also flags [`flag::HOLDER`] where the `holder` stands in front of the stone.
 ///
-/// The holder is a closed mesh in the rig frame, as `RigLighting::holder` of the colour fit. The
+/// The holder is a closed mesh in the rig frame, as `RigLighting::holder` of the color fit. The
 /// flag is set where the camera ray meets the holder before the stone. The forward model treats
 /// such a path as dark, and the photo shows the holder, so the pixel must not be fitted.
-#[must_use]
+///
+/// # Errors
+///
+/// [`PhotometryError::Invalid`] when the mask of the grid's size cannot exist (see
+/// [`PixelMask::new`]).
 pub fn mesh_masks_with_holder(
     scene: &Scene<'_>,
     view: usize,
@@ -291,9 +323,9 @@ pub fn mesh_masks_with_holder(
     inclusions: &[InclusionMarker],
     options: &MeshMaskOptions,
     holder: Option<&RoughMesh>,
-) -> PixelMask {
+) -> Result<PixelMask, PhotometryError> {
     let (width, height) = (grid.width, grid.height);
-    let mut mask = PixelMask::new(width, height);
+    let mut mask = PixelMask::new(width, height)?;
     let mut inside = vec![false; width * height];
     for y in 0..height {
         for x in 0..width {
@@ -326,7 +358,7 @@ pub fn mesh_masks_with_holder(
     }
     mark_edge_band(&mut mask, &inside, options.edge_band_px);
     mark_ghosts(&mut mask, scene, view, grid, inclusions, options);
-    mask
+    Ok(mask)
 }
 
 /// Flags the inside pixels within `radius` working pixels of an outside pixel.
@@ -387,16 +419,11 @@ fn mark_ghosts(
             let Some((gx, gy)) = grid.working_coordinates(at) else {
                 continue;
             };
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "radius_work is a small positive working-pixel radius; `as` saturates"
-            )]
-            let reach = radius_work.ceil() as isize + 1;
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "working coordinates are bounded by the grid size; `as` saturates"
-            )]
-            let (base_x, base_y) = (gx.floor() as isize, gy.floor() as isize);
+            // `radius_work` is a small positive working-pixel radius and the working coordinates
+            // are bounded by the grid size, so both fit an `i32` and then an `isize`.
+            let to_isize = |value: f64| isize::try_from(f64_to_i32(value)).unwrap_or(isize::MAX);
+            let reach = to_isize(radius_work.ceil()) + 1;
+            let (base_x, base_y) = (to_isize(gx.floor()), to_isize(gy.floor()));
             for dy in -reach..=reach {
                 for dx in -reach..=reach {
                     let (x, y) = (base_x + dx, base_y + dy);

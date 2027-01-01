@@ -1,42 +1,36 @@
-//! The material a catalogue design is drawn and scored in by the library's batches
-//! (cached previews, tilt curves), decided by the one rule the editor's viewport and the
-//! exports use.
+//! How the library chooses materials for previews, tilt curves and refractive-index ranges.
 //!
-//! # The rule
+//! A library row takes the library's material of the named species, with design overrides.
+//! The material data of its file fills in only when the library lacks that material.
+//! Without a resolved name or embedded data, a usable index can select a built-in.
+//! That pick is written once; a stored pick that no built-in material answers to is made again.
+//! A design with neither a usable material nor a matching index is marked unresolved.
 //!
-//! 1. A design whose file names a material gets THAT material
-//!    ([`design_file_material`]): looked up as the editor looks it up
-//!    (`pleochroma_editor::material_lookup`: the vault's custom materials over the
-//!    built-ins), with the file's refractive-index and body-color overrides applied on
-//!    top; a custom material the vault lacks is rebuilt from the snapshot the design file
-//!    carries. The name is persisted into `diagram_previews.preview_material`,
-//!    OVERWRITING (the file is the authority).
-//! 2. Otherwise -- no name, or a name that resolves nowhere (the viewport would refuse
-//!    such a design; a batch has to render SOMETHING) -- the refractive-index pick of
-//!    `super::material_choice::pick_balanced_material`, written once.
-//! 3. Either way the material is SIZED by the design's girdle diameter
-//!    (`pleochroma::render_setup::material_for_stone`; `0.0` is "not set", the 7 mm
-//!    calibration), measured on the design's whole plane list, preform planes included,
-//!    exactly as the live loop and the exports measure it.
-//!
-//! The library detail view applies the same first step
-//! (`gui::library::detail::planes::apply_catalogue_material`), so a design's thumbnail,
-//! its tilt curves, its detail view and its exports all show one stone.
+//! The batch sizes the material on the design's full plane list at its own girdle width.
+//! The library detail view applies the same material rule.
 
-use super::{material_choice::pick_balanced_material, preview::RI_MATCH_TOLERANCE};
-use crate::gui::editor::CataloguePlanes;
-use pleochroma::{optics::materials::GemMaterial, render_setup};
-use pleochroma_cut_core::{
-    material::MaterialSelection,
-    native::{CustomMaterialSnapshot, try_gem_material_from_custom_snapshot},
+use super::{
+    stored_materials::StoredMaterials,
+    material_choice::{Picked, pick_balanced_material},
+    preview::RI_MATCH_TOLERANCE,
 };
+use crate::{
+    bridge::preview_render::untraceable_text,
+    gui::{editor::CataloguePlanes, library::own_writes},
+};
+use pleochroma::{optics::materials::GemMaterial, render_setup};
+use pleochroma_cut_core::{material::MaterialSelection, native::CustomMaterialSnapshot};
 use pleochroma_editor::{
-    material_lookup::{EditorMaterialLookup, traced_gem_material},
+    embedded_material::embedded_optics,
+    material_lookup::{EditorMaterialLookup, MaterialProblem, resolve_stone_material},
     stone_orientation::orientation_override,
 };
 use pleochroma_vault::{
     db::sqlite::Database,
-    model::{material_match::RiPresetCandidate, preview::PreviewMaterialSource},
+    model::{
+        material_match::RiPresetCandidate,
+        preview::{PreviewMaterialSource, PreviewMaterialState},
+    },
 };
 use std::sync::{Mutex, PoisonError};
 use tracing::debug;
@@ -49,168 +43,499 @@ pub type CatalogueMaterialSource = PreviewMaterialSource;
 /// A catalogue design's traced material, sized, and how it was decided.
 #[derive(Debug, Clone)]
 pub struct CatalogueMaterial {
-    /// The material to trace, already sized for the design's girdle diameter.
+    /// The material to trace, already sized for the design's girdle width.
     pub material: GemMaterial,
     /// The name persisted as the design's preview material: the design file's material
     /// name, or the refractive-index pick's.
     pub name: String,
     /// How [`Self::name`] was decided.
     pub source: CatalogueMaterialSource,
-    /// The girdle diameter in millimetres the material was sized with; `0.0` is "not
+    /// The girdle width in millimetres the material was sized with; `0.0` is "not
     /// set". The fingerprint of the cached result names it.
     pub girdle_mm: f64,
 }
 
-/// The material a design file names, as the editor resolves it, and its name: `selection`'s
-/// name looked up in `custom` (case-insensitively, over the built-ins), with the
-/// selection's refractive-index and body-color overrides applied; or, when nothing
-/// answers to the name but the file carried `snapshot` of that custom material, the
-/// material rebuilt from it, with the same overrides.
-///
-/// The material is NOT sized: the viewport sizes it every frame from the stone width,
-/// the batches by [`catalogue_material`].
-///
-/// `None` when the selection names no material, or a name that resolves nowhere and has
-/// no snapshot: the editor refuses such a design, and a caller falls back to the next
-/// rule instead.
+/// The material state given by a design file.
+#[derive(Debug)]
+pub enum FileMaterial {
+    /// The file names no material.
+    Unnamed,
+    /// The resolved host with the design's own overrides.
+    Found {
+        /// The name the design states.
+        name: String,
+        /// The optics ready to size for the design.
+        material: Box<GemMaterial>,
+    },
+    /// The name or index in the file cannot be used.
+    Refused(MaterialProblem),
+}
+
+/// The reason a library row has no usable material.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Untraceable {
+    /// The design names no material and states no usable index.
+    NoMaterial,
+    /// Its index matches no built-in.
+    NoMatch,
+    /// Its named material is absent or unusable.
+    NotInLibrary(String),
+    /// Its material cannot take the design's index override.
+    IndexDoesNotFit(String),
+    /// Its material has Physics color data, which the Ray-Traced renderer does not draw.
+    NeedsPathTraced,
+}
+
+impl Untraceable {
+    fn name(&self) -> Option<&str> {
+        match self {
+            Self::NotInLibrary(name) | Self::IndexDoesNotFit(name) => Some(name),
+            Self::NoMaterial | Self::NoMatch | Self::NeedsPathTraced => None,
+        }
+    }
+}
+
+/// Resolves the name in the design file against the library, then against its embedded data.
+/// The material carries the design's overrides before the render-time stone scaling.
 #[must_use]
 pub fn design_file_material(
     selection: &MaterialSelection,
     snapshot: Option<&CustomMaterialSnapshot>,
     custom: &[GemMaterial],
-) -> Option<(String, GemMaterial)> {
-    let name = selection
-        .name
-        .as_deref()
-        .filter(|name| !name.trim().is_empty())?;
+    girdle_width: Option<f64>,
+) -> FileMaterial {
+    let Some(name) = selection.name.as_deref().filter(|name| !name.trim().is_empty()) else {
+        return FileMaterial::Unnamed;
+    };
     let lookup = EditorMaterialLookup::new(custom);
-    let material = traced_gem_material(name, selection, &lookup).or_else(|| {
-        snapshot.and_then(|snapshot| {
-            try_gem_material_from_custom_snapshot(name, snapshot)
-                .ok()
-                .map(|rebuilt| selection.apply_overrides(rebuilt))
-        })
-    })?;
-    Some((name.to_string(), material))
+    let width = girdle_width.unwrap_or(7.0);
+    let material = match (resolve_stone_material(selection, 0.0, &lookup), snapshot) {
+        (Ok(resolved), _) => resolved.rendered(width),
+        (Err(problem @ MaterialProblem::IndexDoesNotFit { .. }), _) => {
+            return FileMaterial::Refused(problem);
+        }
+        (Err(MaterialProblem::InvalidRefractiveIndex(index)), _)
+            if render_setup::find_material(custom, name).is_some() =>
+        {
+            return FileMaterial::Refused(MaterialProblem::IndexDoesNotFit {
+                material: name.to_owned(),
+                index,
+            });
+        }
+        (Err(_), Some(snapshot)) => {
+            let Ok(rebuilt) = embedded_optics(name, snapshot, girdle_width) else {
+                return FileMaterial::Refused(MaterialProblem::NotInCatalog(name.to_owned()));
+            };
+            if let Some(index) = selection.refractive_index_override
+                && !selection.index_override_fits(&rebuilt)
+            {
+                return FileMaterial::Refused(MaterialProblem::IndexDoesNotFit {
+                    material: name.to_owned(),
+                    index,
+                });
+            }
+            selection.apply_overrides_at_width(rebuilt, width)
+        }
+        (Err(_), None) => return FileMaterial::Refused(MaterialProblem::NotInCatalog(name.to_owned())),
+    };
+    FileMaterial::Found { name: name.to_owned(), material: Box::new(material) }
 }
 
-/// The material `resolved`'s design is traced in by a batch, sized, with its name and
-/// provenance persisted into the design's `diagram_previews` row. See this module's doc
-/// comment for the rule.
-///
-/// `custom` is the vault's custom materials ([`load_custom_materials`], loaded once per
-/// batch); `candidates` and `target_ri` feed the refractive-index pick of the second
-/// rule. Persistence: a design-file material is written over whatever the row held
-/// (`Database::set_preview_material`, with the size and `DesignFile`); the
-/// refractive-index pick stays write-once (`Database::ensure_preview_material_by`), after
-/// a name an earlier design-file resolution left behind is forgotten
-/// (`Database::clear_design_preview_material`), and only the size is recorded beside it.
-///
-/// # Locking
-///
-/// The balanced pick traces rays (seconds per design), so the database lock is never held
-/// across it. The pick runs in three steps: read what the row holds under the lock, measure
-/// the candidates without it, persist under the lock. The write-once store keeps the
-/// concurrent case safe: when two lanes pick for one design, the first write wins and both
-/// read it back.
-///
-/// A design that names no material therefore gets a preview material stored in
-/// `diagram_previews` by every batch that resolves it (previews, tilt curves, the RI
-/// range); the RI range batch stores one for the catalog designs that have none.
-///
-/// `Ok(None)` when the refractive-index pick finds nothing that fits (no candidates, or
-/// the persisted name is not a built-in material).
-///
-/// # Errors
-///
-/// The database error of the persisting call.
-pub fn catalogue_material(
+/// The inputs of the refractive-index pick of [`catalogue_material_checked`].
+#[derive(Clone, Copy)]
+pub struct RiPick<'a> {
+    /// The built-in materials the pick chooses from.
+    pub candidates: &'a [RiPresetCandidate],
+    /// The refractive index the pick aims at.
+    pub target_ri: Option<f64>,
+    /// Asked before every trace of the pick; `true` ends it.
+    pub cancel: &'a (dyn Fn() -> bool + Sync),
+}
+
+/// What [`catalogue_material_checked`] decided.
+#[derive(Debug, Clone)]
+pub enum CheckedMaterial {
+    /// The material, and the revision stamp read under the lock hold of the last write: the
+    /// stamp a result computed from this material is saved under. The material's own writes
+    /// (`Database::set_preview_material`, `ensure_preview_material_by`) move the stamp when
+    /// they change what is stored, so this is the expected stamp after them, not the one the
+    /// caller read before.
+    Material {
+        /// The sized material.
+        material: Box<CatalogueMaterial>,
+        /// The stamp after the material's writes.
+        stamp: Option<i64>,
+    },
+    /// The row was marked as having no material to trace.
+    Untraceable(Untraceable),
+    /// The stamp moved by something other than this call's writes: the design was replaced or
+    /// edited, or another lane stored its material, since the caller read the record. Nothing was
+    /// written after the move; the caller skips the design, a later pass resolves it afresh.
+    Moved,
+    /// The batch was cancelled during the pick; nothing of the pick was stored.
+    Cancelled,
+}
+
+/// Writes and sizes the resolved file material.
+fn design_file_material_checked(
     db: &Mutex<Database>,
     entry_id: i64,
+    read_at: Option<i64>,
     resolved: &CataloguePlanes,
-    custom: &[GemMaterial],
-    candidates: &[RiPresetCandidate],
-    target_ri: f64,
-) -> anyhow::Result<Option<CatalogueMaterial>> {
+    name: String,
+    material: GemMaterial,
+) -> anyhow::Result<CheckedMaterial> {
+    let DesignFileStore::Stored(stamp) =
+        store_design_file_material(db, entry_id, read_at, resolved, &name)?
+    else {
+        return Ok(CheckedMaterial::Moved);
+    };
     let girdle_mm = resolved.girdle_diameter_mm.unwrap_or(0.0);
-    let from_file = resolved.material.as_ref().and_then(|selection| {
-        design_file_material(selection, resolved.custom_material.as_ref(), custom)
-    });
-    if let Some((name, material)) = from_file {
-        lock(db).set_preview_material(
-            entry_id,
-            &name,
-            resolved.girdle_diameter_mm,
-            CatalogueMaterialSource::DesignFile,
-        )?;
-        return Ok(Some(CatalogueMaterial {
+    Ok(CheckedMaterial::Material {
+        material: Box::new(CatalogueMaterial {
             material: sized(material, girdle_mm, resolved),
             name,
             source: CatalogueMaterialSource::DesignFile,
             girdle_mm,
-        }));
-    }
-    if let Some(name) = resolved
-        .material
-        .as_ref()
-        .and_then(|selection| selection.name.as_deref())
-    {
-        debug!(
-            entry_id,
-            material = name,
-            "the design file's material resolves nowhere; using the refractive-index pick"
-        );
-    }
+        }),
+        stamp,
+    })
+}
 
-    // A name taken from the design file on an earlier run must not outlive the file's
-    // naming it: the pick below is write-once and would return it.
-    // Step 1, under the lock: forget it and see whether a pick is already on file.
+/// The material `resolved`'s design is traced in by a batch, sized, with its name and
+/// provenance stored in the design's `diagram_previews` row. See the module doc for the rule.
+///
+/// `materials` is the library's materials, read once per batch; `pick` holds the inputs of the
+/// refractive-index pick and the cancel hook. Persistence: a design-file material is written
+/// over whatever the row held (`Database::set_preview_material`, with the size and
+/// `DesignFile`); the refractive-index pick stays write-once
+/// (`Database::ensure_preview_material_by`), unless the stored name is no material of this
+/// build: then it is replaced. A name an earlier design-file resolution left
+/// behind does not count as a pick: the write of the new state replaces it. Only the size is
+/// recorded beside a pick that stands. A design that names no material therefore gets a preview
+/// material stored by every batch that resolves it (previews, tilt curves, the RI range).
+///
+/// # Locking
+///
+/// The balanced pick traces rays (seconds per design), so the database lock is never held
+/// while rays are traced. The pick runs in three steps: read what the row holds under the
+/// lock, measure the candidates without it, persist under the lock. When two lanes pick for one
+/// design, the first one stores its material and the other gets [`CheckedMaterial::Moved`]: it
+/// reads the design again, or leaves it to a later pass.
+///
+/// # The revision stamp
+///
+/// The material's writes move the stamp when they change what is stored (a first pick, a changed
+/// design-file material, a pick that replaces an older one): a design's record carries the material,
+/// so a revision token taken before such a write must not validate after it. A caller that saves
+/// a cached result under the stamp it read BEFORE this call (`save_tilt_curves`,
+/// `save_preview_images`: compare-and-swap on `updated_at`) would then see its own write as "the
+/// design changed" and have its result refused. This function therefore checks `read_at` under
+/// the lock before every write (a moved stamp is [`CheckedMaterial::Moved`]: the design really
+/// changed, nothing is written) and returns the stamp read under the lock after the last write,
+/// which the caller saves under. A change by someone else between two lock holds is caught by
+/// the next check; one before the first by `read_at` itself.
+///
+/// # Answers
+///
+/// A material; nothing to trace it in ([`CheckedMaterial::Untraceable`]); the design moved on
+/// ([`CheckedMaterial::Moved`]); the pick was cancelled ([`CheckedMaterial::Cancelled`]).
+/// [`Untraceable::NeedsPathTraced`] is never answered here: it depends on the renderer, which
+/// this function does not know.
+///
+/// # Errors
+///
+/// The database error of a persisting or reading call, or a stored zoning that cannot be used.
+pub fn catalogue_material_checked(
+    db: &Mutex<Database>,
+    entry_id: i64,
+    read_at: Option<i64>,
+    resolved: &CataloguePlanes,
+    materials: &StoredMaterials,
+    pick: RiPick<'_>,
+) -> anyhow::Result<CheckedMaterial> {
+    let girdle_mm = resolved.girdle_diameter_mm.unwrap_or(0.0);
+    let scaled = zoned_for_design(materials, resolved, f64::from(render_width_mm(girdle_mm)))?;
+    let custom = scaled.as_ref().map_or_else(|| materials.materials(), std::slice::from_ref);
+    let file = resolved.material.as_ref().map_or(FileMaterial::Unnamed, |selection| {
+        design_file_material(
+            selection,
+            resolved.custom_material.as_ref(),
+            custom,
+            resolved.girdle_diameter_mm,
+        )
+    });
+    let target_ri = pick.target_ri;
+    match file {
+        FileMaterial::Found { name, material } => {
+            return design_file_material_checked(db, entry_id, read_at, resolved, name, *material);
+        }
+        FileMaterial::Refused(problem) => {
+            if resolved.custom_material.is_some() || target_ri.is_none() {
+                let why = match problem {
+                    MaterialProblem::IndexDoesNotFit { material, .. } => Untraceable::IndexDoesNotFit(material),
+                    MaterialProblem::NotInCatalog(name) => Untraceable::NotInLibrary(name),
+                    _ => Untraceable::NoMaterial,
+                };
+                return store_untraceable(db, entry_id, read_at, why, materials, target_ri);
+            }
+            debug!(entry_id, %problem, "using the design's refractive-index pick");
+        }
+        FileMaterial::Unnamed => {}
+    }
+    let Some(target_ri) = target_ri else {
+        return store_untraceable(db, entry_id, read_at, Untraceable::NoMaterial, materials, None);
+    };
+    pick_catalogue_material(db, entry_id, read_at, resolved, materials, pick, target_ri)
+}
+
+fn pick_catalogue_material(
+    db: &Mutex<Database>,
+    entry_id: i64,
+    read_at: Option<i64>,
+    resolved: &CataloguePlanes,
+    materials: &StoredMaterials,
+    pick: RiPick<'_>,
+    target_ri: f64,
+) -> anyhow::Result<CheckedMaterial> {
     let stored = {
         let guard = lock(db);
-        guard.clear_design_preview_material(entry_id)?;
-        guard.get_preview_material(entry_id)?
+        if !stamp_is(&guard, entry_id, read_at)? {
+            return Ok(CheckedMaterial::Moved);
+        }
+        picked_before(guard.get_preview_material_state(entry_id)?)
     };
-    // Step 2, WITHOUT the lock: the balanced pick traces rays. Skipped when one is on file.
-    let picked = stored.or_else(|| {
-        pick_balanced_material(target_ri, candidates, RI_MATCH_TOLERANCE, &resolved.planes)
-    });
-    // Step 3, under the lock: the write-once store (the first write wins) and the size.
-    let name = {
-        let guard = lock(db);
-        let name = guard.ensure_preview_material_by(
+    // A stored name that no built-in material answers to is compared anew and written over.
+    let held = stored.is_some();
+    let known = stored.filter(|name| render_setup::find_material(&[], name).is_some());
+    let replaces = held && known.is_none();
+    // Trace candidates without holding the library lock.
+    let picked = known.map_or_else(
+        || pick_balanced_material(target_ri, pick.candidates, RI_MATCH_TOLERANCE, &resolved.planes, pick.cancel),
+        Picked::Name,
+    );
+    let chosen = match picked {
+        Picked::Cancelled => return Ok(CheckedMaterial::Cancelled),
+        Picked::Name(name) => Some(name),
+        Picked::NoFit => None,
+    };
+    let PickStore::Stored { name, stamp } = store_pick(
+        db,
+        entry_id,
+        read_at,
+        chosen.as_deref(),
+        replaces,
+        resolved,
+        pick,
+    )?
+    else {
+        return Ok(CheckedMaterial::Moved);
+    };
+    let Some(name) = name else {
+        return store_untraceable(db, entry_id, stamp, Untraceable::NoMatch, materials, Some(target_ri));
+    };
+    let Some(material) = render_setup::find_material(&[], &name).cloned() else {
+        return store_untraceable(
+            db, entry_id, stamp, Untraceable::NotInLibrary(name), materials, Some(target_ri),
+        );
+    };
+    let girdle_mm = resolved.girdle_diameter_mm.unwrap_or(0.0);
+    Ok(CheckedMaterial::Material {
+        material: Box::new(CatalogueMaterial {
+            material: sized(material, girdle_mm, resolved),
+            name,
+            source: CatalogueMaterialSource::RefractiveIndex,
+            girdle_mm,
+        }),
+        stamp,
+    })
+}
+
+fn store_untraceable(
+    db: &Mutex<Database>,
+    entry_id: i64,
+    read_at: Option<i64>,
+    why: Untraceable,
+    materials: &StoredMaterials,
+    target_ri: Option<f64>,
+) -> anyhow::Result<CheckedMaterial> {
+    let guard = lock(db);
+    if !stamp_is(&guard, entry_id, read_at)? {
+        return Ok(CheckedMaterial::Moved);
+    }
+    let name = why.name();
+    let fingerprint = untraceable_text(name, materials.stamp(name), target_ri);
+    own_writes::keeping_design(&guard, &[entry_id], || {
+        guard.set_unresolved_preview_material(entry_id, name, &fingerprint)
+    })?;
+    Ok(CheckedMaterial::Untraceable(why))
+}
+
+/// The name an earlier index pick stored; a name from the design file and a mark count as none.
+fn picked_before(state: PreviewMaterialState) -> Option<String> {
+    state
+        .name
+        .filter(|_| state.source == CatalogueMaterialSource::RefractiveIndex)
+}
+
+/// What the last lock hold of [`catalogue_material_checked`] did.
+enum PickStore {
+    /// The stamp moved: nothing was written.
+    Moved,
+    /// The name that is stored now (`None`: nothing fits), and the stamp after the write.
+    Stored {
+        name: Option<String>,
+        stamp: Option<i64>,
+    },
+}
+
+/// Stores the index pick and stone width under the library lock.
+///
+/// A pick that is there stands (the first write wins) and only the size is stored. A name from
+/// the design file or a mark is written over in one write, and so is a pick that `replaces`
+/// names as unknown to this build. With no name chosen nothing is written.
+fn store_pick(
+    db: &Mutex<Database>,
+    entry_id: i64,
+    still: Option<i64>,
+    chosen: Option<&str>,
+    replaces: bool,
+    resolved: &CataloguePlanes,
+    pick: RiPick<'_>,
+) -> anyhow::Result<PickStore> {
+    let guard = lock(db);
+    if !stamp_is(&guard, entry_id, still)? {
+        return Ok(PickStore::Moved);
+    }
+    let state = guard.get_preview_material_state(entry_id)?;
+    let overwrites = replaces || state.source != CatalogueMaterialSource::RefractiveIndex;
+    let standing = picked_before(state).filter(|_| !replaces);
+    let girdle = resolved.girdle_diameter_mm;
+    let name = own_writes::keeping_design(&guard, &[entry_id], || -> anyhow::Result<_> {
+        if let Some(name) = standing {
+            guard.set_preview_girdle_mm(entry_id, girdle)?;
+            return Ok(Some(name));
+        }
+        let (Some(chosen), Some(target_ri)) = (chosen, pick.target_ri) else {
+            return Ok(None);
+        };
+        if overwrites {
+            guard.set_preview_material(
+                entry_id,
+                chosen,
+                girdle,
+                CatalogueMaterialSource::RefractiveIndex,
+            )?;
+            return Ok(Some(chosen.to_owned()));
+        }
+        let stored = guard.ensure_preview_material_by(
             entry_id,
             target_ri,
-            candidates,
+            pick.candidates,
             RI_MATCH_TOLERANCE,
             &mut |shortlist| {
                 shortlist
                     .iter()
-                    .position(|candidate| Some(&candidate.name) == picked.as_ref())
+                    .position(|candidate| candidate.name == chosen)
                     .unwrap_or(0)
             },
         )?;
-        if name.is_some() {
-            guard.set_preview_girdle_mm(entry_id, resolved.girdle_diameter_mm)?;
+        if stored.is_some() {
+            guard.set_preview_girdle_mm(entry_id, girdle)?;
         }
-        name
-    };
-    let Some(name) = name else {
-        return Ok(None);
-    };
-    let Some(material) = GemMaterial::by_name(&name) else {
-        return Ok(None);
-    };
-    Ok(Some(CatalogueMaterial {
-        material: sized(material, girdle_mm, resolved),
+        Ok(stored)
+    })?;
+    Ok(PickStore::Stored {
         name,
-        source: CatalogueMaterialSource::RefractiveIndex,
-        girdle_mm,
-    }))
+        stamp: guard.entry_updated_at(entry_id)?,
+    })
+}
+
+/// Stores the design file's material `name` for `entry_id` under the lock and returns the stamp
+/// read after the write. Answers [`DesignFileStore::Moved`], and writes nothing, when the design
+/// moved on.
+fn store_design_file_material(
+    db: &Mutex<Database>,
+    entry_id: i64,
+    read_at: Option<i64>,
+    resolved: &CataloguePlanes,
+    name: &str,
+) -> anyhow::Result<DesignFileStore> {
+    let guard = lock(db);
+    if !stamp_is(&guard, entry_id, read_at)? {
+        return Ok(DesignFileStore::Moved);
+    }
+    own_writes::keeping_design(&guard, &[entry_id], || {
+        guard.set_preview_material(
+            entry_id,
+            name,
+            resolved.girdle_diameter_mm,
+            CatalogueMaterialSource::DesignFile,
+        )
+    })?;
+    Ok(DesignFileStore::Stored(guard.entry_updated_at(entry_id)?))
+}
+
+/// What [`store_design_file_material`] did.
+enum DesignFileStore {
+    /// The stamp moved: nothing was written.
+    Moved,
+    /// The material was written; the stamp read after the write.
+    Stored(Option<i64>),
+}
+
+/// The library's material that `resolved`'s design names, with its stored zones installed at the
+/// design's own width. `None` when the design names no material, the library has none of that name
+/// (the file's own data is drawn then), or the material has no zones. A copy of the material in the
+/// design file changes nothing: the library's material is drawn whenever it exists.
+///
+/// # Errors
+///
+/// The stored row cannot be used.
+fn zoned_for_design(
+    materials: &StoredMaterials,
+    resolved: &CataloguePlanes,
+    girdle_mm: f64,
+) -> anyhow::Result<Option<GemMaterial>> {
+    let Some(name) = resolved
+        .material
+        .as_ref()
+        .and_then(|selection| selection.name.as_deref())
+        .filter(|name| !name.trim().is_empty())
+    else {
+        return Ok(None);
+    };
+    let Some(found) = materials.materials()
+        .iter()
+        .find(|material| material.name.eq_ignore_ascii_case(name))
+    else {
+        return Ok(None);
+    };
+    let mut material = found.clone();
+    Ok(materials.install_zones(&mut material, girdle_mm)?.then_some(material))
+}
+
+/// Whether `entry_id` still exists and carries the stamp `stamp`. A deleted design has moved on:
+/// that is an answer, not a read error.
+fn stamp_is(db: &Database, entry_id: i64, stamp: Option<i64>) -> anyhow::Result<bool> {
+    Ok(db.entries_updated_at(&[entry_id])?.get(&entry_id) == Some(&stamp))
 }
 
 /// The database, whatever a panicked lane left it in.
 fn lock(db: &Mutex<Database>) -> std::sync::MutexGuard<'_, Database> {
     db.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Keep the catalogue's original f64 for the fingerprint. The renderer uses zero
+/// for an unset width, including a positive value that underflows or overflows
+/// when rounded to its precision.
+fn render_width_mm(girdle_mm: f64) -> f32 {
+    let width = pleochroma::cast::f64_to_f32(girdle_mm);
+    if width.is_finite() && width > 0.0 {
+        width
+    } else {
+        0.0
+    }
 }
 
 /// `material` sized for a stone of `girdle_mm` (`0.0`: not set) on `resolved`'s planes.
@@ -219,10 +544,6 @@ fn lock(db: &Mutex<Database>) -> std::sync::MutexGuard<'_, Database> {
 /// (`RenderContext::active_planes`, the editor's `design_to_gpu_planes`) and the exports
 /// measure the stone width from, and the pick of
 /// [`pick_balanced_material`] has always scored on the same list.
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "f32 is the render material precision; a girdle width in mm is in the normal float range"
-)]
 fn sized(material: GemMaterial, girdle_mm: f64, resolved: &CataloguePlanes) -> GemMaterial {
     // Oriented as the design's file orients its stone (its own Crystal Axis, when it sets
     // one); a custom material's stored default axis is already part of the material. A design
@@ -230,7 +551,7 @@ fn sized(material: GemMaterial, girdle_mm: f64, resolved: &CataloguePlanes) -> G
     let orientation = orientation_override(&resolved.render_effects, &material);
     let mut oriented = render_setup::material_for_stone_oriented(
         material,
-        girdle_mm as f32,
+        render_width_mm(girdle_mm),
         &resolved.planes,
         orientation,
     );
@@ -240,429 +561,9 @@ fn sized(material: GemMaterial, girdle_mm: f64, resolved: &CataloguePlanes) -> G
     oriented
 }
 
-/// The vault's custom materials, as the viewport holds them in `RenderContext::
-/// custom_materials` (`gui::main_window::state::apply_custom_materials`): the rows
-/// converted to materials and their stored zones attached at the
-/// default stone width. Read once per batch, so every design of the batch resolves a
-/// material name against the same list.
-#[must_use]
-pub fn load_custom_materials(db: &Mutex<Database>) -> Vec<GemMaterial> {
-    let guard = db.lock().unwrap_or_else(PoisonError::into_inner);
-    let rows = guard.get_custom_materials().unwrap_or_default();
-    let (materials, _specific_gravity) =
-        crate::gui::custom_material_startup::initial_custom_materials_and_specific_gravity(&rows);
-    let zoned = with_zones(&guard, materials);
-    drop(guard);
-    zoned
-}
 
-/// `materials` with their stored colour zones attached, so a zoned custom material resolves as
-/// the viewport resolves it.
-fn with_zones(db: &Database, mut materials: Vec<GemMaterial>) -> Vec<GemMaterial> {
-    crate::gui::rough_colour::store::attach_zoning(db, &mut materials, 0.0);
-    materials
-}
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::gui::editor::CataloguePlanesSource;
-    use pleochroma::geometry::{GpuFacetPlane, cuts::StandardGemCuts};
-    use pleochroma_cut_core::StoneRenderEffects;
-    use pleochroma_vault::model::{entry::FacetingDiagramEntry, preview::PreviewMaterialState};
-
-    /// An in-memory database with one design.
-    fn db_with_one_entry() -> (Mutex<Database>, i64) {
-        let db = Database::new(Some(":memory:")).expect("an in-memory database opens");
-        let entry_id = db
-            .save_diagram_entry(
-                &FacetingDiagramEntry {
-                    title: "Catalog Material".to_string(),
-                    url: "local://catalogue-material.asc".to_string(),
-                    design_id: String::new(),
-                },
-                "local-import",
-            )
-            .expect("the entry saves");
-        (Mutex::new(db), entry_id)
-    }
-
-    fn planes() -> Vec<GpuFacetPlane> {
-        StandardGemCuts::standard_round_brilliant()
-    }
-
-    /// A design-file resolution of the standard round brilliant with the given material,
-    /// size and snapshot.
-    fn resolved(
-        material: Option<MaterialSelection>,
-        girdle_diameter_mm: Option<f64>,
-        custom_material: Option<CustomMaterialSnapshot>,
-    ) -> CataloguePlanes {
-        CataloguePlanes {
-            planes: planes(),
-            gear_teeth: 96,
-            gear_reference_angle: 0.0,
-            source: CataloguePlanesSource::DesignFile,
-            preform_plane_count: 0,
-            tools: Vec::new(),
-            concave_error: None,
-            render_tools: Vec::new(),
-            render_placements: Vec::new(),
-            material,
-            girdle_diameter_mm,
-            custom_material,
-            render_effects: StoneRenderEffects::default(),
-            surface_table: Vec::new(),
-        }
-    }
-
-    fn named(name: &str) -> MaterialSelection {
-        MaterialSelection {
-            name: Some(name.to_string()),
-            ..MaterialSelection::none()
-        }
-    }
-
-    /// One candidate, so the refractive-index pick needs no raytraced scoring.
-    fn quartz_only() -> [RiPresetCandidate; 1] {
-        [RiPresetCandidate {
-            name: "Quartz".to_string(),
-            refractive_index: 1.545,
-        }]
-    }
-
-    fn garnet() -> GemMaterial {
-        GemMaterial::new_custom("My Garnet", 1.74, 0.02, 0.0, [0.0; 3])
-    }
-
-    fn state(db: &Mutex<Database>, entry_id: i64) -> PreviewMaterialState {
-        lock(db)
-            .get_preview_material_state(entry_id)
-            .expect("the state reads")
-    }
-
-    /// A design naming Sapphire, with a body-color override and a girdle diameter of 9 mm,
-    /// is traced as Sapphire with the overridden absorption, sized for 9 mm, and recorded
-    /// as a design-file material.
-    #[test]
-    fn a_design_file_material_is_traced_with_its_overrides_at_its_size() {
-        let (db, entry_id) = db_with_one_entry();
-        let yellow = [0.2_f32, 0.4, 2.8];
-        let selection = named("Sapphire").with_body_color(Some(yellow));
-        let resolved = resolved(Some(selection.clone()), Some(9.0), None);
-
-        let got = catalogue_material(&db, entry_id, &resolved, &[], &[], 1.76)
-            .unwrap()
-            .expect("Sapphire resolves");
-
-        assert_eq!(got.name, "Sapphire");
-        assert_eq!(got.source, CatalogueMaterialSource::DesignFile);
-        assert_eq!(got.girdle_mm, 9.0);
-        let traced = selection.apply_overrides(GemMaterial::by_name("Sapphire").unwrap());
-        assert_eq!(got.material.absorption, traced.absorption);
-        assert_ne!(
-            got.material.absorption,
-            GemMaterial::by_name("Sapphire").unwrap().absorption,
-            "the body color replaced the species' own absorption"
-        );
-        assert_eq!(
-            got.material,
-            render_setup::material_for_stone(traced, 9.0, &planes())
-        );
-        assert_eq!(
-            state(&db, entry_id),
-            PreviewMaterialState {
-                name: Some("Sapphire".to_string()),
-                girdle_mm: Some(9.0),
-                source: PreviewMaterialSource::DesignFile,
-            }
-        );
-    }
-
-    /// The refractive-index override flattens the dispersion at the typed value, as it
-    /// does in the viewport.
-    #[test]
-    fn the_refractive_index_override_applies() {
-        let (db, entry_id) = db_with_one_entry();
-        let selection = MaterialSelection {
-            refractive_index_override: Some(1.66),
-            ..named("Quartz")
-        };
-        let got = catalogue_material(
-            &db,
-            entry_id,
-            &resolved(Some(selection), None, None),
-            &[],
-            &[],
-            1.54,
-        )
-        .unwrap()
-        .expect("Quartz resolves");
-        for lambda in [450.0_f32, 589.3, 700.0] {
-            assert!((f64::from(got.material.dispersion.evaluate(lambda)) - 1.66).abs() < 1e-4);
-        }
-    }
-
-    /// A design naming a custom material the vault has uses that material (custom
-    /// over built-in), unsized when the file sets no girdle diameter.
-    #[test]
-    fn a_design_naming_a_custom_material_uses_the_vaults_one() {
-        let (db, entry_id) = db_with_one_entry();
-        let custom = [garnet()];
-        let got = catalogue_material(
-            &db,
-            entry_id,
-            &resolved(Some(named("my garnet")), None, None),
-            &custom,
-            &[],
-            1.54,
-        )
-        .unwrap()
-        .expect("the custom material resolves");
-
-        assert_eq!(got.name, "my garnet");
-        assert_eq!(got.source, CatalogueMaterialSource::DesignFile);
-        assert_eq!(got.girdle_mm, 0.0);
-        assert_eq!(
-            got.material,
-            render_setup::material_for_stone(garnet(), 0.0, &planes())
-        );
-        assert_eq!(state(&db, entry_id).girdle_mm, None);
-    }
-
-    /// A material the vault lacks is rebuilt from the design file's snapshot, with the
-    /// selection's overrides on top.
-    #[test]
-    fn a_missing_custom_material_is_rebuilt_from_the_snapshot() {
-        let (db, entry_id) = db_with_one_entry();
-        let snapshot = CustomMaterialSnapshot::new(1.74, 0.02, 0.0, None, "Cubic", "Isotropic");
-        let selection = MaterialSelection {
-            refractive_index_override: Some(1.80),
-            ..named("My Garnet")
-        };
-        let got = catalogue_material(
-            &db,
-            entry_id,
-            &resolved(Some(selection.clone()), Some(8.0), Some(snapshot.clone())),
-            &[],
-            &[],
-            1.54,
-        )
-        .unwrap()
-        .expect("the snapshot restores the material");
-
-        assert_eq!(got.name, "My Garnet");
-        assert_eq!(got.source, CatalogueMaterialSource::DesignFile);
-        let expected = selection.apply_overrides(
-            try_gem_material_from_custom_snapshot("My Garnet", &snapshot).expect("usable"),
-        );
-        assert_eq!(
-            got.material,
-            render_setup::material_for_stone(expected, 8.0, &planes())
-        );
-        assert!((f64::from(got.material.dispersion.evaluate(450.0)) - 1.80).abs() < 1e-4);
-
-        // The vault's own material wins over the snapshot when both exist.
-        let (db, entry_id) = db_with_one_entry();
-        let vault_garnet = GemMaterial::new_custom("My Garnet", 1.70, 0.0, 0.0, [0.0; 3]);
-        let got = catalogue_material(
-            &db,
-            entry_id,
-            &resolved(Some(named("My Garnet")), None, Some(snapshot)),
-            std::slice::from_ref(&vault_garnet),
-            &[],
-            1.54,
-        )
-        .unwrap()
-        .expect("resolves");
-        assert_eq!(
-            got.material,
-            render_setup::material_for_stone(vault_garnet, 0.0, &planes())
-        );
-    }
-
-    /// A design that names no material falls back to the refractive-index pick, unsized:
-    /// the persisted name, material and width are those of `pick_balanced_material` and
-    /// `material_for_stone` at width 0.
-    #[test]
-    fn a_design_without_a_material_name_keeps_the_refractive_index_pick() {
-        let (db, entry_id) = db_with_one_entry();
-        let got = catalogue_material(
-            &db,
-            entry_id,
-            &resolved(Some(MaterialSelection::none()), None, None),
-            &[],
-            &quartz_only(),
-            1.544,
-        )
-        .unwrap()
-        .expect("Quartz fits");
-
-        assert_eq!(got.name, "Quartz");
-        assert_eq!(got.source, CatalogueMaterialSource::RefractiveIndex);
-        assert_eq!(got.girdle_mm, 0.0);
-        assert_eq!(
-            got.material,
-            render_setup::material_for_stone(
-                GemMaterial::by_name("Quartz").unwrap(),
-                0.0,
-                &planes()
-            )
-        );
-        assert_eq!(
-            state(&db, entry_id),
-            PreviewMaterialState {
-                name: Some("Quartz".to_string()),
-                girdle_mm: None,
-                source: PreviewMaterialSource::RefractiveIndex,
-            }
-        );
-
-        // The angle-table path has no material selection at all: the same answer.
-        let (db, entry_id) = db_with_one_entry();
-        let angle_table = CataloguePlanes {
-            source: CataloguePlanesSource::AngleTable,
-            ..resolved(None, None, None)
-        };
-        let again = catalogue_material(&db, entry_id, &angle_table, &[], &quartz_only(), 1.544)
-            .unwrap()
-            .expect("Quartz fits");
-        assert_eq!(again.material, got.material);
-        assert_eq!(again.name, got.name);
-    }
-
-    /// A design file that sets no Crystal Axis gets the plain size rule's material unchanged
-    /// (a Tourmaline keeps its built-in axis); one that sets an axis orients the stone with it.
-    #[test]
-    fn a_design_files_crystal_axis_orients_its_thumbnail_material() {
-        let (db, entry_id) = db_with_one_entry();
-        let plain = resolved(Some(named("Tourmaline")), Some(9.0), None);
-        let got = catalogue_material(&db, entry_id, &plain, &[], &[], 1.62)
-            .unwrap()
-            .expect("Tourmaline resolves");
-        assert_eq!(
-            got.material,
-            render_setup::material_for_stone(
-                GemMaterial::by_name("Tourmaline").unwrap(),
-                9.0,
-                &planes()
-            ),
-            "no axis set: the plain size rule"
-        );
-
-        let with_axis = CataloguePlanes {
-            render_effects: StoneRenderEffects {
-                c_axis_override_enabled: true,
-                c_axis_tilt_deg: 0.0,
-                c_axis_azimuth_deg: 0.0,
-                ..StoneRenderEffects::default()
-            },
-            ..plain
-        };
-        let (db, entry_id) = db_with_one_entry();
-        let oriented = catalogue_material(&db, entry_id, &with_axis, &[], &[], 1.62)
-            .unwrap()
-            .expect("Tourmaline resolves");
-        assert_eq!(oriented.material.c_axis, glam::Vec3::Y);
-        assert_ne!(oriented.material, got.material);
-    }
-
-    /// A name that resolves nowhere and has no snapshot does not refuse the design (the
-    /// viewport would): the refractive-index pick renders it.
-    #[test]
-    fn a_name_that_resolves_nowhere_falls_through_to_the_pick() {
-        let (db, entry_id) = db_with_one_entry();
-        let got = catalogue_material(
-            &db,
-            entry_id,
-            &resolved(Some(named("Deleted Custom Garnet")), None, None),
-            &[],
-            &quartz_only(),
-            1.544,
-        )
-        .unwrap()
-        .expect("the pick renders it");
-        assert_eq!(got.name, "Quartz");
-        assert_eq!(got.source, CatalogueMaterialSource::RefractiveIndex);
-    }
-
-    /// The pick is sized by the file's girdle diameter too, and the size is recorded
-    /// beside the pick (which stays write-once).
-    #[test]
-    fn the_pick_is_sized_by_the_files_girdle_diameter() {
-        let (db, entry_id) = db_with_one_entry();
-        let got = catalogue_material(
-            &db,
-            entry_id,
-            &resolved(Some(MaterialSelection::none()), Some(9.0), None),
-            &[],
-            &quartz_only(),
-            1.544,
-        )
-        .unwrap()
-        .expect("Quartz fits");
-
-        assert_eq!(got.source, CatalogueMaterialSource::RefractiveIndex);
-        assert_eq!(got.girdle_mm, 9.0);
-        assert_eq!(
-            got.material,
-            render_setup::material_for_stone(
-                GemMaterial::by_name("Quartz").unwrap(),
-                9.0,
-                &planes()
-            )
-        );
-        assert_eq!(
-            state(&db, entry_id),
-            PreviewMaterialState {
-                name: Some("Quartz".to_string()),
-                girdle_mm: Some(9.0),
-                source: PreviewMaterialSource::RefractiveIndex,
-            }
-        );
-    }
-
-    /// The design file is the authority: a later resolution overwrites the material an
-    /// earlier one persisted, and a design whose file stops naming one forgets it and
-    /// takes the pick.
-    #[test]
-    fn the_design_file_overwrites_and_a_dropped_name_is_forgotten() {
-        let (db, entry_id) = db_with_one_entry();
-        let candidates = quartz_only();
-        let named_sapphire = resolved(Some(named("Sapphire")), Some(9.0), None);
-        let first = catalogue_material(&db, entry_id, &named_sapphire, &[], &candidates, 1.544)
-            .unwrap()
-            .expect("resolves");
-        assert_eq!(first.name, "Sapphire");
-
-        let named_ruby = resolved(Some(named("Ruby")), None, None);
-        let second = catalogue_material(&db, entry_id, &named_ruby, &[], &candidates, 1.544)
-            .unwrap()
-            .expect("resolves");
-        assert_eq!(second.name, "Ruby");
-        assert_eq!(state(&db, entry_id).name.as_deref(), Some("Ruby"));
-        assert_eq!(state(&db, entry_id).girdle_mm, None);
-
-        let unnamed = resolved(Some(MaterialSelection::none()), None, None);
-        let third = catalogue_material(&db, entry_id, &unnamed, &[], &candidates, 1.544)
-            .unwrap()
-            .expect("the pick resolves");
-        assert_eq!(third.name, "Quartz");
-        assert_eq!(third.source, CatalogueMaterialSource::RefractiveIndex);
-        assert_eq!(
-            state(&db, entry_id).source,
-            PreviewMaterialSource::RefractiveIndex
-        );
-    }
-
-    /// `design_file_material` is the shared first rule, also the library detail view's.
-    #[test]
-    fn design_file_material_names_nothing_for_an_unnamed_or_unresolvable_selection() {
-        assert!(design_file_material(&MaterialSelection::none(), None, &[]).is_none());
-        assert!(design_file_material(&named("   "), None, &[]).is_none());
-        assert!(design_file_material(&named("Nowhere At All"), None, &[]).is_none());
-        let (name, material) = design_file_material(&named("Quartz"), None, &[]).unwrap();
-        assert_eq!(name, "Quartz");
-        assert_eq!(material.name, "Quartz");
-    }
-}
+mod tests;
+#[cfg(test)]
+mod untraceable_tests;

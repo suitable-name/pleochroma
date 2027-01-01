@@ -1,5 +1,5 @@
 //! Flags of the command-line trainer: the help text, the parser, the cross-flag checks and the
-//! [`RunConfig`] the flags ask for.
+//! [`crate::runner::RunConfig`] the flags ask for.
 //!
 //! A flag that is absent keeps the built-in value. Three settings resolve to the default of the
 //! chosen algorithm instead of one common value (mini-batch size, epoch count and label period);
@@ -8,138 +8,38 @@
 
 use pleochroma_ai::{
     model::{ModelTier, TrainingMode},
-    training::{ImitationConfig, LrSchedule},
+    training::ImitationConfig,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::{
     dataset::DEFAULT_MAX_TIERS_CAP,
     runner::{
-        self, Algorithm, DeviceChoice, EvalFidelity, MAX_WORKERS, ObjectiveSampling, RunConfig,
-        config::{bounded_schedule_for, default_workers, linear_schedule_for},
+        self, Algorithm, DeviceChoice, EvalFidelity, MAX_WORKERS, ObjectiveSampling,
+        config::default_workers,
     },
+    sampling::{CorpusScope, MaterialScope},
 };
 
-/// The text printed by `--help` and after a usage error.
-pub const HELP: &str = "\
-pleochroma-trainer-cli: training of the Pleochroma cut optimizer / retarget policies
+#[path = "cli_args_config.rs"]
+mod config;
 
-USAGE:
-    pleochroma-trainer-cli [OPTIONS]
+pub use config::build_config;
 
-OPTIONS:
-    --mode <optimizer|retarget>   Task to train (default: retarget)
-    --tier <s|m|l|xl|xxl>         Model size tier (default: m)
-    --device <cpu|gpu|wgpu|cuda|auto>  Compute backend; 'gpu'/'wgpu' selects WGPU, 'cuda' selects
-                                  native CUDA (requires --features cuda, no fallback), and 'auto'
-                                  tries WGPU then falls back to CPU with a warning (default: auto)
-    --algo <imitation|ppo>        Training algorithm: 'imitation' labels the states of its own
-                                  rollouts with finite differences and regresses the network onto
-                                  them; 'ppo' is the reinforcement-learning baseline
-                                  (default: imitation)
-    --iterations <N>              Total iterations of a new run (default: 100)
-    --workers <N>                 Parallel environments, 1-1024 (default: 3 x the core count)
-    --batch-size <N>              Environment steps per iteration, 16-4096 (default: 256)
-    --mini-batch <N>              Mini-batch size of both algorithms, 8-1024, not above the batch
-                                  size (default: 256 for imitation, 64 for PPO)
-    --epochs <N>                  Epochs per round (imitation, default: 2) or per iteration (PPO,
-                                  default: 4), 1-16; imitation uses epochs only with
-                                  --updates-per-round 0
-    --updates-per-round <N>       Imitation: optimizer updates per round, each on a mini-batch
-                                  drawn from the aggregate, so a round costs the same however full
-                                  the aggregate is; 0 = the old behaviour, --epochs full passes
-                                  over the whole aggregate, 0-100000 (default: 64)
-    --validation-designs <N>      Held-out designs in the fixed validation subset, 1-64 (default: 16)
-    --validation-every <N>        Validate every N iterations (and after the last), 1-1000
-                                  (default: 10)
-    --label-every <N>             Every N-th rollout sample is labelled with measured sensitivities
-                                  and oracle step, 0-64; 0 = no labels, which imitation refuses
-                                  (default: 2 for imitation; 0 for PPO, whose loss does not use them)
-    --label-h <X>                 Probe size of the labels in degrees, above 0
-                                  (default: the step limit)
-    --label-memory-mib <N>        Host replay payload budget in MiB (default: 512).
-    --label-capacity <N>          Maximum replay rows, 1-1000000 (default: 50000); also capped
-                                  by the host replay memory budget
-    --explore-std <X>             Exploration noise on the policy mean in imitation rollouts,
-                                  pre-squash units, 0 or more (default: 0.3)
-    --max-rejected-steps <N>      Imitation training: restart an episode after N consecutive
-                                  rejected steps; 0 disables this limit (default: 8).
-                                  Evaluation and PPO keep their normal episode limits.
-    --line-search <a,b,c>         Step scales tried in this order, each above 0; the first one
-                                  that improves the score is kept (default: 1,0.5,0.25)
-    --objectives <balanced|presets|mixed>
-                                  How episode objective weights are drawn: default weights, all
-                                  seven presets (including tone), or presets 70 % plus random
-                                  weights 30 % (default: mixed)
-    --same-material-frac <X>      Share of retarget episodes targeting their sampled source
-                                  material, 0 to 1 (default: 0.25; authored sources are preserved)
-    --imitation-lr <X>            Imitation peak learning rate, decayed linearly over the run's
-                                  updates: iterations x updates-per-round, or, with
-                                  --updates-per-round 0, the updates a full aggregate allows
-                                  (default: 3e-4)
-    --cosine-coeff <X>            Weight of bounded direction discrepancy, 0 or more
-                                  (default: 0.5)
-    --action-coeff <X>            Weight of moving/stationary balanced action Huber loss (default: 1)
-    --gain-coeff <X>              Weight of the gain-regression loss term, 0 or more
-                                  (default: 0.1)
-    --max-grad-norm <X>           Imitation: cap of the global gradient norm before each optimizer
-                                  step, above 0 (default: 1)
-    --weight-decay <X>            L2 weight decay of the shared Adam optimizer (applies to both
-                                  algorithms), 0 or more (default: 0 = off)
-    --lr-floor <X>                Floor of the learning-rate decay as a fraction of the peak rate,
-                                  from 0 to 1 (both algorithms; default: 0 = decays to zero; 0.1
-                                  keeps the late updates of a run alive)
-    --lr <X>                      PPO peak learning rate, decayed linearly toward --lr-floor
-                                  times the peak over the run
-                                  (default: the built-in PPO value, shown in the banner)
-    --max-step-deg <X>            Step limit per tier and step, in degrees, above 0
-                                  (default: the environment's own, shown in the banner)
-    --entropy-coeff <X>           PPO entropy bonus coefficient, 0 or more
-                                  (default: the built-in PPO value)
-    --seed <N>                    Seed of sampling, shuffling and initialisation (default: 42)
-    --max-tiers <N>               Skip designs with more tiers, 1-128 (default: 128)
-    --design-dir <PATH>           Load ASC and native PSDD files from this directory
-    --include-library            Also load the library when --design-dir is provided
-    --no-corpus                   Train on the first train design only
-    --no-spectrum                 Use one fixed target material instead of the whole spectrum
-    --target-material <NAME>      Fixed target with --no-spectrum (default: Diamond)
-    --eval-test                   Evaluate on the held-out test split at the end
-    --eval-fidelity <fast|full>   Optics used for --eval-test; full performs the tilt sweep and
-                                  skips the oracle pass (default: fast)
-    --train-fidelity <fast|full>  Scoring fidelity for training rollouts and teacher labels (default: fast)
-    --full-fidelity-frac <X>     Share of fast-mode episodes using Full tilt labels, 0 to 1
-                                  (default: 0; full mode always uses Full; Full evaluates 724 poses)
-    --validation-fidelity <fast|full>  Diagnostic rollout fidelity (default: fast). Best weights use the default Fast rollout and certified Full endpoint score.
-    --objective-sweep            Evaluate fixed held-out designs under all seven named presets (default: off)
-    --classical-baseline <N>     Also run public coordinate optimization per design; budget is nominal and one candidate pair may exceed it (1-4096; default: off)
-    --fixture                     Train on the built-in concave fixture instead of the library
-    --no-update-check             Do not ask GitHub for a newer release. Without it, a newer
-                                  release is named in one info line on standard error when the
-                                  run ends (never on standard output); the variable
-                                  PLEOCHROMA_NO_UPDATE_CHECK (any value) does the same
-    --resume <RUN>                Continue the latest complete recovery snapshot of RUN; restores
-                                  configuration and state. Only --device, --save-every,
-                                  --imitation-lr, --max-grad-norm and --relabel may be added; each
-                                  applied override is printed. --lr-floor and --weight-decay are
-                                  part of the recovery identity and can never override a resume
-    --relabel                     With --resume: accept a changed environment backend (CUDA
-                                  arithmetic or device); replay labels are cleared and relabelled.
-                                  Without it such a resume is refused
-    --warm-start <PATH>           Start a new run from model weights; configure the new run as
-                                  usual. Optimizer, replay, RNG and reward scale start fresh.
-    --save-stats <PATH>           Telemetry JSON output (default: training_stats.json)
-    --save-weights <PATH>         Model output and recovery name (default: <save-stats stem>.ckpt.json)
-    --save-every <N>              Save stats and a numbered checkpoint every N iterations; 0 disables
-                                  this cadence, but pre-validation recovery saves and final save remain (default: 10)
-    -h, --help                    Print this help
+#[path = "cli_args_dataset.rs"]
+mod dataset;
+pub use dataset::DatasetSource;
 
-The design library is found through the DIAGRAM_DB_PATH environment variable, or as
-facet_diagrams.sqlite in the working directory or up to three directories above it.
+#[cfg(test)]
+use {
+    crate::runner::{RunConfig, config::bounded_schedule_for},
+    config::imitation_schedule_for,
+    pleochroma_ai::training::LrSchedule,
+};
 
-Ctrl-C (SIGINT) or SIGTERM stops a run cleanly: the iteration in progress finishes and is
-committed, then the CLI exits with status 130 (continue with --resume). A second one exits at
-once; the last committed recovery stays valid.
-";
+#[path = "cli_args_help.rs"]
+mod help;
+pub use help::HELP;
 
 /// PPO mini-batch size when `--mini-batch` is absent (the runner's own default).
 const PPO_MINI_BATCH: usize = 64;
@@ -148,10 +48,6 @@ const PPO_EPOCHS: usize = 4;
 
 /// The parsed command line.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "mirrors the command line; corpus, spectrum, eval_test and fixture are independent switches"
-)]
 pub struct CliArgs {
     pub mode: TrainingMode,
     pub tier: ModelTier,
@@ -213,8 +109,8 @@ pub struct CliArgs {
     pub entropy_coeff: Option<f32>,
     pub seed: u64,
     pub max_tiers: usize,
-    pub corpus: bool,
-    pub spectrum: bool,
+    pub corpus: CorpusScope,
+    pub spectrum: MaterialScope,
     pub target_material: String,
     pub eval_test: bool,
     pub eval_fidelity: EvalFidelity,
@@ -223,10 +119,15 @@ pub struct CliArgs {
     pub validation_fidelity: EvalFidelity,
     pub objective_sweep: bool,
     pub classical_budget: Option<usize>,
-    pub fixture: bool,
-    pub design_dir: Option<String>,
-    pub include_library: bool,
+    #[serde(flatten)]
+    pub dataset: DatasetSource,
     pub resume: Option<String>,
+    #[serde(skip)]
+    pub recover_generation: Option<String>,
+    #[serde(skip)]
+    pub fork_stats: Option<String>,
+    #[serde(skip)]
+    pub fork_weights: Option<String>,
     /// Resume only: lets a changed environment backend relabel the replay. Applies to this
     /// invocation; not saved with the run.
     #[serde(default, skip_serializing)]
@@ -246,213 +147,11 @@ pub enum Parsed {
     Run(Box<CliArgs>),
 }
 
-fn parse_number<T: std::str::FromStr>(flag: &str, text: &str) -> Result<T, String> {
-    text.parse::<T>()
-        .map_err(|_| format!("{flag} expects a whole number, got '{text}'"))
-}
-
-fn parse_range(flag: &str, text: &str, lo: usize, hi: usize) -> Result<usize, String> {
-    let value: usize = parse_number(flag, text)?;
-    if (lo..=hi).contains(&value) {
-        Ok(value)
-    } else {
-        Err(format!("{flag} must be between {lo} and {hi}, got {value}"))
-    }
-}
-
-/// Parses a finite decimal number above 0 (or 0 or more with `allow_zero`).
-fn parse_decimal(flag: &str, text: &str, allow_zero: bool) -> Result<f64, String> {
-    let value: f64 = text
-        .parse()
-        .map_err(|_| format!("{flag} expects a number, got '{text}'"))?;
-    let in_range = value.is_finite()
-        && if allow_zero {
-            value >= 0.0
-        } else {
-            value > 0.0
-        };
-    if in_range {
-        Ok(value)
-    } else {
-        let bound = if allow_zero { "0 or more" } else { "above 0" };
-        Err(format!(
-            "{flag} must be a finite number {bound}, got '{text}'"
-        ))
-    }
-}
-
-/// [`parse_decimal`] narrowed to `f32`; a value that underflows to 0 or overflows is refused.
-fn parse_decimal_f32(flag: &str, text: &str, allow_zero: bool) -> Result<f32, String> {
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "narrowing is the point; the result is checked for overflow and underflow right below"
-    )]
-    let value = parse_decimal(flag, text, allow_zero)? as f32;
-    if value.is_finite() && (allow_zero || value > 0.0) {
-        Ok(value)
-    } else {
-        Err(format!(
-            "{flag} is out of range for a 32-bit number, got '{text}'"
-        ))
-    }
-}
-
-/// Parses a share between 0 and 1 (both included).
-fn parse_fraction(flag: &str, text: &str) -> Result<f32, String> {
-    let value = parse_decimal_f32(flag, text, true)?;
-    if value <= 1.0 {
-        Ok(value)
-    } else {
-        Err(format!("{flag} must be between 0 and 1, got '{text}'"))
-    }
-}
-
-/// Parses a comma-separated list of step scales, each a finite number above 0 (`1,0.5,0.25`).
-/// An empty list or an empty item (`1,`) is refused.
-fn parse_scales(flag: &str, text: &str) -> Result<Vec<f64>, String> {
-    text.split(',')
-        .map(|item| parse_decimal(flag, item.trim(), false))
-        .collect()
-}
-
-fn parse_mode(text: &str) -> Result<TrainingMode, String> {
-    match text {
-        "optimizer" => Ok(TrainingMode::Optimizer),
-        "retarget" => Ok(TrainingMode::Retarget),
-        other => Err(format!(
-            "--mode expects optimizer or retarget, got '{other}'"
-        )),
-    }
-}
-
-fn parse_device(text: &str) -> Result<DeviceChoice, String> {
-    match text {
-        "cpu" => Ok(DeviceChoice::Cpu),
-        "gpu" | "wgpu" => Ok(DeviceChoice::Gpu),
-        "cuda" => Ok(DeviceChoice::Cuda),
-        "auto" => Ok(DeviceChoice::Auto),
-        other => Err(format!(
-            "--device expects cpu, gpu/wgpu, cuda or auto, got '{other}'"
-        )),
-    }
-}
-
-fn parse_fidelity(text: &str) -> Result<EvalFidelity, String> {
-    match text {
-        "fast" => Ok(EvalFidelity::Fast),
-        "full" => Ok(EvalFidelity::Full),
-        other => Err(format!(
-            "--eval-fidelity expects fast or full, got '{other}'"
-        )),
-    }
-}
-
-/// The value following the flag at `*i`, advancing `*i` past it.
-fn take<'a>(args: &'a [String], i: &mut usize, flag: &str) -> Result<&'a str, String> {
-    *i += 1;
-    args.get(*i)
-        .map(String::as_str)
-        .ok_or_else(|| format!("{flag} expects a value"))
-}
+#[path = "cli_args_parse.rs"]
+mod parse;
+pub use parse::parse_args;
 
 impl CliArgs {
-    /// Handles the training-tuning flags; `Ok(false)` when `flag` is not one of them.
-    fn parse_tuning_flag(
-        &mut self,
-        flag: &str,
-        args: &[String],
-        i: &mut usize,
-    ) -> Result<bool, String> {
-        match flag {
-            "--validation-every" => {
-                self.validation_every = parse_range(flag, take(args, i, flag)?, 1, 1000)?;
-            }
-            "--lr" => {
-                self.learning_rate = Some(parse_decimal_f32(flag, take(args, i, flag)?, false)?);
-            }
-            "--max-step-deg" => {
-                self.max_step_deg = Some(parse_decimal(flag, take(args, i, flag)?, false)?);
-            }
-            "--entropy-coeff" => {
-                self.entropy_coeff = Some(parse_decimal_f32(flag, take(args, i, flag)?, true)?);
-            }
-            _ => return Ok(false),
-        }
-        Ok(true)
-    }
-
-    /// Handles the algorithm flags (algorithm, labels, exploration, objectives, imitation loss);
-    /// `Ok(false)` when `flag` is not one of them.
-    fn parse_algorithm_flag(
-        &mut self,
-        flag: &str,
-        args: &[String],
-        i: &mut usize,
-    ) -> Result<bool, String> {
-        match flag {
-            "--algo" => {
-                let text = take(args, i, flag)?;
-                self.algo = Algorithm::parse(text)
-                    .ok_or_else(|| format!("--algo expects imitation or ppo, got '{text}'"))?;
-            }
-            "--label-every" => {
-                self.label_every = Some(parse_range(flag, take(args, i, flag)?, 0, 64)?);
-            }
-            "--label-h" => {
-                self.label_h_deg = Some(parse_decimal(flag, take(args, i, flag)?, false)?);
-            }
-            "--label-memory-mib" => {
-                self.label_memory_mib =
-                    Some(parse_range(flag, take(args, i, flag)?, 1, 1_048_576)?);
-            }
-            "--label-capacity" => {
-                self.label_capacity = Some(parse_range(flag, take(args, i, flag)?, 1, 1_000_000)?);
-            }
-            "--explore-std" => {
-                self.explore_std = Some(parse_decimal_f32(flag, take(args, i, flag)?, true)?);
-            }
-            "--max-rejected-steps" => {
-                self.max_rejected_steps =
-                    Some(parse_range(flag, take(args, i, flag)?, 0, 100_000)?);
-            }
-            "--line-search" => {
-                self.line_search = Some(parse_scales(flag, take(args, i, flag)?)?);
-            }
-            "--objectives" => {
-                let text = take(args, i, flag)?;
-                self.objectives = ObjectiveSampling::parse(text).ok_or_else(|| {
-                    format!("--objectives expects balanced, presets or mixed, got '{text}'")
-                })?;
-            }
-            "--same-material-frac" => {
-                self.same_material_frac = Some(parse_fraction(flag, take(args, i, flag)?)?);
-            }
-            "--imitation-lr" => {
-                self.imitation_lr = Some(parse_decimal_f32(flag, take(args, i, flag)?, false)?);
-            }
-            "--cosine-coeff" => {
-                self.cosine_coeff = Some(parse_decimal_f32(flag, take(args, i, flag)?, true)?);
-            }
-            "--action-coeff" => {
-                self.action_coeff = Some(parse_decimal_f32(flag, take(args, i, flag)?, true)?);
-            }
-            "--gain-coeff" => {
-                self.gain_coeff = Some(parse_decimal_f32(flag, take(args, i, flag)?, true)?);
-            }
-            "--max-grad-norm" => {
-                self.max_grad_norm = Some(parse_decimal_f32(flag, take(args, i, flag)?, false)?);
-            }
-            "--weight-decay" => {
-                self.weight_decay = Some(parse_decimal_f32(flag, take(args, i, flag)?, true)?);
-            }
-            "--lr-floor" => {
-                self.lr_floor = Some(parse_fraction(flag, take(args, i, flag)?)?);
-            }
-            _ => return Ok(false),
-        }
-        Ok(true)
-    }
-
     /// The documented defaults of every flag.
     fn defaults() -> Self {
         Self {
@@ -489,8 +188,8 @@ impl CliArgs {
             entropy_coeff: None,
             seed: 42,
             max_tiers: DEFAULT_MAX_TIERS_CAP,
-            corpus: true,
-            spectrum: true,
+            corpus: CorpusScope::All,
+            spectrum: MaterialScope::Spectrum,
             target_material: "Diamond".to_owned(),
             eval_test: false,
             eval_fidelity: EvalFidelity::Fast,
@@ -499,10 +198,11 @@ impl CliArgs {
             validation_fidelity: EvalFidelity::Fast,
             objective_sweep: false,
             classical_budget: None,
-            fixture: false,
-            design_dir: None,
-            include_library: false,
+            dataset: DatasetSource::Library,
             resume: None,
+            recover_generation: None,
+            fork_stats: None,
+            fork_weights: None,
             relabel: false,
             warm_start: None,
             stats_path: "training_stats.json".to_owned(),
@@ -531,19 +231,21 @@ impl CliArgs {
 
     /// Checks that span several flags, after every flag was read.
     pub(super) fn validate(&self) -> Result<(), String> {
+        if self.resume.is_none()
+            && (self.recover_generation.is_some()
+                || self.fork_stats.is_some()
+                || self.fork_weights.is_some())
+        {
+            return Err("recovery selection and fork destinations require --resume".into());
+        }
+        if self.fork_stats.is_some() != self.fork_weights.is_some() {
+            return Err("a fork requires both --fork-stats and --fork-weights".into());
+        }
         if self.resume.is_some() && self.warm_start.is_some() {
             return Err("--resume and --warm-start are mutually exclusive".into());
         }
         if self.relabel && self.resume.is_none() {
             return Err("--relabel applies only to --resume".into());
-        }
-        if self.fixture && (self.design_dir.is_some() || self.include_library) {
-            return Err(
-                "--fixture cannot be combined with --design-dir or --include-library".into(),
-            );
-        }
-        if self.include_library && self.design_dir.is_none() {
-            return Err("--include-library requires --design-dir".into());
         }
         // A PPO mini-batch always has to fit the rollout. The imitation mini-batch draws from
         // the aggregate, which outgrows the rollout, so only an explicit flag is checked there.
@@ -602,243 +304,6 @@ impl CliArgs {
         }
         notes
     }
-}
-
-/// Parses the command line (without the program name).
-///
-/// # Errors
-///
-/// A message naming the offending flag for an unknown argument, a missing or malformed value, a
-/// value outside its range, or a combination of flags that cannot work together.
-pub fn parse_args(args: &[String]) -> Result<Parsed, String> {
-    let mut parsed = CliArgs::defaults();
-
-    let mut i = 0;
-    while i < args.len() {
-        let flag = args[i].as_str();
-        match flag {
-            "-h" | "--help" => return Ok(Parsed::Help),
-            "--mode" => parsed.mode = parse_mode(take(args, &mut i, flag)?)?,
-            "--tier" => {
-                let text = take(args, &mut i, flag)?;
-                parsed.tier = ModelTier::from_str_loose(text)
-                    .ok_or_else(|| format!("--tier expects s, m, l, xl or xxl, got '{text}'"))?;
-            }
-            "--device" => parsed.device = parse_device(take(args, &mut i, flag)?)?,
-            "--iterations" => {
-                parsed.iterations = parse_range(flag, take(args, &mut i, flag)?, 1, usize::MAX)?;
-            }
-            "--workers" => {
-                parsed.workers = parse_range(flag, take(args, &mut i, flag)?, 1, MAX_WORKERS)?;
-            }
-            "--batch-size" => {
-                parsed.batch_size = parse_range(flag, take(args, &mut i, flag)?, 16, 4096)?;
-            }
-            "--mini-batch" => {
-                parsed.mini_batch = Some(parse_range(flag, take(args, &mut i, flag)?, 8, 1024)?);
-            }
-            "--epochs" => {
-                parsed.epochs = Some(parse_range(flag, take(args, &mut i, flag)?, 1, 16)?);
-            }
-            "--updates-per-round" => {
-                parsed.updates_per_round =
-                    Some(parse_range(flag, take(args, &mut i, flag)?, 0, 100_000)?);
-            }
-            "--validation-designs" => {
-                parsed.validation_designs = parse_range(flag, take(args, &mut i, flag)?, 1, 64)?;
-            }
-            "--seed" => parsed.seed = parse_number(flag, take(args, &mut i, flag)?)?,
-            "--max-tiers" => {
-                parsed.max_tiers = parse_range(
-                    flag,
-                    take(args, &mut i, flag)?,
-                    1,
-                    pleochroma_ai::training::MAX_TIERS_LIMIT,
-                )?;
-            }
-            "--design-dir" => parsed.design_dir = Some(take(args, &mut i, flag)?.to_owned()),
-            "--include-library" => parsed.include_library = true,
-            "--full-fidelity-frac" => {
-                parsed.full_fidelity_frac =
-                    parse_decimal_f32(flag, take(args, &mut i, flag)?, true)?;
-                if !(0.0..=1.0).contains(&parsed.full_fidelity_frac) {
-                    return Err("--full-fidelity-frac must lie in 0..=1".into());
-                }
-            }
-            "--no-corpus" => parsed.corpus = false,
-            "--no-spectrum" => parsed.spectrum = false,
-            "--eval-test" => parsed.eval_test = true,
-            "--fixture" => parsed.fixture = true,
-            "--eval-fidelity" => parsed.eval_fidelity = parse_fidelity(take(args, &mut i, flag)?)?,
-            "--train-fidelity" => {
-                parsed.train_fidelity = parse_fidelity(take(args, &mut i, flag)?)?;
-            }
-            "--validation-fidelity" => {
-                parsed.validation_fidelity = parse_fidelity(take(args, &mut i, flag)?)?;
-            }
-            "--objective-sweep" => parsed.objective_sweep = true,
-            "--classical-baseline" => {
-                parsed.classical_budget =
-                    Some(parse_range(flag, take(args, &mut i, flag)?, 1, 4096)?);
-            }
-            "--target-material" => {
-                take(args, &mut i, flag)?.clone_into(&mut parsed.target_material);
-            }
-            "--resume" => parsed.resume = Some(take(args, &mut i, flag)?.to_owned()),
-            "--relabel" => parsed.relabel = true,
-            "--warm-start" => parsed.warm_start = Some(take(args, &mut i, flag)?.to_owned()),
-            "--save-stats" => take(args, &mut i, flag)?.clone_into(&mut parsed.stats_path),
-            "--save-weights" => parsed.weights_path = Some(take(args, &mut i, flag)?.to_owned()),
-            "--save-every" => {
-                parsed.save_every = parse_range(flag, take(args, &mut i, flag)?, 0, 1_000_000)?;
-            }
-            other => {
-                if !parsed.parse_tuning_flag(other, args, &mut i)?
-                    && !parsed.parse_algorithm_flag(other, args, &mut i)?
-                {
-                    return Err(format!("unknown argument '{other}'"));
-                }
-            }
-        }
-        i += 1;
-    }
-    parsed.validate()?;
-    Ok(Parsed::Run(Box::new(parsed)))
-}
-
-/// The linear learning-rate decay of an imitation run of `iterations` rounds: one optimizer step
-/// per mini-batch, `epochs` passes per round over the aggregate. The aggregate holds at most
-/// `label_capacity` states, so `iterations * epochs * ceil(label_capacity / mini_batch)` is an
-/// upper bound of the updates a run can take. While the aggregate is smaller than its capacity
-/// (short runs, a sparse label rule) fewer steps happen and the rate ends above zero.
-fn imitation_schedule_for(
-    iterations: usize,
-    label_capacity: usize,
-    mini_batch: usize,
-    epochs: usize,
-) -> LrSchedule {
-    linear_schedule_for(iterations, label_capacity, mini_batch, epochs)
-}
-
-/// Applies the PPO flags. The PPO mini-batch is capped at the rollout size so that the unused
-/// default of an imitation run on a small `--batch-size` cannot fail the PPO validation.
-fn apply_ppo(config: &mut RunConfig, args: &CliArgs) {
-    config.ppo.mini_batch_size = args.mini_batch_for(Algorithm::Ppo).min(args.batch_size);
-    config.ppo.epochs_per_batch = args.epochs_for(Algorithm::Ppo);
-    if let Some(lr) = args.learning_rate {
-        config.ppo.learning_rate = lr;
-    }
-    if let Some(coeff) = args.entropy_coeff {
-        config.ppo.entropy_coeff = coeff;
-    }
-    // The Adam optimizer is shared by both algorithms, so the decay is applied here for both.
-    if let Some(decay) = args.weight_decay {
-        config.ppo.weight_decay = decay;
-    }
-    if let Some(floor) = args.lr_floor {
-        config.ppo.lr_floor = floor;
-    }
-    config.ppo.lr_schedule = linear_schedule_for(
-        args.iterations,
-        args.batch_size,
-        config.ppo.mini_batch_size,
-        config.ppo.epochs_per_batch,
-    );
-}
-
-/// Applies the imitation flags and the learning-rate decay bound of [`imitation_schedule_for`].
-fn apply_imitation(config: &mut RunConfig, args: &CliArgs) {
-    let imitation = &mut config.imitation;
-    imitation.mini_batch_size = args.mini_batch_for(Algorithm::Imitation);
-    imitation.epochs_per_round = args.epochs_for(Algorithm::Imitation);
-    if let Some(lr) = args.imitation_lr {
-        imitation.learning_rate = lr;
-    }
-    if let Some(coeff) = args.cosine_coeff {
-        imitation.cosine_coeff = coeff;
-    }
-    if let Some(coeff) = args.action_coeff {
-        imitation.action_coeff = coeff;
-    }
-    if let Some(coeff) = args.gain_coeff {
-        imitation.gain_coeff = coeff;
-    }
-    if let Some(norm) = args.max_grad_norm {
-        imitation.max_grad_norm = norm;
-    }
-    if let Some(floor) = args.lr_floor {
-        imitation.lr_floor = floor;
-    }
-    if let Some(updates) = args.updates_per_round {
-        imitation.updates_per_round = updates;
-    }
-    imitation.lr_schedule = if imitation.updates_per_round > 0 {
-        bounded_schedule_for(args.iterations, imitation.updates_per_round)
-    } else {
-        imitation_schedule_for(
-            args.iterations,
-            config.label_capacity,
-            imitation.mini_batch_size,
-            imitation.epochs_per_round,
-        )
-    };
-}
-
-/// The run configuration the flags ask for.
-///
-/// The learning rate decays linearly to zero over the requested iterations; a flag that is not
-/// given keeps the built-in value, and the mini-batch size, the epoch count and the label period
-/// resolve to the default of the chosen algorithm.
-#[must_use]
-pub fn build_config(args: &CliArgs) -> RunConfig {
-    let mut config = RunConfig::new(args.mode, args.tier);
-    config.device = args.device;
-    config.workers = args.workers;
-    config.rollout_size = args.batch_size;
-    config.corpus_mode = args.corpus;
-    config.universal_spectrum = args.spectrum;
-    config.fixed_target.clone_from(&args.target_material);
-    config.seed = args.seed;
-    config.validation_designs = args.validation_designs;
-    config.validation_every = args.validation_every;
-    config.max_step_deg = args.max_step_deg;
-    config.train_fidelity = match args.train_fidelity {
-        EvalFidelity::Fast => pleochroma_cut_core::ObjectiveFidelity::Fast,
-        EvalFidelity::Full => pleochroma_cut_core::ObjectiveFidelity::Full,
-    };
-    config.validation_fidelity = args.validation_fidelity;
-    config.full_fidelity_frac = args.full_fidelity_frac;
-    config.objective_sweep = args.objective_sweep;
-    config.classical_budget = args.classical_budget;
-    config.algo = args.algo;
-    config.objectives = args.objectives;
-    // PPO ignores the labels in its loss, so it only pays for them when asked to.
-    config.label_every = args.label_every.unwrap_or(match args.algo {
-        Algorithm::Imitation => config.label_every,
-        Algorithm::Ppo => 0,
-    });
-    config.label_h_deg = args.label_h_deg;
-    if let Some(memory) = args.label_memory_mib {
-        config.label_memory_mib = memory;
-    }
-    if let Some(capacity) = args.label_capacity {
-        config.label_capacity = capacity;
-    }
-    if let Some(std) = args.explore_std {
-        config.explore_std = std;
-    }
-    if let Some(limit) = args.max_rejected_steps {
-        config.max_rejected_steps = limit;
-    }
-    if let Some(scales) = &args.line_search {
-        config.line_search.clone_from(scales);
-    }
-    if let Some(frac) = args.same_material_frac {
-        config.same_material_frac = frac;
-    }
-    apply_ppo(&mut config, args);
-    apply_imitation(&mut config, args);
-    config
 }
 
 #[cfg(test)]

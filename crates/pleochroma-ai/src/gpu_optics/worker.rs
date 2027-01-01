@@ -1,6 +1,7 @@
 //! One persistent CUDA owner with a bounded cross-candidate microbatch queue.
 use super::{
     OpticalDiagnostics, OpticalError, ScoredOptics,
+    collection::{self, Request},
     diagnostics::Counters,
     fan::{FanGeometry, StoneExtent},
     runtime::CudaState,
@@ -36,11 +37,20 @@ pub(super) struct Candidate {
     pub fidelity: ObjectiveFidelity,
     pub preset: LightingPreset,
     pub cancel: Arc<AtomicBool>,
+    pub scope: Option<Arc<AtomicBool>>,
     pub fan: FanGeometry,
     admitted: Instant,
     reply: SyncSender<Result<ScoredOptics, OpticalError>>,
 }
 impl Candidate {
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+            || self
+                .scope
+                .as_ref()
+                .is_some_and(|scope| scope.load(Ordering::Relaxed))
+    }
+
     pub fn stone(&self) -> FinishedStone<'_> {
         FinishedStone::new(
             StoneGeometry {
@@ -59,7 +69,11 @@ pub(super) struct Worker {
 }
 impl Worker {
     pub fn new(device_ordinal: usize, max_poses: usize) -> Result<Self, OpticalError> {
-        let counters = Arc::new(Counters::default());
+        let coalesce_setting = std::env::var("PLEOCHROMA_AI_OPTICS_COALESCE_US").ok();
+        let counters = Arc::new(Counters {
+            coalesce_window_micros: collection::coalesce_micros(coalesce_setting.as_deref()),
+            ..Counters::default()
+        });
         let state = CudaState::new(device_ordinal, max_poses, Arc::clone(&counters))?;
         let queue_capacity = counters.capacity.get().map_or(16, |c| c.queue_capacity);
         let (sender, receiver) = mpsc::sync_channel(queue_capacity);
@@ -119,10 +133,17 @@ impl Worker {
         if let Some(reason) = self.counters.error() {
             return Err(OpticalError::Runtime(reason));
         }
+        let geometry = stone.geometry();
         let fan = extent.map_or_else(
-            || FanGeometry::for_planes(stone.geom.planes),
+            || FanGeometry::for_planes(geometry.planes),
             FanGeometry::from_extent,
         );
+        if !fan.is_finite() {
+            return Err(OpticalError::InvalidInput(
+                "unrepresentable optical fan extent".into(),
+            ));
+        }
+        super::prepare::validate_packed_material(material, fan)?;
         let (reply, receive) = mpsc::sync_channel(1);
         let cancel = Arc::new(AtomicBool::new(false));
         let mut work = OpticalWork::new(
@@ -131,18 +152,19 @@ impl Worker {
             Arc::clone(&self.counters.error),
         );
         work.request = Some(Candidate {
-            planes: stone.geom.planes.to_vec(),
-            tools: stone.geom.tools.to_vec(),
+            planes: geometry.planes.to_vec(),
+            tools: geometry.tools.to_vec(),
             finishes: stone
-                .finishes
+                .finishes()
                 .iter()
-                .take(stone.geom.planes.len() + stone.geom.tools.len())
+                .take(geometry.planes.len() + geometry.tools.len())
                 .copied()
                 .collect(),
             material: material.clone(),
             fidelity,
             preset,
             cancel,
+            scope: None,
             reply,
             fan,
             admitted: Instant::now(),
@@ -151,20 +173,27 @@ impl Worker {
     }
 
     pub fn try_submit(&self, work: &mut OpticalWork) -> Result<bool, OpticalError> {
-        if let Some(reason) = self.counters.error() {
-            return Err(OpticalError::Runtime(reason));
-        }
         let Some(candidate) = work.request.as_ref() else {
             return Ok(true);
         };
-        if candidate.cancel.load(Ordering::Relaxed) {
+        let sender = self.sender.as_ref().ok_or_else(|| self.disconnected())?;
+        // Serialize admission with the first fatal error. Once failure is latched,
+        // queue draining can reply to all admitted requests without a late arrival.
+        let error = self
+            .counters
+            .error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(reason) = error.as_ref() {
+            return Err(OpticalError::Runtime(reason.clone()));
+        }
+        if candidate.is_cancelled() {
             return Err(OpticalError::Cancelled);
         }
-        let sender = self.sender.as_ref().ok_or_else(|| self.disconnected())?;
-        // `admitted` is stamped once at `prepare`; re-stamping here would exclude the
-        // backpressure time of every re-queue from the queue-wait telemetry.
         self.counters.queued.fetch_add(1, Ordering::Relaxed);
-        match super::submission::try_admit(sender, &mut work.request) {
+        let admitted = super::submission::try_admit(sender, &mut work.request);
+        drop(error);
+        match admitted {
             Ok(true) => Ok(true),
             Ok(false) => {
                 self.counters.dequeue(1);
@@ -219,39 +248,18 @@ impl Drop for Worker {
     }
 }
 
-/// Default coalescing window (microseconds) for a second Fast candidate once a batch holds one.
-///
-/// The trainer submits candidates mostly one at a time, so most arrivals are isolated. A short wait
-/// for an imminent second request turns a size-1 kernel launch into a real batch. The window is
-/// small and configurable so it can be disabled when latency matters more than batching.
-const DEFAULT_COALESCE_MICROS: u64 = 250;
-/// Hard ceiling of the coalescing window; a longer wait only adds latency to every batch.
-const MAX_COALESCE_MICROS: u64 = 10_000;
-
-/// Bounded coalescing window in microseconds, from `PLEOCHROMA_AI_OPTICS_COALESCE_US`
-/// (default 250, `0` disables the wait). Values above the ceiling are clamped.
-fn coalesce_micros() -> u64 {
-    std::env::var("PLEOCHROMA_AI_OPTICS_COALESCE_US")
-        .ok()
-        .and_then(|value| value.trim().parse::<u64>().ok())
-        .map_or(DEFAULT_COALESCE_MICROS, |value| {
-            value.min(MAX_COALESCE_MICROS)
-        })
-}
-
 fn run(mut state: CudaState, receiver: &Receiver<Candidate>, counters: &Counters) {
     let fast_candidates = counters
         .capacity
         .get()
         .map_or(16, |c| c.max_fast_candidates);
-    let coalesce = coalesce_micros();
     let mut pending = VecDeque::new();
     loop {
         let first = match pending.pop_front().or_else(|| receiver.recv().ok()) {
             Some(first) => first,
             None => return,
         };
-        if first.cancel.load(Ordering::Relaxed) {
+        if first.is_cancelled() {
             counters.dequeue(1);
             counters.completed.fetch_add(1, Ordering::Relaxed);
             let _ = first.reply.send(Err(OpticalError::Cancelled));
@@ -259,6 +267,7 @@ fn run(mut state: CudaState, receiver: &Receiver<Candidate>, counters: &Counters
         }
         if matches!(first.fidelity, ObjectiveFidelity::Full) {
             if evaluate_full(&mut state, first, counters) {
+                reply_to_abandoned(receiver, pending, counters);
                 return;
             }
             continue;
@@ -268,62 +277,106 @@ fn run(mut state: CudaState, receiver: &Receiver<Candidate>, counters: &Counters
             receiver,
             &mut pending,
             fast_candidates,
-            coalesce,
+            counters.coalesce_window_micros,
             counters,
         );
-        counters.dequeue(batch.len());
-        counters.active.store(batch.len(), Ordering::Relaxed);
-        counters.batches.fetch_add(1, Ordering::Relaxed);
-        counters
-            .batch_candidates
-            .fetch_add(batch.len() as u64, Ordering::Relaxed);
-        counters.max_batch.fetch_max(batch.len(), Ordering::Relaxed);
-        let service_start = Instant::now();
-        let result = state.evaluate_fast_batch(&batch);
-        counters.service_micros.fetch_add(
-            u64::try_from(service_start.elapsed().as_micros()).unwrap_or(u64::MAX),
-            Ordering::Relaxed,
-        );
-        counters
-            .completed
-            .fetch_add(batch.len() as u64, Ordering::Relaxed);
-        counters.active.store(0, Ordering::Relaxed);
-        match result {
-            Ok(results) => {
-                if results.len() != batch.len() {
-                    let error = OpticalError::Runtime(
-                        "CUDA optical batch returned a mismatched request count".into(),
-                    );
-                    counters.fail(error.to_string());
-                    for candidate in batch {
-                        let _ = candidate.reply.send(Err(error.clone()));
-                    }
-                    return;
-                }
-                for (candidate, score) in batch.into_iter().zip(results) {
-                    let result = if candidate.cancel.load(Ordering::Relaxed) {
-                        Err(OpticalError::Cancelled)
-                    } else {
-                        Ok(score)
-                    };
-                    let _ = candidate.reply.send(result);
-                }
-            }
-            Err(error) => {
-                counters.fail(error.to_string());
-                for candidate in batch {
-                    let _ = candidate.reply.send(Err(error.clone()));
-                }
-                return;
-            }
+        if evaluate_fast(&mut state, batch, counters) {
+            reply_to_abandoned(receiver, pending, counters);
+            return;
         }
     }
 }
 
-/// Collects queued Fast requests into one batch and accounts for collection and queue time.
-///
-/// Never blocks beyond the `coalesce_micros` window and never waits for a full batch. A
-/// Full-fidelity request is parked in `pending` for the next iteration, since Full runs alone.
+fn reply_to_abandoned(
+    receiver: &Receiver<Candidate>,
+    pending: VecDeque<Candidate>,
+    counters: &Counters,
+) {
+    let reason = counters
+        .error()
+        .unwrap_or_else(|| "native CUDA optical worker stopped".into());
+    for candidate in pending.into_iter().chain(receiver.try_iter()) {
+        counters.dequeue(1);
+        counters.completed.fetch_add(1, Ordering::Relaxed);
+        let error = if candidate.is_cancelled() {
+            OpticalError::Cancelled
+        } else {
+            OpticalError::Runtime(reason.clone())
+        };
+        let _ = candidate.reply.send(Err(error));
+    }
+}
+
+fn evaluate_fast(state: &mut CudaState, batch: Vec<Candidate>, counters: &Counters) -> bool {
+    counters.dequeue(batch.len());
+    let batch: Vec<_> = batch
+        .into_iter()
+        .filter_map(|candidate| {
+            if candidate.is_cancelled() {
+                counters.completed.fetch_add(1, Ordering::Relaxed);
+                let _ = candidate.reply.send(Err(OpticalError::Cancelled));
+                None
+            } else {
+                Some(candidate)
+            }
+        })
+        .collect();
+    if batch.is_empty() {
+        return false;
+    }
+    counters.active.store(batch.len(), Ordering::Relaxed);
+    counters.batches.fetch_add(1, Ordering::Relaxed);
+    counters
+        .batch_candidates
+        .fetch_add(batch.len() as u64, Ordering::Relaxed);
+    counters.max_batch.fetch_max(batch.len(), Ordering::Relaxed);
+    let service_start = Instant::now();
+    let result = state.evaluate_fast_batch(&batch);
+    counters.service_micros.fetch_add(
+        u64::try_from(service_start.elapsed().as_micros()).unwrap_or(u64::MAX),
+        Ordering::Relaxed,
+    );
+    counters
+        .completed
+        .fetch_add(batch.len() as u64, Ordering::Relaxed);
+    counters.active.store(0, Ordering::Relaxed);
+    match result {
+        Ok(results) => {
+            if results.len() != batch.len() {
+                let error = OpticalError::Runtime(
+                    "CUDA optical batch returned a mismatched request count".into(),
+                );
+                counters.fail(error.to_string());
+                for candidate in batch {
+                    let _ = candidate.reply.send(Err(error.clone()));
+                }
+                return true;
+            }
+            for (candidate, score) in batch.into_iter().zip(results) {
+                let result = if candidate.is_cancelled() {
+                    Err(OpticalError::Cancelled)
+                } else {
+                    Ok(score)
+                };
+                let _ = candidate.reply.send(result);
+            }
+        }
+        Err(error) => {
+            let fatal = error.is_service_failure();
+            if fatal {
+                counters.fail(error.to_string());
+            }
+            for candidate in batch {
+                let _ = candidate.reply.send(Err(error.clone()));
+            }
+            return fatal;
+        }
+    }
+
+    false
+}
+
+/// Collect a bounded Fast batch, preserving the next live Full request for the next iteration.
 fn collect_fast_batch(
     first: Candidate,
     receiver: &Receiver<Candidate>,
@@ -332,43 +385,36 @@ fn collect_fast_batch(
     coalesce_us: u64,
     counters: &Counters,
 ) -> Vec<Candidate> {
-    let mut batch = vec![first];
-    let collection_start = Instant::now();
-    let deadline = collection_start + Duration::from_micros(coalesce_us);
-    // Bound inspected requests too: a flood of cancelled work must not delay the first live
-    // candidate indefinitely.
-    let mut inspected = 0usize;
-    loop {
-        if batch.len() >= fast_candidates || inspected >= fast_candidates {
-            break;
-        }
-        let next = match receiver.try_recv() {
-            Ok(next) => next,
-            Err(mpsc::TryRecvError::Empty) => {
-                if Instant::now() >= deadline {
-                    break;
-                }
-                std::thread::sleep(Duration::from_micros(50));
-                continue;
+    let (batch, timing) = collection::collect_fast(
+        first,
+        pending,
+        fast_candidates,
+        Duration::from_micros(coalesce_us),
+        Instant::now,
+        |timeout| collection::receive(receiver, timeout),
+        |candidate| {
+            if candidate.is_cancelled() {
+                counters.dequeue(1);
+                counters.completed.fetch_add(1, Ordering::Relaxed);
+                let _ = candidate.reply.send(Err(OpticalError::Cancelled));
+                Request::Cancelled
+            } else if matches!(candidate.fidelity, ObjectiveFidelity::Fast) {
+                Request::Fast(candidate)
+            } else {
+                Request::Full(candidate)
             }
-            Err(mpsc::TryRecvError::Disconnected) => break,
-        };
-        inspected += 1;
-        if next.cancel.load(Ordering::Relaxed) {
-            counters.dequeue(1);
-            counters.completed.fetch_add(1, Ordering::Relaxed);
-            let _ = next.reply.send(Err(OpticalError::Cancelled));
-        } else if matches!(next.fidelity, ObjectiveFidelity::Fast) {
-            batch.push(next);
-        } else {
-            pending.push_back(next);
-            break;
-        }
-    }
-    counters.collection_micros.fetch_add(
-        u64::try_from(collection_start.elapsed().as_micros()).unwrap_or(u64::MAX),
-        Ordering::Relaxed,
+        },
     );
+    let micros = |duration: Duration| u64::try_from(duration.as_micros()).unwrap_or(u64::MAX);
+    counters
+        .collection_micros
+        .fetch_add(micros(timing.elapsed), Ordering::Relaxed);
+    counters
+        .coalesce_wait_micros
+        .fetch_add(micros(timing.waited), Ordering::Relaxed);
+    counters
+        .coalesce_overshoot_micros
+        .fetch_add(micros(timing.overshoot), Ordering::Relaxed);
     let service_ready = Instant::now();
     for candidate in &batch {
         counters.queue_micros.fetch_add(
@@ -393,7 +439,7 @@ fn evaluate_full(state: &mut CudaState, request: Candidate, counters: &Counters)
         &request.material,
         request.fidelity,
         request.preset,
-        &request.cancel,
+        &|| request.is_cancelled(),
         request.fan,
     );
     counters.service_micros.fetch_add(
@@ -405,7 +451,7 @@ fn evaluate_full(state: &mut CudaState, request: Candidate, counters: &Counters)
     let fatal = result
         .as_ref()
         .err()
-        .filter(|e| !matches!(e, OpticalError::Cancelled));
+        .filter(|error| error.is_service_failure());
     if let Some(error) = fatal {
         counters.fail(error.to_string());
     }
@@ -414,6 +460,9 @@ fn evaluate_full(state: &mut CudaState, request: Candidate, counters: &Counters)
     fatal
 }
 
+#[cfg(test)]
+#[path = "worker_batch_tests.rs"]
+mod batch_tests;
 #[cfg(test)]
 #[path = "worker_submission_tests.rs"]
 mod submission_tests;

@@ -1,0 +1,14 @@
+export struct MessageRow { id: int, kind: string, text: string }
+
+export global MessageModel {
+    in property <[MessageRow]> rows: [];
+    in property <int> more: 0;
+    // The newest message, for the window title area and tests.
+    in-out property <string> text: "";
+    in-out property <string> kind: "info";
+    in-out property <bool> visible: false;
+    in property <int> window_id: 0;
+    callback drawn(int);
+    callback dismiss(int);
+    callback dismiss_newest();
+}

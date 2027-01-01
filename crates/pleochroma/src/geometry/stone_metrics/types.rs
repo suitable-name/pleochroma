@@ -6,6 +6,8 @@
 //! against ([`ExternalProportions`]), and the mesh-building outcome
 //! ([`SolidStatus`], [`SolidMesh`]).
 
+use crate::observation::{Observation, ObservationCoverage, ObservationReason, ObservationStatus};
+
 use glam::DVec3;
 
 /// Everything [`measure_solid`](super::measure_solid) reports about one solid.
@@ -45,6 +47,9 @@ pub struct SolidMetrics {
     pub vertex_count: usize,
 }
 
+/// A printed figure at or below this is no figure: [`ExternalProportions`] skips it.
+const MIN_PRINTED_FIGURE: f64 = 1e-9;
+
 /// A design's printed proportion figures, as scraped into `diagram_details`.
 ///
 /// Columns `volume`, `lw_ratio`, `cw_ratio`, `pw_ratio`, `hw_ratio`: the
@@ -69,36 +74,107 @@ pub struct ExternalProportions {
 }
 
 impl ExternalProportions {
-    /// Mean relative deviation of `metrics` from the printed figures, over
-    /// every figure both sides have (axis width convention -- see the type
-    /// docs). `None` when nothing overlaps.
+    const fn figures(&self) -> [Option<f64>; 5] {
+        [self.vol_w3, self.lw, self.cw, self.pw, self.hw]
+    }
+
+    /// Whether at least one usable printed figure is available for comparison.
+    #[must_use]
+    pub fn has_printed_figure(&self) -> bool {
+        self.figures().into_iter().flatten().any(usable_target)
+    }
+
+    pub(crate) fn expected_score_samples(&self) -> usize {
+        self.figures().into_iter().flatten().count()
+    }
+
+    pub(crate) fn can_verify(&self) -> bool {
+        self.has_printed_figure() && self.figures().into_iter().flatten().all(usable_target)
+    }
+
+    /// Mean relative deviation when every supplied figure can be compared.
+    ///
+    /// Use [`Self::combined_deviation_observed`] for the coverage and estimated overlap.
     #[must_use]
     pub fn combined_deviation(&self, metrics: &SolidMetrics) -> Option<f64> {
-        let w = metrics.width_axis;
-        if w < 1e-9 {
-            return None;
-        }
-        let mut sum = 0.0_f64;
-        let mut count = 0_usize;
-        let mut add = |target: Option<f64>, measured: Option<f64>| {
-            if let (Some(t), Some(v)) = (target, measured)
-                && t > 1e-9
-            {
-                sum += (v - t).abs() / t;
-                count += 1;
-            }
-        };
-        add(self.vol_w3, Some(metrics.volume / (w * w * w)));
-        add(self.lw, Some(metrics.length_axis / w));
-        add(self.cw, metrics.crown_height.map(|c| c / w));
-        add(self.pw, metrics.pavilion_depth.map(|p| p / w));
-        add(self.hw, Some(metrics.total_height / w));
-        if count == 0 {
-            None
-        } else {
-            Some(sum / count as f64)
-        }
+        self.combined_deviation_observed(metrics).measured_value()
     }
+
+    /// Comparison of each supplied printed figure, with the original denominator and the
+    /// number of usable comparisons. An incomplete overlap is estimated.
+    #[must_use]
+    pub fn combined_deviation_observed(&self, metrics: &SolidMetrics) -> Observation<f64> {
+        let expected = self.expected_score_samples();
+        if expected == 0 {
+            return Observation::unavailable(ObservationReason::MissingReference, 0);
+        }
+        let nonfinite = || {
+            Observation::new(
+                None,
+                ObservationCoverage::new(
+                    ObservationStatus::Failed(ObservationReason::NonFinite),
+                    0,
+                    expected,
+                ),
+            )
+        };
+        let w = metrics.width_axis;
+        if !w.is_finite() {
+            return nonfinite();
+        }
+        if w < 1e-9 {
+            return Observation::unavailable(ObservationReason::NoGeometry, expected);
+        }
+        let measured = [
+            Some(metrics.volume / (w * w * w)),
+            Some(metrics.length_axis / w),
+            metrics.crown_height.map(|c| c / w),
+            metrics.pavilion_depth.map(|p| p / w),
+            Some(metrics.total_height / w),
+        ];
+        let mut sum = 0.0_f64;
+        let mut valid = 0;
+        let mut invalid_number = false;
+        for (target, observed) in self.figures().into_iter().zip(measured) {
+            if target.is_some_and(|target| !target.is_finite()) {
+                invalid_number = true;
+            }
+            if let Some((t, v)) = target.filter(|&t| usable_target(t)).zip(observed) {
+                let score = (v - t).abs() / t;
+                if score.is_finite() {
+                    sum += score;
+                    valid += 1;
+                } else {
+                    invalid_number = true;
+                }
+            }
+        }
+        if !sum.is_finite() {
+            return nonfinite();
+        }
+        if valid == 0 {
+            return if invalid_number {
+                nonfinite()
+            } else {
+                Observation::unavailable(ObservationReason::NoSamples, expected)
+            };
+        }
+        let status = if valid == expected {
+            ObservationStatus::Measured
+        } else if invalid_number {
+            ObservationStatus::Estimated(ObservationReason::NonFinite)
+        } else {
+            ObservationStatus::Estimated(ObservationReason::PartialCoverage)
+        };
+        Observation::new(
+            Some(sum / valid as f64),
+            ObservationCoverage::new(status, valid, expected),
+        )
+    }
+}
+
+fn usable_target(figure: f64) -> bool {
+    figure.is_finite() && figure > MIN_PRINTED_FIGURE
 }
 
 /// Everything a caller needs to render or reason about the solid a plane
@@ -111,6 +187,11 @@ impl ExternalProportions {
 /// degenerate". The first two are ordinary mid-edit states, not errors.
 #[derive(Debug, Clone)]
 pub enum SolidStatus {
+    /// Reconstruction stopped before geometry could be classified or published.
+    Incomplete {
+        /// Why the reconstruction could not finish.
+        reason: SolidIncompleteReason,
+    },
     /// A finite, watertight solid.
     Closed(SolidMesh),
     /// At least one plane triple's intersection escapes to the bounding
@@ -139,12 +220,28 @@ pub enum SolidStatus {
     },
 }
 
+/// Why the arrangement walk stopped without a full geometry result.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum SolidIncompleteReason {
+    /// A checked work, storage, allocation or output-index limit was reached.
+    ResourceLimit,
+}
+
+impl std::fmt::Display for SolidIncompleteReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::ResourceLimit => "geometry resource limit reached",
+        })
+    }
+}
+
 /// A triangulated solid ready to hand to a renderer, plus the per-face
 /// polygon rings an edge pass or picking wants instead of raw triangles.
 ///
 /// Built by [`build_solid_mesh`](super::build_solid_mesh); see that
 /// function's doc comment for the triangulation rule.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct SolidMesh {
     /// One entry per mesh vertex. Vertices are duplicated across facets (see
     /// `normals`), so this is generally larger than the solid's true vertex

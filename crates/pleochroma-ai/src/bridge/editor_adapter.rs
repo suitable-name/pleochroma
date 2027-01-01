@@ -1,9 +1,12 @@
 //! Adapter bridging `pleochroma-ai` retargeting with `pleochroma-editor::retarget`.
 
 use crate::inference::{CertifiedRetargetResult, InferenceError, RlRetargetModel};
-use pleochroma_cut_core::{Design, ObjectiveWeights, ResolvedMaterial};
-use pleochroma_editor::retarget::{
-    CrownShift, RetargetPlan, anchors::anchored_candidate, build_plan, validity::analyze,
+use pleochroma_cut_core::{Design, MaterialSelection, ObjectiveWeights, ResolvedMaterial};
+use pleochroma_editor::{
+    material_lookup::{EditorMaterialLookup, resolve_stone_material},
+    retarget::{
+        CrownShift, RetargetPlan, anchors::anchored_candidate, build_plan, validity::analyze,
+    },
 };
 
 /// Runs the RL material retarget and returns results in `pleochroma-editor`'s terms.
@@ -21,6 +24,10 @@ impl EditorRetargetAdapter {
 
     /// Returns the full result relative to the original design. The policy and its immutable
     /// meet baseline both start from `design`, so shifted geometry never becomes a new baseline.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`RlRetargetModel::retarget_certified`].
     pub fn retarget_certified(
         &self,
         design: &Design,
@@ -37,17 +44,29 @@ impl EditorRetargetAdapter {
     ///
     /// # Errors
     ///
-    /// [`InferenceError::Baseline`] when the original design
-    /// does not solve into a closed stone, [`InferenceError::Env`] when the baseline stone
-    /// cannot be scored or has no movable tier, and the errors of
-    /// [`RlRetargetModel::retarget`].
+    /// [`InferenceError::Baseline`] when the target material cannot be resolved, the target
+    /// plan cannot be built or the original design does not analyze into a closed stone;
+    /// [`InferenceError::Roundtrip`] when the re-anchored plan cannot satisfy its relations
+    /// or does not reconstruct the certified design; and the errors of
+    /// [`RlRetargetModel::retarget_certified`].
     pub fn build_plan_with_rl(
         &self,
         design: &Design,
         target_material: &ResolvedMaterial,
         weights: ObjectiveWeights,
     ) -> Result<RetargetPlan, InferenceError> {
-        let base_plan = build_plan(design, target_material, CrownShift::default(), &[]);
+        let selection = MaterialSelection {
+            refractive_index_override: Some(target_material.n_d),
+            ..MaterialSelection::none()
+        };
+        let target = resolve_stone_material(
+            &selection,
+            design.meta.refractive_index,
+            &EditorMaterialLookup::new(&[]),
+        )
+        .map_err(|problem| InferenceError::Baseline(problem.to_string()))?;
+        let base_plan = build_plan(design, &target, CrownShift::default(), &[])
+            .map_err(|problem| InferenceError::Baseline(problem.to_string()))?;
         let original =
             analyze(design, true).map_err(|reason| InferenceError::Baseline(reason.message()))?;
         let certified = self
@@ -65,7 +84,8 @@ impl EditorRetargetAdapter {
             })
             .collect();
         let plan = base_plan.with_angles(design, &angles);
-        let (rebuilt, _) = anchored_candidate(design, &plan, &original);
+        let (rebuilt, _) = anchored_candidate(design, &plan, &original)
+            .map_err(|error| InferenceError::Roundtrip(error.to_string()))?;
         if rebuilt != certified.design {
             return Err(InferenceError::Roundtrip(
                 "the legacy RetargetPlan cannot carry the certified solved masts and materialized geometry; use retarget_certified".into(),

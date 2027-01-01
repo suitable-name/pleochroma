@@ -1,0 +1,28 @@
+[package]
+name = "pleochroma-cut-ui-units"
+version = { workspace = true }
+edition = { workspace = true }
+rust-version = { workspace = true }
+authors = { workspace = true }
+description = "Internal: small windows that show one component of the desktop app each, and the helpers of their unit tests. Not published."
+license = { workspace = true }
+repository = { workspace = true }
+homepage = { workspace = true }
+publish = false
+
+# Holds no test of its own; its code is large, so it is not compiled a second time for one.
+[lib]
+test = false
+doctest = false
+
+[dependencies]
+slint = { workspace = true, features = ["std", "compat-1-2"] }
+uiprobe = { workspace = true }
+i-slint-backend-testing = { workspace = true }
+
+[build-dependencies]
+slint-build = { workspace = true }
+pleochroma-ui-kit = { workspace = true }
+
+[lints]
+workspace = true

@@ -5,18 +5,19 @@
 //! `PLEOCHROMA_FORMAT_CORPUS_DIR`.
 
 use super::{
-    GcsDesign, GcsParseError, GcsWriteError, gcs_ri_range_choice, gcs_to_asc_schedule, parse_gcs,
-    parse_gcs_bytes, side_rule_index_angle, to_gcs_string, to_gcs_string_with_ri_range,
+    GcsDesign, GcsParseError, GcsWriteError, gcs_to_asc_schedule, parse_gcs, parse_gcs_bytes,
+    side_rule_index_angle, to_gcs_string,
 };
-use crate::{
-    asc::{AscSchedule, AscTier},
-    native::design::RiRangeChoice,
-};
+use crate::asc::{AscSchedule, AscTier};
 use pleochroma_vault::test_designs::{self, TestDesign};
 
 mod asymmetric;
+mod conversion;
+mod corpus;
 mod frosting;
 mod hostile;
+mod ri_range;
+mod writer_scale;
 
 /// The excerpt of the Octabar-X `.gcs` text `text` (line ends as `\n`): the root, `<index>`,
 /// the first `<tier>` with only its first 2 facets (each unchanged), then `<render>` and
@@ -40,7 +41,9 @@ fn gcs_octabar_x_excerpt() -> Option<String> {
     let text = test_designs::asc(TestDesign::OctabarXGcs)?.replace("\r\n", "\n");
     let excerpt = octabar_x_excerpt_of(&text);
     if excerpt.is_none() {
-        eprintln!("skipped: the Octabar-X .gcs in the library has an unexpected layout");
+        test_designs::report_skip(
+            "gcs_octabar_x_excerpt: the Octabar-X .gcs in the library has an unexpected layout",
+        );
     }
     excerpt
 }
@@ -287,7 +290,7 @@ fn a_missing_color_attribute_defaults_to_zero_without_erroring() {
 /// NEGATIVE-signed zero, not plain (positive) `0.0` -- `.asc` distinguishes a
 /// crown-side table (`0.0`) from a pavilion-side culet (`-0.0`) purely by sign bit.
 #[test]
-fn a_180_degree_tier_converts_to_a_negative_signed_zero() {
+fn a_half_turn_tier_converts_to_a_negative_signed_zero() {
     let content = r#"<GemCutStudio version="1000">
     <index gear="64" base="0" symmetry="4" mirror="0"/>
     <tier angle="180" depth="0.5" name="Culet" instructions="" visible="true" guide="false">
@@ -626,7 +629,7 @@ fn parse_write_parse_round_trips_tiers() {
 fn a_negative_gear_and_offset_fold_into_the_tooth() {
     let mut schedule = octagon_schedule();
     schedule.gear_teeth = -96;
-    schedule.gear_reference_angle = 48.0;
+    schedule.gear_index_offset = 48.0;
     schedule.tiers.push(AscTier {
         angle_deg: 30.0,
         mast: 0.95,
@@ -659,7 +662,10 @@ fn writer_errors() {
     schedule.tiers[2].mast = f64::NAN;
     assert_eq!(
         to_gcs_string(&schedule),
-        Err(GcsWriteError::NonFinite { tier_index: 2 })
+        Err(GcsWriteError::NonFinite {
+            tier_index: Some(2),
+            field: "mast"
+        })
     );
     // An angle past +-90 degrees would re-import on the other side (+95 as -85).
     for angle in [95.0, -91.0] {
@@ -704,14 +710,14 @@ fn an_unusable_refractive_index_is_written_as_the_default() {
 #[test]
 fn attribute_specials_are_escaped_and_read_back() {
     let mut schedule = octagon_schedule();
-    schedule.tiers[0].notes = "a\"b'c<d>e\tf\u{1}g\nh\ri\u{FFFE}é".to_string();
+    schedule.tiers[0].notes = "a\"b'c<d>e\tf\u{1}g\nh\ri\u{FFFE}é&j".to_string();
     let text = to_gcs_string(&schedule).expect("writable");
     assert!(
-        text.contains("instructions=\"a&quot;b&apos;c&lt;d&gt;e&#9;f g&#10;h&#13;i &#233;\""),
+        text.contains("instructions=\"a&quot;b&apos;c&lt;d&gt;e&#9;f g&#10;h&#13;i &#233;&amp;j\""),
         "{text}"
     );
     let design = parse_gcs(&text).expect("the writer's output parses");
-    assert_eq!(design.tiers[0].instructions, "a\"b'c<d>e\tf g\nh\ri é");
+    assert_eq!(design.tiers[0].instructions, "a\"b'c<d>e\tf g\nh\ri é&j");
 }
 
 /// Headers fold into `header2`/`header3` and footnotes into `footer3`/`footer4`, and the
@@ -752,216 +758,4 @@ fn converts_to_an_asc_schedule() {
     assert!((tier.angle_deg + 53.610_000_610_351_58).abs() < 1e-9);
     assert!((tier.mast - 0.666_425_032_825_342_6).abs() < 1e-12);
     crate::asc::to_asc_string(&schedule).expect("the converted schedule writes as .asc");
-}
-
-#[test]
-fn the_import_reads_the_stated_range_as_the_designers() {
-    let Some(text) = gcs_octabar_x_excerpt() else {
-        return;
-    };
-    let design = parse_gcs(&text).expect("parses");
-    match gcs_ri_range_choice(&design) {
-        RiRangeChoice::Designer { low, high } => {
-            assert!((low - 1.7).abs() < 1e-12, "{low}");
-            let high = high.expect("the file states ri_max");
-            assert!((high - 2.15).abs() < 1e-6, "{high}");
-        }
-        other => panic!("expected the designer's range, got {other:?}"),
-    }
-}
-
-#[test]
-fn the_import_states_no_range_without_a_usable_ri_min() {
-    let with_info = |attributes: &str| {
-        let text = format!(
-            "<GemCutStudio version=\"1000\"><index gear=\"64\"/>\
-             <tier angle=\"0\" depth=\"1\"><facet index_angle=\"0\" nx=\"0\" ny=\"0\" nz=\"1\"/></tier>\
-             <info title=\"t\"{attributes}/></GemCutStudio>"
-        );
-        gcs_ri_range_choice(&parse_gcs(&text).expect("parses"))
-    };
-    assert_eq!(with_info(""), RiRangeChoice::Off);
-    assert_eq!(with_info(" ri_max=\"2.1\""), RiRangeChoice::Off);
-    assert_eq!(
-        with_info(" ri_min=\"junk\" ri_max=\"2.1\""),
-        RiRangeChoice::Off
-    );
-    assert_eq!(
-        with_info(" ri_min=\"1.6\""),
-        RiRangeChoice::Designer {
-            low: 1.6,
-            high: None
-        }
-    );
-    assert_eq!(
-        with_info(" ri_min=\"1.6\" ri_max=\"1.5\""),
-        RiRangeChoice::Designer {
-            low: 1.6,
-            high: None
-        },
-        "a high end below the low end is dropped"
-    );
-}
-
-#[test]
-fn the_writer_carries_a_designers_range_and_nothing_else() {
-    let schedule = octagon_schedule();
-    let plain = to_gcs_string(&schedule).expect("writable");
-    assert!(!plain.contains("ri_min") && !plain.contains("ri_max"));
-
-    let write = |choice| to_gcs_string_with_ri_range(&schedule, &[], choice).expect("writable");
-    assert_eq!(write(RiRangeChoice::Off), plain, "Off writes the same text");
-    assert_eq!(
-        write(RiRangeChoice::Estimate),
-        plain,
-        "an estimate is never written into a .gcs"
-    );
-
-    let both = write(RiRangeChoice::Designer {
-        low: 1.7,
-        high: Some(2.15),
-    });
-    assert!(both.contains("ri_min=\"1.7\"") && both.contains("ri_max=\"2.15\""));
-    assert_eq!(
-        gcs_ri_range_choice(&parse_gcs(&both).expect("the writer's output parses")),
-        RiRangeChoice::Designer {
-            low: 1.7,
-            high: Some(2.15)
-        },
-        "the range survives a write and a read"
-    );
-
-    let low_only = write(RiRangeChoice::Designer {
-        low: 1.63,
-        high: None,
-    });
-    // A low end of zero or below and a high end below the low end would not read back as
-    // stated, so they are not written.
-    let no_low = write(RiRangeChoice::Designer {
-        low: 0.0,
-        high: Some(2.0),
-    });
-    assert!(!no_low.contains("ri_min") && !no_low.contains("ri_max"));
-    let inverted = write(RiRangeChoice::Designer {
-        low: 1.7,
-        high: Some(1.5),
-    });
-    assert!(inverted.contains("ri_min=\"1.7\"") && !inverted.contains("ri_max"));
-
-    assert!(low_only.contains("ri_min=\"1.63\"") && !low_only.contains("ri_max"));
-    assert_eq!(
-        gcs_ri_range_choice(&parse_gcs(&low_only).expect("parses")),
-        RiRangeChoice::Designer {
-            low: 1.63,
-            high: None
-        }
-    );
-}
-
-/// Every `.gcs` file in `PLEOCHROMA_FORMAT_CORPUS_DIR/gcs`, sorted by name.
-fn corpus_gcs_files() -> Vec<(std::path::PathBuf, Vec<u8>)> {
-    let dir = std::path::PathBuf::from(
-        std::env::var_os("PLEOCHROMA_FORMAT_CORPUS_DIR")
-            .expect("set PLEOCHROMA_FORMAT_CORPUS_DIR to the fmt_probe directory"),
-    )
-    .join("gcs");
-    let mut files: Vec<_> = std::fs::read_dir(dir)
-        .expect("corpus directory")
-        .map(|entry| entry.expect("directory entry").path())
-        .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("gcs")))
-        .collect();
-    files.sort();
-    files
-        .into_iter()
-        .map(|p| {
-            let bytes = std::fs::read(&p).expect("read .gcs");
-            (p, bytes)
-        })
-        .collect()
-}
-
-#[test]
-#[ignore = "reads the .gcs corpus from PLEOCHROMA_FORMAT_CORPUS_DIR"]
-fn corpus_all_gcs_files_parse() {
-    let files = corpus_gcs_files();
-    let (mut parsed, mut side_rule_ok, mut non_flat, mut failures) = (0, 0, 0, Vec::new());
-    for (path, bytes) in &files {
-        match parse_gcs_bytes(bytes) {
-            Ok(design) => {
-                parsed += 1;
-                if !design.warnings.is_empty() {
-                    failures.push(format!(
-                        "{}: warnings {:?}",
-                        path.display(),
-                        design.warnings
-                    ));
-                }
-                for facet in design.tiers.iter().flat_map(|t| &t.facets) {
-                    if let Some(ia) = side_rule_index_angle(facet.normal) {
-                        non_flat += 1;
-                        let diff = (ia - facet.index_angle_deg).rem_euclid(360.0);
-                        side_rule_ok += usize::from(diff.min(360.0 - diff) < 1e-6);
-                    }
-                }
-            }
-            Err(e) => failures.push(format!("{}: {e}", path.display())),
-        }
-    }
-    println!(
-        "gcs corpus: {parsed}/{} parsed; side rule holds on {side_rule_ok}/{non_flat} non-flat facets",
-        files.len()
-    );
-    assert!(failures.is_empty(), "{failures:#?}");
-    assert_eq!(side_rule_ok, non_flat);
-    assert_ne!(files.len(), 0);
-}
-
-/// The largest distance of a stored vertex from its facet plane (`|n·v - depth|`).
-fn own_vertex_residual(design: &GcsDesign) -> f64 {
-    design
-        .tiers
-        .iter()
-        .flat_map(|t| t.facets.iter().map(move |f| (t.depth, f)))
-        .flat_map(|(depth, f)| {
-            f.vertices.iter().map(move |v| {
-                let n = f.normal;
-                (n[2].mul_add(v.z, n[0].mul_add(v.x, n[1] * v.y)) - depth).abs()
-            })
-        })
-        .fold(0.0, f64::max)
-}
-
-#[test]
-#[ignore = "reads the .gcs corpus from PLEOCHROMA_FORMAT_CORPUS_DIR"]
-fn corpus_gcs_writer_round_trip() {
-    let files = corpus_gcs_files();
-    let (mut passed, mut exact, mut worst, mut failures) = (0, 0, 0.0_f64, Vec::new());
-    for (path, bytes) in &files {
-        let design = parse_gcs_bytes(bytes).expect("corpus file parses");
-        let reparsed = to_gcs_string(&gcs_to_asc_schedule(&design))
-            .map_err(|e| e.to_string())
-            .and_then(|text| parse_gcs(&text).map_err(|e| e.to_string()));
-        match reparsed {
-            Ok(again) => {
-                // A file's depths cannot come back closer than its own vertices sit
-                // to its planes: GCS normalised it by those vertices.
-                let residual = own_vertex_residual(&design);
-                let (mismatch, depth) = tier_mismatch(&design, &again, residual.max(1e-6));
-                worst = worst.max(depth);
-                exact += usize::from(depth <= 1e-6);
-                match mismatch {
-                    None => passed += 1,
-                    Some(m) => failures.push(format!("{}: {m} (depth {depth:e})", path.display())),
-                }
-            }
-            Err(e) => failures.push(format!("{}: {e}", path.display())),
-        }
-    }
-    println!(
-        "gcs writer round trip: {passed}/{} files equal (angle, index set, name to 1e-6; depth \
-         to max(1e-6, the file's own vertex-to-plane residual)); {exact} with every depth \
-         within 1e-6; worst depth difference {worst:e}",
-        files.len()
-    );
-    assert!(failures.is_empty(), "{failures:#?}");
 }

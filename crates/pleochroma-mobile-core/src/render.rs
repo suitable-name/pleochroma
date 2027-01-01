@@ -29,12 +29,14 @@
 //!   a lost transport or a stay in the background.
 
 mod backend;
+mod choice;
 mod design_scene;
 mod export;
 mod governor;
 mod pool;
 mod remote_session;
 mod scene;
+mod types;
 
 #[cfg(test)]
 mod failure_tests;
@@ -48,20 +50,18 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     sync::Arc,
     thread::JoinHandle,
-    time::Duration,
 };
 
-use pleochroma::{color::ColorSpace, diag};
-use pleochroma_web_core::{
-    display::{MAX_EXPORT_EDGE, export_size},
-    render::{EXPORT_MAX_SPP, EXPORT_MIN_SPP},
-    scene::GeometrySceneSpec,
-};
+use pleochroma::diag;
+use pleochroma_web_core::scene::{GeometrySceneSpec, ray_approximation_notice_of_spec};
 
 pub use design_scene::{DesignScene, wire_effects};
-pub use export::{CANCELLED, ExportJob};
+pub use export::{CANCELLED, ExportJob, Exported, export_job};
 pub use governor::{
     BATTERY_SAVER_WORKERS, GovernorDecision, GovernorInputs, MAX_WORKERS, base_workers, govern,
+};
+pub use types::{
+    ExportColorSpace, ExportRequest, PauseReason, RenderFrame, RenderStatus, RenderView,
 };
 
 use crate::{
@@ -69,6 +69,10 @@ use crate::{
     layout::WindowClass,
     settings::{RenderBackend, RenderQuality},
     tasks::{BackgroundQueue, join_briefly},
+};
+use choice::{
+    CpuReason, SceneFacts, cpu_reason, engine_name, engine_of, log_backend_chosen,
+    prepare_step_name,
 };
 use pool::Shared;
 use scene::{Prepared, SceneKey};
@@ -84,130 +88,11 @@ const DRAFT_SPP: u32 = 32;
 const MIN_LIVE_SPP: u32 = 8;
 const MAX_LIVE_SPP: u32 = 2048;
 
-/// The shortest export edge in pixels.
-const MIN_EXPORT_EDGE: u32 = 16;
-
 /// The stack of a render thread (the tracer is iterative; this is generous).
 const WORKER_STACK_BYTES: usize = 4 * 1024 * 1024;
 
 /// What a closed renderer answers to [`start`].
 const CLOSED: &str = "The renderer has been shut down.";
-
-/// The raster the render traces, in pixels.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RenderView {
-    /// Width in pixels.
-    pub width: u32,
-    /// Height in pixels.
-    pub height: u32,
-}
-
-/// One picture of the render.
-#[derive(Clone, PartialEq, Eq)]
-pub struct RenderFrame {
-    /// The epoch ([`start`]'s return value) this picture belongs to.
-    pub epoch: u64,
-    /// Width in pixels.
-    pub width: u32,
-    /// Height in pixels.
-    pub height: u32,
-    /// Tone-mapped sRGB, 8-bit RGBA, row-major, `width * height * 4` bytes.
-    pub rgba: Vec<u8>,
-    /// Samples per pixel merged into the picture.
-    pub samples: u32,
-    /// The epoch's sample target.
-    pub target: u32,
-    /// Whether the picture went through the denoiser.
-    pub denoised: bool,
-}
-
-impl fmt::Debug for RenderFrame {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("RenderFrame")
-            .field("epoch", &self.epoch)
-            .field("size", &(self.width, self.height))
-            .field("rgba_len", &self.rgba.len())
-            .field("samples", &self.samples)
-            .field("target", &self.target)
-            .field("denoised", &self.denoised)
-            .finish()
-    }
-}
-
-/// Why tracing is paused.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PauseReason {
-    /// The user paused it.
-    User,
-    /// The app is in the background.
-    Background,
-    /// The device is too hot.
-    Hot,
-}
-
-/// What the render is doing.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RenderStatus {
-    /// Nothing runs.
-    Idle,
-    /// Tracing: `samples` of `target` samples per pixel are merged.
-    Tracing {
-        /// Merged samples per pixel.
-        samples: u32,
-        /// The target.
-        target: u32,
-    },
-    /// The target is reached.
-    Done {
-        /// Samples per pixel in the final picture.
-        samples: u32,
-    },
-    /// Tracing is paused; the last picture stays.
-    Paused(PauseReason),
-    /// There is nothing to show; the text says why (shown to the user as it is).
-    Failed(String),
-    /// A GPU step is in flight and nothing is merged yet: the graphics card starts, the
-    /// shaders build, the stone uploads or the first pass runs.
-    Preparing {
-        /// The step in flight.
-        step: pleochroma::diag::PrepareStep,
-        /// Kernels built so far in this step.
-        done: u32,
-        /// Kernels this step builds in all, or 0 when it has no count.
-        total: u32,
-        /// Whole seconds the step has taken so far.
-        elapsed_s: u32,
-    },
-}
-
-/// The color space of an exported picture.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ExportColorSpace {
-    /// sRGB (untagged PNG).
-    Srgb,
-    /// Display P3 (PNG with an embedded profile).
-    DisplayP3,
-}
-
-impl ExportColorSpace {
-    const fn space(self) -> ColorSpace {
-        match self {
-            Self::Srgb => ColorSpace::Srgb,
-            Self::DisplayP3 => ColorSpace::DisplayP3,
-        }
-    }
-}
-
-/// What the export sheet asks for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ExportRequest {
-    /// The long edge of the picture in pixels (capped by `settings.render.export_cap_px`).
-    pub long_edge_px: u32,
-    /// Samples per pixel (capped by `settings.render.export_cap_spp`).
-    pub spp: u32,
-    /// The color space of the file.
-    pub color_space: ExportColorSpace,
-}
 
 /// The render engine's state on the UI thread. See the module docs.
 pub struct RenderState {
@@ -219,6 +104,9 @@ pub struct RenderState {
     cores: usize,
     /// The raster of the last [`start`].
     view: Option<RenderView>,
+    /// What the Ray-Traced engine leaves out of the scene of the running epoch
+    /// ([`Self::ray_approximation_notice`]).
+    ray_notice: Option<String>,
     /// What the last [`start`] asked for: the scene's key, or why there was none.
     attempt: Option<Result<SceneKey, String>>,
     next_epoch: u64,
@@ -254,6 +142,7 @@ impl Default for RenderState {
             aux: None,
             cores,
             view: None,
+            ray_notice: None,
             attempt: None,
             next_epoch: 0,
             thermal: None,
@@ -286,6 +175,7 @@ impl RenderState {
     pub fn stop(&mut self) {
         self.shared.stop();
         self.attempt = None;
+        self.ray_notice = None;
         tracing::info!(target: diag::TRACER_TARGET, "render stopped");
     }
 
@@ -325,6 +215,13 @@ impl RenderState {
     #[must_use]
     pub fn status(&self) -> RenderStatus {
         self.shared.status()
+    }
+
+    /// What to say about light the picture of this device lost to failed field solves; `None`
+    /// when none failed.
+    #[must_use]
+    pub fn solve_warning(&self) -> Option<String> {
+        self.shared.solve_warning()
     }
 
     /// Whether the last epoch started fine and then died while running (a render thread
@@ -429,6 +326,14 @@ impl RenderState {
     #[must_use]
     pub fn preparation_time(&self) -> Option<crate::viewport::render_view::PreparationTime> {
         self.shared.last_preparation()
+    }
+
+    /// The one-sentence notice of what the Ray-Traced engine leaves out of the scene of the
+    /// running epoch; `None` for the Path-Traced engine, when nothing is left out, or before a
+    /// start.
+    #[must_use]
+    pub fn ray_approximation_notice(&self) -> Option<&str> {
+        self.ray_notice.as_deref()
     }
 
     /// Whether "Use the CPU" was chosen for `engine` in this session.
@@ -590,6 +495,7 @@ impl RenderState {
             return Err(CLOSED.to_owned());
         }
         self.view = Some(view);
+        self.ray_notice = None;
         let prepared = match prepared {
             Ok(prepared) => prepared,
             Err(message) => {
@@ -605,6 +511,7 @@ impl RenderState {
         let id = self.next_epoch;
         let Prepared { key, hdr } = prepared;
         let engine = key.engine;
+        self.ray_notice = ray_approximation_notice_of_spec(engine, &key.spec, &key.effects);
         // Facts for the tracer log: counts and the material class, never a design name.
         let facts = SceneFacts::of(&key.spec);
         let spec = DesignScene::new(
@@ -667,142 +574,6 @@ impl RenderState {
             }
         });
         Ok(id)
-    }
-}
-
-/// The engine an engine choice traces with, as the engine mark and "Use the CPU" name it.
-const fn engine_of(spec: pleochroma::renderer::engine::EngineSpec) -> diag::Engine {
-    if spec.is_ray() {
-        diag::Engine::RayTraced
-    } else {
-        diag::Engine::PathTraced
-    }
-}
-
-/// The engine's name in the tracer log.
-const fn engine_name(engine: diag::Engine) -> &'static str {
-    match engine {
-        diag::Engine::PathTraced => "Path-Traced",
-        diag::Engine::RayTraced => "Ray-Traced",
-    }
-}
-
-/// The step's name in the tracer log.
-const fn prepare_step_name(step: diag::PrepareStep) -> &'static str {
-    match step {
-        diag::PrepareStep::Idle => "idle",
-        diag::PrepareStep::StartingGpu => "starting the graphics card",
-        diag::PrepareStep::BuildingShaders => "building shaders",
-        diag::PrepareStep::Uploading => "uploading the stone",
-        diag::PrepareStep::FirstTrace => "first trace",
-    }
-}
-
-/// Why Automatic or Device GPU is kept off the graphics card for an engine.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CpuReason {
-    /// "Use the CPU" was chosen in this session.
-    Session,
-    /// The app closed while preparing this engine's graphics card (the engine mark).
-    EngineMark,
-}
-
-/// Why `engine` renders on the CPU though the settings ask for `requested`, if it does.
-///
-/// "Use the CPU" holds for every local backend; the engine mark holds only for Automatic (a
-/// manual Device GPU choice clears it). The CPU and Remote choices are never changed.
-fn cpu_reason(
-    state: &AppState,
-    engine: diag::Engine,
-    requested: RenderBackend,
-) -> Option<CpuReason> {
-    if matches!(requested, RenderBackend::Remote | RenderBackend::DeviceCpu) {
-        return None;
-    }
-    if state.render.session_cpu_only(engine) {
-        return Some(CpuReason::Session);
-    }
-    (requested == RenderBackend::Automatic && !state.diagnostics.state().gpu_allowed(engine))
-        .then_some(CpuReason::EngineMark)
-}
-
-/// Writes the tracer line for a backend choice (no address, no name).
-fn log_backend_chosen(engine: diag::Engine, effective: RenderBackend, reason: Option<CpuReason>) {
-    let (backend, why) = match (effective, reason) {
-        (_, Some(CpuReason::Session)) => ("Device CPU", "Use the CPU was chosen for this session"),
-        (_, Some(CpuReason::EngineMark)) => (
-            "Device CPU",
-            "the app closed while preparing the graphics card earlier",
-        ),
-        (RenderBackend::Automatic, None) => ("Automatic", "the settings say Automatic"),
-        (RenderBackend::DeviceCpu, None) => ("Device CPU", "chosen in the settings"),
-        (RenderBackend::DeviceGpu, None) => ("Device GPU", "chosen in the settings"),
-        (RenderBackend::Remote, None) => ("Remote", "chosen in the settings"),
-    };
-    tracing::info!(
-        target: diag::TRACER_TARGET,
-        engine = engine_name(engine),
-        backend,
-        reason = why,
-        "backend chosen"
-    );
-}
-
-/// The facts of a scene the tracer log may state: counts and a class, never a design name.
-struct SceneFacts {
-    facets: usize,
-    /// The built-in material's name, or "custom".
-    material: String,
-    bounces: u32,
-    width: u32,
-    height: u32,
-}
-
-impl SceneFacts {
-    fn of(spec: &pleochroma_web_core::scene::SceneSpec) -> Self {
-        let material = &spec.material;
-        let built_in = material.linked_design.is_none()
-            && !material
-                .custom_materials
-                .iter()
-                .any(|custom| custom.name == material.name);
-        Self {
-            facets: spec.planes.len(),
-            material: if built_in {
-                material.name.clone()
-            } else {
-                "custom".to_owned()
-            },
-            bounces: spec.max_bounces,
-            width: spec.width,
-            height: spec.height,
-        }
-    }
-
-    /// The line for a scene that was built in `took`.
-    fn log_built(&self, material: &pleochroma::optics::materials::GemMaterial, took: Duration) {
-        // The renderer's `beam::birefringence` rule, which is behind the `beam` feature here.
-        let anisotropic = material.crystal_system
-            != pleochroma::optics::materials::CrystalSystem::Cubic
-            && material.birefringence_delta.abs() > 1e-4;
-        let class = if material.biaxial_delta_beta_alpha.is_some() {
-            "biaxial"
-        } else if anisotropic {
-            "uniaxial"
-        } else {
-            "isotropic"
-        };
-        tracing::info!(
-            target: diag::TRACER_TARGET,
-            facets = self.facets,
-            material = %self.material,
-            class,
-            bounces = self.bounces,
-            width = self.width,
-            height = self.height,
-            ms = u64::try_from(took.as_millis()).unwrap_or(u64::MAX),
-            "scene built"
-        );
     }
 }
 
@@ -914,89 +685,4 @@ pub fn needs_restart(state: &AppState) -> bool {
     };
     let now = scene::prepare(state, view).map(|prepared| prepared.key);
     state.render.attempt.as_ref() != Some(&now)
-}
-
-/// The view size in whole pixels.
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "both sizes are checked to be at least 1.0 by the caller, so they are positive; `as` saturates for huge values"
-)]
-const fn pixel_size(width: f32, height: f32) -> (u32, u32) {
-    (width as u32, height as u32)
-}
-
-/// Snapshots the scene for a picture export.
-///
-/// The size follows the live view's aspect (or the viewport's, or 4:3) with the requested
-/// long edge. The long edge and the samples are capped by `settings.render.export_cap_px`
-/// and `export_cap_spp`.
-///
-/// # Errors
-///
-/// A sentence for the user when there is nothing to render (see [`start`]).
-pub fn export_job(state: &AppState, request: &ExportRequest) -> Result<ExportJob, String> {
-    // No export is created while the GPU probe runs; the ask is remembered like a render's.
-    if state.render.held_by_probe() {
-        state.render.note_start_asked();
-        return Err(PROBE_WAIT_SENTENCE.to_owned());
-    }
-    let settings = &state.settings.render;
-    let mut engine = settings.engine_spec();
-    if engine.is_ray() {
-        engine.ray.aa_taps = 16;
-    }
-    // The same engine mark and "Use the CPU" choice as the live render.
-    let backend = if cpu_reason(state, engine_of(engine), settings.backend).is_some() {
-        RenderBackend::DeviceCpu
-    } else {
-        settings.backend
-    };
-    let (view_width, view_height) = state.render.view.map_or_else(
-        || {
-            let (width, height) = state.viewport.view_size;
-            if width >= 1.0 && height >= 1.0 {
-                pixel_size(width, height)
-            } else {
-                (4, 3)
-            }
-        },
-        |view| (view.width, view.height),
-    );
-    let cap = settings
-        .export_cap_px
-        .clamp(MIN_EXPORT_EDGE, MAX_EXPORT_EDGE);
-    let long_edge = request.long_edge_px.clamp(MIN_EXPORT_EDGE, cap);
-    let (width, height) = export_size(view_width, view_height, long_edge);
-    let path_spp = request
-        .spp
-        .clamp(EXPORT_MIN_SPP, EXPORT_MAX_SPP)
-        .min(settings.export_cap_spp.max(1));
-    let spp = engine.target_samples(path_spp);
-    let prepared = scene::prepare(state, RenderView { width, height })?;
-    Ok(ExportJob::new(
-        DesignScene::new(
-            GeometrySceneSpec {
-                scene: prepared.key.spec,
-                tools: prepared.key.tools,
-            },
-            prepared.key.effects,
-        ),
-        prepared.key.customs,
-        engine,
-        prepared.hdr,
-        spp,
-        request.color_space.space(),
-        base_workers(state.render.cores),
-        state.render.shared.rate_per_thread(),
-        Arc::clone(&state.render.shared.policy),
-        backend,
-        state.render.shared.backend.probe(),
-        (settings.backend == crate::settings::RenderBackend::Remote).then(|| {
-            crate::remote::rendering::RemoteConfig {
-                platform: Arc::clone(state.platform()),
-                settings: state.settings.remote.clone(),
-            }
-        }),
-    ))
 }

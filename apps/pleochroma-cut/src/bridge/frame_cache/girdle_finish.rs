@@ -16,16 +16,32 @@ use pleochroma::{
     optics::raytracer::FacetFinish,
 };
 
+/// What the finishes of a design with authored frosting depend on.
+#[derive(Debug)]
+struct AuthoredKey {
+    planes: u64,
+    girdle_frosted: bool,
+    frosted: Vec<u32>,
+}
+
+impl AuthoredKey {
+    fn is(&self, planes: u64, girdle_frosted: bool, frosted: &[u32]) -> bool {
+        self.planes == planes && self.girdle_frosted == girdle_frosted && self.frosted == frosted
+    }
+}
+
 /// `key` starts `None`, so the first [`Self::ensure`] call populates `finishes` before anything
 /// reads it.
 #[derive(Debug, Default)]
 pub struct GirdleFinishCache {
     key: Option<u64>,
     finishes: Vec<FacetFinish>,
-    /// The key of `authored`: the planes' hash, the girdle flag and the frosted plane list.
-    authored_key: Option<(u64, bool, Vec<u32>)>,
+    authored_key: Option<AuthoredKey>,
     /// The finishes for a design with authored frosting (see [`Self::ensure_with_frosted`]).
     authored: Vec<FacetFinish>,
+    /// How often the band was classified.
+    #[cfg(test)]
+    runs: u32,
 }
 
 impl GirdleFinishCache {
@@ -37,6 +53,8 @@ impl GirdleFinishCache {
             finishes: Vec::new(),
             authored_key: None,
             authored: Vec::new(),
+            #[cfg(test)]
+            runs: 0,
         }
     }
 
@@ -50,10 +68,22 @@ impl GirdleFinishCache {
         girdle_frosted: bool,
         frosted: &[u32],
     ) -> &[FacetFinish] {
-        let key = (hash_planes(planes), girdle_frosted, frosted.to_vec());
-        if self.authored_key.as_ref() != Some(&key) {
+        let hash = hash_planes(planes);
+        if !self
+            .authored_key
+            .as_ref()
+            .is_some_and(|key| key.is(hash, girdle_frosted, frosted))
+        {
             self.authored = facet_finishes_with_frosted(planes, girdle_frosted, frosted);
-            self.authored_key = Some(key);
+            self.authored_key = Some(AuthoredKey {
+                planes: hash,
+                girdle_frosted,
+                frosted: frosted.to_vec(),
+            });
+            #[cfg(test)]
+            {
+                self.runs += 1;
+            }
         }
         &self.authored
     }
@@ -67,6 +97,10 @@ impl GirdleFinishCache {
         if self.key != Some(key) {
             self.finishes = girdle_facet_finishes(planes);
             self.key = Some(key);
+            #[cfg(test)]
+            {
+                self.runs += 1;
+            }
         }
         &self.finishes
     }
@@ -89,14 +123,79 @@ mod tests {
         }
     }
 
-    /// A repeat call with the same planes returns the same finishes.
     #[test]
-    fn ensure_is_stable_across_repeated_calls_with_unchanged_planes() {
+    fn an_unchanged_stone_is_classified_once() {
+        let round = StandardGemCuts::standard_round_brilliant();
+        let emerald = StandardGemCuts::emerald_cut();
+        let copy = round.clone();
+        let mut cache = GirdleFinishCache::new();
+        for (planes, runs) in [
+            (&round, 1),
+            (&round, 1),
+            (&round, 1),
+            (&copy, 1),
+            (&emerald, 2),
+            (&round, 3),
+        ] {
+            assert_eq!(cache.ensure(planes), girdle_facet_finishes(planes));
+            assert_eq!(cache.runs, runs);
+        }
+    }
+
+    #[test]
+    fn a_changed_flag_or_frosted_list_classifies_again() {
+        let round = StandardGemCuts::standard_round_brilliant();
+        let emerald = StandardGemCuts::emerald_cut();
+        let calls: [(&[GpuFacetPlane], bool, &[u32], u32); 5] = [
+            (&round, false, &[1, 3], 1),
+            (&round, false, &[1, 3], 1),
+            (&round, true, &[1, 3], 2),
+            (&round, true, &[1], 3),
+            (&emerald, true, &[1], 4),
+        ];
+        let mut cache = GirdleFinishCache::new();
+        for (call, (planes, girdle_frosted, frosted, runs)) in calls.into_iter().enumerate() {
+            let finishes = cache.ensure_with_frosted(planes, girdle_frosted, frosted);
+            assert_eq!(
+                finishes,
+                facet_finishes_with_frosted(planes, girdle_frosted, frosted),
+                "call {call}"
+            );
+            if call == 0 {
+                assert_eq!(finishes[1], FacetFinish::Frosted);
+                assert_eq!(finishes[3], FacetFinish::Frosted);
+            }
+            assert_eq!(cache.runs, runs, "call {call}");
+        }
+        assert_eq!(cache.ensure(&round), girdle_facet_finishes(&round));
+        assert_eq!(cache.runs, 5);
+    }
+
+    #[test]
+    fn a_repeated_frosted_list_is_not_copied() {
         let planes = StandardGemCuts::standard_round_brilliant();
         let mut cache = GirdleFinishCache::new();
-        let first = cache.ensure(&planes).to_vec();
-        let second = cache.ensure(&planes).to_vec();
-        assert_eq!(first, second);
+        cache.ensure_with_frosted(&planes, true, &[1, 3]);
+        let stored = |cache: &GirdleFinishCache| {
+            cache
+                .authored_key
+                .as_ref()
+                .expect("a key")
+                .frosted
+                .as_ptr()
+        };
+        let list = stored(&cache);
+        let finishes = cache.authored.as_ptr();
+
+        let again = Vec::from([1, 3]);
+        cache.ensure_with_frosted(&planes, true, &again);
+        assert_eq!(stored(&cache), list);
+        assert_eq!(cache.authored.as_ptr(), finishes);
+        assert_eq!(cache.runs, 1);
+
+        cache.ensure_with_frosted(&planes, true, &[1]);
+        assert_eq!(cache.authored_key.as_ref().expect("a key").frosted, [1]);
+        assert_eq!(cache.runs, 2);
     }
 
     /// A design change (different plane set) must reclassify, not keep serving the

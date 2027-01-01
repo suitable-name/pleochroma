@@ -60,6 +60,9 @@ pub enum DesignSolveError {
     /// solving -- see [`TargetResolveError`]. Only returned when
     /// [`super::Design::tier_targets`] is non-empty.
     Target(TargetResolveError),
+    /// A pose worker thread of an optical sweep could not be started, so the optimizer scored
+    /// nothing; see [`pleochroma::color::metrics::WorkerSpawnError`].
+    WorkerSpawn(pleochroma::color::metrics::WorkerSpawnError),
 }
 
 impl std::fmt::Display for DesignSolveError {
@@ -70,7 +73,22 @@ impl std::fmt::Display for DesignSolveError {
             Self::Mismatch(e) => write!(f, "{e}"),
             Self::Solve(e) => write!(f, "{e}"),
             Self::Target(e) => write!(f, "{e}"),
+            Self::WorkerSpawn(e) => write!(f, "{e}"),
         }
+    }
+}
+
+impl DesignSolveError {
+    /// Whether the solve stopped because its caller cancelled it, in whichever stage saw the
+    /// cancel flag: the meet solve, the meet-preservation search or a target search.
+    #[must_use]
+    pub const fn is_cancelled(&self) -> bool {
+        matches!(
+            self,
+            Self::Solve(SolveError::Cancelled)
+                | Self::Preservation(crate::meet_preservation::PreservationViolation::Cancelled)
+                | Self::Target(TargetResolveError::Cancelled)
+        )
     }
 }
 
@@ -82,7 +100,14 @@ impl std::error::Error for DesignSolveError {
             Self::Mismatch(e) => Some(e),
             Self::Solve(e) => Some(e),
             Self::Target(e) => Some(e),
+            Self::WorkerSpawn(e) => Some(e),
         }
+    }
+}
+
+impl From<pleochroma::color::metrics::WorkerSpawnError> for DesignSolveError {
+    fn from(e: pleochroma::color::metrics::WorkerSpawnError) -> Self {
+        Self::WorkerSpawn(e)
     }
 }
 
@@ -115,5 +140,27 @@ impl From<TargetResolveError> for DesignSolveError {
             TargetResolveError::Anchor(inner) => *inner,
             other => Self::Target(other),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::meet_preservation::PreservationViolation;
+
+    #[test]
+    fn a_cancelled_solve_is_recognised_in_every_stage() {
+        assert!(DesignSolveError::Solve(SolveError::Cancelled).is_cancelled());
+        assert!(DesignSolveError::Preservation(PreservationViolation::Cancelled).is_cancelled());
+        assert!(DesignSolveError::Target(TargetResolveError::Cancelled).is_cancelled());
+    }
+
+    #[test]
+    fn a_real_solve_failure_is_not_a_cancel() {
+        let error = DesignSolveError::Mismatch(SolveMismatch {
+            expected_tiers: 1,
+            got_tiers: 2,
+        });
+        assert!(!error.is_cancelled());
     }
 }

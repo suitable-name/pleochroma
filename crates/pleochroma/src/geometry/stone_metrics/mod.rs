@@ -29,15 +29,21 @@
 //!
 //! Split into: [`types`] (the reported data shapes), [`vertices`] (plane-
 //! arrangement vertex enumeration and dedup, shared by both entry points),
-//! `arrangement` (the shared dedup + normalise + enumerate step and the per-plane
-//! face rings), [`measure`] ([`measure_solid`] itself), [`mesh`] ([`build_solid_mesh`] and
+//! `arrangement` (the shared dedup + normalise + enumerate step), `face_rings` (the
+//! per-plane face rings, chained from the corners' shared edges), `closing` (the closed shell,
+//! without the planes that only touch the solid), [`measure`] ([`measure_solid`] itself), [`mesh`] ([`build_solid_mesh`] and
 //! face reconstruction), [`concave`] (the tool-carved mesh behind
 //! [`build_solid_mesh_geom`]), [`caliper`] (the rotating-caliper cross-check), and
 //! [`proportions`] ([`StoneProportions`], the cutter-facing readout).
 
 mod arrangement;
+mod binding;
+#[cfg(any(test, feature = "solid-build-probe"))]
+mod build_probe;
 mod caliper;
+mod closing;
 mod concave;
+mod face_rings;
 mod measure;
 mod mesh;
 mod proportions;
@@ -45,25 +51,52 @@ mod proportions;
 mod tests;
 #[cfg(test)]
 mod tests_arrangement;
+#[cfg(test)]
+mod tests_binding;
+#[cfg(test)]
+mod tests_score;
+mod triples;
 mod types;
 mod vertices;
 
+#[cfg(any(test, feature = "solid-build-probe"))]
+pub use build_probe::{SolidBuildCounts, count_solid_builds};
 pub use caliper::{CaliperFrame, caliper_frame};
 pub use concave::ToolBounds;
-pub use measure::{measure_solid, measure_solid_with_vertices};
+pub use measure::{
+    measure_solid, measure_solid_checked, measure_solid_with_vertices,
+    measure_solid_with_vertices_checked,
+};
 pub use mesh::{
     TOOL_ICOSPHERE_LEVEL, TOOL_SEGMENTS, build_solid_mesh, build_solid_mesh_geom,
-    build_solid_mesh_geom_from_flat, mesh_volume, tessellate_tool, tool_bounds,
+    build_solid_mesh_geom_from_flat, build_solid_mesh_geom_from_flat_with_volume,
+    build_solid_mesh_geom_owned, build_solid_mesh_owned, mesh_volume, tessellate_tool, tool_bounds,
 };
 pub use proportions::StoneProportions;
-pub use types::{ExternalProportions, SolidMesh, SolidMetrics, SolidStatus};
+pub use triples::{
+    FeasiblePlaneTriple, FeasibleTripleError, feasible_plane_triples,
+    feasible_plane_triples_checked,
+};
+pub use types::{ExternalProportions, SolidIncompleteReason, SolidMesh, SolidMetrics, SolidStatus};
 
 // Shared with `geometry::brep`, which reconstructs its B-rep from the same
 // deterministic arrangement walk (see that module's docs).
 pub(super) use measure::max_abs_offset;
-pub(super) use vertices::{escaping_plane_indices, for_each_feasible_triple};
+#[cfg(test)]
+pub(super) use vertices::for_each_feasible_triple;
+pub(super) use vertices::{TripleWalkFailure, escaping_planes_with_budget, walk_feasible_triples};
 
 use super::girdle::GIRDLE_NORMAL_Y_EPSILON;
+
+/// How many plane-arrangement vertex walks (the expensive step of [`build_solid_mesh`],
+/// [`measure_solid`] and [`build_solid_mesh_and_measure`]) the calling thread has made so far.
+///
+/// A counter for tests of the mechanism: a caller that wants the mesh and the measures of
+/// the same planes pays one walk, not two. Take the difference around the work.
+#[must_use]
+pub fn arrangement_walk_count() -> usize {
+    vertices::FEASIBLE_VERTEX_CALLS.with(std::cell::Cell::get)
+}
 
 /// The mesh and the measures of one plane arrangement, from ONE arrangement and ONE
 /// set of face rings.
@@ -80,8 +113,7 @@ use super::girdle::GIRDLE_NORMAL_Y_EPSILON;
 pub fn build_solid_mesh_and_measure(
     planes: &[(glam::DVec3, f64)],
 ) -> (SolidStatus, Option<SolidMetrics>) {
-    let (status, measured) = build_solid_mesh_and_measure_with_vertices(planes);
-    (status, measured.map(|(metrics, _)| metrics))
+    build_and_measure(planes, 0, |_, metrics| Ok(metrics))
 }
 
 /// [`build_solid_mesh_and_measure`] plus the solid's distinct vertices.
@@ -93,59 +125,45 @@ pub fn build_solid_mesh_and_measure(
 pub fn build_solid_mesh_and_measure_with_vertices(
     planes: &[(glam::DVec3, f64)],
 ) -> (SolidStatus, Option<(SolidMetrics, Vec<glam::DVec3>)>) {
-    let arr = match arrangement::arrange(planes) {
-        Ok(arr) => arr,
-        Err(status) => return (*status, None),
-    };
-    let rings = arrangement::face_rings(&arr);
-    // One volume sum feeds both the measures and the mesh.
-    let volume = arrangement::volume_from_rings(&arr, &rings);
-    let measured = measure::measure_from_arrangement_with_volume(&arr, volume);
-    let status = mesh::mesh_from_arrangement_with_volume(&arr, &rings, volume);
-    (status, measured)
+    build_solid_mesh_and_measure_with_vertices_owned(planes, 0)
 }
 
-/// Every feasible plane triple of the arrangement `planes` bounds, with the point the
-/// three planes meet at, in `planes`' own units and in the walk's lexicographic order.
+/// Like [`build_solid_mesh_and_measure_with_vertices`], with face ownership rules.
 ///
-/// This is the public face of the crate-private `for_each_feasible_triple` walk (whose
-/// callers hand it already-normalised planes): it applies the same power-of-two offset
-/// normalisation as [`build_solid_mesh`], then scales every point back, so a point is
-/// bit-for-bit one the mesh derives its vertices from. Unlike the mesh it neither
-/// welds nearby points nor snaps them to a face, so a caller can cluster the points at
-/// an accuracy of its own choosing.
-///
-/// `scale_floor` is a length (the stone's extent) the normalisation scale never falls
-/// below. The walk accepts a point that violates a plane by up to `EPS_FEAS` (`1e-5`)
-/// in normalised units, so a scale far below the stone's extent would make that slack
-/// smaller than the caller's own incidence tolerance. Pass `0.0` to reproduce the
-/// mesh's scale exactly.
-///
-/// Returns `None` when a well-conditioned feasible vertex reaches the bounding blank
-/// (the planes enclose no finite stone). Triples that involve a blank-box plane are
-/// never reported.
-///
-/// Every normal must be unit length: the pair prune and the `EPS_FEAS` slack assume it;
-/// normalisation rescales offsets only.
+/// The rules are those of [`build_solid_mesh_owned`]. The first `preform_count` planes are
+/// preform walls. A coincident cut owns the face in the mesh, while the
+/// measurements and distinct vertices use the same geometry as [`measure_solid_with_vertices`].
 #[must_use]
-pub fn feasible_plane_triples(
+pub fn build_solid_mesh_and_measure_with_vertices_owned(
     planes: &[(glam::DVec3, f64)],
-    scale_floor: f64,
-) -> Option<Vec<([usize; 3], glam::DVec3)>> {
-    let floor = if scale_floor.is_finite() {
-        scale_floor
-    } else {
-        0.0
-    };
-    let scale = pow2_scale_norm(max_abs_offset(planes).max(floor));
-    let normalised: Vec<(glam::DVec3, f64)> = planes.iter().map(|&(n, m)| (n, m / scale)).collect();
-    let mut triples = Vec::new();
-    for_each_feasible_triple(&normalised, MIN_TRIPLE_DET, true, |triple, _, vertex| {
-        if triple.iter().all(|&index| index < planes.len()) {
-            triples.push((triple, vertex * scale));
-        }
-    })?;
-    Some(triples)
+    preform_count: usize,
+) -> (SolidStatus, Option<(SolidMetrics, Vec<glam::DVec3>)>) {
+    build_and_measure(planes, preform_count, |arr, metrics| {
+        measure::scaled_vertices(arr).map(|vertices| (metrics, vertices))
+    })
+}
+
+fn build_and_measure<T>(
+    planes: &[(glam::DVec3, f64)],
+    preform_count: usize,
+    collect: impl FnOnce(&arrangement::Arrangement, SolidMetrics) -> Result<T, SolidIncompleteReason>,
+) -> (SolidStatus, Option<T>) {
+    let closing::Shell { arr, rings, volume } =
+        match arrangement::arrange_shell(planes, preform_count) {
+            Ok(shell) => shell,
+            Err(status) => return (*status, None),
+        };
+    let status = mesh::mesh_from_arrangement_with_volume(&arr, &rings, volume);
+    if !matches!(status, SolidStatus::Closed(_)) {
+        return (status, None);
+    }
+    match measure::measure_from_arrangement_with_volume(&arr, &rings, volume)
+        .map(|metrics| collect(&arr, metrics))
+        .transpose()
+    {
+        Ok(measured) => (status, measured),
+        Err(reason) => (SolidStatus::Incomplete { reason }, None),
+    }
 }
 
 // One definition of the blank box half-extent (a solid that reaches it is
@@ -158,9 +176,11 @@ pub(super) use super::meet_solver::{BLANK_HALF_EXTENT, EPS_FEAS, MIN_TRIPLE_DET}
 /// A vertex within this absolute distance of a plane counts as lying on its
 /// face. Sized to cover [`EPS_FEAS`] feasibility drift and `VERTEX_DEDUP`
 /// merging; the resulting polygon-corner error is quadratically small in it.
+#[cfg(test)]
 const EPS_FACE: f64 = 2e-5;
 
 /// Two candidate vertices within this distance (per axis) are one vertex.
+#[cfg(test)]
 const VERTEX_DEDUP: f64 = 1e-6;
 
 /// `|normal.y|` at or below this means a vertical (girdle) plane.
@@ -181,8 +201,8 @@ const TABLE_NY: f64 = 1.0 - 1e-6;
 /// among its planes) to the nearest power of two. [`measure_solid`] and
 /// [`build_solid_mesh`] divide every plane offset by this before running any
 /// vertex-arrangement geometry, and multiply their length/volume results back
-/// by it afterward -- [`EPS_FEAS`], [`EPS_FACE`], [`VERTEX_DEDUP`] and
-/// `BLANK_HALF_EXTENT` are all absolute constants tuned for masts of order 1,
+/// by it afterward. The broad feasibility filter and bounding blank are tuned
+/// for offsets of order 1,
 /// so a design at a very different absolute scale would otherwise make them too
 /// tight or too
 /// loose. Non-finite or non-positive input (an empty plane list, or every

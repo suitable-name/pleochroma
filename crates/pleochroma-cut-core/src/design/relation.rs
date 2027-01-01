@@ -36,7 +36,9 @@
 //! The arithmetic parser is generic over what a name stands for ([`Expr`]), so the
 //! editor's number fields reuse it for plain sums such as `41 + 0.5`.
 
-use super::{Design, TierId, is_girdle_angle, is_horizontal_angle};
+use super::{
+    Design, TierId, decimal_points, has_decimal_point, is_girdle_angle, is_horizontal_angle,
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
@@ -175,7 +177,9 @@ impl TierRelation {
     }
 
     /// Reads the text a cutter typed, with tier names resolved against `design`. A
-    /// leading `=` is allowed and ignored (`=C1-4`).
+    /// leading `=` is allowed and ignored (`=C1-4`). A decimal comma between
+    /// digits is accepted outside bracketed names when the expression uses no
+    /// decimal point outside those names.
     ///
     /// # Errors
     ///
@@ -193,8 +197,14 @@ impl TierRelation {
                 "Type a relation, for example C1 - 4 or (P1 + P3) / 2.".to_owned(),
             ));
         }
-        let syntax_tree =
-            Expr::<RawName>::parse_syntax(body, MAX_RELATION_CHARS).map_err(cannot_read)?;
+        let syntax_tree = if let Some(corrected) = decimal_points(body)
+            && !has_decimal_point(body)
+            && let Ok(parsed) = Expr::<RawName>::parse_syntax(&corrected, MAX_RELATION_CHARS)
+        {
+            parsed
+        } else {
+            Expr::<RawName>::parse_syntax(body, MAX_RELATION_CHARS).map_err(cannot_read)?
+        };
         let angle = syntax_tree
             .try_map_refs(&mut |name| design.resolve_relation_name(&name).map_err(cannot_read))?;
         angle.validate()?;
@@ -332,12 +342,11 @@ impl Design {
     /// building block, comparing by position so id numbering does not matter: the leaves of
     /// an expression are compared as the positions of the tiers they read.
     pub(super) fn tier_relations_eq(&self, other: &Self) -> bool {
-        if self.tier_relations.is_empty() && other.tier_relations.is_empty() {
-            return true;
-        }
-        self.tiers.len() == other.tiers.len()
-            && (0..self.tiers.len())
-                .all(|index| self.relation_by_position(index) == other.relation_by_position(index))
+        self.positions_eq(
+            other,
+            self.tier_relations.is_empty() && other.tier_relations.is_empty(),
+            Self::relation_by_position,
+        )
     }
 
     /// The relation driving the tier at `index` with every leaf replaced by the position of

@@ -1,5 +1,6 @@
 //! Storage for `diagram_inclusion_effects`: the inclusion and play-of-color choice a library
-//! design's own file states, as the text the cached-render fingerprints hash.
+//! design's own file states, as the canonical text (`crate::local::inclusion_effects_of`,
+//! versioned `v1|...`) the cached-render fingerprints hash.
 //!
 //! The staleness scans never open a design file, so the choice is read from here, as the surface
 //! finish is read from `diagram_surface_finish`. It is written with the rest of a design's row

@@ -23,9 +23,9 @@
 // Ported here (not in `transport_bounce`) so the megakernel, both wavefronts and Tier 2's
 // standalone kernel call the SAME function objects. Nothing in this file reads `material`.
 //
-// WGSL shape rules: no function returns an array, no loop-indexed local array carries data (the
-// eight channels travel as vec4 pairs inside the tracker), every function-scope `var` is
-// initialised explicitly. Needs `11_oriented_scattering.wgsl` (OrientedMedium, ori_*).
+// WGSL shape rules: no function holds, passes or returns an array; per-ray channel arrays live
+// in module-scope private tables, and the eight channels travel as vec4 pairs inside the
+// tracker. Every function-scope `var` is initialised explicitly. Needs `11_oriented_scattering.wgsl` (OrientedMedium, ori_*).
 // ---------------------------------------------------------------------------------
 
 // delta_tracking::{BRAGG_STEP_STREAM, BRAGG_ACCEPT_STREAM, BRAGG_MOSAIC_U_STREAM,
@@ -257,7 +257,7 @@ fn bragg_sigma4(st: BraggStructure, dom: BraggDomain, cos_theta: f32, lam: vec4<
 // collision `index`, limited to [0, 1).
 fn bragg_draw(rng_seed: u32, bounce: u32, stream: u32, index: u32) -> f32 {
     let salt = hash_u32(index * 0x9E3779B9u + stream);
-    let u = f32(hash_u32(rng_seed ^ hash_u32(bounce ^ salt))) / 4294967295.0;
+    let u = unit_from_u32(hash_u32(rng_seed ^ hash_u32(bounce ^ salt)));
     return min(u, 1.0 - 1e-6);
 }
 
@@ -394,33 +394,29 @@ struct BraggScatterResult {
 // delta_tracking::maybe_scatter_oriented_bragg: `maybe_scatter_oriented` for a medium that also
 // holds a Bragg domain structure. The homogeneous free flight is drawn first (the very draw
 // `maybe_scatter_oriented` makes), tracking runs over [0, min(t_homogeneous, hit_t)), and
-// whichever event comes first wins. `stokes`/`path_pdf` are updated in place; the hero is
-// channel 0.
+// whichever event comes first wins. `RAY_STOKES`/`RAY_PATH_PDF` are updated in place; the hero
+// is channel 0.
 fn maybe_scatter_oriented_bragg(
     m: OrientedMedium,
     st: BraggStructure,
-    lambdas: array<f32, 8>,
-    alphas: array<f32, 8>,
     origin: vec3<f32>,
     ray_dir: vec3<f32>,
     hit_t: f32,
     rng_seed: u32,
     bounce: u32,
-    stokes: ptr<function, array<vec4<f32>, 8>>,
-    path_pdf: ptr<function, array<f32, 8>>,
 ) -> BraggScatterResult {
-    // The homogeneous extinction per channel, per absorption-length unit, and the hero's free
-    // flight.
-    var sigma_s = array<f32, 8>();
+    // The homogeneous extinction per channel, per absorption-length unit (`SEG_SIGMA_S`, written
+    // here for all 8 slots), and the hero's free flight. The inner `maybe_scatter_oriented` below
+    // rewrites the table with the same values, and nothing reads it after that call.
     for (var k: u32 = 0u; k < 8u; k = k + 1u) {
-        sigma_s[k] = ori_sigma_s(m, ray_dir, lambdas[k]) / m.path_scale;
+        SEG_SIGMA_S[k] = ori_sigma_s(m, ray_dir, RAY_LAMBDAS[k]) / m.path_scale;
     }
-    let sigma_t_hero = max(alphas[0] + sigma_s[0], 1e-12);
+    let sigma_t_hero = max(SEG_ALPHAS[0] + SEG_SIGMA_S[0], 1e-12);
     let dist_rand = ori_stream_draw(rng_seed, bounce, DISTANCE_SAMPLE_STREAM);
     let t_homogeneous = -(log(max(1.0 - dist_rand, 1e-7))) / sigma_t_hero / m.path_scale;
 
-    let lam_lo = vec4<f32>(lambdas[0], lambdas[1], lambdas[2], lambdas[3]);
-    let lam_hi = vec4<f32>(lambdas[4], lambdas[5], lambdas[6], lambdas[7]);
+    let lam_lo = vec4<f32>(RAY_LAMBDAS[0], RAY_LAMBDAS[1], RAY_LAMBDAS[2], RAY_LAMBDAS[3]);
+    let lam_hi = vec4<f32>(RAY_LAMBDAS[4], RAY_LAMBDAS[5], RAY_LAMBDAS[6], RAY_LAMBDAS[7]);
     let tr = bragg_track_hero(st, origin, ray_dir, min(t_homogeneous, hit_t), lam_lo, lam_hi, rng_seed, bounce);
 
     if (tr.reflect != 0u) {
@@ -428,22 +424,22 @@ fn maybe_scatter_oriented_bragg(
         // tracking ratio.
         let t_abs = tr.t_model * m.path_scale;
         for (var k: u32 = 0u; k < 8u; k = k + 1u) {
-            let arg = -((alphas[k] + sigma_s[k]) - (alphas[0] + sigma_s[0])) * t_abs;
+            let arg = -((SEG_ALPHAS[k] + SEG_SIGMA_S[k]) - (SEG_ALPHAS[0] + SEG_SIGMA_S[0])) * t_abs;
             let w = exp_poly(arg) * bragg_channel_weight(tr, k);
-            (*stokes)[k] = vec4<f32>(max((*stokes)[k].x, 0.0) * w, 0.0, 0.0, 0.0);
-            (*path_pdf)[k] = (*path_pdf)[k] * w;
+            RAY_STOKES[k] = vec4<f32>(max(RAY_STOKES[k].x, 0.0) * w, 0.0, 0.0, 0.0);
+            RAY_PATH_PDF[k] = RAY_PATH_PDF[k] * w;
         }
         let new_dir = bragg_reflect_dir(ray_dir, tr.normal, st.mosaic, rng_seed, bounce);
         return BraggScatterResult(1u, 1u, tr.t_model, new_dir);
     }
 
-    // Nothing found: the homogeneous event decides as before, and the null-collision ratios
+    // Nothing found: the homogeneous event decides on its own, and the null-collision ratios
     // multiply the result.
-    let sc = maybe_scatter_oriented(m, lambdas, alphas, ray_dir, hit_t, rng_seed, bounce, stokes, path_pdf);
+    let sc = maybe_scatter_oriented(m, ray_dir, hit_t, rng_seed, bounce);
     for (var k: u32 = 0u; k < 8u; k = k + 1u) {
         let w = bragg_channel_weight(tr, k);
-        (*stokes)[k] = (*stokes)[k] * w;
-        (*path_pdf)[k] = (*path_pdf)[k] * w;
+        RAY_STOKES[k] = RAY_STOKES[k] * w;
+        RAY_PATH_PDF[k] = RAY_PATH_PDF[k] * w;
     }
     return BraggScatterResult(sc.scattered, 0u, sc.t_free, sc.new_dir);
 }

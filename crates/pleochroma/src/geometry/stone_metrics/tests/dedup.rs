@@ -2,6 +2,8 @@
 //! reference in [`super`], on the module's hand-built fixtures and on real
 //! cutting instructions.
 
+pub(super) const SOURCE: &str = file!();
+
 use glam::DVec3;
 
 use super::{assert_dedup_matches_reference, planes_from_asc_schedule};

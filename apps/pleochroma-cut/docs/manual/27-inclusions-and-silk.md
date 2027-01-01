@@ -1,10 +1,10 @@
 # 27. Inclusions and Silk
 
-Everything in this chapter is part of every build of the program. A design that picks no inclusion preset renders, scores and saves exactly as it did before. The older **Inclusion Haze** slider of the Stone tab (Chapter 2) stays as it is: an even milky veil. This chapter is about inclusions that have a direction.
+A design starts without inclusions. The **Inclusion Haze** slider of the Stone tab (Chapter 33) is something else: an even milky veil. This chapter is about inclusions that have a direction.
 
 ## What You Will Do
 
-Many gems hold fine needles or plates that all point the same way. Rutile needles in sapphire, tubes in tourmaline, fibres in a cat's-eye, plates in moonstone: they scatter light differently depending on which way the light travels relative to them. That is what gives a sapphire its velvety body, a moonstone its sheen and a cabochon its star or eye. This chapter shows how to:
+Many gems hold fine needles or plates that all point the same way. Rutile needles in sapphire, tubes in tourmaline, fibers in a cat's-eye, plates in moonstone: they scatter light differently depending on which way the light travels relative to them. That is what gives a sapphire its velvety body, a moonstone its sheen and a cabochon its star or eye. This chapter shows how to:
 
 - read what a needle or a plate does to light, and why a faceted stone shows a sheen where a cabochon shows a star;
 - pick an inclusion preset for a stone in the Stone tab, and tune its amount, color, spread and turn;
@@ -19,7 +19,7 @@ Chapter 25 explains the Crystal Axis, which the inclusions follow. Chapter 28 co
 
 Two kinds of inclusion are modeled:
 
-- **Needles** are long, thin and parallel. A needle scatters light that crosses it and ignores light that travels along it, so a stone full of parallel needles is clear when you look along them and hazy when you look across them. The scattered light does not leave in all directions: it leaves on a **cone** around the needle's axis. That cone is the physical source of the star in a star sapphire and the eye in a cat's-eye.
+- **Needles** are long, thin and parallel. A needle scatters light that crosses it and ignores light that travels along it, so a stone full of parallel needles is clear when you look along them and hazy when you look across them. The scattered light does not leave in all directions: it leaves on a *cone* around the needle's axis. That cone is the physical source of the star in a star sapphire and the eye in a cat's-eye.
 - **Plates** are thin flat flakes, all facing the same way. Each plate acts as a tiny mirror, so the stone flashes when a plate faces the light and the eye at once. Moonstone's adularescence is of this kind.
 
 A third kind, **Random Needles**, points in every direction. It gives a rutilated quartz its look: the same scattering strength whichever way you look.
@@ -32,9 +32,9 @@ Fine inclusions scatter short wavelengths more than long ones, so very fine silk
 
 This matters for what you will see.
 
-- **A faceted stone** shows silk as a soft sheen that turns with the stone and follows the Crystal Axis, a velvety, lower-contrast body, and bright streaks where a cone of scattered light reaches the eye through a facet. A faceted star sapphire shows fragments of the star, a broken star that moves from facet to facet as you turn the stone. That is what real faceted silky corundum shows, and it is what the program draws.
+- *A faceted stone* shows silk as a soft sheen that turns with the stone and follows the Crystal Axis, a velvety, lower-contrast body, and bright streaks where a cone of scattered light reaches the eye through a facet. A faceted star sapphire shows fragments of the star, a broken star that moves from facet to facet as you turn the stone. That is what real faceted silky corundum shows, and it is what the program draws.
 - **A true star or eye needs a curved dome.** The star is the place on a dome where the scattering cones meet the mirror condition for the eye. The program builds stones out of flat facets and subtractive tools and has no convex dome shape. A cabochon made of many small facets approximates one and shows a segmented star.
-- **Cubic materials** (star garnet, star spinel) have no crystal frame in which to say where the needles run, so they offer no inclusion presets. The presets are for materials with a crystal axis, plus Rutilated Quartz.
+- *Cubic materials* (star garnet, star spinel) have no crystal frame in which to say where the needles run, so they offer no inclusion presets. The presets are for materials with a crystal axis, plus Rutilated Quartz.
 
 ## The Presets
 
@@ -58,7 +58,7 @@ The strengths are anchored on the plain haze values the program already uses for
 
 ## In the Stone Tab
 
-Open the **Stone** tab of the side panel (Chapter 2). The **Inclusions** group is under **Edge Rounding**. It shows the presets of the stone's material as buttons, **None** first. **None** is the plain stone. The settings below show once a preset is on, and each change is one undoable edit that is saved in the design:
+Open the **Stone** tab of the side panel (Chapter 33). The inclusions are in the **Clarity** card, under **Inclusion Haze**. The card shows the presets of the stone's material as buttons, **None** first. **None** is the plain stone. The settings below show once a preset is on, and each change is one undoable edit that is saved in the design:
 
 - **Density**: how many inclusions the stone holds, from 0 to 1. About 0.35 is the usual amount.
 - **Set Silk Turn** and **Silk Turn**: see below.
@@ -86,7 +86,7 @@ The needles of **Cat's-Eye Silk** run along the chrysoberyl's alpha direction, a
 
 ## Inclusion Families for a Custom Material
 
-A custom material can carry up to four inclusion **families** of its own. Open the Material Editor (Chapter 29); the dialog has an **Inclusion Families** section. **Add Family** adds one; **Remove** takes one away. Each family has:
+A custom material can carry up to four inclusion *families* of its own. Open the Material Editor (Chapter 29); the dialog has an **Inclusion Families** section. **Add Family** adds one; **Remove** takes one away. Each family has:
 
 - **Kind**: **Needles**, **Plates** or **Random Needles**.
 - **Needle Axis** (or **Plate Normal**): **Along the Crystal Axis**, **In the Basal Plane**, **Along the Alpha Axis** or **Tilted**. The basal plane and the tilted direction show a **Turn** in degrees, and the tilted one also a **Tilt**, the angle from the crystal axis. Random Needles have no direction.
@@ -95,17 +95,18 @@ A custom material can carry up to four inclusion **families** of its own. Open t
 - **Cone Width** (**Gloss Width** for plates): a small value gives a sharp streak, a large one a soft glow.
 - **Forwardness** for needles: how far the scattered light is thrown forward along the cone.
 
-Under the list a note says what the families do for the material's character, and warns when a direction is not available for it (the alpha direction needs a biaxial material). The families are saved with the material, in your catalog and in the `[material.custom]` table of any design that uses it. They are expressed in the material's own crystal frame, so they follow the stone's Crystal Axis when a design sets one.
+Under the list a note says what the families do for the material's character, and warns when a direction is not available for it (the alpha direction needs a biaxial material). The families are saved with the material, in your library and in the `[material.custom]` table of any design that uses it. They are expressed in the material's own crystal frame, so they follow the stone's Crystal Axis when a design sets one.
 
 ## Where the Inclusions Show and Where They Do Not
 
-- **Path-Traced, Solid + Path-Traced, exports, render jobs, remote workers, the web viewer and the command-line tool** draw the inclusions. The graphics card draws them too.
+- The **Path-Traced** and **Solid + Path-Traced** views, exports, render jobs, coordinators, the web viewer and the command-line tool draw the inclusions. The graphics card draws them too.
 - **Ray-Traced** ignores them.
-- **The figures ignore them.** Brilliance, Fire, Scintillation, the Verdict, Compare, Optimize and the tilt curves are computed as if the stone were clear. When an inclusion preset is on, the Checks tooltip, the Verdict and the Compare header add "Figures ignore Inclusions." (naming together everything that is on, for example "Figures ignore Inclusions and Surface Finish.").- **Zoned stones** (Chapter 24) show inclusions too.
+- **The figures ignore them.** Brilliance, Fire, Scintillation, the Verdict, Compare, Optimize and the tilt curves are computed as if the stone were clear. When an inclusion preset is on, the Checks tooltip, the Verdict and the Compare header add "Figures ignore Inclusions." (naming together everything that is on, for example `Figures ignore Inclusions and Surface Finish.`).
+- *Zoned stones* (Chapter 29, "Color Patterns") show inclusions too.
 
 ## Files
 
-A design's inclusion choice is saved in an optional `[render_effects.inclusions]` table: `preset`, `density`, `turn_deg` (only when a Silk Turn is set), `sheen` and `color` (only when not the preset's own). A custom material's families are stored with the material and, as the `inclusions` text key, in `[material.custom]`. All of it is written only when used, so a design without it is byte for byte what an older build wrote (Chapter 11).
+A design's inclusion choice is saved in an optional `[render_effects.inclusions]` table: `preset`, `density`, `turn_deg` (only when a Silk Turn is set), `sheen` and `color` (only when not the preset's own). A custom material's families are stored with the material and, as the `inclusions` text key, in `[material.custom]`. Each is written only when it is used (Chapter 11).
 
 ## Limitations
 
@@ -120,7 +121,7 @@ A design's inclusion choice is saved in an optional `[render_effects.inclusions]
 
 | Symptom | Cause | What to do |
 |---|---|---|
-| The **Inclusions** group says "This material has no inclusion presets." | The material is isotropic or has no entry. | Pick another material, or add families to a custom material. |
+| The **Clarity** card says "This material has no inclusion presets." | The material is isotropic or has no entry. | Pick another material, or add families to a custom material. |
 | **Cat's-Eye Silk** is dimmed | The stone's Crystal Axis or Second Axis is not set. | Set both in the **Crystal Axis** section (Chapter 25). |
 | The preset shows no change | The view is Ray-Traced, or Density is near 0. | Switch to Path-Traced; raise the Density. |
 | The silk looks gray, not blue | **Silk Color** is Gray, or the preset is coarse. | Pick **Blue**. |

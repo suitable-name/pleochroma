@@ -7,15 +7,28 @@
 //! first and runs the command a moment later, on a later pass of the event loop, so a command
 //! that opens a dialog or a file picker never runs inside the palette's own handlers.
 
+use crate::gui::messages::MessageKind;
 use super::{
     context,
-    recents::Recents,
-    registry::Command,
-    search::{self, Entry},
-    state::CommandState,
+    model::run_by_id,
+    registry::{Availability as _, Run},
+    state::capture,
     table::COMMANDS,
 };
-use crate::{CommandPaletteModel, GuideModel, MainWindow, PaletteRow, gui::show_toast};
+use crate::{
+    CommandPaletteModel, MainWindow, PaletteRow,
+    gui::{show_toast, tutorial_events::raise},
+};
+use pleochroma_editor::{
+    commands::{
+        recents::Recents,
+        registry::Command,
+        rows::{self, blocked_message, entries, rows_for},
+        search::Ranker,
+        state::CommandState,
+    },
+    guide::viewing_events,
+};
 use slint::{ComponentHandle, ModelRc, VecModel};
 use std::{cell::RefCell, rc::Rc, time::Duration};
 
@@ -24,19 +37,6 @@ use std::{cell::RefCell, rc::Rc, time::Duration};
 /// the one that keeps the focus.
 const RUN_DELAY: Duration = Duration::from_millis(20);
 
-/// One palette row as plain data.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RowData {
-    /// The command's title.
-    pub title: &'static str,
-    /// The category label.
-    pub category: &'static str,
-    /// The key combination, or an empty string.
-    pub shortcut: &'static str,
-    /// Why the command cannot run right now, or an empty string when it can.
-    pub reason: &'static str,
-}
-
 /// What the palette remembers between keystrokes.
 #[derive(Default)]
 struct Session {
@@ -44,49 +44,21 @@ struct Session {
     shown: Vec<usize>,
     /// The commands used this session.
     recents: Recents,
+    /// The search, with the folded commands it keeps between keystrokes.
+    ranker: Ranker,
 }
 
-/// The search view of every command in `commands`.
-fn entries(commands: &[Command]) -> Vec<Entry<'_>> {
-    commands
-        .iter()
-        .map(|command| Entry {
-            id: command.id,
-            title: command.title,
-            keywords: command.keywords,
-            category: command.category.label(),
-        })
-        .collect()
+/// The rows of `order` (indices into [`COMMANDS`]) with each command's availability in `state`.
+fn table_rows(order: &[usize], state: &CommandState) -> Vec<rows::PaletteRow> {
+    rows_for(order, COMMANDS, |command| command.availability(state))
 }
 
-/// The rows to show for `order` (indices into `commands`), with each command's availability
-/// worked out against `state`.
-#[must_use]
-pub fn rows_for(order: &[usize], commands: &[Command], state: &CommandState) -> Vec<RowData> {
-    order
-        .iter()
-        .filter_map(|&index| commands.get(index))
-        .map(|command| RowData {
-            title: command.title,
-            category: command.category.label(),
-            shortcut: command.shortcut.unwrap_or(""),
-            reason: command.availability(state).err().unwrap_or(""),
-        })
-        .collect()
-}
-
-/// The toast shown when the user picks a command that cannot run.
-#[must_use]
-pub fn blocked_message(title: &str, reason: &str) -> String {
-    format!("{title} is not available right now. {reason}.")
-}
-
-fn to_slint_row(row: &RowData) -> PaletteRow {
+fn to_slint_row(row: &rows::PaletteRow) -> PaletteRow {
     PaletteRow {
         title: row.title.into(),
         category: row.category.into(),
         shortcut: row.shortcut.into(),
-        reason: row.reason.into(),
+        reason: row.reason.as_str().into(),
     }
 }
 
@@ -94,10 +66,13 @@ fn to_slint_row(row: &RowData) -> PaletteRow {
 fn refresh_rows(ui: &MainWindow, model: &VecModel<PaletteRow>, session: &RefCell<Session>) {
     let palette = ui.global::<CommandPaletteModel>();
     let query = palette.get_query();
-    let state = CommandState::capture(ui);
+    let state = capture(ui);
     let mut order = {
-        let session = session.borrow();
-        search::rank(&query, &entries(COMMANDS), session.recents.ids())
+        let mut session = session.borrow_mut();
+        let Session {
+            recents, ranker, ..
+        } = &mut *session;
+        ranker.rank(&query, &entries(COMMANDS), recents.ids())
     };
     // Only the commands that belong to the page on screen are listed.
     order.retain(|&index| {
@@ -105,24 +80,20 @@ fn refresh_rows(ui: &MainWindow, model: &VecModel<PaletteRow>, session: &RefCell
             .get(index)
             .is_some_and(|command| context::offered(command, &state))
     });
-    let rows: Vec<PaletteRow> = rows_for(&order, COMMANDS, &state)
+    let shown: Vec<PaletteRow> = table_rows(&order, &state)
         .iter()
         .map(to_slint_row)
         .collect();
     session.borrow_mut().shown = order;
-    model.set_vec(rows);
+    model.set_vec(shown);
     palette.set_selected(0);
     palette.set_generation(palette.get_generation().wrapping_add(1));
 }
 
 /// Runs `command` if it is still available, else says why not.
-fn run_command(ui_weak: &slint::Weak<MainWindow>, command: &Command) {
-    let Some(ui) = ui_weak.upgrade() else {
-        return;
-    };
-    match command.availability(&CommandState::capture(&ui)) {
-        Ok(()) => (command.run)(&ui),
-        Err(reason) => show_toast(&ui, &blocked_message(command.title, reason), "info"),
+fn run_command(ui_weak: &slint::Weak<MainWindow>, command: &Command<Run>) {
+    if let Some(ui) = ui_weak.upgrade() {
+        run_by_id(&ui, command.id);
     }
 }
 
@@ -150,11 +121,10 @@ pub(in crate::gui) fn setup_command_palette(ui: &MainWindow) {
         on_open();
         // A tutorial step may wait for the palette to open.
         if let Some(ui) = ui_weak.upgrade() {
-            ui.global::<GuideModel>()
-                .invoke_event("palette_opened".into());
+            raise(&ui, viewing_events::PALETTE_OPENED);
         }
     });
-    palette.on_query_changed(move |_query| refresh());
+    palette.on_query_changed(move || refresh());
 
     let ui_weak = ui.as_weak();
     palette.on_activate(move |row| {
@@ -170,8 +140,12 @@ pub(in crate::gui) fn setup_command_palette(ui: &MainWindow) {
         };
         // A command that cannot run keeps the palette open, so the reason shown under it and
         // in the toast can be read and another command picked.
-        if let Err(reason) = command.availability(&CommandState::capture(&ui)) {
-            show_toast(&ui, &blocked_message(command.title, reason), "info");
+        if let Err(reason) = command.availability(&capture(&ui)) {
+            show_toast(
+                &ui,
+                &blocked_message(command.title, &reason),
+                MessageKind::Info,
+            );
             return;
         }
         session.borrow_mut().recents.record(command.id);
@@ -184,13 +158,41 @@ pub(in crate::gui) fn setup_command_palette(ui: &MainWindow) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gui::commands::state::{Fact, GuideGroup};
+    use pleochroma_editor::commands::state::{Fact, GuideGroup};
 
     fn position(id: &str) -> usize {
         COMMANDS
             .iter()
             .position(|command| command.id == id)
             .unwrap_or_else(|| panic!("no command {id}"))
+    }
+
+    #[test]
+    fn the_palette_follows_its_query() {
+        use pleochroma_cut_ui_units::{on_ui_thread, pump};
+        use slint::Model as _;
+
+        on_ui_thread(|| {
+            let ui = MainWindow::new().expect("the window is built");
+            setup_command_palette(&ui);
+            let palette = ui.global::<CommandPaletteModel>();
+            pump(0);
+
+            palette.set_query("Angle Sweep".into());
+            palette.invoke_query_changed();
+            let first = palette.get_rows().row_data(0).map(|row| row.title);
+            assert_eq!(first.as_deref(), Some("Angle Sweep..."));
+
+            // The model's own `changed query` hears a change only from the value it saw last.
+            pump(0);
+            palette.set_query("".into());
+            pump(0);
+            let listed = palette.get_rows().row_count();
+            palette.invoke_opened();
+            assert_eq!(palette.get_rows().row_count(), listed);
+            assert!(listed > 1, "the empty search lists {listed} rows");
+            crate::gui::window_local::release_all();
+        });
     }
 
     #[test]
@@ -202,72 +204,75 @@ mod tests {
     }
 
     #[test]
-    fn a_row_carries_its_category_and_shortcut() {
-        let rows = rows_for(&[position("file.save")], COMMANDS, &CommandState::ready());
+    fn a_row_of_the_table_carries_its_category_and_shortcut() {
+        let shown = table_rows(&[position("file.save")], &CommandState::ready());
         assert_eq!(
-            rows,
-            vec![RowData {
+            shown,
+            vec![rows::PaletteRow {
                 title: "Save",
                 category: "File",
                 shortcut: "Ctrl+S",
-                reason: "",
+                reason: String::new(),
             }]
         );
     }
 
     #[test]
-    fn a_command_without_a_shortcut_has_an_empty_one() {
-        let rows = rows_for(&[position("tiers.add")], COMMANDS, &CommandState::ready());
-        assert_eq!(rows[0].shortcut, "");
-    }
-
-    #[test]
     fn a_guide_locked_command_shows_the_lock_as_its_reason() {
         let locked = CommandState::ready().with(Fact::Allows(GuideGroup::FileOps), false);
-        let rows = rows_for(
-            &[position("file.save"), position("tiers.add")],
-            COMMANDS,
-            &locked,
-        );
-        assert_eq!(rows[0].reason, "Locked by the guide");
+        let shown = table_rows(&[position("file.save"), position("tiers.add")], &locked);
+        assert_eq!(shown[0].reason, "Locked by the guide");
         // Add Tier belongs to another group, which the guide left open.
-        assert_eq!(rows[1].reason, "");
+        assert_eq!(shown[1].reason, "");
     }
 
     #[test]
     fn a_command_missing_a_design_shows_that_as_its_reason() {
         let none = CommandState::ready().with(Fact::Design, false);
-        let rows = rows_for(&[position("solve.run")], COMMANDS, &none);
-        assert_eq!(rows[0].reason, "Open or create a design first");
+        let shown = table_rows(&[position("solve.run")], &none);
+        assert_eq!(shown[0].reason, "Open or create a design first");
     }
 
     #[test]
-    fn rows_follow_the_order_they_are_given() {
-        let order = [position("help.manual"), position("edit.undo")];
-        let rows = rows_for(&order, COMMANDS, &CommandState::ready());
-        let titles: Vec<&str> = rows.iter().map(|row| row.title).collect();
-        assert_eq!(titles, vec!["User Manual", "Undo"]);
-    }
-
-    #[test]
-    fn an_index_outside_the_table_is_skipped() {
-        let rows = rows_for(
-            &[usize::MAX, position("help.manual")],
-            COMMANDS,
-            &CommandState::ready(),
-        );
-        assert_eq!(rows.len(), 1);
+    fn a_library_design_on_the_picture_greys_a_designing_row() {
+        let library = CommandState::ready().with(Fact::EditorDesignShown, false);
+        let shown = table_rows(&[position("tiers.add"), position("view.solid")], &library);
+        assert_eq!(shown[0].reason, "Go back to your own design first");
+        assert_eq!(shown[1].reason, "");
     }
 
     #[test]
     fn searching_the_real_table_finds_a_command_by_a_typo_free_fragment() {
         let all = entries(COMMANDS);
-        let order = search::rank("deep", &all, &[]);
+        let order = Ranker::default().rank("deep", &all, &[]);
         assert_eq!(COMMANDS[order[0]].id, "solve.deep");
-        let order = search::rank("prefs", &all, &[]);
+        let order = Ranker::default().rank("prefs", &all, &[]);
         assert!(order.iter().any(|&i| COMMANDS[i].id == "edit.preferences"));
-        let order = search::rank("export png", &all, &[]);
+        let order = Ranker::default().rank("export png", &all, &[]);
         assert_eq!(COMMANDS[order[0]].id, "file.export_diagram");
+    }
+
+    /// What a lesson, a route or a habit types finds its command first.
+    #[test]
+    fn the_palette_ranks_the_renamed_command_first() {
+        let all = entries(COMMANDS);
+        for (query, id) in [
+            ("text", "edit.edit_as_text"),
+            ("edit as text", "edit.edit_as_text"),
+            ("edit instructions", "edit.edit_as_text"),
+            ("schedule", "file.copy_instructions"),
+            ("glossary", "help.glossary"),
+            ("render jobs", "jobs.open"),
+            ("cutting", "tools.cutting_mode"),
+        ] {
+            let order = Ranker::default().rank(query, &all, &[]);
+            assert_eq!(COMMANDS[order[0]].id, id, "{query}");
+        }
+        let order = Ranker::default().rank("delete", &all, &[]);
+        let listed = |id: &str| order.iter().position(|&at| COMMANDS[at].id == id);
+        let tier = listed("tiers.delete").expect("Delete Selected Tier matches");
+        let design = listed("library.delete_selected").expect("the library's Delete matches");
+        assert!(tier < design);
     }
 
     #[test]
@@ -276,17 +281,9 @@ mod tests {
         session.recents.record("solve.run");
         session.recents.record("file.save");
         let all = entries(COMMANDS);
-        let order = search::rank("", &all, session.recents.ids());
+        let order = Ranker::default().rank("", &all, session.recents.ids());
         assert_eq!(COMMANDS[order[0]].id, "file.save");
         assert_eq!(COMMANDS[order[1]].id, "solve.run");
         assert_eq!(order.len(), COMMANDS.len());
-    }
-
-    #[test]
-    fn the_blocked_message_names_the_command_and_the_reason() {
-        assert_eq!(
-            blocked_message("Solve", "Open or create a design first"),
-            "Solve is not available right now. Open or create a design first."
-        );
     }
 }

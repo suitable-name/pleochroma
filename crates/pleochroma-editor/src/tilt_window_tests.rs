@@ -10,7 +10,7 @@ use pleochroma::{
         evaluate_all_axes_profiles_finished_threaded, tilt_window_means, tilt_window_means_within,
     },
     geometry::{StoneGeometry, cuts::StandardGemCuts},
-    optics::{LightingPreset, materials::GemMaterial},
+    optics::materials::GemMaterial,
 };
 
 /// The ranges, in degrees, the displayed tilt average can take besides the whole profile.
@@ -37,6 +37,7 @@ fn made_up_axes() -> Vec<AxisProfile> {
                 extinction: curve(0.11, 0.7),
                 windowing: curve(0.23, 2.3),
                 measured: true,
+                extras: None,
             }
         })
         .collect()
@@ -53,26 +54,20 @@ fn assert_same_means(axes: &[AxisProfile]) {
         max_tilt_deg: 90,
         axes: axes.to_vec(),
     };
-    assert!(same(tilt_window_means(&whole), average_axis_profiles(axes)));
+    let all = average_axis_profiles(axes).expect("measured profiles");
+    assert!(same(tilt_window_means(&whole), all));
     for range in RANGES_DEG {
         let within = tilt_window_means_within(&whole, range).expect("inside the window");
-        assert!(
-            same(within, average_axis_profiles_within(axes, f32::from(range))),
-            "range {range}"
-        );
+        let editor = average_axis_profiles_within(axes, f32::from(range)).expect("measured");
+        assert!(same(within, editor), "range {range}");
     }
     for range in [15u16, 30, 60] {
         let window = TiltWindow {
             max_tilt_deg: range,
             axes: axes.to_vec(),
         };
-        assert!(
-            same(
-                tilt_window_means(&window),
-                average_axis_profiles_within(axes, f32::from(range))
-            ),
-            "window {range}"
-        );
+        let editor = average_axis_profiles_within(axes, f32::from(range)).expect("measured");
+        assert!(same(tilt_window_means(&window), editor), "window {range}");
     }
 }
 
@@ -90,7 +85,6 @@ fn the_means_of_a_traced_profile_equal_the_editor_averages() {
     let axes = evaluate_all_axes_profiles_finished_threaded(
         FinishedStone::polished(StoneGeometry::planes_only(&planes)),
         &material,
-        LightingPreset::RingLights.studio(1.0, 0.85, 0.95),
         None,
     );
     assert_same_means(&axes);

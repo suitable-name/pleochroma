@@ -73,7 +73,8 @@
 //! - [`record`]: the design data types a [`LibraryResponse`] carries.
 //! - [`protocol`]: the request/response envelope, [`LibraryRequest`]/[`LibraryResponse`].
 //! - `limits`: the size limits of a request's texts and filter lists, checked by
-//!   [`LibraryRequest::validate`].
+//!   [`LibraryRequest::validate`], and of a reply's rows, files, names and texts, checked by
+//!   [`LibraryResponse::validate`] ([`MAX_LIBRARY_REPLY_LEN`] bounds the frame itself).
 //!
 //! Every item is re-exported here at its original flat `library::` path.
 
@@ -92,7 +93,10 @@ pub use filter::{
     AttributeRangesWire, PerformanceAggregateWire, PerformanceBoundWire, PerformanceFilterWire,
     PerformanceMetricWire, RangeFilterWire, SortOrderWire,
 };
-pub use limits::{MAX_PERFORMANCE_FILTERS, MAX_REQUEST_TEXT_BYTES};
+pub use limits::{
+    MAX_ASC_TEXT_BYTES, MAX_ATTACHMENT_CONTENT_BYTES, MAX_ATTACHMENT_NAME_BYTES, MAX_FROSTED_TIERS,
+    MAX_LIBRARY_REPLY_LEN, MAX_PERFORMANCE_FILTERS, MAX_REQUEST_TEXT_BYTES, MAX_SEARCH_ROWS,
+};
 pub use protocol::{LibraryRequest, LibraryResponse};
 pub use record::{
     AngleSettingWire, AttachedFileMeta, DesignRecord, DesignSummary, FrostedTierWire,

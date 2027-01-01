@@ -6,15 +6,23 @@
 //! design as the editor's design.
 
 use crate::{
-    kit::{Rect, Sc, card_rect, find_inherits, hover_over, panel_rect, rect_of},
+    dialog_shots::scroll_to_label,
+    frame::{Pane, ScreenRect, card_rect, find_inherits, heading, panel_rect, rect_of},
+    kit::{Sc, hover_over},
     nav::{FVS, STUDIO},
-    support::app::pump,
+    support::{ElementHandle, WindowView, app::pump, reach},
 };
 use pleochroma_cut::{
-    BuildDesignModel, ExportModel, GuideModel, LibraryModel, RemoteWorkerModel, SolidPreviewModel,
+    BuildDesignModel, ExportModel, GuideModel, LibraryModel, RemoteWorkerModel, SettingsModel,
     TiltModel,
 };
+use pleochroma_cut_test_support::{
+    screen_rect::Rect,
+    screens_gate::StudioOwner,
+    shot_rules::{default_quality_shown, holds_row},
+};
 use slint::{ComponentHandle, Model};
+use std::time::Duration;
 use uiprobe::{AccessibleRole, screenshot::Shot};
 
 /// What the Export dialog's Output Location shows instead of the real folder (the Edit Render Job
@@ -31,6 +39,60 @@ const CARD_MENU_ITEMS: [&str; 7] = [
     "Delete",
 ];
 
+fn shown_in(parent: Rect, element: &ElementHandle) -> bool {
+    let bounds = Rect::of(element);
+    let alpha = element.computed_opacity();
+    alpha.is_finite() && alpha > 0.0 && bounds.w > 0.0 && bounds.h > 0.0 && parent.holds(bounds)
+}
+
+/// Reads the visible primary figures card under this studio viewport.
+///
+/// # Errors
+///
+/// The card is absent or its fold state is ambiguous.
+pub fn studio_card(view: &WindowView, owner: StudioOwner) -> Result<(bool, Vec<String>), String> {
+    let viewport =
+        find_inherits(view, "SolidViewportView").ok_or("the studio viewport is hidden")?;
+    let wrapper = match owner {
+        StudioOwner::Editor => "EditFigures",
+        StudioOwner::Library => "LiveFigures",
+    };
+    let card = viewport
+        .query_descendants()
+        .match_inherits(wrapper)
+        .find_first()
+        .and_then(|root| {
+            root.query_descendants()
+                .match_accessible_label("Copy the Figures")
+                .find_first()
+        })
+        .filter(|card| shown_in(Rect::of(&viewport), card))
+        .ok_or_else(|| format!("the studio viewport has no visible {wrapper} card"))?;
+
+    let bounds = Rect::of(&card);
+    let labels: Vec<String> = card
+        .query_descendants()
+        .find_all()
+        .iter()
+        .filter(|node| shown_in(bounds, node))
+        .filter_map(ElementHandle::accessible_label)
+        .map(|label| label.to_string())
+        .collect();
+    let folded = labels
+        .iter()
+        .filter(|label| *label == "Show Figures")
+        .count();
+    let open = labels
+        .iter()
+        .filter(|label| *label == "Fold Figures")
+        .count();
+    match (folded, open) {
+        (1, 0) => Ok((true, labels)),
+        (0, 1) => Ok((false, labels)),
+        _ => Err("the studio card has no clear folded or open state".into()),
+    }
+}
+
 /// `main.png`: the Design place with the library's design selected and opened, Path-Traced,
 /// settled.
 ///
@@ -38,12 +100,16 @@ const CARD_MENU_ITEMS: [&str; 7] = [
 ///
 /// The design is missing or the capture fails.
 pub fn main_window(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
-    sc.select_design(STUDIO)?;
-    sc.show_design();
-    sc.studio_look();
-    sc.set_view_mode(1);
-    sc.wait_live();
-    sc.snap_main()
+    let design = sc.select_design(STUDIO)?;
+    sc.show_design()?;
+    let owner = sc.studio_look()?;
+    sc.set_view_mode(1)?;
+    sc.wait_live()?;
+    let figures = sc.wait_studio_figures(owner, design.id, 1)?;
+    let shot = sc.snap_main()?;
+    sc.check_studio_look(owner)?;
+    sc.check_studio_figures(&figures)?;
+    Ok(shot)
 }
 
 /// `solid_rendering.png`: the Design place's picture in Solid shading.
@@ -52,28 +118,17 @@ pub fn main_window(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
 ///
 /// The design is missing or the capture fails.
 pub fn solid_rendering(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
-    sc.select_design(STUDIO)?;
-    sc.show_design();
-    sc.studio_look();
-    sc.set_view_mode(0);
-    let ui = sc.ui();
-    let solid = ui.global::<SolidPreviewModel>();
-    let _ = Sc::wait(60, || solid.get_has_solid());
-    // Framed again for the Solid picture, which has its own shape, then wait for the
-    // raster drawn at the viewport's full pixel size (an older, smaller one is shown until
-    // it arrives).
-    sc.fit_camera();
-    let scale = ui.window().scale_factor();
-    let drawn = Sc::wait(30, || {
-        let wanted = (solid.get_viewport_width() * scale).round();
-        let size = solid.get_image().size();
-        size.width > 0 && (f64::from(size.width) - f64::from(wanted)).abs() <= 2.0
-    });
-    if !drawn {
-        sc.note("solid rendering: the full-size solid picture did not arrive in 30 s");
-    }
-    pump(1500);
+    let design = sc.select_design(STUDIO)?;
+    sc.show_design()?;
+    let owner = sc.studio_look()?;
+    sc.set_view_mode(0)?;
+    // Framed again for the Solid picture, which has its own shape; the capture waits for the
+    // picture drawn at the viewport's full pixel size.
+    sc.fit_camera()?;
+    let figures = sc.wait_studio_figures(owner, design.id, 0)?;
     let shot = sc.snap_main()?;
+    sc.check_studio_look(owner)?;
+    sc.check_studio_figures(&figures)?;
     let panel = rect_of(&sc.view(), "SolidViewportView")?;
     Ok(panel.crop(&shot))
 }
@@ -93,7 +148,7 @@ pub fn cutting_instructions(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
         return Err("the cutting instructions did not load".to_owned());
     }
     pump(800);
-    let shot = sc.snap_main()?;
+    let shot = sc.snap_aside()?;
     let view = sc.view();
     let area = rect_of(&view, "DetailHeaderView")?.union(rect_of(&view, "CuttingTableView")?);
     Ok(area.crop(&shot))
@@ -127,10 +182,10 @@ pub fn open_tilt(sc: &Sc<'_, '_>) -> Result<(), String> {
 /// The design or the material is missing, or the curve is not computed.
 pub fn tilt_performance(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
     sc.select_design(STUDIO)?;
-    sc.show_design();
+    sc.show_design()?;
     sc.choose_material("Spinel")?;
     open_tilt(sc)?;
-    let shot = sc.snap_main()?;
+    let shot = sc.snap_aside()?;
     Ok(card_rect(&sc.view(), "PerformanceGraphDialog")?.crop(&shot))
 }
 
@@ -141,17 +196,23 @@ pub fn tilt_performance(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
 /// As [`tilt_performance`], or the section is not found.
 pub fn tilt_performance_export(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
     sc.select_design(STUDIO)?;
-    sc.show_design();
+    sc.show_design()?;
     sc.choose_material("Spinel")?;
     open_tilt(sc)?;
-    let section = sc
-        .view()
-        .try_find("Export Tilt Video")
-        .ok_or_else(|| "the Export Tilt Video section is not in the dialog".to_owned())?;
+    let section = scroll_to_label(sc, "PerformanceGraphDialog", "Export Tilt Video")?;
     section.invoke_accessible_default_action();
     pump(800);
-    let shot = sc.snap_main()?;
-    Ok(card_rect(&sc.view(), "PerformanceGraphDialog")?.crop(&shot))
+    let ui = sc.ui();
+    let pane = Pane::largest_in(&ui, "MainWindow", "PerformanceGraphDialog")?;
+    let title = pane.bring_to_top(
+        "the Export Tilt Video heading",
+        heading("Export Tilt Video"),
+    )?;
+    pump(300);
+    let shot = sc.snap_aside()?;
+    let card = card_rect(&sc.view(), "PerformanceGraphDialog")?;
+    holds_row("the heading \"Export Tilt Video\"", card, Some(title))?;
+    Ok(card.crop(&shot))
 }
 
 /// `tilt_performance_cad.png`: the dialog opened from the Design place's Diagram view. The dialog
@@ -162,24 +223,22 @@ pub fn tilt_performance_export(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
 /// The design does not open in the editor, or the curve is not computed.
 pub fn tilt_performance_cad(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
     sc.open_in_editor(FVS)?;
-    sc.set_view_mode(3);
-    // There is no Schedule tab any more (index 3): the Tier tab is shown.
+    sc.set_view_mode(3)?;
     sc.set_inspector_tab(0);
     open_tilt(sc)?;
     sc.snap_main()
 }
 
-/// `emerald_export_settings_4k.png`: the Export dialog, 4K, Rec.2020, Emerald, Local Only.
+/// `emerald_export_settings_4k.png`: the Export dialog, 4K, Rec.2020, Emerald, Path-Traced,
+/// Local Only.
 ///
 /// # Errors
 ///
 /// The design or the material is missing, or the dialog does not open.
 pub fn emerald_export_settings_4k(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
     sc.select_design(FVS)?;
-    sc.show_design();
+    sc.show_design()?;
     sc.choose_material("Emerald")?;
-    sc.set_view_mode(1);
-    sc.wait_live();
     let ui = sc.ui();
     let export = ui.global::<ExportModel>();
     export.set_is_open(true);
@@ -191,19 +250,21 @@ pub fn emerald_export_settings_4k(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
     export.set_selected_size_preset(1);
     export.set_selected_color_space_index(2);
     export.set_compute_target_index(0);
+    export.set_engine_index(0);
     export.set_directory(NEUTRAL_FOLDER.into());
-    // The dialog probes the remote when it opens; until the answer lands it says "Checking for
-    // the remote...". The probe of an unreachable host can take several seconds.
+    // The dialog probes the coordinator when it opens; until the answer lands it says "Looking
+    // for the coordinator...". The probe of an unreachable host can take several seconds.
     let remote = ui.global::<RemoteWorkerModel>();
-    let answered = Sc::wait(30, || {
-        !export.get_remote_unavailable_reason().is_empty()
-            || remote.get_availability().reachable_render_capable
-    });
-    if !answered {
-        sc.note("emerald export settings: the remote probe did not answer in 30 s");
-    }
+    reach(
+        "the answer of the remote probe",
+        Duration::from_secs(30),
+        || {
+            !export.get_remote_unavailable_reason().is_empty()
+                || remote.get_availability().reachable_render_capable
+        },
+    )?;
     pump(1000);
-    let shot = sc.snap_main()?;
+    let shot = sc.snap_aside()?;
     Ok(card_rect(&sc.view(), "ExportDialog")?.crop(&shot))
 }
 
@@ -211,10 +272,19 @@ pub fn emerald_export_settings_4k(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
 /// tab row.
 fn parameters(sc: &Sc<'_, '_>, tab: i32) -> Result<Shot, String> {
     sc.select_design(STUDIO)?;
-    sc.show_design();
+    sc.show_design()?;
     sc.show_panel(tab);
     pump(1500);
-    let shot = sc.snap_main()?;
+    if tab == 3 {
+        let ui = sc.ui();
+        let settings = ui.global::<SettingsModel>();
+        default_quality_shown(
+            settings.get_quality_preset_index(),
+            settings.get_target_samples_count(),
+            [sc.first_resolution.get(), settings.get_resolution_index()],
+        )?;
+    }
+    let shot = sc.snap_aside()?;
     Ok(panel_rect(&sc.view())?.crop(&shot))
 }
 
@@ -227,7 +297,7 @@ pub fn parameters_stone(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
     parameters(sc, 1)
 }
 
-/// `parameters_lighting.png`: the Lighting & Environment tab.
+/// `parameters_lighting.png`: the Lighting tab.
 ///
 /// # Errors
 ///
@@ -236,7 +306,7 @@ pub fn parameters_lighting(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
     parameters(sc, 2)
 }
 
-/// `parameters_render.png`: the Render & Output tab.
+/// `parameters_render.png`: the Render tab.
 ///
 /// # Errors
 ///
@@ -252,65 +322,36 @@ pub fn parameters_render(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
 /// The design or its card is missing, or the menu does not open.
 pub fn tutorial_from_design(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
     let design = sc.select_design(FVS)?;
-    sc.show_design();
+    sc.show_design()?;
     // The library can be folded onto its rail where the window is narrow; the card menu needs the
     // list open, as a user opens it from the rail.
     let library = sc.ctx.app.ui().global::<LibraryModel>();
     library.set_panel_collapsed(false);
     pump(300);
-    let find_card = |sc: &Sc<'_, '_>| {
-        sc.view().elements().into_iter().find(|element| {
+    let find_card = |view: &WindowView| -> Option<ElementHandle> {
+        view.elements().into_iter().find(|element| {
             element.accessible_role() == Some(AccessibleRole::ListItem)
                 && element
                     .accessible_label()
                     .is_some_and(|label| label.starts_with(design.title.as_str()))
         })
     };
-    let _ = Sc::wait(10, || find_card(&*sc).is_some());
-    // The card sits further down the first page than the list shows: scroll the list towards it
-    // with the wheel, a step at a time, as a user does.
-    for _ in 0..80 {
-        if find_card(&*sc).is_some() {
-            break;
-        }
-        let view = sc.view();
-        let Some(list) = find_inherits(&view, "DiagramListView") else {
-            break;
-        };
-        let area = ["ScrollView", "ListView", "Flickable"]
-            .iter()
-            .flat_map(|&name| list.query_descendants().match_inherits(name).find_all())
-            .max_by(|a, b| {
-                let (sa, sb) = (a.size(), b.size());
-                (sa.width * sa.height).total_cmp(&(sb.width * sb.height))
-            });
-        area.as_ref().unwrap_or(&list).scroll(0.0, -400.0);
-        pump(150);
-    }
-    let card = find_card(&*sc).ok_or_else(|| {
-        format!(
-            "the card of {:?} is not in the visible list (library folded: {})",
-            design.title,
-            library.get_panel_collapsed()
-        )
+    reach("the card of the design", Duration::from_secs(10), || {
+        find_card(&sc.view()).is_some()
     })?;
-    // Up to the top of the list, so the menu that opens below the card is not clipped by the
-    // list's bottom edge.
-    let view = sc.view();
-    if let Some(list) = find_inherits(&view, "DiagramListView") {
-        // The scroll area's own top: the list component also holds the catalog header above it.
-        let area = list
-            .query_descendants()
-            .match_inherits("ScrollView")
-            .find_first()
-            .unwrap_or(list);
-        let below = card.absolute_position().y - area.absolute_position().y - 8.0;
-        if below > 0.0 {
-            area.scroll(0.0, -below);
-            pump(300);
-        }
-    }
-    let card = find_card(&*sc).ok_or_else(|| {
+    // The card sits further down the first page than the list shows. It goes up to the top of
+    // the list, so the menu that opens below it is not clipped by the list's bottom edge.
+    let ui = sc.ui();
+    let pane = Pane::largest_in(&ui, "MainWindow", "DiagramListView")?;
+    pane.bring_to_top(&format!("the card of {:?}", design.title), find_card)
+        .map_err(|error| {
+            format!(
+                "{error} (library folded: {})",
+                library.get_panel_collapsed()
+            )
+        })?;
+    pump(300);
+    let card = find_card(&sc.view()).ok_or_else(|| {
         format!(
             "the card of {:?} left the visible list while scrolling it up",
             design.title
@@ -332,10 +373,10 @@ pub fn tutorial_from_design(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
     for label in CARD_MENU_ITEMS {
         for item in view.by_label(label) {
             let rect = Rect::of(&item);
-            let beside = rect.x >= card_area.x - 40.0
-                && rect.right() <= card_area.right() + 40.0
+            let beside = rect.x >= card_area.x - 80.0
+                && rect.right() <= card_area.right() + 80.0
                 && rect.y >= card_area.y - 4.0
-                && rect.y <= card_area.bottom() + 300.0;
+                && rect.y <= card_area.bottom() + 320.0;
             if beside {
                 area = area.union(rect);
                 if label == "Build This Design" {
@@ -346,14 +387,14 @@ pub fn tutorial_from_design(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
     }
     let build = build.ok_or_else(|| "the card menu does not list Build This Design".to_owned())?;
     hover_over(sc.ctx.app.ui().window(), &build);
-    let shot = sc.snap_main()?;
+    let shot = sc.snap_aside()?;
     Ok(area.grow(8.0).crop(&shot))
 }
 
 /// Starts the lesson for the design and waits for the guide to open.
 fn start_lesson(sc: &Sc<'_, '_>) -> Result<(), String> {
     let design = sc.select_design(FVS)?;
-    sc.show_design();
+    sc.show_design()?;
     let ui = sc.ui();
     ui.global::<BuildDesignModel>().invoke_start(design.id);
     let guide = ui.global::<GuideModel>();
@@ -374,7 +415,7 @@ fn start_lesson(sc: &Sc<'_, '_>) -> Result<(), String> {
 /// The lesson does not open.
 pub fn tutorial_from_design_2(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
     start_lesson(sc)?;
-    let shot = sc.snap_main()?;
+    let shot = sc.snap_aside()?;
     Ok(rect_of(&sc.view(), "GuidePanel")?.crop(&shot))
 }
 
@@ -392,7 +433,9 @@ pub fn tutorial_from_design_3(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
     } else {
         guide.invoke_go_on();
     }
-    let _ = Sc::wait(90, || guide.get_step_index() >= 1 || guide.get_step_done());
+    reach("the lesson's step", Duration::from_secs(90), || {
+        guide.get_step_index() >= 1 || guide.get_step_done()
+    })?;
     if guide.get_step_index() < 1 && guide.get_step_done() {
         guide.invoke_next();
     }

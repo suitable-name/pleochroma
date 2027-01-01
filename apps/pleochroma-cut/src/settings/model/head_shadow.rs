@@ -1,25 +1,13 @@
 //! `AppSettings::head_shadow_deg`: the "Head shadow" radius of the lit lighting presets,
 //! its default and the one rule every loaded or edited value passes through.
+//!
+//! The default and the rule are `pleochroma_vault::model::design_lighting::values`'s
+//! [`DEFAULT_HEAD_SHADOW_DEG`] and [`clamp_head_shadow_deg`], shared with the browser app;
+//! this module re-exports them and keeps the slider mapping and the settings-file reader.
 
-/// Default head shadow for new settings: `16.0` degrees, a head at arm's length.
-pub const DEFAULT_HEAD_SHADOW_DEG: f32 = 16.0;
-
-/// Upper end of the slider and of a loaded value, in degrees.
-pub const MAX_HEAD_SHADOW_DEG: f32 = 30.0;
-
-/// `value` limited to `0.0..=30.0` (`0.0` is off); NaN means the default `16.0`.
-#[must_use]
-pub const fn clamp_head_shadow_deg(value: f32) -> f32 {
-    if value.is_nan() {
-        DEFAULT_HEAD_SHADOW_DEG
-    } else if value >= MAX_HEAD_SHADOW_DEG {
-        MAX_HEAD_SHADOW_DEG
-    } else if value > 0.0 {
-        value
-    } else {
-        0.0
-    }
-}
+pub use pleochroma_vault::model::design_lighting::values::{
+    DEFAULT_HEAD_SHADOW_DEG, clamp_head_shadow_deg,
+};
 
 /// The slider's value as a head-shadow radius: whole degrees, limited to `0.0..=30.0`.
 #[must_use]
@@ -38,11 +26,7 @@ where
     D: serde::Deserializer<'de>,
 {
     let raw = <f64 as serde::Deserialize>::deserialize(deserializer)?;
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "f32 is the stored precision; a hand-edited degree value is clamped to 0..=30 right after"
-    )]
-    let narrowed = raw as f32;
+    let narrowed = pleochroma::cast::f64_to_f32(raw);
     Ok(clamp_head_shadow_deg(narrowed))
 }
 
@@ -102,7 +86,7 @@ mod tests {
         }
         let mut file = SettingsFile::default();
         file.settings.head_shadow_deg = 20.0;
-        let text = toml::to_string(&file).expect("serialise");
+        let text = toml::to_string(&file).expect("serialize");
         assert!(text.contains("head_shadow_deg = 20.0"), "{text}");
         let back: SettingsFile = toml::from_str(&text).expect("parse back");
         assert_eq!(back.settings.head_shadow_deg.to_bits(), 20.0f32.to_bits());

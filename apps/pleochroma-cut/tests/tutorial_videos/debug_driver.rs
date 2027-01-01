@@ -1,11 +1,11 @@
 //! The input driver of a debug run: the recorder's calls without a recorder.
 //!
 //! Debug mode takes its screenshots itself (`debug_log`, `debug_images`), so it needs neither
-//! frames nor ffmpeg. [`PlainDriver`] gives the app the same events and the same mock time that
-//! uiprobe's `Recorder` does (copied from uiprobe 0.18.8, `recording/mod.rs` and `input.rs`):
-//! holds pump mock time in frame-sized steps, a glide ends in one hover move, a click is a move,
-//! a rest, a pointer press and release, and the ripple's time. Nothing is captured, drawn or
-//! encoded; captions, chapters and key badges are no-ops.
+//! frames nor ffmpeg. [`PlainDriver`] gives the app the same events and the same mock time as
+//! uiprobe's `Recorder` (`recording/mod.rs` and `recording/input.rs` there); compare the two
+//! when the locked version changes. Holds pump mock time in frame-sized steps, a glide ends in
+//! one hover move, a click is a move, a rest, a pointer press and release, and the ripple's
+//! time. Nothing is captured, drawn or encoded; captions, chapters and key badges are no-ops.
 
 use slint::{
     ComponentHandle, LogicalPosition, SharedString,
@@ -100,16 +100,19 @@ impl<'w> PlainDriver<'w> {
     }
 
     /// Lets the app run for `d` of mock time, pumped in steps of at most 33 ms.
-    #[expect(
-        clippy::unnecessary_wraps,
-        reason = "keeps the signature of `Recorder::hold`, which the routes call"
-    )]
+    ///
+    /// # Errors
+    ///
+    /// A hold that would run the mock clock past `u64::MAX` milliseconds; nothing is pumped then.
     pub fn hold(&mut self, d: Duration) -> Result<(), String> {
-        let mut left = u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
+        let mut left = u64::try_from(d.as_millis())
+            .ok()
+            .filter(|left| self.pumped_ms.checked_add(*left).is_some())
+            .ok_or_else(|| format!("a hold of {d:?} overflows the mock clock"))?;
         while left > 0 {
             let step = left.min(STEP_MS);
             pump(step);
-            self.pumped_ms = self.pumped_ms.saturating_add(step);
+            self.pumped_ms += step;
             left -= step;
         }
         Ok(())
@@ -224,12 +227,7 @@ impl<'w> PlainDriver<'w> {
     /// # Errors
     ///
     /// The chord does not parse; nothing is sent then.
-    #[expect(
-        clippy::unused_self,
-        clippy::needless_pass_by_ref_mut,
-        reason = "keeps the signature of `Recorder::press_keys`, which the routes call"
-    )]
-    pub fn press_keys(&mut self, window: &slint::Window, chord: &str) -> Result<(), String> {
+    pub fn press_keys(window: &slint::Window, chord: &str) -> Result<(), String> {
         let parsed = parse_chord(chord)?;
         let modifiers = parsed.modifier_keys();
         for key in &modifiers {
@@ -262,30 +260,6 @@ impl<'w> PlainDriver<'w> {
     /// `Recorder::detach_window`.
     pub fn detach_window(&mut self) {
         self.attached = None;
-    }
-
-    /// `Recorder::attached_origin`.
-    #[must_use]
-    pub fn attached_origin(&self) -> Option<(f32, f32)> {
-        self.attached.as_ref().map(|a| a.at)
-    }
-
-    /// `Recorder::place_window`: the window's own reported position, else centred over the main
-    /// window.
-    #[must_use]
-    pub fn place_window(&self, window: &slint::Window) -> (f32, f32) {
-        let reported = window.position();
-        if reported.x != 0 || reported.y != 0 {
-            let scale = window.scale_factor().max(f32::EPSILON);
-            // Window positions are far below 2^24, where f32 is exact.
-            return (reported.x as f32 / scale, reported.y as f32 / scale);
-        }
-        let (width, height) = logical_size(window);
-        let main = logical_size(self.window);
-        (
-            ((main.0 - width) / 2.0).max(0.0),
-            ((main.1 - height) / 2.0).max(0.0),
-        )
     }
 }
 

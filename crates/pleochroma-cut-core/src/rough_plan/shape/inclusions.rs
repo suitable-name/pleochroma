@@ -35,9 +35,10 @@ use std::{
 use super::{
     HullError, MeshError, RoughBase, RoughMesh, RoughModel, ShapeError,
     hull::{
-        self, FNV_START, InclusionInfo, MAX_INCLUSIONS, MeshParts, combine_inclusions,
+        self, FNV_START, InclusionInfo, MAX_INCLUSIONS, MeshParts as HullParts, combine_inclusions,
         convex_outer_mesh, fnv_fold,
     },
+    mesh::MeshParts,
 };
 
 /// How many derived meshes the registry keeps. A build is deterministic, so a mesh that
@@ -88,7 +89,11 @@ struct SetInner {
 ///
 /// Cloning is cheap (the shells are shared) and equality compares a content id, so a model
 /// holding a set compares and clones like one without. The empty set is [`EMPTY`](Self::EMPTY).
-#[derive(Clone, Default)]
+///
+/// Serde carries the shells as their vertices and triangles, so a set crosses the worker wire
+/// and reads back to a set with the same [`id`](Self::id).
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(into = "Vec<MeshParts>", try_from = "Vec<MeshParts>")]
 pub struct InclusionSet {
     inner: Option<Arc<SetInner>>,
 }
@@ -176,7 +181,7 @@ impl InclusionSet {
     ///
     /// [`HullError::TooManyInclusions`] for more than [`MAX_INCLUSIONS`] shells and
     /// [`HullError::Inclusion`] for a shell that is not a usable closed mesh.
-    pub fn from_parts(parts: &[MeshParts]) -> Result<Self, HullError> {
+    pub fn from_parts(parts: &[HullParts]) -> Result<Self, HullError> {
         if parts.len() > MAX_INCLUSIONS {
             return Err(HullError::TooManyInclusions);
         }
@@ -191,7 +196,7 @@ impl InclusionSet {
     /// a saved plan stores: [`from_parts`](Self::from_parts) reads them back to a set with the
     /// same [`id`](Self::id).
     #[must_use]
-    pub fn to_parts(&self) -> Vec<MeshParts> {
+    pub fn to_parts(&self) -> Vec<HullParts> {
         self.shells()
             .iter()
             .map(|shell| (shell.vertices().to_vec(), shell.triangles().to_vec()))
@@ -277,6 +282,38 @@ impl InclusionSet {
             .map(|(_, shell)| shell.clone())
             .collect();
         Some(Self::from_shells(rest))
+    }
+}
+
+impl From<InclusionSet> for Vec<MeshParts> {
+    fn from(set: InclusionSet) -> Self {
+        set.to_parts()
+            .into_iter()
+            .map(|(points, triangles)| MeshParts {
+                vertices: points.iter().map(glam::DVec3::to_array).collect(),
+                triangles,
+            })
+            .collect()
+    }
+}
+
+impl TryFrom<Vec<MeshParts>> for InclusionSet {
+    type Error = HullError;
+
+    fn try_from(parts: Vec<MeshParts>) -> Result<Self, Self::Error> {
+        let hull_parts: Vec<HullParts> = parts
+            .into_iter()
+            .map(|part| {
+                (
+                    part.vertices
+                        .iter()
+                        .map(|&v| glam::DVec3::from_array(v))
+                        .collect(),
+                    part.triangles,
+                )
+            })
+            .collect();
+        Self::from_parts(&hull_parts)
     }
 }
 

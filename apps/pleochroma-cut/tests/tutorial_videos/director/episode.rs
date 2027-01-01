@@ -21,33 +21,37 @@ use crate::{
     debug_log,
     debug_rec::DebugRec,
     pacing,
+    recording_options::recorder_options,
     series::Episode,
-    series_captions::{Cue, changes_the_stone, cue, first_crown},
+    series_captions::{Cue, changes_the_stone, cue, part_start},
     series_plan::Track,
     series_render, series_track,
+    settle_rules::SettleNeed,
     stage::StageState,
     support::{Ctx, FixtureDesign, app::pump},
     targets::{self, Spot},
 };
-use pleochroma_cut::{EditorModel, GuideModel, LibraryModel, harness_support};
+use pleochroma_cut::{
+    EditorModel, GuideModel, LibraryModel, harness_kit::said,
+    harness_lessons::film_command::FilmCommand, harness_support,
+};
+use pleochroma_cut_test_support::recording_publish::RecordingStage;
 use pleochroma_editor::guide::{Guide, is_build_guide_id};
 use slint::{ComponentHandle, Model};
-use std::{collections::HashSet, path::Path, time::Duration};
-use uiprobe::{
-    recording::{Recorder, RecorderOptions},
-    screenshot,
-};
+use std::{cell::Cell, collections::HashSet, path::Path, time::Duration};
+use uiprobe::{recording::Recorder, screenshot};
 
 /// The palette command that starts the lesson of the selected library design.
-const BUILD_COMMAND: &str = "help.build_library_design";
-/// Time the first picture stays: the whole window, with the title above it.
+const BUILD_COMMAND: FilmCommand = FilmCommand::BuildLibraryDesign;
+/// Time the first picture of a video or of a part stays: the whole window, with the title above
+/// it.
 const INTRO_HOLD: Duration = Duration::from_millis(1800);
 /// Time a step's caption stands before the cursor sets off: the camera comes back from the
 /// stone meanwhile.
 const CAPTION_HOLD: Duration = Duration::from_millis(600);
 /// Time the stone is shown after a step that changed it.
 const STONE_HOLD: Duration = Duration::from_millis(1700);
-/// Time the last picture stays: the whole window again.
+/// Time the last picture of a video or of a part stays: the whole window again.
 const OUTRO_HOLD: Duration = Duration::from_millis(2600);
 /// How long a lesson may take to be prepared and opened (the app solves the design first).
 const LESSON_TIMEOUT: Duration = Duration::from_secs(60);
@@ -69,7 +73,12 @@ pub struct Cues {
 /// # Errors
 ///
 /// Why the video was abandoned or could not be finished.
-pub fn film_episode(ctx: &mut Ctx<'_>, cfg: &Config, episode: &Episode) -> Result<(), String> {
+pub fn film_episode(
+    ctx: &mut Ctx<'_>,
+    cfg: &Config,
+    episode: &Episode,
+    notices: &crate::notice_slot::NoticeSlot,
+) -> Result<(), String> {
     if cfg.allow_inject {
         return Err("PLEOCHROMA_VIDEOS_ALLOW_INJECT is forbidden for recordings".into());
     }
@@ -82,6 +91,7 @@ pub fn film_episode(ctx: &mut Ctx<'_>, cfg: &Config, episode: &Episode) -> Resul
         return Err("the app did not start on a library that holds the design".to_owned());
     }
     check_debug_info(ctx)?;
+    notices.publish(ctx.app.ui());
     ctx.report.note(format!(
         "design video {}: the library holds the one design {}",
         episode.slug, episode.file_name
@@ -93,16 +103,13 @@ pub fn film_episode(ctx: &mut Ctx<'_>, cfg: &Config, episode: &Episode) -> Resul
     pump(500);
     debug_log::start(cfg, &episode.id, Some(&ui))?;
     let dir = cfg.series_dir();
-    let options = RecorderOptions {
-        fps: cfg.fps,
-        output: dir.join(format!("{}.landscape.mp4", episode.slug)),
-        // The master keeps the capture's own size: the vertical pass crops it.
-        encode_size: None,
-        ..RecorderOptions::default()
-    };
+    let output = dir.join(format!("{}.landscape.mp4", episode.slug));
+    // The master keeps the capture's own size: the vertical pass crops it.
+    let options = recorder_options(cfg.fps, output.clone(), None);
     let ffmpeg = options.ffmpeg.clone();
+    let guard = harness_support::screen_guard(&ui, &cfg.private_words);
     let mut film = Film {
-        rec: DebugRec::plain(ui.window(), &options),
+        rec: DebugRec::for_debug_run(ui.window(), &options, guard.clone()),
         ui: &ui,
         cfg,
         id: episode.id.clone(),
@@ -111,17 +118,23 @@ pub fn film_episode(ctx: &mut Ctx<'_>, cfg: &Config, episode: &Episode) -> Resul
         noted: HashSet::new(),
         stage_state: StageState::default(),
         perform_n: 0,
-        attached_window: None,
+        attached: None,
         cues: None,
+        settled_at: Cell::new(super::health::settlement_mark(&ui)),
+        lesson_settlement: SettleNeed::Observe,
+        heard: Cell::new(harness_support::message_mark()),
     };
     let (guide, library_title) = film.start_lesson()?;
     let list: Vec<Cue> = guide.steps.iter().map(cue).collect();
-    let cut = first_crown(&list);
+    let cut = part_start(&list, episode.split);
     film.cues = Some(Cues { list, cut });
     film.cursor = WINDOW_CENTER;
     if !cfg.debug {
-        std::fs::create_dir_all(&dir).map_err(|e| format!("create the series folder: {e}"))?;
-        film.rec = DebugRec::new(Recorder::start(ui.window(), options)?);
+        let stage = RecordingStage::beside(&output)?;
+        let options = recorder_options(cfg.fps, stage.path().to_owned(), None);
+        film.rec = DebugRec::new(Recorder::start(ui.window(), options)?, stage, guard);
+        // A message that came and went before the first frame is not in the video.
+        film.heard.set(harness_support::message_mark());
         series_track::begin(WINDOW_CENTER);
     }
     let title = if episode.title.is_empty() {
@@ -148,13 +161,16 @@ impl Film<'_> {
             .row_data(0)
             .ok_or("the library's first row disappeared")?;
         let title = row.title.to_string();
-        self.click_library_row(0, &title, row.id)?;
+        let before = self.settlement_start();
+        self.click_library_row(0, row.id)?;
         // The design opens by itself once the selection has rested: its picture is the first
         // thing the video shows. A library that only views it costs the wait.
         let editor = self.ui.global::<EditorModel>();
-        let _ = pacing::wait_real(pacing::PREPARE_TIMEOUT, || editor.get_has_design());
-        self.settle_solve_and_render();
-        self.settle_camera();
+        if !pacing::wait_real(pacing::PREPARE_TIMEOUT, || editor.get_has_design()) {
+            return Err("the library's first design did not open".to_owned());
+        }
+        let mark = self.wait_for_settlement(before, SettleNeed::Observe, true)?;
+        self.settled_at.set(mark);
         // The guide must not run ahead of the recording.
         self.ui.global::<GuideModel>().set_presentation_hold(true);
         self.film_command(BUILD_COMMAND)?;
@@ -167,7 +183,8 @@ impl Film<'_> {
             return Err(format!(
                 "the lesson did not open within {} s (toast: {})",
                 LESSON_TIMEOUT.as_secs(),
-                ui.get_toast_message()
+                said::toast(ui)
+                    .map_or_else(String::new, |toast| toast.safe(&self.cfg.private_words))
             ));
         }
         let id = snap(ui).id;
@@ -179,8 +196,11 @@ impl Film<'_> {
 
     /// The caption of step `n`: the bar of the vertical video, and a chapter and a cue of the
     /// master. Nothing is read out, so the hold is short.
+    ///
+    /// A step that opens a part is filmed with the whole window at rest before and after it, so
+    /// the video can be cut there.
     pub(super) fn series_caption(&mut self, n: usize) -> Result<(), String> {
-        let (cue, new_part) = self.cues.as_ref().map_or_else(
+        let (cue, opens_part) = self.cues.as_ref().map_or_else(
             || (Cue::default(), false),
             |cues| {
                 (
@@ -189,13 +209,22 @@ impl Film<'_> {
                 )
             },
         );
+        if opens_part {
+            // The part before ends as a video does.
+            series_track::whole(self.rec.video_time());
+            self.hold(OUTRO_HOLD)?;
+        }
         self.rec.chapter(&cue.title);
         if cue.detail.is_empty() {
             self.rec.caption(&cue.title);
         } else {
             self.rec.caption(&format!("{}\n{}", cue.title, cue.detail));
         }
-        series_track::step(self.rec.video_time(), &cue.title, &cue.detail, new_part);
+        series_track::step(self.rec.video_time(), &cue.title, &cue.detail, opens_part);
+        if opens_part {
+            // The part opens as a video does.
+            self.hold(INTRO_HOLD)?;
+        }
         // A step that types a tier is framed on the tier list and the tier form, where it works.
         if cue.tiers
             && let Some(area) = self.tier_column()
@@ -292,27 +321,10 @@ impl Film<'_> {
             &track,
             episode.split,
         )?;
-        let fps = u64::from(self.cfg.fps.max(1));
-        for video in &pass.videos {
-            let seconds = video.frames / fps;
-            println!(
-                "tutorial-videos: wrote videos/series/{} ({:02}:{:02}, {} frames)",
-                video
-                    .output
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy(),
-                seconds / 60,
-                seconds % 60,
-                video.frames
-            );
+        for line in pass.lines() {
+            println!("{line}");
         }
-        if !pass.captions {
-            let note = format!(
-                "{}: this ffmpeg has no `ass` filter, so the captions are not in the picture; \
-                 they are in the .ass file beside the video",
-                self.id
-            );
+        if let Some(note) = pass.captions_note(&self.id) {
             println!("tutorial-videos: {note}");
             self.report.note(note);
         }

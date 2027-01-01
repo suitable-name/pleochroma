@@ -21,7 +21,7 @@ mod editing;
 mod meets;
 mod series;
 
-use crate::guide::{EIGHT_FOLD_INDICES, Goal, GoalContext, Group, Guide};
+use crate::guide::{EIGHT_FOLD_INDICES, Goal, GoalContext, Group, Guide, tier_position};
 use pleochroma::geometry::meet_solver::MeetConstraint;
 use pleochroma_cut_core::{ConstraintTier, Design};
 
@@ -66,18 +66,9 @@ const fn check(label: &'static str, test: fn(&GoalContext<'_>) -> bool) -> Goal 
     Goal::Check { label, test }
 }
 
-/// The row of the tier called `name` (case and surrounding spaces do not matter).
-fn position(design: &Design, name: &str) -> Option<usize> {
-    design.tiers.iter().position(|tier| {
-        tier.names()
-            .iter()
-            .any(|known| known.trim().eq_ignore_ascii_case(name.trim()))
-    })
-}
-
 /// The tier called `name`.
 fn tier_called<'a>(design: &'a Design, name: &str) -> Option<&'a ConstraintTier> {
-    position(design, name).and_then(|at| design.tiers.get(at))
+    tier_position(design, name).and_then(|at| design.tiers.get(at))
 }
 
 /// Whether the tier called `tier` meets the facet called `target` by name.
@@ -93,7 +84,7 @@ fn meets_named(design: &Design, tier: &str, target: &str) -> bool {
 
 /// Whether the angle of the tier called `name` follows a relation.
 fn is_driven(design: &Design, name: &str) -> bool {
-    position(design, name).is_some_and(|at| design.is_tier_driven(at))
+    tier_position(design, name).is_some_and(|at| design.is_tier_driven(at))
 }
 
 /// Whether tier `name` has exactly the positions `wanted` as its detached facets.

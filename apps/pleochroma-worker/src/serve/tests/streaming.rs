@@ -1,7 +1,8 @@
 //! Tests for progressive streaming's basic shape: delta `FRAME`s tiling the requested
-//! sample range with no gaps or overlaps, `PROGRESS` still going out under
-//! `FinalOnly`, and a `PREVIEW` payload never being decodable at the full-resolution
-//! `FRAME` shape.
+//! sample range with no gaps or overlaps (in arrival order), a `FinalOnly` request getting
+//! exactly one `FRAME`, and a `PREVIEW` payload never being decodable at the full-resolution
+//! `FRAME` shape. That `PROGRESS` still goes out under `FinalOnly` is pinned without a
+//! tracer in `stream_emit`'s `emit_tick` tests.
 
 use super::fixtures::{
     DuplexHalf, final_only, heavier_scene, live_progressive, read_stream_until_done, test_db,
@@ -24,7 +25,7 @@ fn delta_frames_tile_the_requested_sample_range_with_no_gaps_or_overlaps() {
         scene: heavier_scene(),
         first_sample: 100,
         samples: 64,
-        stream: live_progressive(0), // due on every emitter tick
+        stream: live_progressive(0),
     };
     pleochroma_net::messages::write_message(
         &mut input,
@@ -39,7 +40,7 @@ fn delta_frames_tile_the_requested_sample_range_with_no_gaps_or_overlaps() {
     let _welcome: Welcome = pleochroma_net::messages::read_message(&mut out_cursor).unwrap();
     let events = read_stream_until_done(&mut out_cursor);
 
-    let mut ranges: Vec<(u32, u32)> = events
+    let ranges: Vec<(u32, u32)> = events
         .iter()
         .filter_map(|(e, _)| match e {
             StreamEvent::Frame(h) => Some((h.first_sample, h.samples)),
@@ -47,7 +48,6 @@ fn delta_frames_tile_the_requested_sample_range_with_no_gaps_or_overlaps() {
         })
         .collect();
     assert!(!ranges.is_empty(), "expected at least one FRAME delta");
-    ranges.sort_by_key(|r| r.0);
 
     let mut cursor = 100u32;
     for (first, samples) in &ranges {
@@ -73,7 +73,7 @@ fn delta_frames_tile_the_requested_sample_range_with_no_gaps_or_overlaps() {
 }
 
 #[test]
-fn final_only_transfer_mode_still_emits_progress() {
+fn final_only_transfer_mode_sends_exactly_one_frame_covering_the_request() {
     let mut input = Vec::new();
     pleochroma_net::messages::write_message(&mut input, &handshake::local_hello()).unwrap();
     let request = RenderRequest {
@@ -104,15 +104,6 @@ fn final_only_transfer_mode_still_emits_progress() {
     assert_eq!(
         frame_count, 1,
         "FinalOnly must send exactly one FRAME, covering the whole request"
-    );
-
-    let progress_count = events
-        .iter()
-        .filter(|(e, _)| matches!(e, StreamEvent::Progress(_)))
-        .count();
-    assert!(
-        progress_count >= 1,
-        "FinalOnly must still emit PROGRESS on the cadence even though FRAME only arrives once"
     );
 
     assert!(matches!(

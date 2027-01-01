@@ -1,37 +1,37 @@
 //! GPU backend tests of zoned stones (`gpu` feature).
 //!
-//! Like the other hardware tests in this module they skip with a printed note when no adapter is
+//! Like the other hardware tests in this module they skip with a reported skip when no adapter is
 //! present (`PLEOCHROMA_REQUIRE_GPU=1` turns the skip into a failure).
 
 use std::sync::atomic::AtomicBool;
 
-use glam::{DVec3, Vec3};
+use glam::Vec3;
 
 use super::{
     GpuAccumulate, GpuBackend, GpuSceneRef,
-    tests::{acquire_or_skip, bits, gpu_required},
+    tests::acquire_or_skip,
+    zoned_grazing_tests::{
+        grazing_factor, soft_sum_factor, twin_conditioned_ulp, twin_difference_failure,
+    },
 };
 use crate::{
     geometry::cuts::StandardGemCuts,
     optics::{
-        absorption::{AbsorptionBand, AbsorptionTensor},
         inclusions::{InclusionSet, bragg::StructureSpec},
         materials::GemMaterial,
         raytracer::{Camera, LightingPreset, build_plane_soa},
-        zoning::{
-            MAX_ZONES, Zone, ZoneAbsorption, ZoneFrame, ZoneKernelF32, ZoneShape, ZonedAbsorption,
-        },
+        zoning::{MAX_PRISM_SIDES, MAX_ZONES, SPAN_CAP, ZoneKernelF32},
     },
     renderer::{
-        buffers::GpuZoneTable,
+        buffers::{GPU_SOFT_SUBDIV, GpuZoneTable, ZONE_GAUSS_POINTS, ZONE_SIDE_VECS},
         cpu_frame::trace_pixels_interleaved,
         frame_scene::FrameScene,
         gpu::{
             GpuContext,
             layout_check::{ZoneEchoSegment, run_zone_kernel_echo},
             zoned_cases::{
-                ZONED_PATH_SCALE, ZonedImageCase, kernel_branch_fixtures,
-                mirrored_bicolour_material, zoned_opal_material,
+                ZonedImageCase, kernel_branch_fixtures, mirrored_bicolor_material,
+                zoned_opal_material,
             },
         },
     },
@@ -48,10 +48,10 @@ const ZONED_GPU_VS_CPU_MEAN_REL_TOL: f64 = 0.03;
 const MAX_BOUNCES: u32 = 6;
 
 fn camera() -> Camera {
-    Camera::new(0.35, 0.28, 5.0, 18.0)
+    Camera::new(0.35, 0.28, 5.0, 18.0).expect("a fixed pose is a valid camera")
 }
 
-fn render_gpu(
+pub(super) fn render_gpu(
     backend: &GpuBackend,
     material: &GemMaterial,
     (width, height): (u32, u32),
@@ -60,6 +60,7 @@ fn render_gpu(
     let camera = camera();
     let planes = StandardGemCuts::standard_round_brilliant();
     let scene = GpuSceneRef {
+        interior_extent: None,
         camera: &camera,
         width,
         height,
@@ -76,7 +77,11 @@ fn render_gpu(
     (outcome, accum)
 }
 
-fn render_cpu(material: &GemMaterial, (width, height): (u32, u32), spp: u32) -> Vec<Vec3> {
+pub(super) fn render_cpu(
+    material: &GemMaterial,
+    (width, height): (u32, u32),
+    spp: u32,
+) -> Vec<Vec3> {
     let camera = camera();
     let planes = StandardGemCuts::standard_round_brilliant();
     let scene = FrameScene {
@@ -90,10 +95,10 @@ fn render_cpu(material: &GemMaterial, (width, height): (u32, u32), spp: u32) -> 
         environment: LightingPreset::Daylight.studio(1.0, 0.4, 0.35),
     };
     let soa = build_plane_soa(&planes);
-    trace_pixels_interleaved(&scene, &soa, 0, 1, 0, spp)
+    trace_pixels_interleaved(&scene, &soa, 0, 1, 0, spp).expect("a valid frame")
 }
 
-fn totals(pixels: &[Vec3], width: u32, columns: &std::ops::Range<u32>) -> [f64; 3] {
+pub(super) fn totals(pixels: &[Vec3], width: u32, columns: &std::ops::Range<u32>) -> [f64; 3] {
     let mut sum = [0.0f64; 3];
     for (i, p) in pixels.iter().enumerate() {
         if columns.contains(&(u32::try_from(i).expect("a test picture is small") % width)) {
@@ -112,7 +117,7 @@ fn relative_differences(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
 
 /// Asserts every channel is within `tolerance`; on failure the message reports ALL channels
 /// (not only the first failing one), so a run shows whether Z moves together with X.
-fn assert_channels_close(
+pub(super) fn assert_channels_close(
     label: &str,
     (name_a, a): (&str, [f64; 3]),
     (name_b, b): (&str, [f64; 3]),
@@ -126,7 +131,7 @@ fn assert_channels_close(
     );
 }
 
-fn assert_close(label: &str, gpu: [f64; 3], cpu: [f64; 3]) {
+pub(super) fn assert_close(label: &str, gpu: [f64; 3], cpu: [f64; 3]) {
     assert_channels_close(
         label,
         ("GPU", gpu),
@@ -144,18 +149,22 @@ const MIRRORED_SELF_CONSISTENCY_REL_TOL: f64 = 0.01;
 const KERNEL_SEGMENTS: usize = 256;
 
 /// The documented tolerance of the zone-kernel twin, in units of `f32::EPSILON` times the
-/// segment length. The WGSL kernel is a function-by-function port of `k32`; the one allowed
-/// divergence is the shader compiler contracting `a * b + c` into an fma, worth an ulp or two
-/// per operation.
+/// segment length times the conditioning factor of the segment and zone, capped at
+/// `GRAZING_FACTOR_CAP` (16), so the tolerance never exceeds 64 ulp of the segment, for every
+/// fixture. The factor is `grazing_factor` (1 for every segment without a grazing prism cut)
+/// plus `soft_sum_factor` (0 for a sharp kernel). The WGSL kernel is a function-by-function
+/// port of `k32`; the allowed divergence is the shader compiler contracting `a * b + c` into
+/// an fma and reassociating `r - side . q0`: a few eps of the largest term of that numerator.
+/// It reaches a sharp cut point divided by `|side . qd|` (the grazing factor). On a soft
+/// boundary it moves a breakpoint, which leaves the integral unchanged (the weight is flat at
+/// the band edge) but changes the pieces, so each of the up to `soft_sum_nodes` adds into a
+/// zone's fraction rounds differently, by at most half an ulp of that fraction (the soft sum
+/// factor). The kernel calls no `sin` or `cos` (the host puts the prism side normals into the
+/// zone table), so no trigonometry bound is left. The test prints the worst conditioned
+/// ulp per fixture with its raw factor; a factor above the cap is judged under the capped
+/// bound and its failure names the raw factor. Large ulp at a factor near 1 points to a twin
+/// bug.
 const KERNEL_TWIN_ULPS: f32 = 4.0;
-
-/// The same, for the prism fixtures, whose polygon edges call `sin`/`cos`. The GPU's
-/// trigonometry differs from the CPU's libm (WGSL promises only a loose bound), and a few-ulp
-/// edge-direction error reaches the cut points through a division by the direction's
-/// projection. Grazing chords amplify this, so the 170 ulp limit is an estimate. The test
-/// prints the worst ulp per fixture with its `|m_d|` proxy. Large ulp at large `|m_d|` points
-/// to a twin bug. Large ulp only at small `|m_d|` is a grazing segment.
-const KERNEL_TWIN_ULPS_TRIG: f32 = 170.0;
 
 /// A deterministic xorshift stream, so the segment set is the same on every run.
 fn next_unit(state: &mut u32) -> f32 {
@@ -166,7 +175,12 @@ fn next_unit(state: &mut u32) -> f32 {
     (*state >> 8) as f32 / 16_777_216.0
 }
 
-fn kernel_segments(seed: u32) -> Vec<ZoneEchoSegment> {
+/// The segment seed of the fixture at `index` (image cases first, then the branch fixtures).
+pub(super) fn fixture_seed(index: usize) -> u32 {
+    0x9E37_79B9 ^ (u32::try_from(index).expect("few cases") + 1).wrapping_mul(0x85EB_CA6B)
+}
+
+pub(super) fn kernel_segments(seed: u32) -> Vec<ZoneEchoSegment> {
     let mut state = seed | 1;
     let point = |state: &mut u32| -> [f32; 4] {
         [
@@ -217,22 +231,6 @@ fn wgsl_u32(source: &str, name: &str) -> u32 {
         .expect("a decimal literal")
 }
 
-/// Reads the f32 literals of `var<private> NAME: array<f32, 8> = array<f32, 8>(...);`.
-fn wgsl_f32_table(source: &str, name: &str) -> Vec<f64> {
-    let needle = format!("var<private> {name}: array<f32, 8> = array<f32, 8>(");
-    let start = source
-        .find(&needle)
-        .unwrap_or_else(|| panic!("{name} missing from the WGSL"))
-        + needle.len();
-    let end = source[start..].find(");").expect("the table ends") + start;
-    source[start..end]
-        .split(',')
-        .map(str::trim)
-        .filter(|item| !item.is_empty())
-        .map(|item| item.parse().expect("a decimal literal"))
-        .collect()
-}
-
 /// The 8-point Gauss-Legendre nodes (ascending) and weights, by Newton's method on `P8`.
 fn gauss_legendre_8() -> ([f64; 8], [f64; 8]) {
     let mut nodes = [0.0_f64; 8];
@@ -269,25 +267,64 @@ fn gauss_legendre_8() -> ([f64; 8], [f64; 8]) {
 fn the_wgsl_zone_limits_and_quadrature_equal_the_host_ones() {
     const TABLE: &str = include_str!("../shaders/zoning/01_zone_table.wgsl");
     const KERNEL: &str = include_str!("../shaders/zoning/02_zone_kernel.wgsl");
-    // The host's `SPAN_CAP`: spans an interval routine returns.
-    const SPAN_CAP: usize = 2;
     assert_eq!(wgsl_u32(TABLE, "ZONE_MAX") as usize, MAX_ZONES);
+    // The length tables hold the base zone and every shaped zone, and every loop and
+    // array size of the zone kernel and absorption names the constant.
+    assert_eq!(wgsl_u32(TABLE, "ZONE_SLOTS") as usize, MAX_ZONES + 1);
+    let absorption = include_str!("../shaders/zoning/03_zone_absorption.wgsl");
+    for source in [KERNEL, absorption] {
+        assert!(
+            !source.contains("< 5u;") && !source.contains("array<f32, 5>"),
+            "a zone table loop or array uses a bare 5 instead of ZONE_SLOTS"
+        );
+        assert!(source.contains("array<f32, ZONE_SLOTS>"));
+    }
+    // The zone table's side table holds every prism zone's sides, two to a 16-byte entry; the
+    // kernel indexes it with the same half; the subdivision clamp never changes the host's value.
+    assert_eq!(wgsl_u32(KERNEL, "ZONE_MAX_SIDES"), MAX_PRISM_SIDES);
+    assert_eq!(MAX_PRISM_SIDES as usize / 2, ZONE_SIDE_VECS);
+    assert!(TABLE.contains(&format!(
+        "sides: array<vec4<f32>, {}>",
+        MAX_ZONES * ZONE_SIDE_VECS
+    )));
+    assert!(KERNEL.contains("zi * (ZONE_MAX_SIDES / 2u) + k / 2u"));
+    // The kernel takes no sine or cosine; the side normals come from the host.
+    assert!(
+        !KERNEL.contains("sin(") && !KERNEL.contains("cos("),
+        "02_zone_kernel.wgsl calls sin or cos"
+    );
+    assert_eq!(wgsl_u32(KERNEL, "ZONE_MAX_SUBDIV"), 64);
+    assert!(GPU_SOFT_SUBDIV <= wgsl_u32(KERNEL, "ZONE_MAX_SUBDIV"));
     // The breakpoint capacity of a soft boundary: both ends of the segment, and per zone two
     // spans, each cut twice, plus the mid-plane.
     assert_eq!(
         wgsl_u32(KERNEL, "ZONE_BP_CAP") as usize,
-        2 + MAX_ZONES * (2 * SPAN_CAP * 2 + 1)
+        2 + MAX_ZONES * (2 * SPAN_CAP * 2 + 1),
+        "ZONE_BP_CAP follows the host's SPAN_CAP"
+    );
+    // The quadrature rule comes from the host table: the WGSL declares only the point count
+    // and the `gauss` field, and the kernel reads that field. The Newton rule on P8 checks that
+    // the host's f32 numbers are the Gauss-Legendre nodes and weights.
+    let points = wgsl_u32(TABLE, "ZONE_GL_POINTS") as usize;
+    assert_eq!(points, ZONE_GAUSS_POINTS);
+    assert_eq!(points, ZoneKernelF32::GAUSS_NODES.len());
+    assert_eq!(points, ZoneKernelF32::GAUSS_WEIGHTS.len());
+    assert!(TABLE.contains("gauss: array<vec2<f32>, ZONE_GL_POINTS>"));
+    assert!(KERNEL.contains("material.zones.gauss[g]"));
+    assert!(
+        !KERNEL.contains("ZONE_GL_X") && !KERNEL.contains("ZONE_GL_W"),
+        "the kernel holds a literal copy of the quadrature"
     );
     let (nodes, weights) = gauss_legendre_8();
-    let nodes_wgsl = wgsl_f32_table(KERNEL, "ZONE_GL_X");
-    let weights_wgsl = wgsl_f32_table(KERNEL, "ZONE_GL_W");
-    assert_eq!((nodes_wgsl.len(), weights_wgsl.len()), (8, 8));
-    for (kind, wgsl, host) in [
-        ("node", &nodes_wgsl[..], &nodes[..]),
-        ("weight", &weights_wgsl[..], &weights[..]),
+    for (kind, kernel, exact) in [
+        ("node", ZoneKernelF32::GAUSS_NODES, &nodes[..]),
+        ("weight", ZoneKernelF32::GAUSS_WEIGHTS, &weights[..]),
     ] {
-        for (k, (got, want)) in wgsl.iter().zip(host).enumerate() {
-            assert!((got - want).abs() < 1e-6, "{kind} {k}: {got} vs {want}");
+        for (k, (want, exact)) in kernel.iter().zip(exact).enumerate() {
+            assert!(
+                (f64::from(*want) - exact).abs() < 1e-6,
+                "{kind} {k}: {want} vs {exact}"
+            );
         }
     }
 }
@@ -299,97 +336,69 @@ fn the_wgsl_zone_limits_and_quadrature_equal_the_host_ones() {
 #[test]
 fn the_gpu_zone_kernel_matches_the_f32_kernel_per_segment() {
     let test = "the_gpu_zone_kernel_matches_the_f32_kernel_per_segment";
-    let ctx = match GpuContext::acquire() {
-        Ok(ctx) => ctx,
-        Err(error) => {
-            assert!(
-                !gpu_required(),
-                "{test}: PLEOCHROMA_REQUIRE_GPU=1 but no GPU adapter could be acquired ({error})"
-            );
-            println!("skipping {test}: no GPU adapter ({error})");
-            return;
-        }
+    let Some(ctx) = crate::renderer::gpu::test_support::or_skip(test, GpuContext::acquire()) else {
+        return;
     };
-    let image_fixtures = ZonedImageCase::ALL.into_iter().map(|case| {
-        let ulps = if matches!(
-            case,
-            ZonedImageCase::Watermelon
-                | ZonedImageCase::SoftWatermelon
-                | ZonedImageCase::DichroicRim
-        ) {
-            KERNEL_TWIN_ULPS_TRIG
-        } else {
-            KERNEL_TWIN_ULPS
-        };
-        (case.label(), case.zoning(), ulps)
-    });
-    let branch_fixtures = kernel_branch_fixtures().into_iter().map(|fixture| {
-        let ulps = if fixture.trigonometry {
-            KERNEL_TWIN_ULPS_TRIG
-        } else {
-            KERNEL_TWIN_ULPS
-        };
-        (fixture.label, fixture.zoning, ulps)
-    });
-    for (index, (label, zoning, ulps)) in image_fixtures.chain(branch_fixtures).enumerate() {
+    let ulps = KERNEL_TWIN_ULPS;
+    // Every fixture runs before the verdict, so one device run lists all differences.
+    let mut failures: Vec<String> = Vec::new();
+    let image_fixtures = ZonedImageCase::ALL
+        .into_iter()
+        .map(|case| (case.label(), case.zoning()));
+    let branch_fixtures = kernel_branch_fixtures()
+        .into_iter()
+        .map(|fixture| (fixture.label, fixture.zoning));
+    for (index, (label, zoning)) in image_fixtures.chain(branch_fixtures).enumerate() {
         let table = GpuZoneTable::encode(&zoning).expect("fixtures are GPU-renderable");
         let kernel = ZoneKernelF32::new(&zoning).expect("fixtures have no mesh shell");
-        let segments = kernel_segments(
-            0x9E37_79B9 ^ (u32::try_from(index).expect("few cases") + 1).wrapping_mul(0x85EB_CA6B),
-        );
-        let gpu = run_zone_kernel_echo(&ctx, &table, &segments);
+        let segments = kernel_segments(fixture_seed(index));
+        let gpu = run_zone_kernel_echo(&ctx, &table, &segments).expect("the zone kernel echo runs");
         assert_eq!(gpu.len(), segments.len(), "{label}");
 
+        let export = kernel.export();
         let mut worst = 0.0f32;
-        // |m_d| proxy of the worst segment: the smallest absolute component of its unit
-        // direction (the edge planes of the fixtures are not visible from here, so this is the
-        // axis-grazing measure, not the exact edge-normal projection).
-        let mut worst_md = f32::NAN;
-        for (segment, got) in segments.iter().zip(&gpu) {
+        // The conditioning factor of the worst segment and zone (grazing plus soft sum).
+        let mut worst_factor = f32::NAN;
+        for (at, (segment, got)) in segments.iter().zip(&gpu).enumerate() {
             let from = Vec3::new(segment.from[0], segment.from[1], segment.from[2]);
             let to = Vec3::new(segment.to[0], segment.to[1], segment.to[2]);
             let want = kernel.lengths(from, to);
+            let ends = (from.to_array(), to.to_array());
+            let grazing = grazing_factor(&export, ends.0, ends.1);
             let len = (to - from).length();
-            let unit = f32::EPSILON * len;
-            let md = if len > 0.0 {
-                let d = (to - from) / len;
-                d.x.abs().min(d.y.abs()).min(d.z.abs())
-            } else {
-                f32::NAN
-            };
             for z in 0..=MAX_ZONES {
-                let diff = (got[z] - want[z]).abs();
-                if unit > 0.0 && diff / unit > worst {
-                    worst = diff / unit;
-                    worst_md = md;
+                let factor = grazing + soft_sum_factor(&export, want[z], len, ulps);
+                let ulp = twin_conditioned_ulp(ends, got[z], want[z], factor);
+                if len > 0.0 && ulp > worst {
+                    worst = ulp;
+                    worst_factor = factor;
                 }
-                assert!(
-                    diff <= ulps * unit,
-                    "{}: zone {z} of {from:?} -> {to:?}: GPU {} vs k32 {} differ by {} ulp of \
-                     the segment (limit {ulps}); segment |m_d| proxy {md:.4}: a twin bug shows \
-                     large ulp at large |m_d|, a grazing segment only at small |m_d| (about \
-                     14 ulp at 1, 280 at 0.05)",
-                    label,
-                    got[z],
-                    want[z],
-                    diff / unit.max(f32::MIN_POSITIVE)
-                );
+                if let Some(failure) =
+                    twin_difference_failure((label, at, z), ends, (got[z], want[z]), factor, ulps)
+                {
+                    failures.push(failure);
+                }
             }
         }
         println!(
-            "{}: {} segments, worst GPU-vs-k32 difference {worst:.2} ulp of the segment \
-             (that segment's |m_d| proxy {worst_md:.4})",
-            label,
+            "{label}: {} segments, worst GPU-vs-k32 difference {worst:.2} conditioned ulp of the \
+             segment (its conditioning factor {worst_factor:.3})",
             segments.len()
         );
     }
+    assert!(
+        failures.is_empty(),
+        "{} GPU-vs-k32 differences over the limit:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
 }
 
 /// A zoned stone renders on the GPU like it does on the CPU: whole-image and per-half
 /// channel totals agree within [`ZONED_GPU_VS_CPU_MEAN_REL_TOL`], for sharp and soft zones of
 /// every shape family.
 #[test]
-#[ignore = "over 60 s in retest step 02d (2026-11-11); run on request: scripts/run_tests_on_request.sh"]
+#[ignore = "over 60 s in retest step 02d; run on request: scripts/run_tests_on_request.sh"]
 fn zoned_stones_render_on_the_gpu_like_on_the_cpu() {
     let Some(backend) = acquire_or_skip("zoned_stones_render_on_the_gpu_like_on_the_cpu") else {
         return;
@@ -425,14 +434,14 @@ fn zoned_stones_render_on_the_gpu_like_on_the_cpu() {
     }
 }
 
-/// The bicolour fixture and its mirror (base and zone materials swapped, half-space normal
+/// The bicolor fixture and its mirror (base and zone materials swapped, half-space normal
 /// flipped) are the same physical stone, so each device must render them identically. Run on
-/// the GPU and on the CPU separately, this decides where a GPU-vs-CPU bicolour disagreement
+/// the GPU and on the CPU separately, this decides where a GPU-vs-CPU bicolor disagreement
 /// lives: a pair that disagrees with itself on one device means that device mishandles a
 /// plane-crossing segment; both pairs consistent but GPU != CPU means a shared convention.
 #[test]
-fn a_bicolour_renders_the_same_whichever_half_is_the_base() {
-    let Some(backend) = acquire_or_skip("a_bicolour_renders_the_same_whichever_half_is_the_base")
+fn a_bicolor_renders_the_same_whichever_half_is_the_base() {
+    let Some(backend) = acquire_or_skip("a_bicolor_renders_the_same_whichever_half_is_the_base")
     else {
         return;
     };
@@ -440,8 +449,8 @@ fn a_bicolour_renders_the_same_whichever_half_is_the_base() {
     let width = size.0;
     let spp = 24;
     let all = 0..width;
-    let plain = ZonedImageCase::Bicolour.material();
-    let mirrored = mirrored_bicolour_material();
+    let plain = ZonedImageCase::Bicolor.material();
+    let mirrored = mirrored_bicolor_material();
     assert!(plain.gpu_supported() && mirrored.gpu_supported());
 
     let (outcome_a, gpu_plain) = render_gpu(&backend, &plain, size, spp);
@@ -460,7 +469,7 @@ fn a_bicolour_renders_the_same_whichever_half_is_the_base() {
         totals(&cpu_mirrored, width, &all),
     );
     println!(
-        "bicolour totals (X, Y, Z): GPU {:?} / mirrored {:?}; CPU {:?} / mirrored {:?}",
+        "bicolor totals (X, Y, Z): GPU {:?} / mirrored {:?}; CPU {:?} / mirrored {:?}",
         gpu_pair.0, gpu_pair.1, cpu_pair.0, cpu_pair.1
     );
     // Both devices are checked before either verdict, so one run reports both pairs.
@@ -471,19 +480,19 @@ fn a_bicolour_renders_the_same_whichever_half_is_the_base() {
     let cpu_ok = cpu_rel.iter().all(|r| *r <= tol);
     assert!(
         gpu_ok && cpu_ok,
-        "mirrored bicolour self-consistency (limit {tol}): GPU pair differs per channel by \
+        "mirrored bicolor self-consistency (limit {tol}): GPU pair differs per channel by \
          {gpu_rel:.4?} ({}), CPU pair by {cpu_rel:.4?} ({})",
         if gpu_ok { "consistent" } else { "INCONSISTENT" },
         if cpu_ok { "consistent" } else { "INCONSISTENT" },
     );
 }
 
-/// A zoned host that also holds a Bragg domain structure (the bicolour opal) renders on the GPU
+/// A zoned host that also holds a Bragg domain structure (the bicolor opal) renders on the GPU
 /// like on the CPU, whole image and each half (`bounce_scatter_sample_zoned_bragg` against
 /// `maybe_scatter_oriented_zoned_bragg`). The structure must show: the structured stone differs
 /// from the same stone without it on the CPU.
 #[test]
-#[ignore = "over 60 s in retest step 02d (2026-11-11); run on request: scripts/run_tests_on_request.sh"]
+#[ignore = "over 60 s in retest step 02d; run on request: scripts/run_tests_on_request.sh"]
 fn a_zoned_opal_renders_on_the_gpu_like_on_the_cpu() {
     let Some(backend) = acquire_or_skip("a_zoned_opal_renders_on_the_gpu_like_on_the_cpu") else {
         return;
@@ -585,7 +594,7 @@ fn an_unzoned_opal_renders_on_the_gpu_like_on_the_cpu() {
 /// null weight exactly 1, without any reflection. Together with the two tests above it says
 /// which half of the zoned Bragg route a GPU-vs-CPU gap sits in.
 #[test]
-#[ignore = "over 60 s in retest step 02d (2026-11-11); run on request: scripts/run_tests_on_request.sh"]
+#[ignore = "over 60 s in retest step 02d; run on request: scripts/run_tests_on_request.sh"]
 fn a_zoned_opal_without_reflections_renders_on_the_gpu_like_on_the_cpu() {
     let Some(backend) =
         acquire_or_skip("a_zoned_opal_without_reflections_renders_on_the_gpu_like_on_the_cpu")
@@ -720,224 +729,4 @@ fn zoned_opal_gap_diagnosis() {
             );
         }
     }
-}
-
-/// One zone that covers the whole stone, with the absorption of a plain stone, renders bit
-/// for bit like that plain stone on the GPU (the zone lengths are used as fractions of the
-/// segment, so a segment inside one zone keeps exactly `path * scale`).
-#[test]
-fn a_zone_covering_the_whole_stone_renders_bitwise_like_the_unzoned_stone() {
-    let Some(backend) =
-        acquire_or_skip("a_zone_covering_the_whole_stone_renders_bitwise_like_the_unzoned_stone")
-    else {
-        return;
-    };
-    let tensor = AbsorptionTensor::isotropic(vec![AbsorptionBand::new(560.0, 70.0, 0.15)]);
-    let plain = GemMaterial::diamond()
-        .with_chromophore_absorption(tensor.clone())
-        .with_absorption_path_scale(ZONED_PATH_SCALE);
-    let covering = GemMaterial::diamond()
-        .with_zoning(ZonedAbsorption {
-            frame: ZoneFrame::IDENTITY,
-            base: ZoneAbsorption::per_mm(AbsorptionTensor::isotropic(Vec::new())),
-            zones: vec![Zone {
-                // Everything of the stone is on the inner side of this plane.
-                shape: ZoneShape::HalfSpace {
-                    normal: DVec3::X,
-                    offset: -1.0e6,
-                },
-                absorption: ZoneAbsorption::per_mm(tensor),
-            }],
-            boundary_softness_mm: 0.0,
-            follows_axis: false,
-        })
-        .with_absorption_path_scale(ZONED_PATH_SCALE);
-    let clear = GemMaterial::diamond().with_absorption_path_scale(ZONED_PATH_SCALE);
-
-    let size = (40u32, 40u32);
-    let (plain_outcome, plain_image) = render_gpu(&backend, &plain, size, 4);
-    let (zoned_outcome, zoned_image) = render_gpu(&backend, &covering, size, 4);
-    let (clear_outcome, clear_image) = render_gpu(&backend, &clear, size, 4);
-    assert_eq!(plain_outcome, GpuAccumulate::Done);
-    assert_eq!(zoned_outcome, GpuAccumulate::Done);
-    assert_eq!(clear_outcome, GpuAccumulate::Done);
-    assert_ne!(
-        bits(&plain_image),
-        bits(&clear_image),
-        "the probe absorption must be visible, or the comparison proves nothing"
-    );
-    assert_eq!(bits(&zoned_image), bits(&plain_image));
-}
-
-/// How far the totals of a stone whose half-space zone carries the base's own bands may differ
-/// from the unzoned stone, relative, on one device. The zone lengths partition the segment and
-/// both alpha paths agree, so only float-order noise remains. That noise is about 1e-9 on
-/// either device, and the limit leaves three orders of magnitude of room.
-const EQUAL_BANDS_REL_TOL: f64 = 1.0e-6;
-
-/// A half-space whose zone carries the SAME bands as the base renders like the unzoned stone,
-/// on the GPU and on the CPU each. It brackets the partition and the alpha paths: the zone
-/// lengths must sum to the whole segment and the zoned absorption must agree with the
-/// homogeneous one, while any error in WHERE the plane cuts cancels (both sides absorb alike).
-/// Together with `a_single_half_space_zone_renders_on_the_gpu_like_on_the_cpu_on_either_side`,
-/// which proves the split itself, and the per-segment kernel echo, it guards the zone
-/// partition on both devices.
-#[test]
-fn a_zone_carrying_the_base_bands_renders_like_the_unzoned_stone() {
-    let Some(backend) =
-        acquire_or_skip("a_zone_carrying_the_base_bands_renders_like_the_unzoned_stone")
-    else {
-        return;
-    };
-    let tensor = AbsorptionTensor::isotropic(vec![AbsorptionBand::new(560.0, 70.0, 0.15)]);
-    let plain = GemMaterial::diamond()
-        .with_chromophore_absorption(tensor.clone())
-        .with_absorption_path_scale(ZONED_PATH_SCALE);
-    let split = GemMaterial::diamond()
-        .with_zoning(ZonedAbsorption {
-            frame: ZoneFrame::IDENTITY,
-            base: ZoneAbsorption::per_mm(tensor.clone()),
-            zones: vec![Zone {
-                shape: ZoneShape::HalfSpace {
-                    normal: DVec3::X,
-                    offset: 0.0,
-                },
-                absorption: ZoneAbsorption::per_mm(tensor),
-            }],
-            boundary_softness_mm: 0.0,
-            follows_axis: false,
-        })
-        .with_absorption_path_scale(ZONED_PATH_SCALE);
-    let size = (48u32, 48u32);
-    let width = size.0;
-    let spp = 24;
-    let all = 0..width;
-    let (plain_outcome, gpu_plain) = render_gpu(&backend, &plain, size, spp);
-    let (split_outcome, gpu_split) = render_gpu(&backend, &split, size, spp);
-    assert_eq!(plain_outcome, GpuAccumulate::Done);
-    assert_eq!(split_outcome, GpuAccumulate::Done);
-    let cpu_plain = render_cpu(&plain, size, spp);
-    let cpu_split = render_cpu(&split, size, spp);
-
-    let gpu_pair = (
-        totals(&gpu_plain, width, &all),
-        totals(&gpu_split, width, &all),
-    );
-    let cpu_pair = (
-        totals(&cpu_plain, width, &all),
-        totals(&cpu_split, width, &all),
-    );
-    println!(
-        "equal bands totals (X, Y, Z): GPU plain {:?} / split {:?}; CPU plain {:?} / split {:?}",
-        gpu_pair.0, gpu_pair.1, cpu_pair.0, cpu_pair.1
-    );
-    assert_channels_close(
-        "equal bands on the GPU",
-        ("split", gpu_pair.1),
-        ("plain", gpu_pair.0),
-        EQUAL_BANDS_REL_TOL,
-    );
-    assert_channels_close(
-        "equal bands on the CPU",
-        ("split", cpu_pair.1),
-        ("plain", cpu_pair.0),
-        EQUAL_BANDS_REL_TOL,
-    );
-}
-
-/// A clear base with one absorbing half-space zone renders on the GPU like on the CPU, on the
-/// +X side and on the -X side of the plane separately: whole-image and per-half channel
-/// totals agree within [`ZONED_GPU_VS_CPU_MEAN_REL_TOL`]. It proves the split itself on each
-/// side (a wrong side or a wrong cut moves the absorbed light between the halves), which the
-/// equal-bands test above cancels by construction.
-#[test]
-fn a_single_half_space_zone_renders_on_the_gpu_like_on_the_cpu_on_either_side() {
-    let test = "a_single_half_space_zone_renders_on_the_gpu_like_on_the_cpu_on_either_side";
-    let Some(backend) = acquire_or_skip(test) else {
-        return;
-    };
-    let size = (48u32, 48u32);
-    let width = size.0;
-    let spp = 24;
-    let all = 0..width;
-    let left = 0..width / 2;
-    let right = width / 2..width;
-    for (label, normal) in [("+X", DVec3::X), ("-X", -DVec3::X)] {
-        let material = GemMaterial::diamond()
-            .with_zoning(ZonedAbsorption {
-                frame: ZoneFrame::IDENTITY,
-                base: ZoneAbsorption::per_mm(AbsorptionTensor::isotropic(Vec::new())),
-                zones: vec![Zone {
-                    shape: ZoneShape::HalfSpace {
-                        normal,
-                        offset: 0.0,
-                    },
-                    absorption: ZoneAbsorption::per_mm(AbsorptionTensor::isotropic(vec![
-                        AbsorptionBand::new(560.0, 70.0, 0.3),
-                    ])),
-                }],
-                boundary_softness_mm: 0.0,
-                follows_axis: false,
-            })
-            .with_absorption_path_scale(ZONED_PATH_SCALE);
-        let (outcome, gpu) = render_gpu(&backend, &material, size, spp);
-        assert_eq!(outcome, GpuAccumulate::Done, "zone on {label}");
-        let cpu = render_cpu(&material, size, spp);
-
-        let gpu_all = totals(&gpu, width, &all);
-        let cpu_all = totals(&cpu, width, &all);
-        let gpu_left = totals(&gpu, width, &left);
-        let cpu_left = totals(&cpu, width, &left);
-        let gpu_right = totals(&gpu, width, &right);
-        let cpu_right = totals(&cpu, width, &right);
-        println!(
-            "single half-space zone on {label} (X, Y, Z): GPU {gpu_all:?} vs CPU {cpu_all:?} \
-             (left half GPU {gpu_left:?} CPU {cpu_left:?}; right half GPU {gpu_right:?} \
-             CPU {cpu_right:?})"
-        );
-        assert_close(&format!("zone on {label}"), gpu_all, cpu_all);
-        assert_close(&format!("zone on {label} (left half)"), gpu_left, cpu_left);
-        assert_close(
-            &format!("zone on {label} (right half)"),
-            gpu_right,
-            cpu_right,
-        );
-    }
-}
-
-/// A mesh-shell zone declines the GPU (`gpu_supported` is false), leaving the caller buffer
-/// untouched and the backend healthy, so the CPU tracer renders it.
-#[test]
-fn a_mesh_shell_zone_declines_the_gpu() {
-    let Some(backend) = acquire_or_skip("a_mesh_shell_zone_declines_the_gpu") else {
-        return;
-    };
-    let mesh = Zone {
-        shape: ZoneShape::MeshShell {
-            vertices: vec![
-                [-1.0, -1.0, -1.0],
-                [1.0, -1.0, -1.0],
-                [-1.0, 1.0, -1.0],
-                [-1.0, -1.0, 1.0],
-            ],
-            triangles: vec![[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]],
-        },
-        absorption: ZoneAbsorption::per_mm(AbsorptionTensor::isotropic(vec![AbsorptionBand::new(
-            560.0, 70.0, 0.15,
-        )])),
-    };
-    let material = GemMaterial::diamond()
-        .with_zoning(ZonedAbsorption {
-            frame: ZoneFrame::IDENTITY,
-            base: ZoneAbsorption::per_mm(AbsorptionTensor::isotropic(Vec::new())),
-            zones: vec![mesh],
-            boundary_softness_mm: 0.0,
-            follows_axis: false,
-        })
-        .with_absorption_path_scale(ZONED_PATH_SCALE);
-    assert!(!material.gpu_supported());
-    let (outcome, accum) = render_gpu(&backend, &material, (16, 16), 2);
-    assert_eq!(outcome, GpuAccumulate::Declined);
-    assert!(accum.iter().all(|p| *p == Vec3::ZERO));
-    assert!(!backend.is_lost(), "a decline is not a device loss");
 }

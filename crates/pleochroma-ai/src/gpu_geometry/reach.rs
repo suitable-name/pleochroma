@@ -1,4 +1,4 @@
-//! Adapted from cut-core meet_preservation/{reach,network_topology}.
+//! Adapted from cut-core `meet_preservation/{reach,network_topology}`.
 //!
 //! The exact original face cycles decide which facets have a measurable inward reach.
 use super::network::{Junction, Plane};
@@ -54,7 +54,8 @@ pub(super) fn tier_reaches(
             .fold(f64::INFINITY, f64::min);
         let reach = outer - inner;
         if reach.is_finite() {
-            result[tier] = Some(result[tier].map_or(reach.max(0.0), |old| old.max(reach.max(0.0))));
+            let reach = reach.max(0.0);
+            result[tier] = Some(result[tier].map_or(reach, |old| old.max(reach)));
         }
     }
     result

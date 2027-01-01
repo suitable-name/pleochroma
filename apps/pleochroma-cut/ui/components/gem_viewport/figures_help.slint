@@ -1,8 +1,10 @@
 import { ScrollView } from "std-widgets.slint";
 import { Theme } from "../../theme.slint";
-import { ViewportModel } from "../../models/viewport.slint";
-import { HelpModel } from "../../models/help.slint";
-import { KitButton, KitChip } from "../kit/kit.slint";
+import { FigureNote, ViewportModel } from "../../models/viewport.slint";
+import { HelpModel, HelpTopics } from "../../models/help.slint";
+import { GuideModel } from "../../models/guide.slint";
+import { KitButton, KitChip, KitIconButton, KitIcons, PleoLight, PleoLightBudget, PleoLightState } from "../kit/kit.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
 
 // A wrapped paragraph whose height is the measured height of its own wrapped text at the width the
 // layout gives it, so the popover has no dead gaps and the text never overlaps what follows.
@@ -12,20 +14,23 @@ component FitNote inherits Text {
 }
 
 // One definition: the term in bold and its wrapped text beside it, a two-column list in the
-// `KitLabelRow` style (12 px, a fixed label column).
+// `KitLabelRow` style (12 px, a fixed label column). Read aloud, and found by the harness, as
+// "term: body".
 component DefRow inherits Rectangle {
     in property <string> term;
     in property <string> body;
     height: body_text.height + 1px;
+    accessible-role: AccessibleRole.text;
+    accessible-label: root.term + ": " + root.body;
     Text { x: 0px; y: 0px; width: 84px; text: root.term; font-size: 12px; font-weight: 700; color: Theme.text-primary; }
     body_text := FitNote { x: 94px; y: 0px; width: parent.width - 94px; text: root.body; font-size: 12px; color: Theme.text-secondary; }
 }
 
-// A side view of the hemisphere above the girdle plane with the stone in the middle and the eye
-// straight above it. Green 0-45, red 45-75 and blue 75-90 degrees above the girdle plane on each
-// side; dark below it. Every zone is named once, outside the arc, with a leader line; the angle
-// ranges are in the legend under the diagram. The viewbox is 400 x 180; the half-circle's centre is
-// (200, 150), its radius 112.
+// A side view of the hemisphere above the plane across your line of sight, with the stone in the
+// middle and the eye straight above it. Green 0-45, red 45-75 and blue 75-90 degrees above that
+// plane on each side; dark below it. Every zone is named once, outside the arc, with a leader line;
+// the angle ranges are in the legend under the diagram. The viewbox is 400 x 180; the
+// half-circle's centre is (200, 150), its radius 112.
 component ZoneDiagram inherits Rectangle {
     height: 180px;
     Path {
@@ -68,9 +73,9 @@ component ZoneDiagram inherits Rectangle {
         ArcTo { x: 229.0; y: 41.8; radius-x: 112; radius-y: 112; sweep: true; }
         Close { }
     }
-    // Below the girdle plane.
+    // Below the plane across your line of sight.
     Rectangle { x: parent.width * 20 / 400; y: parent.height * 150 / 180; width: parent.width * 360 / 400; height: parent.height * 26 / 180; background: Theme.aset-dark.with-alpha(0.5); }
-    // The girdle plane.
+    // The plane across your line of sight.
     Rectangle { x: parent.width * 20 / 400; y: parent.height * 150 / 180 - 0.5px; width: parent.width * 360 / 400; height: 1px; background: Theme.text-secondary; }
     // The stone, a small brilliant in profile.
     Path {
@@ -100,15 +105,27 @@ component ZoneDiagram inherits Rectangle {
     Text { x: parent.width * 236 / 400; y: parent.height * 8 / 180; text: "Blue"; font-size: 11px; font-weight: 700; color: Theme.aset-blue; }
     Text { x: parent.width * 280 / 400; y: parent.height * 33 / 180; text: "Red"; font-size: 11px; font-weight: 700; color: Theme.aset-red; }
     Text { x: parent.width * 20 / 400; y: parent.height * 92 / 180; width: parent.width * 56 / 400; text: "Green"; font-size: 11px; font-weight: 700; color: Theme.aset-green; horizontal-alignment: right; }
-    Text { x: parent.width * 26 / 400; y: parent.height * 157 / 180; text: "Dark: below the girdle plane"; font-size: 10px; color: Theme.text-primary; }
-    Text { x: parent.width * 220 / 400; y: parent.height * 157 / 180; width: parent.width * 156 / 400; text: "girdle plane (0\u{b0})"; font-size: 10px; color: Theme.text-primary; horizontal-alignment: right; }
+    // The two labels of the dark band share its width and wrap in a narrow popover.
+    Text { x: parent.width * 26 / 400; y: parent.height * 153 / 180; width: parent.width * 160 / 400; text: "Dark: below that plane"; wrap: word-wrap; font-size: 10px; color: Theme.text-primary; }
+    Text { x: parent.width * 192 / 400; y: parent.height * 153 / 180; width: parent.width * 184 / 400; text: "plane across your line of sight (0\u{b0})"; wrap: word-wrap; font-size: 10px; color: Theme.text-primary; horizontal-alignment: right; }
 }
 
-// "How the Face-Up Figures Are Measured": the popover the face-up card's "?" button opens
-// (`ViewportModel.figures_help_open`). Its owner places it beside the card. One scroll area holds
-// everything, the trademark note included; the footer holds only the manual link and Close.
+// "How the Figures Are Measured": the popover a figures card's "?" button opens
+// (`ViewportModel.figures_help_open`). Its owner places it beside the card and hands it that
+// card's own values, so it describes the figures beside it. One scroll area holds everything,
+// the comparison rows included; the footer holds only the manual link and Close.
 // `content_height` is the height that fits the content, so the owner can cap it.
+// The browser's copy of these texts is `apps/pleochroma-web/ui/components/figures_help.slint`.
 export component FiguresHelp inherits Rectangle {
+    // The card's line under its title ("Under ..., head shadow 16 degrees"); empty without
+    // figures to describe.
+    in property <string> caption;
+    // The card's block "Where the light goes", shown in both interfaces.
+    in property <PleoLight> light;
+    // The sentence about white paper; empty under the grading tray.
+    in property <string> light_note;
+    // The card's rows for "For comparison", shown in the Advanced interface.
+    in property <[FigureNote]> comparison;
     out property <length> content_height: 14px + 22px + 9px + body_lay.preferred-height + 9px + 32px + 14px;
     property <length> cw: root.width - 28px - 16px;
 
@@ -118,19 +135,15 @@ export component FiguresHelp inherits Rectangle {
     border-radius: Theme.radius-md;
     clip: true;
     accessible-role: AccessibleRole.groupbox;
-    accessible-label: "How the Face-Up Figures Are Measured";
+    accessible-label: "How the Figures Are Measured";
 
-    // Takes the keyboard focus when it opens, so Escape closes it like the other popovers.
-    init => { help_keys.focus(); }
-    help_keys := FocusScope {
-        key-pressed(event) => {
-            if event.text == Key.Escape {
-                ViewportModel.figures_help_open = false;
-                return accept;
-            }
-            return reject;
-        }
-    }
+    // The popover takes no keyboard focus: the person keeps the focus where it was (on the
+    // card's "?" button after Space or Return opens it, so a second press closes it). Escape
+    // closes it through `EscapeLadder`, wherever the keyboard is on the Design place.
+    // Its buttons are ordinary Tab stops.
+
+    // Clicks on the popover stay here: it may lie over the card, whose whole face copies.
+    TouchArea { }
 
     VerticalLayout {
         padding: 14px;
@@ -138,20 +151,14 @@ export component FiguresHelp inherits Rectangle {
         HorizontalLayout {
             height: 22px;
             spacing: 8px;
-            Text { horizontal-stretch: 1; text: "How the Face-Up Figures Are Measured"; font-size: 14px; font-weight: 700; color: Theme.text-primary; vertical-alignment: center; overflow: elide; }
-            Rectangle {
-                width: 22px;
-                height: 22px;
-                border-radius: 6px;
-                background: close_touch.has-hover ? Theme.bg-card-hover : transparent;
-                accessible-role: AccessibleRole.button;
-                accessible-label: "Close";
-                accessible-action-default => { ViewportModel.figures_help_open = false; }
-                Text { width: 100%; height: 100%; text: "\u{d7}"; font-size: 16px; color: Theme.text-secondary; horizontal-alignment: center; vertical-alignment: center; }
-                close_touch := TouchArea {
-                    mouse-cursor: pointer;
-                    clicked => { ViewportModel.figures_help_open = false; }
-                }
+            Text { horizontal-stretch: 1; text: "How the Figures Are Measured"; font-size: 14px; font-weight: 700; color: Theme.text-primary; vertical-alignment: center; overflow: elide; }
+            close_x := KitIconButton {
+                d: KitIcons.close;
+                size: 22px;
+                icon_size: 14px;
+                label: "Close";
+                hint: "Close this explanation.";
+                clicked => { ViewportModel.figures_help_open = false; }
             }
         }
         ScrollView {
@@ -161,7 +168,25 @@ export component FiguresHelp inherits Rectangle {
                 x: 0px;
                 width: root.cw;
                 spacing: 9px;
-                FitNote { text: "One pass of up to 900 rays, straight at the face from where you look: 180 spots on an 18 \u{d7} 18 grid over the stone, five eye directions each, traced at 589 nm until they leave the stone. Every figure below counts those rays; nothing is weighted that is not named here."; font-size: 12px; color: Theme.text-primary; }
+                FitNote { text: "The stone is looked at along one line of sight through a grid of 48 by 48 spots laid over its whole outline. From each spot on the stone one ray goes in. At every facet it meets, part of the light leaves and part is reflected, and both parts are followed until less than a thousandth is left. So each spot ends with a list: this much light comes from that direction."; font-size: 12px; color: Theme.text-primary; }
+                FitNote { text: "The figures add up those lists." + (root.caption == "" ? "" : " This card: " + root.caption + "."); font-size: 12px; color: Theme.text-primary; }
+                FitNote { text: "The tray is not rated: on white paper and on black velvet a stone has the same figures. Glare is counted in full, whatever the Surface Glare control shows in the picture."; font-size: 12px; color: Theme.text-primary; }
+                FitNote { text: "The figures describe the cut as a clear stone: body color and inclusions are not part of them."; font-size: 12px; color: Theme.text-primary; }
+                if root.light_note != "": FitNote { text: root.light_note; font-size: 12px; color: Theme.text-primary; }
+                Rectangle { height: 1px; background: Theme.border-subtle; }
+                DefRow { term: "Brilliance"; body: "Light that went through the stone and comes from a lit direction your head does not hide."; }
+                DefRow { term: "Glare"; body: "Light the first surface reflects to you."; }
+                DefRow { term: "Head shadow"; body: "Light that would reach you if your head were not in the way."; }
+                DefRow { term: "Leak"; body: "Light that goes through the stone and out of the pavilion."; }
+                DefRow { term: "Dark sky"; body: "Light that leaves through the crown toward the dark half of the room. The reflection off a pavilion facet you see directly, at a steep tilt, counts here too: a setting covers that side of the stone, so it is dark."; }
+                DefRow { term: "Windowing"; body: "Spots where at least half the light leaks: see-through."; }
+                DefRow { term: "Extinction"; body: "Spots where less light than middle gray comes through the stone, and that are not windows."; }
+                DefRow { term: "Fire"; body: "Light that comes back able to show a spectral color under a small lamp."; }
+                DefRow { term: "Scintillation"; body: "How much a spot of the face changes between bright and dark when the stone rocks by 3\u{b0}."; }
+                DefRow { term: "Contrast"; body: "How strongly neighboring spots differ in lightness, 0 to 100. A checkerboard of light and dark spots would read 100. This is this program's own measure, not an AGS or GIA figure; high means a finely broken-up pattern, not a better grade."; }
+                DefRow { term: "Zones"; body: "Where the strongest light of each spot of the face comes from. Red, Green and Blue are heights above the plane across your line of sight."; }
+                DefRow { term: "Dark"; body: "Leak (the strongest light of the spot leaves through the pavilion or comes from below that plane; ASET's leakage) plus Lost (a spot whose light is not followed to an exit). Lost is not an ASET zone. The card shows the split."; }
+                if root.light.state != PleoLightState.unavailable: PleoLightBudget { light: root.light; }
                 Rectangle { height: 1px; background: Theme.border-subtle; }
                 Text { text: "ZONES (ASET-STYLE)  \u{b7}  the same zones as the Contrast view"; font-size: 10px; font-weight: 700; letter-spacing: 0.6px; color: Theme.text-muted; overflow: elide; }
                 ZoneDiagram { }
@@ -172,36 +197,41 @@ export component FiguresHelp inherits Rectangle {
                     KitChip { text: "Red 45\u{2013}75\u{b0}"; ink: Theme.aset-red; }
                     KitChip { text: "Blue 75\u{2013}90\u{b0}"; ink: Theme.aset-blue; }
                 }
-                FitNote { text: "The shares are the same under any lighting: every ray the same weight, and the lighting you chose does not change them. Each ray counts in the zone its exit direction points to, measured as height above the girdle plane. The edges are this program's blended edges (the published ranges are sharp, about 45\u{b0} and 75\u{b0}): 43.4\u{b0} to 46.6\u{b0} and 71.1\u{b0} to 80.4\u{b0}, as the Contrast view blends them, so a ray on an edge counts partly in both zones. To see the zones on the stone, choose the lighting Contrast view (ASET-style)."; font-size: 12px; color: Theme.text-secondary; }
-                Rectangle { height: 1px; background: Theme.border-subtle; }
-                DefRow { term: "Brilliance"; body: "Rays that leave upward, outside your head's shadow, and see a light of the current lighting."; }
-                DefRow { term: "Fire"; body: "How much rainbow color the stone throws."; }
-                DefRow { term: "Scintillation"; body: "Sparkle as the light or stone moves."; }
-                DefRow { term: "Windowing"; body: "The share of the face that looks see-through: the rays that leak out of the pavilion."; }
-                DefRow { term: "Extinction"; body: "The share of the face that looks dead dark."; }
-                DefRow { term: "Contrast"; body: "100 \u{d7} the average difference in Blue share between neighboring spots of the grid (left-right and up-down pairs). No blue, or one solid blue patch, reads near 0; the viewer's shadow broken into many small patches reads high. A checkerboard would read 100. This is this program's own measure, not an AGS or GIA figure; high means finely broken-up shadow, not a better grade."; }
-                DefRow { term: "Zones"; body: "Where the light each spot of the face shows comes from. Red + Green + Blue is all the light that leaves upward; Brilliance is the lit part of it outside your head's shadow."; }
-                DefRow { term: "Dark"; body: "Leak (the same rays as Windowing; ASET's leakage) plus Lost inside (no exit within 10 bounces, or out sideways). Lost is not an ASET zone. The card shows the split."; }
+                FitNote { text: "The shares are the same under any lighting. Each spot of the face counts in the zone its strongest light comes from, measured as height above the plane across your line of sight. The edges are this program's blended edges (the published ranges are sharp, about 45\u{b0} and 75\u{b0}): 43.4\u{b0} to 46.6\u{b0} and 71.1\u{b0} to 80.4\u{b0}, as the Contrast view blends them, so a spot on an edge counts partly in both zones. To see the zones on the stone, choose the lighting Contrast View (ASET-Style)."; font-size: 12px; color: Theme.text-secondary; }
                 Rectangle { height: 1px; background: Theme.border-subtle; }
                 FitNote { text: "ASET is a registered trademark of GIA. Pleochroma is not affiliated with GIA or the American Gem Society."; font-size: 10px; color: Theme.text-muted; }
+                if GuideModel.shows_advanced() && root.comparison.length > 0: VerticalLayout {
+                    spacing: 6px;
+                    Rectangle { height: 1px; background: Theme.border-subtle; }
+                    Text { text: "For comparison"; font-size: 10px; font-weight: 700; color: Theme.text-muted; }
+                    for note in root.comparison: Rectangle {
+                        height: line.height;
+                        accessible-role: AccessibleRole.text;
+                        accessible-label: note.text;
+                        accessible-description: note.tip;
+                        line := FitNote { x: 0px; y: 0px; width: parent.width; text: note.text; font-size: 12px; color: Theme.text-secondary; accessible-role: AccessibleRole.none; }
+                        Tooltip { TooltipText { text: @markdown("\{note.tip}"); } }
+                    }
+                }
             }
         }
         HorizontalLayout {
             height: 32px;
             spacing: 8px;
-            Rectangle {
-                width: manual_text.preferred-width;
-                accessible-role: AccessibleRole.button;
-                accessible-label: "Open in the Manual";
-                accessible-action-default => { HelpModel.open_topic("02-catalogue-and-viewing#how-the-face-up-figures-are-measured"); }
-                manual_text := Text { height: 100%; text: "Open in the Manual"; font-size: 12px; color: manual_touch.has-hover ? Theme.accent-cyan-hover : Theme.accent-cyan; vertical-alignment: center; }
-                manual_touch := TouchArea {
-                    mouse-cursor: pointer;
-                    clicked => { HelpModel.open_topic("02-catalogue-and-viewing#how-the-face-up-figures-are-measured"); }
-                }
+            manual_link := KitButton {
+                text: "Open in the Manual";
+                kind: 2;
+                h: 28px;
+                hint: "Open the manual at this section.";
+                clicked => { HelpModel.open_topic(HelpTopics.face-up-figures); }
             }
             Rectangle { horizontal-stretch: 1; }
-            KitButton { text: "Close"; h: 28px; clicked => { ViewportModel.figures_help_open = false; } }
+            close_button := KitButton {
+                text: "Close";
+                h: 28px;
+                hint: "Close this explanation.";
+                clicked => { ViewportModel.figures_help_open = false; }
+            }
         }
     }
 }

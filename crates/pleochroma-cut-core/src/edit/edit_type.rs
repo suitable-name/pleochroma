@@ -79,7 +79,7 @@ pub enum Edit {
     /// Its own variant because `PreformSpec` does not carry the offset, the same reason
     /// `SetGirdleDiameterMm` has one.
     SetPreformYOffset { y_offset: f64 },
-    /// Replaces the design's real-world girdle diameter (millimetres) -- see
+    /// Replaces the design's real-world girdle width (millimetres) -- see
     /// [`crate::design::Design::girdle_diameter_mm`]. `None` clears the scale
     /// anchor entirely (back to "not anchored yet").
     SetGirdleDiameterMm { girdle_diameter_mm: Option<f64> },
@@ -101,24 +101,23 @@ pub enum Edit {
     /// [`Edit::SetRenderEffects`], so [`crate::resolve::resolve_after_edit`] never re-solves for
     /// it. Inverse: the same variant holding the previous choice.
     SetRiRangeChoice { choice: RiRangeChoice },
-    /// Replaces the design's header fields and gear reference angle.
+    /// Replaces the header lines and the footnotes; changes no geometry.
     ///
     /// The fields are [`crate::design::ScheduleMeta::headers`] (the `.asc` `H` lines; the
-    /// first is the title the app shows), [`crate::design::ScheduleMeta::footnotes`] and
-    /// [`crate::design::ScheduleMeta::gear_reference_angle`] (the index wheel's zero-tooth
-    /// offset). Its own variant, not part of `SetSchedule`, which always forces a full
-    /// re-solve. None of these changes a solved mast, so
-    /// [`crate::resolve::resolve_after_edit`] never re-solves for it.
-    ///
-    /// **Not geometry-inert**: `gear_reference_angle` rotates every solved plane's azimuth
-    /// after the solve (`pleochroma::geometry::cuts`). For a non-symmetric preform such as a
-    /// block, the mesh, yield and manufacturability warnings change even though no mast moved
-    /// (see [`crate::design::Design::planes_from_solved`]).
-    SetMeta {
+    /// first is the title the app shows) and [`crate::design::ScheduleMeta::footnotes`].
+    SetDesignText {
         headers: Vec<String>,
         footnotes: Vec<String>,
-        gear_reference_angle: f64,
     },
+    /// Replaces [`crate::design::ScheduleMeta::gear_index_offset`], the index wheel's offset
+    /// in teeth. Its own variant, not part of `SetSchedule`, which always forces a full
+    /// re-solve.
+    ///
+    /// **Not geometry-inert**: the offset rotates every solved plane's azimuth after the
+    /// solve (`pleochroma::geometry::cuts`). For a non-symmetric preform such as a block, the
+    /// mesh, yield and manufacturability warnings change even though no mast moved
+    /// (see [`crate::design::Design::planes_from_solved`]).
+    SetGearIndexOffset { teeth: f64 },
     /// Sets (or, when `offset_deg` is `None`, clears) the cheater/azimuth offset of the tier
     /// at `index`.
     ///
@@ -322,10 +321,6 @@ impl Edit {
     /// comments). A stale/out-of-range index (defensive only -- every real caller
     /// satisfies that promise) falls back to `"tier {index + 1}"`.
     #[must_use]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one match over every kind of edit; a split would only scatter the arms"
-    )]
     pub fn describe(&self, design: &Design) -> String {
         match self {
             Self::AddTier { tier, .. } | Self::InsertTier { tier, .. } => {
@@ -357,27 +352,16 @@ impl Edit {
             Self::SetRenderEffects { .. } => "Change stone render effects".to_string(),
             Self::SetCrystalAxisPlan { .. } => "Change crystal axis plan".to_string(),
             Self::SetRiRangeChoice { .. } => "Change RI range".to_string(),
-            Self::SetMeta { .. } => "Change design details".to_string(),
+            Self::SetDesignText { .. } => "Change design details".to_string(),
+            Self::SetGearIndexOffset { teeth } => format!("Set index offset to {teeth}"),
             Self::SetCheaterOffset { index, offset_deg } => {
-                let label = tier_label_at(design, *index);
-                offset_deg.map_or_else(
-                    || format!("Clear cheater offset for {label}"),
-                    |deg| format!("Set cheater offset for {label} to {deg:.2} deg"),
-                )
+                describe_cheater_offset(&tier_label_at(design, *index), *offset_deg)
             }
             Self::SetTierNote { index, note } => {
-                let label = tier_label_at(design, *index);
-                note.as_ref().map_or_else(
-                    || format!("Clear note for {label}"),
-                    |_| format!("Set note for {label}"),
-                )
+                describe_tier_note(&tier_label_at(design, *index), note.is_some())
             }
             Self::SetTierTarget { index, target } => {
-                let label = tier_label_at(design, *index);
-                target.map_or_else(
-                    || format!("Clear target for {label}"),
-                    |t| format!("Set target for {label} to {}", describe_tier_target(t)),
-                )
+                describe_tier_target_edit(&tier_label_at(design, *index), *target)
             }
             Self::SetTierRelation { index, relation } => {
                 relation_labels::describe_tier_relation(*index, relation.as_ref(), design)
@@ -505,8 +489,32 @@ fn describe_move_concave_tier(from: usize, to: usize, design: &Design) -> String
     }
 }
 
-/// [`Edit::describe`]'s [`Edit::SetTierTarget`] arm: a short, unit-labelled
-/// description of one [`TierTarget`].
+/// [`Edit::describe`]'s [`Edit::SetCheaterOffset`] arm for the tier named `label`.
+fn describe_cheater_offset(label: &str, offset_deg: Option<f64>) -> String {
+    offset_deg.map_or_else(
+        || format!("Clear cheater offset for {label}"),
+        |deg| format!("Set cheater offset for {label} to {deg:.2} deg"),
+    )
+}
+
+/// [`Edit::describe`]'s [`Edit::SetTierNote`] arm for the tier named `label`.
+fn describe_tier_note(label: &str, has_note: bool) -> String {
+    if has_note {
+        format!("Set note for {label}")
+    } else {
+        format!("Clear note for {label}")
+    }
+}
+
+/// [`Edit::describe`]'s [`Edit::SetTierTarget`] arm for the tier named `label`.
+fn describe_tier_target_edit(label: &str, target: Option<TierTarget>) -> String {
+    target.map_or_else(
+        || format!("Clear target for {label}"),
+        |t| format!("Set target for {label} to {}", describe_tier_target(t)),
+    )
+}
+
+/// A short, unit-labelled description of one [`TierTarget`].
 fn describe_tier_target(target: TierTarget) -> String {
     match target {
         TierTarget::DepthMm(mm) => format!("{mm:.2} mm depth"),
@@ -586,10 +594,38 @@ fn describe_retarget_angles(changes: &[(usize, f64, f64)], design: &Design) -> S
 /// as one clear sentence rather than "2 combined edits"; anything else falls back to
 /// delegating a single-edit batch, or a generic count otherwise.
 fn describe_batch(edits: &[Edit], design: &Design) -> String {
+    if let Some(rest) = without_look_cleanup(edits) {
+        return describe_batch(&rest, design);
+    }
     if let [Edit::RetargetAngles { .. }, Edit::SetMaterial { material }]
     | [Edit::SetMaterial { material }, Edit::RetargetAngles { .. }] = edits
     {
         return format!("Retarget for {}", material_display_name(material));
+    }
+    // "Polished" on a tier that is frosted and ground: one thing the cutter did.
+    if let [
+        frosting @ Edit::SetTierFrosting {
+            index,
+            frosting: None,
+        },
+        Edit::SetTierSurface { index: ground, .. },
+    ]
+    | [
+        Edit::SetTierSurface { index: ground, .. },
+        frosting @ Edit::SetTierFrosting {
+            index,
+            frosting: None,
+        },
+    ] = edits
+        && index == ground
+    {
+        return frosting.describe(design);
+    }
+    // One Apply of the design details; an undo step holds the inverses in the other order.
+    if let [Edit::SetDesignText { .. }, Edit::SetGearIndexOffset { .. }]
+    | [Edit::SetGearIndexOffset { .. }, Edit::SetDesignText { .. }] = edits
+    {
+        return "Change design details".to_string();
     }
     if let Some(label) = retarget_labels::describe_anchored_retarget(edits) {
         return label;
@@ -635,6 +671,24 @@ fn describe_batch(edits: &[Edit], design: &Design) -> String {
         [only] => only.describe(design),
         many => format!("{} combined edits", many.len()),
     }
+}
+
+/// The batch without the render-effects step of a material change, or `None` when it has none.
+///
+/// A material change switches the looks of the two materials in the same batch; that step is
+/// part of the change, so the label is the one the batch has without it.
+fn without_look_cleanup(edits: &[Edit]) -> Option<Vec<Edit>> {
+    let has_material = edits
+        .iter()
+        .any(|edit| matches!(edit, Edit::SetMaterial { .. }));
+    let is_look = |edit: &Edit| matches!(edit, Edit::SetRenderEffects { .. });
+    (has_material && edits.iter().any(is_look)).then(|| {
+        edits
+            .iter()
+            .filter(|edit| !is_look(edit))
+            .cloned()
+            .collect()
+    })
 }
 
 /// Whether `edit` is a per-tier setting (cheater offset, note, target, relation, frosting,

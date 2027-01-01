@@ -53,13 +53,18 @@ fn absorption_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (idx >= arrayLength(&absorption_cases)) {
         return;
     }
-    let c = absorption_cases[idx];
-    absorption_out[idx] = spectral_absorption(c.bands, c.band_count, c.lambda_nm);
+    let band_count = absorption_cases[idx].band_count;
+    let lambda_nm = absorption_cases[idx].lambda_nm;
+    var sum: f32 = 0.0;
+    for (var i: u32 = 0u; i < min(band_count, 8u); i = i + 1u) {
+        sum = sum + absorption_band_term(absorption_cases[idx].bands[i], lambda_nm);
+    }
+    absorption_out[idx] = sum;
 }
 
 // ---------------------------------------------------------------------------------
 // Isotropic-material absorption, `isotropic_channel_alpha`: the midpoint of the two eigenmode
-// quadratic forms (optics::raytracer::absorption::channel_absorption_alphas_assigned's
+// quadratic forms (optics::raytracer::absorption::channel_absorption_alphas_solved's
 // isotropic branch), with the eigen polarization inputs supplied directly.
 // ---------------------------------------------------------------------------------
 

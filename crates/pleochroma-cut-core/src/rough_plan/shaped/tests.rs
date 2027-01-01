@@ -242,6 +242,8 @@ fn plain_block_equivalence_over_multiple_roughs() {
     }
 }
 
+/// No stone stands outside the region; the property does not depend on the resolution, so
+/// the whole plan runs on a small table (`TEST_PIECE_CAP`).
 #[test]
 fn exterior_pieces_never_hold_stones() {
     let mut rng = Lcg(777);
@@ -327,7 +329,7 @@ fn partial_table_values_equal_the_best_of_all_design_and_assignment_pairs() {
     // the shortlist of a partial piece can reach every one of them. The reference solves every
     // pair of every partial piece with the tableau solver and keeps the best value; the table
     // takes the first `CLIP_SHORTLIST` pairs by box value once one has produced a stone. If the
-    // owner's run lists pieces here, that truncation loses value on them: the table is then
+    // run lists pieces here, that truncation loses value on them: the table is then
     // worth less than the best pair, and the cap of five pairs is what costs it.
     let fx = ClipFixture::with_designs(
         &corner_cut_model(),
@@ -389,6 +391,8 @@ fn partial_table_values_equal_the_best_of_all_design_and_assignment_pairs() {
     );
 }
 
+/// Slicing the clipped table, plain, cached and over lanes, gives the full table; the
+/// property needs a few planes, not the default resolution, so it runs on a 5 x 5 x 5 grid.
 #[test]
 fn slicing_invariance_for_clipped_piece_table() {
     // A 5 x 5 x 5 grid is 15^3 = 3,375 table entries and the test builds the table about a
@@ -456,6 +460,9 @@ fn slice_entry_ranges_tile_the_full_table() {
     assert_eq!(next, entries);
 }
 
+/// The op cap cannot bind inside the cell limit, and this is pinned once for the
+/// widest grid (a per-grid `ops <= cap` check in the loop below cannot fail by construction); the
+/// piece cap is the one that shapes the grids.
 #[test]
 fn op_and_piece_caps_hold() {
     let settings = settings_with(1, 0.3, 0.2, 0.5);
@@ -492,6 +499,7 @@ fn op_and_piece_caps_hold() {
             pieces <= SHAPED_PIECE_CAP,
             "{name}: pieces {pieces} > {SHAPED_PIECE_CAP}"
         );
+        assert!(shaped_op_estimate(grid.cells) <= widest, "{name}");
     }
 }
 
@@ -570,6 +578,8 @@ fn a_refined_layout_keeps_its_stones_inside_the_region() {
     }
 }
 
+/// The yield is a ratio to the model's volume whatever the resolution, so the whole plan
+/// of the cylinder runs on a small table (`TEST_PIECE_CAP`).
 #[test]
 fn yield_fraction_uses_model_volume() {
     let mut rng = Lcg(101);

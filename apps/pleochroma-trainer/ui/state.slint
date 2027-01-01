@@ -7,8 +7,12 @@ export global UiState {
     out property <bool> busy: TrainingController.busy_text != "";
     // Commands go to a live worker that is neither busy nor shutting down.
     out property <bool> can_command: TrainingController.worker_alive && !self.busy
-        && TrainingController.status != "Stopping";
+        && TrainingController.status != "Stopping" && !TrainingController.file_pending
+        && !TrainingController.run_pending;
     out property <bool> can_start: self.can_command && TrainingController.db_state == 1;
+    out property <bool> can_load_weights: self.can_command && TrainingController.db_state == 1;
+    out property <bool> can_pause: TrainingController.worker_alive && !TrainingController.file_pending
+        && TrainingController.status != "Stopping";
 
     pure public function fixed(value: float, digits: int) -> string {
         return value.to-fixed(digits);

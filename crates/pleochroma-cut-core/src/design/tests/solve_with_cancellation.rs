@@ -214,3 +214,117 @@ fn solve_with_reports_too_many_planes_above_the_cap_while_solve_keeps_the_legacy
     assert_eq!(legacy.len(), 1);
     assert_eq!(legacy[0].strategy, SolveStrategy::ScaleReference);
 }
+
+/// A design of a crown anchor `A`, a crown tier `B` that meets it, and a girdle with 401 facet
+/// planes: above the solver's cap of 400, with or without a target on `A`.
+fn over_the_plane_cap(depth_target_on_a: bool) -> Design {
+    use crate::design::TierTarget;
+
+    let tier = |name: &str, angle_deg: f64, indices: Vec<f64>, constraint: MeetConstraint| {
+        ConstraintTier {
+            angle_deg,
+            name: name.to_string(),
+            indices,
+            constraint,
+            imported_meet: None,
+            original_notes: None,
+            detached: Vec::new(),
+        }
+    };
+    let mut design = Design::fresh(PreformSpec::block(2.0, 1.0, 2.0), 401, 4, 1.62);
+    design.tiers.extend([
+        tier("A", 30.0, vec![0.0], MeetConstraint::ScaleReference(0.5)),
+        tier(
+            "B",
+            45.0,
+            vec![0.0],
+            MeetConstraint::MeetNamed(vec!["A".to_string()]),
+        ),
+        tier(
+            "G",
+            90.0,
+            (0..401).map(f64::from).collect(),
+            MeetConstraint::ScaleReference(1.0),
+        ),
+    ]);
+    design.ensure_tier_ids();
+    if depth_target_on_a {
+        design.girdle_diameter_mm = Some(6.5);
+        design.tiers[0].constraint = MeetConstraint::ScaleReference(0.0);
+        let id = design.tier_id_at(0).expect("tier must exist");
+        design.tier_targets.insert(id, TierTarget::DepthMm(1.0));
+    }
+    design
+}
+
+/// Above the plane cap, `solve` returns `Ok` with every meet-derived tier `Failed` (the
+/// anchors keep their masts), and `solve_with` reports the cap as `Solve(TooManyPlanes)`. A
+/// design that authors a target answers the same, not `Target(Anchor(..))`.
+#[test]
+fn above_the_plane_cap_a_target_changes_neither_the_solve_nor_the_error() {
+    for with_target in [false, true] {
+        let design = over_the_plane_cap(with_target);
+
+        let solved = design
+            .solve()
+            .expect("solve falls back to the all-Failed result above the cap");
+        assert_eq!(solved.len(), 3, "target {with_target}");
+        assert_eq!(
+            solved[1].strategy,
+            SolveStrategy::Failed,
+            "the tier that meets A is meet-derived (target {with_target})"
+        );
+        assert_eq!(solved[2].strategy, SolveStrategy::ScaleReference);
+
+        let error = design
+            .solve_with(&SolveControl::default())
+            .expect_err("solve_with reports the cap");
+        assert!(
+            matches!(
+                error,
+                DesignSolveError::Solve(SolveError::TooManyPlanes { .. })
+            ),
+            "target {with_target}: {error:?}"
+        );
+    }
+}
+
+/// Above the plane cap a missing anchor is still `MissingAnchor`, with a target or
+/// without: the resolution's trial solves hit the cap before the anchor check could run, and
+/// the fallback of `solve` must not hand back an all-`Failed` stone for such a design.
+#[test]
+fn above_the_plane_cap_a_missing_anchor_is_still_a_missing_anchor() {
+    use pleochroma::geometry::meet_solver::Block;
+
+    for with_target in [false, true] {
+        let mut design = over_the_plane_cap(with_target);
+        design.tiers.push(ConstraintTier {
+            angle_deg: -41.0,
+            name: "P".to_string(),
+            indices: vec![0.0],
+            constraint: MeetConstraint::MeetNamed(vec!["A".to_string()]),
+            imported_meet: None,
+            original_notes: None,
+            detached: Vec::new(),
+        });
+        design.ensure_tier_ids();
+        assert!(design.exceeds_plane_cap(), "the fixture is above the cap");
+
+        let solve_error = design
+            .solve()
+            .expect_err("solve names the missing anchor, not an all-Failed stone");
+        let with_error = design
+            .solve_with(&SolveControl::default())
+            .expect_err("solve_with names the missing anchor, not the cap");
+        for error in [solve_error, with_error] {
+            let DesignSolveError::MissingAnchor(missing) = error else {
+                panic!("target {with_target}: expected MissingAnchor, got {error:?}");
+            };
+            assert_eq!(
+                missing.blocks,
+                vec![Block::Pavilion],
+                "target {with_target}"
+            );
+        }
+    }
+}

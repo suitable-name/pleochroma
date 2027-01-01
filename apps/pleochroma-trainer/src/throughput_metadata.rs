@@ -5,20 +5,27 @@ use crate::{
     runner::RunConfig,
     throughput_args::Args,
 };
+use pleochroma_ai::{
+    env::{CUDA_ENVIRONMENT_MATH, ENVIRONMENT_CONTRACT_REVISION},
+    training::imitation::IMITATION_OBJECTIVE_REVISION,
+};
 use serde_json::{Value, json};
 
 pub(super) fn initial(args: &Args) -> Value {
     json!({
-        "schema_version": 2, "program": "pleochroma-throughput-probe",
+        "schema_version": 3, "program": "pleochroma-throughput-probe",
         "package_version": env!("CARGO_PKG_VERSION"),
         "build_revision": option_env!("PLEOCHROMA_BUILD_REVISION").unwrap_or("unknown"),
         "build_dirty": option_env!("PLEOCHROMA_BUILD_DIRTY").unwrap_or("unknown"),
+        "build_provenance": crate::provenance::BuildProvenance::current(None),
         "build_provenance_note": "build-script snapshot watches trainer/AI source inputs and resolved Git HEAD/ref/index; dirty is repository-wide status at that build, not a source-content fingerprint; runtime checkout does not identify binary contents",
         "runtime_source_checkout": runtime_source_checkout(),
         "cuda_feature": cfg!(feature = "cuda"), "started_utc": crate::stats::rfc3339_utc_now(),
         "args": args, "run_config": config(&args.config()), "validation_enabled": args.validation_designs.is_some(),
         "learning_rate_horizon_iterations": 300,
-        "imitation_objective_revision": pleochroma_ai::training::imitation::IMITATION_OBJECTIVE_REVISION,
+        "cuda_environment_math": CUDA_ENVIRONMENT_MATH,
+        "environment_contract_revision": ENVIRONMENT_CONTRACT_REVISION,
+        "imitation_objective_revision": IMITATION_OBJECTIVE_REVISION,
         "phase_snapshots": "sampled every 2 seconds; short phases may be absent; rollout forward and update durations come from production counters",
         "checkpoint_writes": false, "database_access": if args.database.as_os_str().is_empty() { "unused" } else { "read_only" },
         "host": {"os": std::env::consts::OS, "arch": std::env::consts::ARCH,
@@ -30,9 +37,14 @@ pub(super) fn initial(args: &Args) -> Value {
             "update_schedule": "production overlap; optional explicit per-iteration sync measured separately",
             "update_attribution": "explicit-sync rows use the same iteration's completed update; production_reported_update retains the original lagged report; unsynchronized rows retain production attribution",
             "stage_timings": "host wall only; asynchronous execution and first-use compilation can spill into existing readbacks; compiler and GPU-kernel time are not isolated",
-            "shape_policy": "power-of-two tier and row buckets, bounded by input layout and prepared-window budget; dummy rows have zero tier and target masks; real row order is preserved",
+            "shape_policy": "tier and row buckets bounded by input layout and physical source-slice budget; dummy rows have zero tier and target masks; real row order is preserved",
             "warmup_boundary": "explicit update drain before the first measured iteration",
             "measurement_window": "measured iterations plus final update drain and intervening logging; optional deployment validation is timed separately",
+            "projection": "attempt wall_ms includes the production result and required device readbacks; verification_wall_ms measures independent certification; active_wall_ms excludes phase observers; observer_wall_ms includes phase observation and durable logging",
+            "projection_case_wall_secs": "from case entry through durable phase records, before writing the case result record",
+            "diagnostic_io": "case records report case_start and projection_phase; summary journal_io covers all synced journal records, including heartbeats and the terminal event; formatting includes measured payload construction and serialization, queue wait measures journal lock acquisition, and write, flush and sync are measured separately",
+            "pre_summary_wall_secs": "from run entry through operation and heartbeat drain and terminal journal sync, sampled before publishing summary.json",
+            "finalization": "the terminal workload event precedes summary publication; a successful run emits a final stdout JSON line with total_wall_secs through summary flush and sync and separate summary_io timings",
             "soft_deadline": "checked between operations; cannot interrupt initialization or projection"}
     })
 }
@@ -123,4 +135,88 @@ pub(super) fn entry(split: &DatasetSplit, index: usize) -> Value {
     let entry = &split.entries[index];
     json!({"index": index, "id": entry.id, "title": entry.title,
         "filename": entry.filename, "tiers": entry.design.tiers.len()})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        CUDA_ENVIRONMENT_MATH, DatasetSplit, DbDesignRecord, ENVIRONMENT_CONTRACT_REVISION,
+        IMITATION_OBJECTIVE_REVISION, corpus, initial, json,
+    };
+
+    #[test]
+    fn built_in_revisions_match_initial_metadata_and_the_guide() {
+        let args = [
+            "--design-dir",
+            "designs",
+            "--output",
+            "new-output",
+            "--device",
+            "cpu",
+        ]
+        .map(str::to_owned);
+        let args = crate::throughput_args::parse(&args).unwrap().unwrap();
+        let metadata = initial(&args);
+        let guide = include_str!("../THROUGHPUT_DIAGNOSTICS.md");
+        for (field, expected) in [
+            ("cuda_environment_math", json!(CUDA_ENVIRONMENT_MATH)),
+            (
+                "environment_contract_revision",
+                json!(ENVIRONMENT_CONTRACT_REVISION),
+            ),
+            (
+                "imitation_objective_revision",
+                json!(IMITATION_OBJECTIVE_REVISION),
+            ),
+        ] {
+            assert_eq!(metadata[field], expected, "{field}");
+            let key = format!("| `{field}` | ");
+            let value = expected
+                .as_str()
+                .map_or_else(|| expected.to_string(), str::to_owned);
+            let row = format!("{key}`{value}` |");
+            let mut rows = guide.lines().filter(|line| line.starts_with(&key));
+            assert_eq!(rows.next(), Some(row.as_str()), "{field}");
+            assert_eq!(rows.next(), None, "duplicate revision row for {field}");
+        }
+    }
+
+    /// DOC-01: the model panel names only the selected mode's checkpoint, matching the exact-mode rule.
+    #[test]
+    fn model_panel_offers_only_the_selected_modes_checkpoint() {
+        let panel = include_str!("../ui/panels/model-section.slint");
+        assert!(panel.contains("\"Choose an Optimizer checkpoint for this mode.\""));
+        assert!(panel.contains("\"Choose a Retarget checkpoint for this mode.\""));
+        assert!(!panel.contains("Optimizer or Retarget"));
+        assert!(!panel.contains("either mode"));
+    }
+
+    /// DOC-04: the README and CLI help state the ordered serial scale search and its counts.
+    #[test]
+    fn scheduling_guide_matches_the_ordered_search() {
+        let readme = include_str!("../README.md");
+        assert!(readme.contains("For usable scales `[1.0, 0.5, 0.25]`"));
+        assert!(
+            readme.contains(
+                "Three scored refusals visit three scales and call the scorer three times"
+            )
+        );
+        assert!(readme.contains("`speculative_evaluations` is zero"));
+        assert!(!readme.contains("spare pool threads"));
+        let help = crate::cli_args::HELP;
+        assert!(help.contains("A single search tries scales serially."));
+        assert!(help.contains("Scorer calls count only evaluations"));
+    }
+
+    #[test]
+    fn corpus_digest_preserves_length_prefixes_and_little_endian_fields() {
+        let record = DbDesignRecord {
+            id: 0x0102_0304_0506_0708,
+            title: "é".to_owned(),
+            filename: "x.asc".to_owned(),
+            asc_bytes: vec![0x00, 0xff],
+        };
+        let report = corpus(&[record], &DatasetSplit::fixture());
+        assert_eq!(report["records_fnv1a64"], "d7a93df86e729a0a");
+    }
 }

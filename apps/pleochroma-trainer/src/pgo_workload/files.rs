@@ -51,21 +51,6 @@ pub(super) fn leaf(name: &str) -> bool {
         && Path::new(name).components().count() == 1
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn leaf_accepts_plain_names_and_refuses_paths_and_specials() {
-        for name in ["generation-1", "resume.json", "run.latest.json"] {
-            assert!(leaf(name), "{name} must be a leaf");
-        }
-        for name in ["", ".", "..", "a/b", "a\\b", "C:file", "dir/file.json"] {
-            assert!(!leaf(name), "{name} must be refused");
-        }
-    }
-}
-
 pub(super) fn copy_flat(source: &Path, destination: &Path) -> Result<()> {
     regular_directory(source)?;
     fs::create_dir(destination)?;
@@ -77,12 +62,16 @@ pub(super) fn copy_flat(source: &Path, destination: &Path) -> Result<()> {
     Ok(())
 }
 
+fn has_extension(name: &str, suffix: &str) -> bool {
+    name.as_bytes().ends_with(suffix.as_bytes())
+}
+
 pub(super) fn archive_json(directory: &Path) -> Result<()> {
     for entry in fs::read_dir(directory)? {
         let entry = entry?;
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
-        if name.starts_with("run") && name.ends_with(".json") {
+        if name.starts_with("run") && has_extension(name, ".json") {
             regular_file(&entry.path())?;
             let destination = directory.join(format!("first-pass-{name}"));
             if destination.try_exists()? {
@@ -99,4 +88,19 @@ pub(super) fn text(path: &Path) -> Result<String> {
         .to_str()
         .ok_or("trainer CLI requires UTF-8 paths")?
         .to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn leaf_accepts_plain_names_and_refuses_paths_and_specials() {
+        for name in ["generation-1", "resume.json", "run.latest.json"] {
+            assert!(leaf(name), "{name} must be a leaf");
+        }
+        for name in ["", ".", "..", "a/b", "a\\b", "C:file", "dir/file.json"] {
+            assert!(!leaf(name), "{name} must be refused");
+        }
+    }
 }

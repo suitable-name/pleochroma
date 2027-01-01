@@ -457,6 +457,64 @@ fn a_variant_zone_is_checked_with_the_variants_own_validation() {
     );
 }
 
+/// Provenance is not guessed from a key suffix: a variant is a Material
+/// Default only when its key is exactly `{slug(host)}.default`;
+/// another material's default, a key that merely ends in `.default` and a user key are checked as
+/// user colors (band bounds included).
+#[test]
+fn only_the_hosts_own_default_key_is_a_material_default() {
+    use super::variant::provenance_of;
+    use pleochroma::optics::materials::variants::VariantProvenance::{MaterialDefault, User};
+
+    assert_eq!(
+        provenance_of("sapphire.default", "Sapphire"),
+        MaterialDefault
+    );
+    assert_eq!(provenance_of("alexandrite.default", "Sapphire"), User);
+    assert_eq!(provenance_of("my.default", "Sapphire"), User);
+    assert_eq!(provenance_of("sapphire.yellow", "Sapphire"), User);
+    assert_eq!(provenance_of("user.1234", "Sapphire"), User);
+
+    // The consequence: the band bounds hold for a stand-in key, not for the host's own default.
+    let host = GemMaterial::sapphire();
+    let allowed = allowed_rank(&host, false);
+    let mut color = PatternColor::from_variant(&sapphire("sapphire.yellow"));
+    if let PatternColor::Variant {
+        key, absorption, ..
+    } = &mut color
+    {
+        absorption.o_ray[0].center_nm = 100.0;
+        "alexandrite.default".clone_into(key);
+    }
+    assert_eq!(
+        zone_rank_fit(&color, &host, allowed),
+        ZoneRankFit::BadVariant(VariantProblem::CentreOutOfRange)
+    );
+    if let PatternColor::Variant { key, .. } = &mut color {
+        "sapphire.default".clone_into(key);
+    }
+    assert_eq!(zone_rank_fit(&color, &host, allowed), ZoneRankFit::Fits);
+}
+
+#[test]
+fn a_shipped_color_outside_the_limits_can_color_a_zone() {
+    let orange = built_in_variants("Rutile")
+        .into_iter()
+        .find(|variant| variant.key == "rutile.orange")
+        .expect("ships with the program");
+    let color = PatternColor::from_variant(&orange);
+    let rutile = built_in_material_by_exact_name("Rutile").expect("a built-in");
+    let sapphire = GemMaterial::sapphire();
+    for host in [&rutile, &sapphire] {
+        assert_eq!(
+            zone_rank_fit(&color, host, allowed_rank(host, false)),
+            ZoneRankFit::Fits,
+            "{}",
+            host.name
+        );
+    }
+}
+
 // ---- converting between forms ---------------------------------------------------------------
 
 #[test]

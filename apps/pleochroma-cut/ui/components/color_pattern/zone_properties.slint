@@ -1,9 +1,12 @@
 import { Theme } from "../../theme.slint";
 import { ColorPatternModel } from "../../models/color_pattern.slint";
-import { WrapText } from "../rough_planner/fields.slint";
+import { WrapText } from "../kit/kit.slint";
 import { PatternIcon, PatternIcons } from "icons.slint";
 import { PatternUi } from "state.slint";
 import { PatternButton, PatternCombo, PatternSlider } from "parts.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
+import { KitPress } from "@pleochroma-kit/components/kit/press.slint";
+import { AdvancedNote } from "../advanced_note.slint";
 
 // One color tile of the selected card: the color itself with a caption pill; a click opens the
 // color picker for that slot. The tile being edited gets a cyan border.
@@ -18,13 +21,12 @@ component PatternColorButton inherits Rectangle {
     border-radius: 9px;
     background: root.fill;
     border-width: root.active || fs.has-focus ? 2px : 1px;
-    border-color: root.active ? Theme.accent-cyan : (fs.has-focus ? Theme.accent-cyan-hover : (touch.has-hover ? Theme.text-secondary : (Theme.high-contrast ? Theme.border-medium : #ffffff22)));
+    border-color: root.active ? Theme.accent-cyan : (fs.has-focus ? Theme.accent-cyan-hover : (touch.has-hover ? Theme.text-secondary : Theme.chip-edge));
     accessible-role: AccessibleRole.button;
     accessible-label: root.caption + " color";
     accessible-description: root.hint;
     accessible-action-default => { root.clicked(); }
 
-    if root.hint != "": Tooltip { text: @markdown("\{root.hint}"); }
     fs := FocusScope {
         key-pressed(event) => {
             if event.text == Key.Space || event.text == Key.Return {
@@ -40,7 +42,7 @@ component PatternColorButton inherits Rectangle {
         width: cap.preferred-width + 14px;
         height: 18px;
         border-radius: 9px;
-        background: Theme.high-contrast ? Theme.hud-surface : #000000a0;
+        background: Theme.glass-bg;
         cap := Text {
             x: 7px;
             y: 0px;
@@ -56,6 +58,7 @@ component PatternColorButton inherits Rectangle {
         mouse-cursor: pointer;
         clicked => { root.clicked(); }
     }
+    if root.hint != "": Tooltip { TooltipText { text: @markdown("\{root.hint}"); } }
 }
 
 // One shape choice of the Advanced card: an icon toggle with the shape's name in its tooltip.
@@ -66,35 +69,24 @@ component PatternShapeChoice inherits Rectangle {
     in property <bool> enabled: true;
     callback picked();
 
-    property <string> tip: root.enabled ? root.name : root.name + ". The base layer has no shape: it fills the rest.";
-
     width: 36px;
     height: 32px;
     border-radius: 7px;
-    background: root.on ? Theme.accent-cyan-surface : (touch.has-hover && root.enabled ? Theme.bg-card-hover : Theme.bg-card);
-    border-width: fs.has-focus ? 2px : 1px;
-    border-color: fs.has-focus ? Theme.accent-cyan-hover : (root.on ? Theme.accent-cyan : Theme.border-subtle);
+    background: root.on ? Theme.accent-cyan-surface : (press.has_hover ? Theme.bg-card-hover : Theme.bg-card);
+    border-width: press.held ? 2px : 1px;
+    border-color: press.held ? Theme.accent-cyan-hover : (root.on ? Theme.accent-cyan : Theme.border-subtle);
     accessible-role: AccessibleRole.radio-button;
     accessible-label: root.name;
     accessible-checkable: true;
     accessible-checked: root.on;
+    accessible-enabled: root.enabled;
+    accessible-description: press.said;
     accessible-action-default => {
         if root.enabled {
             root.picked();
         }
     }
 
-    Tooltip { text: @markdown("\{root.tip}"); }
-    fs := FocusScope {
-        enabled: root.enabled;
-        key-pressed(event) => {
-            if event.text == Key.Space || event.text == Key.Return {
-                root.picked();
-                return accept;
-            }
-            return reject;
-        }
-    }
     PatternIcon {
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2;
@@ -102,15 +94,17 @@ component PatternShapeChoice inherits Rectangle {
         size: 18px;
         ink: !root.enabled ? Theme.text-disabled : (root.on ? Theme.accent-cyan-hover : Theme.text-secondary);
     }
-    touch := TouchArea {
+    press := KitPress {
         enabled: root.enabled;
-        mouse-cursor: pointer;
-        clicked => { root.picked(); }
+        hint: root.name;
+        reason: root.name + ". The base layer has no shape: it fills the rest.";
+        takes_click: true;
+        pressed => { root.picked(); }
     }
 }
 
-// The body of the selected layer card: the color tiles, the variant dropdown, the size slider
-// (Simple) or the shape and its parameters (Advanced), and the validation sentence.
+// The body of the selected layer card: the color tiles, the variant dropdown, the one slider of
+// the shape (Simple) or the shape and its parameters (Advanced), and the validation sentence.
 export component PatternCardBody inherits VerticalLayout {
     padding-left: 12px;
     padding-right: 12px;
@@ -196,7 +190,7 @@ export component PatternCardBody inherits VerticalLayout {
         spacing: 8px;
         Rectangle {
             width: 82px;
-            Tooltip { text: @markdown("Where the colors of this layer come from: your own, or one of the color variants of this material. The layer keeps its own copy."); }
+            Tooltip { TooltipText { text: @markdown("Where the colors of this layer come from: your own, or one of the color variants of this material. The layer keeps its own copy."); } }
             Text {
                 x: 0px;
                 width: parent.width;
@@ -218,20 +212,19 @@ export component PatternCardBody inherits VerticalLayout {
         }
     }
 
-    // --- Simple: one Size slider ------------------------------------------------------------------
+    // --- Simple: one slider, named after what it sets ---------------------------------------------
     if !ColorPatternModel.show_advanced: PatternSlider {
-        label: "Size";
-        hint: ColorPatternModel.size_enabled
-            ? "How large the layer is. It scales with the stone unless the pattern is fixed in millimeters."
-            : "The base layer fills everything the other layers do not cover.";
+        label: ColorPatternModel.size_label;
+        hint: ColorPatternModel.size_hint;
         enabled: ColorPatternModel.size_enabled;
         minimum: ColorPatternModel.size_min;
         maximum: ColorPatternModel.size_max;
         step: ColorPatternModel.size_step;
-        value <=> ColorPatternModel.size_value;
+        value: ColorPatternModel.size_value;
         value_text: ColorPatternModel.size_text;
         moved(v) => { ColorPatternModel.size_changed(v); }
     }
+    if !ColorPatternModel.show_advanced && ColorPatternModel.advanced_in_use: AdvancedNote { }
 
     // --- Advanced: the shape and its parameters -----------------------------------------------------
     if ColorPatternModel.show_advanced: VerticalLayout {
@@ -240,7 +233,7 @@ export component PatternCardBody inherits VerticalLayout {
             spacing: 6px;
             Rectangle {
                 width: 58px;
-                Tooltip { text: @markdown("The form of the layer. The base layer has no shape: it fills the rest."); }
+                Tooltip { TooltipText { text: @markdown("The form of the layer. The base layer has no shape: it fills the rest."); } }
                 Text {
                     x: 0px;
                     width: parent.width;

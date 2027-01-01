@@ -75,6 +75,25 @@ pub(super) struct FilterState {
     pub show_ignored: bool,
 }
 
+/// The choices removed by a newer read of the filter options.
+#[derive(Default)]
+pub(super) struct PrunedFilters {
+    shape_or_gear: bool,
+    tag: Option<String>,
+}
+
+impl PrunedFilters {
+    pub const fn changed(&self) -> bool {
+        self.shape_or_gear || self.tag.is_some()
+    }
+
+    pub fn tag_notice(&self) -> Option<String> {
+        self.tag.as_ref().map(|name| {
+            format!("No design has the tag \"{name}\" any more. The tag filter is off again.")
+        })
+    }
+}
+
 impl FilterState {
     /// The query for the current choices, in `sort` order.
     pub fn to_query(&self, sort: LibrarySort) -> LibraryQuery {
@@ -129,28 +148,24 @@ impl FilterState {
         *self = Self::default();
     }
 
-    /// Drops the choices that `options` does not offer (the last design of a shape
-    /// was deleted). Returns true when something was dropped.
-    pub fn prune(&mut self, options: &FilterOptions) -> bool {
+    /// Drops the choices that `options` no longer offers.
+    pub fn prune(&mut self, options: &FilterOptions) -> PrunedFilters {
         let drop_shape = self
             .shape
             .as_ref()
             .is_some_and(|shape| !options.shapes.contains(shape));
         let drop_gear = self.gear.is_some_and(|gear| !options.gears.contains(&gear));
-        let drop_tag = self
-            .tag
-            .as_ref()
-            .is_some_and(|tag| !options.tags.contains(tag));
+        let tag = self.tag.take_if(|tag| !options.tags.contains(tag));
         if drop_shape {
             self.shape = None;
         }
         if drop_gear {
             self.gear = None;
         }
-        if drop_tag {
-            self.tag = None;
+        PrunedFilters {
+            shape_or_gear: drop_shape || drop_gear,
+            tag,
         }
-        drop_shape || drop_gear || drop_tag
     }
 
     /// The chosen shape's position in the shape chips ("Any" is 0).
@@ -341,11 +356,18 @@ mod tests {
             tag: Some("gone".to_owned()),
             ..FilterState::default()
         };
-        assert!(state.prune(&options()));
+        let lost = state.prune(&options());
+        assert!(lost.changed());
+        assert_eq!(
+            lost.tag_notice().as_deref(),
+            Some("No design has the tag \"gone\" any more. The tag filter is off again.")
+        );
         assert_eq!(state.shape, None);
         assert_eq!(state.gear, Some(96));
-        assert_eq!(state.tag, None);
-        assert!(!state.prune(&options()));
+        assert_eq!(state.to_query(LibrarySort::Title).tag, None);
+        let already_cleared = state.prune(&options());
+        assert!(!already_cleared.changed());
+        assert_eq!(already_cleared.tag_notice(), None);
     }
 
     #[test]

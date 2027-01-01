@@ -1,0 +1,99 @@
+a3687879033ba30e	T7.2-P1	WK-008	monitor-finish-opens-add-dialog	required	Finishing the wizard in monitor mode opens the Add a coordinator dialog
+a3687879033ba30e	T7.2-P1	WK-008	unused-finish-hook-removed	required	FINISH_HOOK is removed and the wizard gets the opener from wire
+6bead257a3b8806a	T7.2-P1	WK-009	log-page-uses-writer-folder	required	The Log page status and Open log folder use the directory the file writer was installed with
+6bead257a3b8806a	T7.2-P1	WK-009	log-folder-fixed-for-run	required	A data folder changed during the run does not move the page's log folder before the restart
+c54faec1d3132da5	T7.2-P1	WK-010	design-count-filled	required	The status fills the design count, counted once at start, so the Library page leaves Counting
+c54faec1d3132da5	T7.2-P1	WK-010	design-count-refreshed-on-change	required	The cached design count is recounted after a library change
+07cdb372f4c651d1	T7.2-P2	WK-105	jobs-page-has-no-allow	required	jobs.rs carries no allow or expect attribute and no file-level workaround
+07cdb372f4c651d1	T7.2-P2	WK-105	percent-and-gigabytes-pinned	required	Percent and size texts are pinned by a test before the cast is rewritten
+bc992aaeda715560	T7.2-P2	WK-106	remote-lifetime-clamped	required	A token lifetime from a remote reply is clamped to a sane bound where it enters the process
+bc992aaeda715560	T7.2-P2	WK-106	huge-expiry-does-not-panic	required	A huge expires_at does not panic the pairing dialog (checked_add)
+93b7a83968b1af21	T7.2-P2	WK-107	late-code-cancelled-on-issuer	required	A code answering after close or switch is cancelled on the coordinator that made it
+93b7a83968b1af21	T7.2-P2	WK-107	worker-code-cancel-uses-issuer	required	Close and expiry of the Add a render computer dialog cancel on the issuing coordinator
+93b7a83968b1af21	T7.2-P2	WK-107	job-backend-resolved-at-click	required	Each render page job resolves its backend at click time, so a switch cannot redirect it
+93b7a83968b1af21	T7.2-P2	WK-107	switch-closes-add-render-dialog	required	The switcher closes the Add a render computer dialog with the other dialogs
+93b7a83968b1af21	T7.2-P2	WK-107	token-ids-unique-across-instances	required	Token ids do not collide across coordinators or restarts
+e35de91821fe1d53	T7.2-P2	WK-108	reply-carries-remaining-lifetime	required	The code reply carries the remaining lifetime and both dialogs count down from their own Instant
+e35de91821fe1d53	T7.2-P2	WK-108	coordinator-times-converted	required	RemoteBackend converts other coordinator times using the status's now
+e35de91821fe1d53	T7.2-P2	WK-108	clock-skew-warning	required	The status shows a warning when the clocks differ by more than five minutes
+df6c7db5d9dd981a	T7.2-P2	WK-109	quit-cancels-open-code	required	Quit with the pairing dialog open cancels the code and waits briefly for the cancel to be sent
+df6c7db5d9dd981a	T7.2-P2	WK-109	quit-clears-copied-link	required	Quit with the pairing dialog open clears the copied link from the clipboard
+47fd9d358ec56242	T7.2-P2	WK-110	wizard-setup-staged	required	The wizard builds the setup in staging, moves it into place on success and removes it on any error
+47fd9d358ec56242	T7.2-P2	WK-110	half-setup-is-retryable	required	After a failed key write or partial copy, a retry succeeds without leftover partial files
+47fd9d358ec56242	T7.2-P2	WK-110	ca-present-means-pair-loads	required	CA present means certificate and key both load, not that one file exists
+47fd9d358ec56242	T7.2-P2	WK-110	failed-wizard-stays-first-run	required	A failed or abandoned setup is still a first run so the wizard opens again
+b621caab3e48622c	T7.2-P2	WK-111	non-ascii-name-finishes-wizard	required	A non-ASCII computer name does not make the wizard fail
+b621caab3e48622c	T7.2-P2	WK-111	wizard-uses-central-certificate-issue	required	The wizard issues the server certificate through the central function with the settings it writes
+5dbc3b79eec5e826	T7.2-P2	WK-112	taken-keys-written-private	required	Taken-over private keys are written through write_private_key_pem
+5dbc3b79eec5e826	T7.2-P2	WK-112	other-pki-files-copied-atomically	required	Other pki files are copied through a temporary file and rename
+5dbc3b79eec5e826	T7.2-P2	WK-112	unreadable-entry-is-error	required	An unreadable directory entry fails the takeover instead of creating a new CA
+5dbc3b79eec5e826	T7.2-P2	WK-112	windows-key-acl-restricted	owner	On Windows the taken-over keys carry the restricted access list
+3657e704f9612a9e	T7.2-P2	WK-113	non-library-file-refused	required	A file that is not a design library is refused with a reason before the setting is saved
+3657e704f9612a9e	T7.2-P2	WK-113	library-open-problem-shown	required	The status carries LibraryStatus.problem and the page shows why the library could not be opened
+42a21c092b5d23e5	T7.2-P2	WK-114	dialog-captures-fingerprint	required	Rename and Remove access act on the fingerprint and name captured when the dialog opened
+42a21c092b5d23e5	T7.2-P2	WK-114	dialog-closes-when-device-gone	required	The dialog closes when its fingerprint leaves the list
+42a21c092b5d23e5	T7.2-P2	WK-114	dialog-closes-on-coordinator-switch	required	The device dialog closes when the shown coordinator changes
+74b4d625a18d7ec0	T7.2-P2	WK-115	late-pair-answer-dropped	required	A late revoke or rename answer for another device is dropped and does not alter the current screen
+74b4d625a18d7ec0	T7.2-P2	WK-115	foreign-action-error-dropped	required	A devices or jobs action error from another coordinator is not shown on the current one
+74b4d625a18d7ec0	T7.2-P2	WK-115	page-error-cleared-on-switch	required	The page error is cleared when the coordinator changes
+2e74d5645f4134a1	T7.2-P3	WK-369	wizard-finish-off-ui-thread	required	The wizard's finish runs on a helper thread with a working state
+2e74d5645f4134a1	T7.2-P3	WK-369	clipboard-off-ui-thread	required	Clipboard reads, writes and tools run off the UI thread
+2e74d5645f4134a1	T7.2-P3	WK-369	settings-writes-off-ui-thread	required	Settings writes run off the UI thread and report back
+2e74d5645f4134a1	T7.2-P3	WK-369	file-probes-off-ui-thread	required	Path, folder, disk-usage and scene-file probes run off the UI thread
+2e74d5645f4134a1	T7.2-P3	WK-369	remotes-file-off-ui-thread	required	remotes.toml is not read on the UI thread on row rebuild, pick or probe
+2e74d5645f4134a1	T7.2-P3	WK-369	status-produced-off-ui-thread	required	The status snapshot and network scans are produced off the UI thread and handed over
+2e74d5645f4134a1	T7.2-P3	WK-369	open-folder-never-blocks	required	open_folder does not run create_dir_all on the caller
+dd4214854392fa3c	T7.2-P3	WK-370	one-status-feed-per-tick	required	One status snapshot per tick is shared by the shell and all pages
+dd4214854392fa3c	T7.2-P3	WK-370	only-visible-page-refreshes	required	Only the visible page is refreshed
+dd4214854392fa3c	T7.2-P3	WK-370	hidden-window-stops-feed	required	The status feed stops while the window is hidden
+dd4214854392fa3c	T7.2-P3	WK-370	computer-name-cached	required	The computer name is cached and not looked up on every status
+dd4214854392fa3c	T7.2-P3	WK-370	headless-command-rebuilt-on-change	required	The headless command is rebuilt from the settings change hook, not every second
+67bd0dbd3cbe6def	T7.2-P3	WK-371	filtered-view-drops-ring-evictions	required	With a partial filter and a full ring, lines leaving the ring also leave the shown list and count
+7f64668976a46009	T7.2-P3	WK-372	log-rows-constant-time-ring	required	Log rows are one model backed by a ring with constant-time front removal and one notification
+7f64668976a46009	T7.2-P3	WK-372	remote-log-appends-new-lines	required	The remote log fetches lines after a sequence number and appends them without resetting the list
+7f64668976a46009	T7.2-P3	WK-372	log-search-text-prepared-once	required	The search text of a log line is prepared once, not per keystroke
+e9ad7f5420a7de0f	T7.2-P3	WK-373	log-search-matches-shown-text	required	Log search matches only what the page shows, not the hidden target
+14107f8546c32d67	T7.2-P3	WK-374	answer-carries-stored-name	required	The paired screen shows the name the coordinator stored, carried by the answer
+14107f8546c32d67	T7.2-P3	WK-374	default-name-lowest-unused	required	The default device name uses the lowest unused number for its word
+4f654892304636b8	T7.2-P3	WK-375	issued-token-wiped-on-drop	required	IssuedToken wipes its secrets on drop
+4f654892304636b8	T7.2-P3	WK-375	clipboard-readback-zeroized	required	Text read back from the clipboard is held in Zeroizing
+7da3e33b5717e4f5	T7.2-P3	WK-376	link-adapter-names-from-issuer	required	Address chip adapter names come from the coordinator that made the link
+7da3e33b5717e4f5	T7.2-P3	WK-376	remote-skips-local-network-check	required	The no-network check is skipped for a remote coordinator
+7da3e33b5717e4f5	T7.2-P3	WK-376	cancelled-code-ends-at-once	required	TokenCancelled for the live code removes the QR code at once
+7da3e33b5717e4f5	T7.2-P3	WK-376	coordinator-not-running-ends-code	required	A state change away from Running ends the live code
+f2cd059b2a94a4fc	T7.2-P3	WK-377	finish-hook-and-docs-removed	required	The dead finish hook and the docs describing it are removed
+f2cd059b2a94a4fc	T7.2-P3	WK-377	run-setup-again-claim-removed	required	The doc no longer mentions a 'Run the setup again' caller that does not exist
+f2cd059b2a94a4fc	T7.2-P3	WK-377	unused-backend-parameter-removed	required	The unused _backend parameter is removed
+f2cd059b2a94a4fc	T7.2-P3	WK-377	render-choice-twin-removed	required	The twin RenderChoice enum is replaced by the model's type
+f2cd059b2a94a4fc	T7.2-P3	WK-377	choices-not-needlessly-public	required	choices is not public without an outside caller
+17986fcf92bc812d	T7.2-P3	WK-378	wizard-saves-through-store	required	The wizard validates, writes and publishes the live settings through one store call
+17986fcf92bc812d	T7.2-P3	WK-378	shell-starts-from-wizard-call	required	The shell starts the coordinator from that call, not from a timer noticing the closed page
+71a965f36117eb77	T7.2-P3	WK-379	existing-folder-taken-whole	required	An existing folder is taken over whole: settings file, certificates and devices
+71a965f36117eb77	T7.2-P3	WK-379	summary-lists-taken-items	required	The wizard summary lists what is taken over from the folder
+71a965f36117eb77	T7.2-P3	WK-379	picker-error-cleared-on-change	required	A picker error is cleared when the library kind or the step changes
+71a965f36117eb77	T7.2-P3	WK-379	only-this-computer-no-pair-dialog	required	After Only this computer no pairing dialog opens
+71a965f36117eb77	T7.2-P3	WK-379	pair-dialog-waits-for-running	required	The pairing dialog opens when the coordinator reports Running and a phone can reach it, not after a delay
+1a4cf28da75d4eaf	T7.2-P3	WK-380	library-path-kept-as-pathbuf	required	A non-Unicode library path is saved unchanged, also from the wizard
+1a4cf28da75d4eaf	T7.2-P3	WK-380	library-change-checks-capability	required	Choose and clear callbacks refuse when the shown coordinator does not allow the change
+1a4cf28da75d4eaf	T7.2-P3	WK-380	not-running-shown-as-own-state	required	A stopped or starting coordinator is shown as not running, not as having no library
+1a4cf28da75d4eaf	T7.2-P3	WK-380	one-picker-with-parent	required	The file dialog has a parent window and only one can be open
+f375d0205d1b016e	T7.2-P3	WK-381	remote-relative-times-skew-free	required	Connected for, Last seen, ago and uptime texts are right despite a skewed remote clock
+124ab6057063788f	T7.2-P3	WK-382	one-percent-rule	required	All pages format percent alike and 99.9 percent never shows as 100
+124ab6057063788f	T7.2-P3	WK-382	unknown-size-not-zero	required	An unknown job size is blank on Overview and Jobs, never 0 x 0
+124ab6057063788f	T7.2-P3	WK-382	one-byte-size-rounding	required	Byte sizes use one stated rounding rule on all pages
+124ab6057063788f	T7.2-P3	WK-382	storage-text-doc-true	required	The storage_text doc matches what the code prints
+124ab6057063788f	T7.2-P3	WK-382	rate-rolls-over-unit	required	rate_text never prints 1000 M samples/s
+2fe64caee2fd7e33	T7.2-P3	WK-383	shared-time-number-texts	required	Time, uptime, count and size texts have one shared implementation
+2fe64caee2fd7e33	T7.2-P3	WK-383	shared-sync-rows-action-runner	required	sync_rows and the action runner exist once
+2fe64caee2fd7e33	T7.2-P3	WK-383	one-clipboard-holder	required	All pages use one clipboard holder instead of external programs and separate code
+beb90ff72a79d348	T7.2-P3	WK-384	accept-any-certificate-typed-field	required	The accept-any-certificate banner comes from a typed status flag, not from text matching
+beb90ff72a79d348	T7.2-P3	WK-384	busy-card-typed-route	required	The this-computer-is-busy card comes from a typed route kind
+0b586632c1f460e0	T7.2-P3	WK-385	wizard-tests-unique-temp	required	Wizard tests use unique temp folders
+0b586632c1f460e0	T7.2-P3	WK-385	wizard-setup-functions-tested	required	write_setup, take_over_pki and choices are tested
+0b586632c1f460e0	T7.2-P3	WK-385	pair-state-machine-tested	required	The pairing decisions are a pure state machine tested for generation, expiry, claim and late answers
+0b586632c1f460e0	T7.2-P3	WK-385	partial-filter-full-ring-tested	required	The log view is tested with a partial filter and a full ring
+0b586632c1f460e0	T7.2-P3	WK-385	same-library-canonical-tested	required	same_library's canonical-path branch is tested
+681e885e0041d17a	T7.2-L	L-PGA-1	running-cancel-confirm-exact-job	required	Cancelling a running job asks first and confirm cancels exactly that job id
+681e885e0041d17a	T7.2-L	L-PGA-1	waiting-cancel-no-dialog	required	A waiting job is cancelled without a question
+681e885e0041d17a	T7.2-L	L-PGA-1	confirm-closes-when-job-ends	required	The confirmation closes when its job ends or leaves the list and nothing is cancelled
+681e885e0041d17a	T7.2-L	L-PGA-1	confirm-closes-on-switch	required	The confirmation closes when the window switches coordinator

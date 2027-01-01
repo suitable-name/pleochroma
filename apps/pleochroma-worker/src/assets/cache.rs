@@ -12,23 +12,32 @@
 //! - **Bound.** The total size of the cached files stays at or below the byte cap: a
 //!   `put` evicts least-recently-used entries (never the one being inserted) until the
 //!   new one fits; an asset larger than the whole cap is refused.
-//! - **Held.** The cache also remembers every hash whose verified bytes passed through
-//!   it in this process ([`AssetCache::has_held`]), evicted or not. The decoded-map
-//!   registry is process-wide; this is what scopes its fast path to the node (the
-//!   cache) that actually obtained the asset, so several nodes sharing one process
-//!   (tests: a coordinator and its joined workers) each follow the protocol.
+//! - **Held.** The cache also remembers the hashes whose verified bytes most recently passed
+//!   through it in this process ([`AssetCache::has_held`]), evicted or not, up to
+//!   [`HELD_CAP`] of them (the oldest are forgotten first, so a peer cycling through many
+//!   small maps cannot grow the set). The decoded-map registry is process-wide; this is
+//!   what scopes its fast path to the node (the cache) that actually obtained the asset,
+//!   so several nodes sharing one process (tests: a coordinator and its joined workers)
+//!   each follow the protocol. A forgotten hash only means the node asks the protocol
+//!   again.
 
+use crate::blocks::atomic_write::write_atomic;
 use pleochroma_net::messages::{ContentHash, content_hash, hash_hex};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     fs,
-    io::Write,
     path::{Path, PathBuf},
     sync::{
-        Mutex, PoisonError,
+        Arc, Mutex, Weak,
         atomic::{AtomicU64, Ordering},
     },
+    time::Duration,
 };
+
+/// `wait` in whole milliseconds, saturating.
+fn duration_millis(wait: Duration) -> u64 {
+    u64::try_from(wait.as_millis()).unwrap_or(u64::MAX)
+}
 
 /// The default byte cap of the cache (2 GiB).
 pub const DEFAULT_CACHE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
@@ -38,6 +47,50 @@ const ASSET_EXTENSION: &str = "hdr";
 
 /// The file-name extension of an in-progress write.
 const TEMP_EXTENSION: &str = "tmp";
+
+/// The file in the cache folder that holds the folder's lock.
+const LOCK_NAME: &str = "cache.lock";
+
+/// How many hashes [`AssetCache::has_held`] remembers.
+const HELD_CAP: usize = 4096;
+
+/// The hashes that most recently passed through the cache, newest last, at most `cap`.
+#[derive(Debug)]
+struct HeldSet {
+    cap: usize,
+    order: VecDeque<ContentHash>,
+    set: HashSet<ContentHash>,
+}
+
+impl HeldSet {
+    fn new(cap: usize) -> Self {
+        Self {
+            cap,
+            order: VecDeque::new(),
+            set: HashSet::new(),
+        }
+    }
+
+    /// Remembers `hash` as the newest; forgets the oldest hashes past the cap.
+    fn insert(&mut self, hash: ContentHash) {
+        if !self.set.insert(hash) {
+            if self.order.back() == Some(&hash) {
+                return;
+            }
+            self.order.retain(|held| *held != hash);
+        }
+        self.order.push_back(hash);
+        while self.order.len() > self.cap {
+            if let Some(oldest) = self.order.pop_front() {
+                self.set.remove(&oldest);
+            }
+        }
+    }
+
+    fn contains(&self, hash: &ContentHash) -> bool {
+        self.set.contains(hash)
+    }
+}
 
 /// Why [`AssetCache::put`] refused or failed.
 #[derive(Debug)]
@@ -128,13 +181,43 @@ pub struct AssetCache {
     dir: PathBuf,
     cap_bytes: u64,
     index: Mutex<Index>,
-    /// Every hash whose verified bytes this cache stored or returned (see the module
-    /// doc comment's "Held").
-    held: Mutex<HashSet<ContentHash>>,
+    /// The hashes whose verified bytes this cache stored or returned most recently (see the
+    /// module doc comment's "Held").
+    held: Mutex<HeldSet>,
+    /// The bytes some live holder has in memory, by hash (see [`Self::pinned_bytes`]).
+    pinned: Mutex<HashMap<ContentHash, Weak<Vec<u8>>>>,
+    /// How long (milliseconds) the viewer has to start sending a map this cache asked it for
+    /// ([`Self::asset_wait`]).
+    asset_wait_millis: AtomicU64,
+    /// The lock on the folder, held for as long as the cache is open.
+    _lock: fs::File,
 }
 
-/// Distinguishes concurrent temp files of one process.
-static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+/// Takes the exclusive lock on `dir` (the file [`LOCK_NAME`]).
+///
+/// # Errors
+///
+/// The I/O error of creating the lock file, or an error saying another process holds the
+/// folder.
+fn lock_folder(dir: &Path) -> std::io::Result<fs::File> {
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join(LOCK_NAME))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(fs::TryLockError::WouldBlock) => Err(std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            format!(
+                "the asset cache folder {} is in use by another process (it holds {LOCK_NAME}); \
+                 give each process its own folder",
+                dir.display()
+            ),
+        )),
+        Err(fs::TryLockError::Error(error)) => Err(error),
+    }
+}
 
 impl AssetCache {
     /// Opens (creating it if needed) the cache in `dir` with a total byte cap of
@@ -146,6 +229,9 @@ impl AssetCache {
     /// The I/O error when `dir` cannot be created or listed.
     pub fn open(dir: &Path, cap_bytes: u64) -> std::io::Result<Self> {
         fs::create_dir_all(dir)?;
+        // One process per folder: the leftovers removed below are only leftovers when nobody
+        // else is writing here.
+        let lock = lock_folder(dir)?;
         let mut found: Vec<(ContentHash, u64, std::time::SystemTime)> = Vec::new();
         for entry in fs::read_dir(dir)? {
             let entry = entry?;
@@ -156,6 +242,11 @@ impl AssetCache {
                 continue;
             }
             let Some(hash) = parse_asset_name(&path) else {
+                // An `.hdr` file the cache would never read (not named by a lower-case hash)
+                // only takes room: it is foreign.
+                if extension == Some(ASSET_EXTENSION) {
+                    let _ = fs::remove_file(&path);
+                }
                 continue;
             };
             let Ok(meta) = entry.metadata() else {
@@ -171,7 +262,10 @@ impl AssetCache {
             dir: dir.to_path_buf(),
             cap_bytes,
             index: Mutex::new(Index::default()),
-            held: Mutex::new(HashSet::new()),
+            held: Mutex::new(HeldSet::new(HELD_CAP)),
+            pinned: Mutex::new(HashMap::new()),
+            asset_wait_millis: AtomicU64::new(duration_millis(super::ASSET_WAIT)),
+            _lock: lock,
         };
         cache.with_index(|index| {
             for (hash, len, _) in found {
@@ -180,6 +274,20 @@ impl AssetCache {
             cache.evict_to_fit(index, None);
         });
         Ok(cache)
+    }
+
+    /// How long a client has to START sending a map this cache asks it for: [`super::ASSET_WAIT`]
+    /// unless [`Self::set_asset_wait`] changed it.
+    #[must_use]
+    pub fn asset_wait(&self) -> Duration {
+        Duration::from_millis(self.asset_wait_millis.load(Ordering::Relaxed))
+    }
+
+    /// Sets how long a client has to start sending a requested map (a test shortens it to see
+    /// the wait end without waiting a minute).
+    pub fn set_asset_wait(&self, wait: Duration) {
+        self.asset_wait_millis
+            .store(duration_millis(wait), Ordering::Relaxed);
     }
 
     /// The directory this cache stores its files in.
@@ -218,8 +326,8 @@ impl AssetCache {
         self.lock_held().insert(*hash);
     }
 
-    fn lock_held(&self) -> std::sync::MutexGuard<'_, HashSet<ContentHash>> {
-        self.held.lock().unwrap_or_else(PoisonError::into_inner)
+    fn lock_held(&self) -> std::sync::MutexGuard<'_, HeldSet> {
+        crate::blocks::lock::lock(&self.held)
     }
 
     /// The path an asset with `hash` is stored at -- always directly inside
@@ -238,18 +346,67 @@ impl AssetCache {
             return None;
         }
         let path = self.path_for(hash);
-        let bytes = fs::read(&path).ok();
-        if let Some(bytes) = bytes.filter(|b| content_hash(b) == *hash) {
-            self.note_held(hash);
-            return Some(bytes);
+        match fs::read(&path) {
+            Ok(bytes) if content_hash(&bytes) == *hash => {
+                self.note_held(hash);
+                Some(bytes)
+            }
+            Ok(_) => self.settle_failed_read(hash),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                self.settle_failed_read(hash)
+            }
+            Err(error) => {
+                // A read that failed is not proof the file is bad: it stays.
+                tracing::warn!("asset cache: could not read {}: {error}", path.display());
+                None
+            }
         }
-        tracing::warn!(
-            "asset cache: {} is unreadable or corrupt; dropping it",
-            path.display()
-        );
-        let _ = fs::remove_file(&path);
-        self.with_index(|index| index.remove(hash));
-        None
+    }
+
+    /// The bytes of `hash` once more, under the index lock, after a read that found the file
+    /// corrupt or not there. What the read saw may be stale (a `put` can have written the file
+    /// since), so the decision is made on this second read: a file whose bytes still do not
+    /// hash to `hash` is deleted and forgotten; a file that is still not there is forgotten;
+    /// one that now holds the right bytes is returned and left alone, indexed as it is.
+    fn settle_failed_read(&self, hash: &ContentHash) -> Option<Vec<u8>> {
+        let path = self.path_for(hash);
+        let bytes = self.with_index(|index| match fs::read(&path) {
+            Ok(bytes) if content_hash(&bytes) == *hash => Some(bytes),
+            Ok(_) => {
+                tracing::warn!("asset cache: {} is corrupt; dropping it", path.display());
+                let _ = fs::remove_file(&path);
+                index.remove(hash);
+                None
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                index.remove(hash);
+                None
+            }
+            Err(_) => None,
+        });
+        if bytes.is_some() {
+            self.note_held(hash);
+        }
+        bytes
+    }
+
+    /// The bytes of `hash` that some holder still has in memory (pinned with
+    /// [`Self::pin_bytes`]), so a second request for the same map reads and hashes nothing.
+    #[must_use]
+    pub fn pinned_bytes(&self, hash: &ContentHash) -> Option<Arc<Vec<u8>>> {
+        self.lock_pinned().get(hash)?.upgrade()
+    }
+
+    /// Remembers that `bytes` (verified, the map `hash` names) are in memory for as long as a
+    /// holder keeps the `Arc`. Entries whose holders are gone are dropped.
+    pub fn pin_bytes(&self, hash: &ContentHash, bytes: &Arc<Vec<u8>>) {
+        let mut pinned = self.lock_pinned();
+        pinned.retain(|_, held| held.strong_count() > 0);
+        pinned.insert(*hash, Arc::downgrade(bytes));
+    }
+
+    fn lock_pinned(&self) -> std::sync::MutexGuard<'_, HashMap<ContentHash, Weak<Vec<u8>>>> {
+        crate::blocks::lock::lock(&self.pinned)
     }
 
     /// Stores `bytes` under `hash` (atomically, see the module doc comment), then evicts
@@ -292,18 +449,7 @@ impl AssetCache {
     /// Writes `bytes` to a unique temp file in [`Self::dir`], flushes it to disk, and
     /// renames it onto the asset's final path ([`Self::path_for`]).
     fn write_atomically(&self, hash: &ContentHash, bytes: &[u8]) -> std::io::Result<()> {
-        let temp = self.dir.join(format!(
-            "{}.{}-{}.{TEMP_EXTENSION}",
-            hash_hex(hash),
-            std::process::id(),
-            TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
-        ));
-        let written =
-            write_synced(&temp, bytes).and_then(|()| fs::rename(&temp, self.path_for(hash)));
-        if written.is_err() {
-            let _ = fs::remove_file(&temp);
-        }
-        written
+        write_atomic(&self.path_for(hash), bytes)
     }
 
     /// Evicts least-recently-used entries (never `keep`) until `index.total` fits the
@@ -332,15 +478,8 @@ impl AssetCache {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Index> {
-        self.index.lock().unwrap_or_else(PoisonError::into_inner)
+        crate::blocks::lock::lock(&self.index)
     }
-}
-
-/// Creates `path`, writes `bytes` and flushes them to disk.
-fn write_synced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let mut file = fs::File::create(path)?;
-    file.write_all(bytes)?;
-    file.sync_all()
 }
 
 /// The hash a cached file's name encodes, if `path` is named `<64 hex digits>.hdr`.
@@ -349,7 +488,9 @@ fn parse_asset_name(path: &Path) -> Option<ContentHash> {
         return None;
     }
     let stem = path.file_stem()?.to_str()?;
-    if stem.len() != 64 || !stem.bytes().all(|b| b.is_ascii_hexdigit()) {
+    // Lower-case digits only: that is how `path_for` writes the name, so an upper-case name
+    // would be indexed but never found.
+    if stem.len() != 64 || !stem.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
         return None;
     }
     let mut hash = [0u8; 32];
@@ -362,16 +503,14 @@ fn parse_asset_name(path: &Path) -> Option<ContentHash> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::TempDir;
 
-    /// A fresh, empty directory under the system temp dir, unique to this test.
-    fn temp_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "pleochroma-asset-cache-{name}-{}-{}",
-            std::process::id(),
-            TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        dir
+    /// The files in `dir` other than the folder's lock.
+    fn files(dir: &Path) -> usize {
+        fs::read_dir(dir)
+            .unwrap()
+            .filter(|entry| entry.as_ref().unwrap().file_name() != LOCK_NAME)
+            .count()
     }
 
     fn blob(tag: u8, len: usize) -> (ContentHash, Vec<u8>) {
@@ -381,7 +520,8 @@ mod tests {
 
     #[test]
     fn put_then_get_round_trips_and_names_the_file_by_hex_hash_inside_the_dir() {
-        let dir = temp_dir("roundtrip");
+        let temp = TempDir::new("asset-cache-roundtrip");
+        let dir = temp.path().to_path_buf();
         let cache = AssetCache::open(&dir, 1024).unwrap();
         let (hash, bytes) = blob(1, 100);
         cache.put(&hash, &bytes).unwrap();
@@ -394,13 +534,13 @@ mod tests {
         );
         assert_eq!(parse_asset_name(&path), Some(hash));
         // Nothing but the one asset file (no temp leftovers).
-        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
-        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(files(&dir), 1);
     }
 
     #[test]
     fn bytes_offered_under_the_wrong_hash_are_refused_and_not_stored() {
-        let dir = temp_dir("mismatch");
+        let temp = TempDir::new("asset-cache-mismatch");
+        let dir = temp.path().to_path_buf();
         let cache = AssetCache::open(&dir, 1024).unwrap();
         let (hash, _) = blob(1, 10);
         assert!(matches!(
@@ -408,14 +548,13 @@ mod tests {
             Err(CacheError::HashMismatch)
         ));
         assert!(!cache.contains(&hash));
-        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
-        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(files(&dir), 0);
     }
 
     #[test]
     fn the_least_recently_used_entry_is_evicted_to_stay_under_the_cap() {
-        let dir = temp_dir("lru");
-        let cache = AssetCache::open(&dir, 250).unwrap();
+        let temp = TempDir::new("asset-cache-lru");
+        let cache = AssetCache::open(temp.path(), 250).unwrap();
         let (a, a_bytes) = blob(1, 100);
         let (b, b_bytes) = blob(2, 100);
         let (c, c_bytes) = blob(3, 100);
@@ -428,25 +567,24 @@ mod tests {
         assert!(!cache.contains(&b));
         assert!(!cache.path_for(&b).exists());
         assert!(cache.total_bytes() <= cache.cap_bytes());
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn an_asset_larger_than_the_whole_cap_is_refused() {
-        let dir = temp_dir("cap");
-        let cache = AssetCache::open(&dir, 50).unwrap();
+        let temp = TempDir::new("asset-cache-cap");
+        let cache = AssetCache::open(temp.path(), 50).unwrap();
         let (hash, bytes) = blob(4, 51);
         assert!(matches!(
             cache.put(&hash, &bytes),
             Err(CacheError::TooLarge { len: 51, cap: 50 })
         ));
         assert_eq!(cache.total_bytes(), 0);
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn reopening_indexes_existing_files_ignores_foreign_names_and_drops_temp_files() {
-        let dir = temp_dir("reopen");
+        let temp = TempDir::new("asset-cache-reopen");
+        let dir = temp.path().to_path_buf();
         let (hash, bytes) = blob(5, 40);
         {
             let cache = AssetCache::open(&dir, 1024).unwrap();
@@ -459,21 +597,64 @@ mod tests {
         assert!(cache.contains(&hash));
         assert_eq!(cache.total_bytes(), 40);
         assert!(!dir.join("partial.tmp").exists());
+        // A foreign `.hdr` only takes room; any other foreign file is left alone.
+        assert!(!dir.join("abc.hdr").exists());
+        assert!(dir.join("notes.txt").exists());
         assert_eq!(cache.get(&hash).unwrap(), bytes);
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn a_corrupted_file_is_dropped_on_read() {
-        let dir = temp_dir("corrupt");
-        let cache = AssetCache::open(&dir, 1024).unwrap();
+        let temp = TempDir::new("asset-cache-corrupt");
+        let cache = AssetCache::open(temp.path(), 1024).unwrap();
         let (hash, bytes) = blob(6, 30);
         cache.put(&hash, &bytes).unwrap();
         fs::write(cache.path_for(&hash), b"tampered").unwrap();
         assert!(cache.get(&hash).is_none());
         assert!(!cache.contains(&hash));
         assert!(!cache.path_for(&hash).exists());
-        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_held_set_is_bounded_and_forgets_its_oldest_hashes_first() {
+        let hashes: Vec<ContentHash> = (0u8..5).map(|tag| [tag; 32]).collect();
+        let mut held = HeldSet::new(3);
+        for hash in &hashes {
+            held.insert(*hash);
+        }
+        assert!(!held.contains(&hashes[0]) && !held.contains(&hashes[1]));
+        assert!(hashes[2..].iter().all(|hash| held.contains(hash)));
+        // Using an old hash again renews it, so the next oldest is forgotten instead.
+        held.insert(hashes[2]);
+        held.insert([9; 32]);
+        assert!(held.contains(&hashes[2]));
+        assert!(!held.contains(&hashes[3]));
+        assert_eq!(held.set.len(), 3);
+        assert_eq!(held.order.len(), 3);
+    }
+
+    #[test]
+    fn the_cache_remembers_a_hash_it_stored_and_keeps_its_memory_bounded() {
+        let temp = TempDir::new("asset-cache-held");
+        let cache = AssetCache::open(temp.path(), 1024).unwrap();
+        for tag in 0..=u8::MAX {
+            let (hash, bytes) = blob(tag, 1);
+            cache.put(&hash, &bytes).unwrap();
+        }
+        let (newest, _) = blob(u8::MAX, 1);
+        assert!(cache.has_held(&newest));
+        assert!(cache.lock_held().order.len() <= HELD_CAP);
+    }
+
+    /// The held set of a cache is bounded by `HELD_CAP`: one hash more forgets the oldest.
+    #[test]
+    fn the_cache_forgets_the_oldest_held_hash_past_its_bound() {
+        let temp = TempDir::new("asset-cache-held-bound");
+        let cache = AssetCache::open(temp.path(), 1024).unwrap();
+        let tagged = |n: usize| content_hash(&n.to_le_bytes());
+        (0..=HELD_CAP).for_each(|n| cache.note_held(&tagged(n)));
+        assert!(!cache.has_held(&tagged(0)));
+        assert!(cache.has_held(&tagged(1)) && cache.has_held(&tagged(HELD_CAP)));
     }
 
     #[test]
@@ -489,5 +670,119 @@ mod tests {
         ] {
             assert_eq!(parse_asset_name(Path::new(bad)), None, "{bad}");
         }
+        // The cache writes lower-case names, so an upper-case one would never be found.
+        let upper = format!("{}.hdr", hash_hex(&hash).to_uppercase());
+        assert_eq!(parse_asset_name(Path::new(&upper)), None);
+    }
+
+    /// A read that fails is not proof the file is bad, so it is neither deleted
+    /// nor forgotten.
+    #[test]
+    fn a_read_that_fails_does_not_delete_the_asset() {
+        let temp = TempDir::new("asset-cache-read-error");
+        let cache = AssetCache::open(temp.path(), 1024).unwrap();
+        let (hash, bytes) = blob(7, 30);
+        cache.put(&hash, &bytes).unwrap();
+        // A folder where the file goes: reading it fails, but not with "not found".
+        fs::remove_file(cache.path_for(&hash)).unwrap();
+        fs::create_dir(cache.path_for(&hash)).unwrap();
+        assert!(cache.get(&hash).is_none());
+        assert!(cache.contains(&hash), "the entry stays: nothing was proven");
+        assert!(cache.path_for(&hash).is_dir());
+    }
+
+    /// A file that is simply gone is forgotten.
+    #[test]
+    fn a_file_that_is_gone_is_forgotten() {
+        let temp = TempDir::new("asset-cache-gone");
+        let cache = AssetCache::open(temp.path(), 1024).unwrap();
+        let (hash, bytes) = blob(8, 30);
+        cache.put(&hash, &bytes).unwrap();
+        fs::remove_file(cache.path_for(&hash)).unwrap();
+        assert!(cache.get(&hash).is_none());
+        assert!(!cache.contains(&hash));
+        assert_eq!(cache.total_bytes(), 0);
+    }
+
+    /// A reader that saw bad bytes must not delete the good file a `put` has
+    /// written since.
+    #[test]
+    fn a_late_reader_does_not_delete_a_file_that_was_replaced() {
+        let temp = TempDir::new("asset-cache-late-reader");
+        let cache = AssetCache::open(temp.path(), 1024).unwrap();
+        let (hash, bytes) = blob(9, 30);
+        cache.put(&hash, &bytes).unwrap();
+        // The reader's first read saw this ...
+        fs::write(cache.path_for(&hash), b"torn").unwrap();
+        // ... and a `put` replaced it before the reader got to decide.
+        fs::write(cache.path_for(&hash), &bytes).unwrap();
+        assert_eq!(cache.settle_failed_read(&hash), Some(bytes));
+        assert!(cache.contains(&hash));
+        assert!(cache.path_for(&hash).is_file());
+    }
+
+    /// A reader whose read found the file gone (an eviction) must not drop the index
+    /// entry of the file a `put` has written again since: the bytes would stay on disk
+    /// uncounted. Fails if the not-found decision removes the entry without looking again.
+    #[test]
+    fn a_late_reader_does_not_forget_a_file_that_was_written_again() {
+        let temp = TempDir::new("asset-cache-late-not-found");
+        let cache = AssetCache::open(temp.path(), 1024).unwrap();
+        let (hash, bytes) = blob(11, 30);
+        cache.put(&hash, &bytes).unwrap();
+        // The reader's read found the file gone ...
+        fs::remove_file(cache.path_for(&hash)).unwrap();
+        // ... and a `put` wrote it again before the reader got to decide.
+        cache.put(&hash, &bytes).unwrap();
+        assert_eq!(cache.settle_failed_read(&hash), Some(bytes));
+        assert!(cache.contains(&hash));
+        assert_eq!(cache.total_bytes(), 30);
+        assert!(cache.path_for(&hash).is_file());
+    }
+
+    /// A second process on the same folder is refused and leaves the first one's
+    /// in-flight files alone.
+    #[test]
+    fn a_second_open_of_the_same_folder_is_refused_and_removes_nothing() {
+        let temp = TempDir::new("asset-cache-two-openers");
+        let first = AssetCache::open(temp.path(), 1024).unwrap();
+        let in_flight = temp.join("being-written.tmp");
+        fs::write(&in_flight, b"half").unwrap();
+        let error = AssetCache::open(temp.path(), 1024).unwrap_err();
+        assert!(error.to_string().contains("another process"), "{error}");
+        assert!(in_flight.is_file());
+        drop(first);
+        // Once the first is closed the folder is free again (and the leftover goes).
+        AssetCache::open(temp.path(), 1024).unwrap();
+        assert!(!in_flight.exists());
+    }
+
+    /// An upper-case name is foreign: not counted, and its room is given back.
+    #[test]
+    fn an_upper_case_file_name_is_not_indexed_and_is_removed() {
+        let temp = TempDir::new("asset-cache-upper");
+        let hash = [0xABu8; 32];
+        let upper = temp.join(format!("{}.hdr", hash_hex(&hash).to_uppercase()));
+        fs::write(&upper, vec![1u8; 40]).unwrap();
+        let cache = AssetCache::open(temp.path(), 1024).unwrap();
+        assert_eq!(cache.total_bytes(), 0);
+        assert!(!cache.contains(&hash));
+        assert!(!upper.exists());
+    }
+
+    /// A second holder of the same map reuses the bytes a live holder pinned; once
+    /// nobody holds them they are read again.
+    #[test]
+    fn pinned_bytes_are_shared_while_a_holder_lives_and_forgotten_after() {
+        let temp = TempDir::new("asset-cache-pinned");
+        let cache = AssetCache::open(temp.path(), 1024).unwrap();
+        let (hash, bytes) = blob(10, 30);
+        assert!(cache.pinned_bytes(&hash).is_none());
+        let held = Arc::new(bytes);
+        cache.pin_bytes(&hash, &held);
+        let shared = cache.pinned_bytes(&hash).unwrap();
+        assert!(Arc::ptr_eq(&held, &shared));
+        drop((held, shared));
+        assert!(cache.pinned_bytes(&hash).is_none());
     }
 }

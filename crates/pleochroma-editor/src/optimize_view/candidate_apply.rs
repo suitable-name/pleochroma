@@ -5,14 +5,38 @@
 //! relation followers within the same undo step.
 
 use crate::EditorSession;
-use pleochroma_cut_core::{Design, Edit, OptimizeCandidate, optimize::MaterializeError};
-use std::sync::atomic::Ordering;
+use pleochroma_cut_core::{
+    AngleChange, Design, Edit, OptimizeCandidate, optimize::MaterializeError,
+};
+
+pub(super) fn checked_candidate(
+    design: &Design,
+    candidate: &OptimizeCandidate,
+) -> Result<(Design, Edit, usize), MaterializeError> {
+    let result = pleochroma_cut_core::optimize::materialize_candidate(design, candidate)?;
+    crate::session::check_delivered_relations(&result.0)?;
+    Ok(result)
+}
+
+/// The refusal text a front end shows when `candidate` cannot be materialized against
+/// `design`: the sentence Apply gives, behind the preview's prefix.
+pub(super) fn preview_error_text(
+    design: &Design,
+    candidate: &OptimizeCandidate,
+    error: &MaterializeError,
+) -> String {
+    format!(
+        "Cannot preview this candidate: {}",
+        candidate_refusal(design, candidate, error)
+    )
+}
 
 /// A clone of `design` with `candidate` applied: its angles, its masts, and the angles the
 /// tiers that follow a relation then have. The candidate a preview or the compare window
 /// shows.
 ///
-/// Never touches history. Invalid or stale input returns an explicit error.
+/// Never touches history. Invalid or stale input returns an explicit error naming a stale
+/// tier as the tier table names it.
 ///
 /// # Errors
 ///
@@ -21,155 +45,102 @@ pub fn build_candidate_preview_design(
     design: &Design,
     candidate: &OptimizeCandidate,
 ) -> Result<Design, String> {
-    try_build_candidate_preview_design(design, candidate)
-}
-
-/// Fallible preview materialization; also used by Apply.
-///
-/// # Errors
-///
-/// As [`build_candidate_preview_design`].
-pub fn try_build_candidate_preview_design(
-    design: &Design,
-    candidate: &OptimizeCandidate,
-) -> Result<Design, String> {
-    pleochroma_cut_core::optimize::materialize_candidate(design, candidate)
+    checked_candidate(design, candidate)
         .map(|(preview, _, _)| preview)
-        .map_err(|e| format!("Cannot preview this candidate: {e}"))
+        .map_err(|error| preview_error_text(design, candidate, &error))
 }
 
-/// The edits that turn `design` into `candidate`: one `ModifyTier` per changed tier.
-///
-/// Angle and mast go together, including settled relation followers. Convert the batch
-/// with [`edits_for_relation_session`] before committing through `EditorSession`.
+/// Applies a certified candidate as one undo step. Returns the number of changed tiers,
+/// including followers. A positive count advances generation once. A zero count leaves
+/// the session unchanged.
 ///
 /// # Errors
 ///
-/// The [`MaterializeError`] that refuses the candidate: [`MaterializeError::Edit`] names the
-/// tier of the first change that is gone or no longer has the angle or mast the change started
-/// from (the design moved on since the run); [`MaterializeError::Preservation`] is a geometry
-/// or identity refusal that belongs to no single tier (it is not reported as "tier 0").
-pub fn candidate_edits(
-    design: &Design,
-    candidate: &OptimizeCandidate,
-) -> Result<Vec<Edit>, MaterializeError> {
-    let (_, edit, _) = pleochroma_cut_core::optimize::materialize_candidate(design, candidate)?;
-    match edit {
-        Edit::Batch(edits) => Ok(edits),
-        edit => Ok(vec![edit]),
-    }
-}
-
-/// Let `EditorSession` perform its own relation updates while retaining every mast edit.
-/// The complete relation-settled state was already solved and validated before this conversion.
-#[must_use]
-pub fn edits_for_relation_session(design: &Design, edit: Edit) -> Edit {
-    match edit {
-        Edit::ModifyTier { index, mut tier } => {
-            if design.is_tier_driven(index) {
-                tier.angle_deg = design.tiers[index].angle_deg;
-            }
-            Edit::ModifyTier { index, tier }
-        }
-        Edit::Batch(edits) => Edit::Batch(
-            edits
-                .into_iter()
-                .map(|edit| edits_for_relation_session(design, edit))
-                .collect(),
-        ),
-        other => other,
-    }
-}
-
-/// The words the history shows for applying an Optimize candidate that changes `tiers` tiers
-/// (`Optimize 3 tiers`, `Optimize 1 tier`).
-#[must_use]
-pub fn optimize_step_label(tiers: usize) -> String {
-    format!(
-        "Optimize {tiers} {}",
-        if tiers == 1 { "tier" } else { "tiers" }
-    )
-}
-
-/// Applies `candidate` to `session` as ONE undo step: its angles and masts, and the tiers
-/// that follow a relation moved to the angles their relations give.
-///
-/// Returns how many tiers changed, followers included.
-///
-/// The session's generation moves on after a success (as for any edit) and after a refusal
-/// (the candidate was computed against a design that has since moved).
-///
-/// # Errors
-///
-/// A plain-English message when the design changed since the run (a tier moved or was
-/// removed), when a change would move a tier that follows a relation, or when the relations
-/// cannot be satisfied afterwards. Nothing changes on `Err`.
+/// A stale parameter identifies its tier. A provenance or geometry refusal reports
+/// the cause for the design as a whole. A failed gate or session edit preserves the
+/// session, including its saved mark, generation and any pending notice. The caller
+/// owns the pending candidate and can discard it on refusal.
 pub fn apply_candidate(
     session: &mut EditorSession,
     candidate: &OptimizeCandidate,
 ) -> Result<usize, String> {
-    let (_, batch, _) =
-        pleochroma_cut_core::optimize::materialize_candidate(&session.design, candidate).map_err(
-            |error| {
-                session.generation.fetch_add(1, Ordering::Relaxed);
-                error.to_string()
-            },
-        )?;
-    let edits = match batch {
-        Edit::Batch(edits) => edits,
-        edit => vec![edit],
-    };
-    if edits.is_empty() {
-        return Ok(0);
-    }
-    let before = session.design.tiers.clone();
-    // One `ModifyTier` per changed tier: the step is worded for the cutter's action, not as
-    // "N combined edits".
-    let label = optimize_step_label(edits.len());
-    let edit = edits_for_relation_session(&session.design, Edit::Batch(edits));
-    match session
-        .try_apply_mapped(edit, Some(&label))
-        .map(|(change, _)| change)
-    {
-        Ok(_) => Ok(session
-            .design
-            .tiers
+    let (_, batch, changed) = checked_candidate(&session.design, candidate)
+        .map_err(|error| candidate_refusal(&session.design, candidate, &error))?;
+    let applied = session.apply_materialized(batch, changed);
+    applied
+        .map_err(|error| crate::edit_error_text::session_edit_error_text(&session.design, &error))
+}
+
+/// Name the parameter that no longer matches using the same row number and name as
+/// Optimize. Keep the gate's own diagnostic for all other causes, including provenance.
+fn candidate_refusal(
+    design: &Design,
+    candidate: &OptimizeCandidate,
+    error: &MaterializeError,
+) -> String {
+    materialize_refusal(
+        design,
+        error,
+        &candidate.changes,
+        candidate
+            .mast_changes
             .iter()
-            .zip(&before)
-            .filter(|(now, was)| now != was)
-            .count()),
-        Err(error) => {
-            session.generation.fetch_add(1, Ordering::Relaxed);
-            Err(error.to_string())
-        }
-    }
+            .map(|change| (change.index, change.from_mast)),
+    )
+}
+
+/// The refusal text for a candidate or outcome that cannot be materialized against
+/// `design`.
+///
+/// A stale parameter names its tier and parameter as the tier table shows them, followed
+/// by "Run Optimize again"; a tier the design no longer has names its one-based position;
+/// any other cause keeps the gate's own diagnostic.
+pub(super) fn materialize_refusal(
+    design: &Design,
+    error: &MaterializeError,
+    angles: &[AngleChange],
+    masts: impl Iterator<Item = (usize, f64)>,
+) -> String {
+    let MaterializeError::Edit(edit) = error else {
+        return error.to_string();
+    };
+    crate::session::stale_parameter(design, edit, angles, masts)
+        .unwrap_or_else(|| crate::edit_error_text::edit_error_text(design, edit))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        optimize_view::{certified_candidate, test_support::tier},
+        session::{
+            SessionEditError,
+            tests::saved::{seed_pending_notice, session_state},
+        },
+    };
     use pleochroma::geometry::meet_solver::MeetConstraint;
-    use pleochroma_cut_core::{AngleChange, ConstraintTier, MastChange, ObjectiveComponents};
-
-    fn tier(name: &str, angle_deg: f64, mast: f64) -> ConstraintTier {
-        ConstraintTier {
-            angle_deg,
-            name: name.to_string(),
-            indices: vec![0.0],
-            constraint: MeetConstraint::ScaleReference(mast),
-            imported_meet: None,
-            original_notes: None,
-            detached: Vec::new(),
-        }
-    }
+    use pleochroma_cut_core::{
+        AngleChange, EditError, History, MastChange, ObjectiveComponents, design::RelationError,
+        optimize::materialize_candidate,
+    };
+    use std::time::Duration;
 
     /// `A` (tier 1) at 40 degrees with mast 0.6, `B` at 38 degrees with mast 0.5, and `C`
     /// at 20 degrees.
     fn session() -> EditorSession {
         let mut session = EditorSession::fresh();
-        session.design.tiers.push(tier("A", 40.0, 0.6));
-        session.design.tiers.push(tier("B", 38.0, 0.5));
-        session.design.tiers.push(tier("C", 20.0, 0.4));
+        session
+            .design
+            .tiers
+            .push(tier("A", 40.0, MeetConstraint::ScaleReference(0.6)));
+        session
+            .design
+            .tiers
+            .push(tier("B", 38.0, MeetConstraint::ScaleReference(0.5)));
+        session
+            .design
+            .tiers
+            .push(tier("C", 20.0, MeetConstraint::ScaleReference(0.4)));
         session.design.ensure_tier_ids();
         session
     }
@@ -263,17 +234,24 @@ mod tests {
     }
 
     #[test]
-    fn the_apply_step_is_worded_by_how_many_tiers_it_changes() {
-        assert_eq!(optimize_step_label(1), "Optimize 1 tier");
-        assert_eq!(optimize_step_label(3), "Optimize 3 tiers");
+    fn a_stale_preview_names_the_tier_that_moved() {
+        let mut session = session();
+        session.design.tiers[0].angle_deg = 41.0;
+        let name = crate::tier_label::shown_tier_name(&session.design, 0);
+        assert_eq!(
+            build_candidate_preview_design(&session.design, &move_a()).unwrap_err(),
+            format!(
+                "Cannot preview this candidate: The angle of tier #1 ({name}) has changed. Run Optimize again."
+            )
+        );
     }
 
     // --- the edits ---
 
     #[test]
-    fn uncertified_parameters_cannot_be_converted_to_edits() {
+    fn uncertified_parameters_are_refused_by_the_candidate_gate() {
         let session = session();
-        assert!(candidate_edits(&session.design, &move_a()).is_err());
+        assert!(checked_candidate(&session.design, &move_a()).is_err());
     }
 
     /// The tier a refusal names, `None` for a geometry refusal that belongs to no tier.
@@ -289,7 +267,7 @@ mod tests {
         // Tier 0 is a real, in-range tier: reporting a provenance refusal as "tier 0" would
         // point the cutter at a facet that is not the problem.
         let session = session();
-        let error = candidate_edits(&session.design, &move_a()).unwrap_err();
+        let error = checked_candidate(&session.design, &move_a()).unwrap_err();
         assert_eq!(refused_tier(&error), None, "{error}");
     }
 
@@ -305,7 +283,7 @@ mod tests {
             Vec::new(),
         );
         assert_eq!(
-            refused_tier(&candidate_edits(&session.design, &wrong_angle).unwrap_err()),
+            refused_tier(&checked_candidate(&session.design, &wrong_angle).unwrap_err()),
             Some(2)
         );
         let wrong_mast = candidate(
@@ -317,7 +295,7 @@ mod tests {
             }],
         );
         assert_eq!(
-            refused_tier(&candidate_edits(&session.design, &wrong_mast).unwrap_err()),
+            refused_tier(&checked_candidate(&session.design, &wrong_mast).unwrap_err()),
             Some(1)
         );
         let missing = candidate(
@@ -329,7 +307,7 @@ mod tests {
             Vec::new(),
         );
         assert_eq!(
-            refused_tier(&candidate_edits(&session.design, &missing).unwrap_err()),
+            refused_tier(&checked_candidate(&session.design, &missing).unwrap_err()),
             Some(7)
         );
     }
@@ -355,20 +333,155 @@ mod tests {
         assert!(session.undo().expect("undo").is_none());
     }
 
+    fn prepare_saved(session: &mut EditorSession) {
+        session.multi_selected.extend([0, 2]);
+        session.selected_concave = Some(0);
+        session.mark_saved();
+        seed_pending_notice(session);
+        assert!(!session.is_dirty());
+    }
+
+    pub(super) fn refused_apply(
+        session: &mut EditorSession,
+        candidate: &OptimizeCandidate,
+    ) -> String {
+        prepare_saved(session);
+        let before = session_state(session);
+        let error = apply_candidate(session, candidate).unwrap_err();
+        assert_eq!(session_state(session), before);
+        assert!(!session.is_dirty());
+        error
+    }
+
     #[test]
     fn a_stale_candidate_changes_nothing_and_says_which_tier() {
         let mut session = session();
         session.design.tiers[0].angle_deg = 41.0;
-        let before = session.design.clone();
-        let generation = session.current_generation();
-        let error = apply_candidate(&mut session, &move_a()).unwrap_err();
-        assert_ne!(error.len(), 0);
-        assert_eq!(session.design, before);
-        assert_ne!(
-            session.current_generation(),
-            generation,
-            "a result computed against an older design is invalidated"
+        let name = crate::tier_label::shown_tier_name(&session.design, 0);
+        assert_eq!(
+            refused_apply(&mut session, &move_a()),
+            format!("The angle of tier #1 ({name}) has changed. Run Optimize again.")
         );
+    }
+
+    #[test]
+    fn a_refused_apply_leaves_the_session_saved_and_its_generation_alone() {
+        let (source, accepted, candidate) = certified_candidate(true, 1.03);
+        assert_eq!(
+            build_candidate_preview_design(&source, &candidate).unwrap(),
+            accepted
+        );
+        let mut session = EditorSession::with_history(source, History::new());
+        session
+            .set_tier_angle(0, 41.0, Duration::ZERO)
+            .unwrap()
+            .unwrap();
+        let generation = session.current_generation();
+        assert_eq!(
+            refused_apply(&mut session, &candidate),
+            "The angle of tier #1 (C0) has changed. Run Optimize again."
+        );
+        assert_eq!(session.current_generation(), generation);
+    }
+
+    #[test]
+    fn a_missing_tier_uses_its_one_based_position() {
+        let mut session = session();
+        let mut candidate = move_a();
+        candidate.changes[0].index = 7;
+        assert_eq!(
+            refused_apply(&mut session, &candidate),
+            "Tier #8 no longer exists. Run Optimize again."
+        );
+    }
+
+    #[test]
+    fn a_missing_position_cannot_wrap_or_turn_a_design_error_into_a_tier_error() {
+        let design = session().design;
+        let mut candidate = move_a();
+        candidate.changes[0].index = usize::MAX;
+        let missing = MaterializeError::Edit(EditError::at(usize::MAX, design.tiers.len()));
+        assert_eq!(
+            candidate_refusal(&design, &candidate, &missing),
+            "A tier in this result no longer exists. Run Optimize again."
+        );
+
+        let unrelated = MaterializeError::Edit(EditError::at(7, design.tiers.len()));
+        assert_eq!(
+            candidate_refusal(&design, &candidate, &unrelated),
+            "Tier 8 is out of range: the design has 3 tiers."
+        );
+        let whole = MaterializeError::Edit(EditError::whole_design(design.tiers.len()));
+        candidate.mast_changes[0].from_mast = 0.1;
+        assert_eq!(
+            candidate_refusal(&design, &candidate, &whole),
+            whole.to_string()
+        );
+    }
+
+    #[test]
+    fn a_stale_mast_names_its_own_tier() {
+        let (source, _, candidate) = certified_candidate(true, 1.03);
+        let mut session = EditorSession::with_history(source, History::new());
+        session.design.tiers[2].constraint = MeetConstraint::ScaleReference(0.55);
+        assert_eq!(
+            refused_apply(&mut session, &candidate),
+            "The mast of tier #3 (C2) has changed. Run Optimize again."
+        );
+    }
+
+    #[test]
+    fn missing_provenance_reports_the_gate_reason_without_naming_a_tier() {
+        let (source, _, mut candidate) = certified_candidate(true, 1.03);
+        assert!(materialize_candidate(&source, &candidate).is_ok());
+        candidate.provenance = None;
+        let gate = materialize_candidate(&source, &candidate).unwrap_err();
+        assert!(matches!(gate, MaterializeError::Preservation(_)));
+        let mut session = EditorSession::with_history(source, History::new());
+        let error = refused_apply(&mut session, &candidate);
+        assert_eq!(error, gate.to_string());
+        assert!(!error.is_empty() && !error.contains("tier #"), "{error}");
+    }
+
+    #[test]
+    fn a_relation_refusal_leaves_the_session_saved() {
+        let (source, accepted, candidate) = certified_candidate(true, 1.03);
+        let (preview, batch, changed) = materialize_candidate(&source, &candidate).unwrap();
+        assert_eq!(preview, accepted);
+        assert_eq!(changed, source.tiers.len());
+
+        // The public apply settles the same relations twice with the same drivers.
+        // Exercise the session commit independently. Changing this relation *after*
+        // materialization gives 89.5 degrees now but exceeds 90 after the stretch.
+        let mut session = EditorSession::with_history(source, History::new());
+        session.set_tier_relation(1, "C0 + 44.5").unwrap().unwrap();
+        prepare_saved(&mut session);
+        let before = session_state(&session);
+        let error = session.apply_materialized(batch, changed).unwrap_err();
+        assert_eq!(session_state(&session), before);
+        assert!(!session.is_dirty());
+        assert!(
+            matches!(
+                &error,
+                SessionEditError::Relation(RelationError::OutOfRange { tier, value })
+                    if tier == "C1" && *value > 90.0
+            ),
+            "{error}"
+        );
+        assert!(
+            error.to_string().starts_with("C1 would come out at 90.35"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_certified_empty_apply_leaves_the_entire_session_untouched() {
+        let (source, _, candidate) = certified_candidate(true, 1.0);
+        let mut session = EditorSession::with_history(source, History::new());
+        prepare_saved(&mut session);
+        let before = session_state(&session);
+        assert_eq!(apply_candidate(&mut session, &candidate), Ok(0));
+        assert_eq!(session_state(&session), before);
     }
 
     #[test]
@@ -384,7 +497,7 @@ mod tests {
             }],
             Vec::new(),
         );
-        let error = apply_candidate(&mut session, &direct).unwrap_err();
+        let error = refused_apply(&mut session, &direct);
         assert!(error.contains("follows a relation"), "{error}");
         assert_eq!(session.design, before);
     }
@@ -393,12 +506,19 @@ mod tests {
     fn an_empty_uncertified_candidate_is_rejected() {
         let mut session = session();
         let before = session.design.clone();
-        assert!(apply_candidate(&mut session, &candidate(Vec::new(), Vec::new())).is_err());
+        let empty = candidate(Vec::new(), Vec::new());
+        let error = refused_apply(&mut session, &empty);
+        assert_eq!(
+            error,
+            checked_candidate(&before, &empty).unwrap_err().to_string()
+        );
         assert_eq!(session.design, before);
         assert!(session.undo().expect("undo").is_none());
     }
 }
 
 #[cfg(test)]
-#[path = "candidate_reproduction.rs"]
-mod reproduction_tests;
+mod delivery_tests;
+
+#[cfg(test)]
+pub(super) mod reproduction_tests;

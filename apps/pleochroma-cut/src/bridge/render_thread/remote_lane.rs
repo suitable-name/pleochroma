@@ -1,14 +1,14 @@
 //! The rule the viewport's local-only still views share: whether a remote lane is involved in this
 //! frame.
 //!
-//! The instant re-light and the beam jobs use it, and so does the adaptive viewport
-//! (`adaptive-sampling` feature).
+//! The instant re-light uses it, and so does the adaptive viewport (`adaptive-sampling`
+//! feature).
 
 use crate::settings::model::LiveComputeTarget;
 
 /// Whether a remote lane is involved in this frame: a remote that owns the image, an epoch the
 /// viewport combines with, or a remote-only live target. The viewport's local-only still views
-/// (the adaptive passes, the stored light paths, the beams) do not run then.
+/// (the adaptive passes, the stored light paths) do not run then.
 #[must_use]
 pub(super) const fn remote_involved(
     remote_active: bool,

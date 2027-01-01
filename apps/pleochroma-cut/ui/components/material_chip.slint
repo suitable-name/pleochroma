@@ -2,26 +2,22 @@ import { Theme } from "../theme.slint";
 import { ViewportModel } from "../models/viewport.slint";
 import { EditorModel } from "../models/editor.slint";
 import { ParametersModel } from "../models/parameters.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
 
-// The stone's material as the other panels show it: a read-only chip (the Tiers tab and the
-// viewport toolbar), the amber "Previewing" badge with its Back to design button (the Stone
-// tab, the viewport toolbar) and the one-line material row of the export and tilt-video dialogs.
+// The material as other panels show it: a read-only chip (the Design sheet), the amber
+// "Previewing" badge with its Back to Design button (the Stone tab, the Design sheet and the
+// picture), and the one-line row of the export and tilt-video dialogs.
 // The material itself is edited in the Stone tab only; Rust owns every decision
 // (`gui::render::material`, `gui::editor::callbacks::tier_actions::viewport_material`).
-
-// The material name the picture shows: the design's body-colour variant ("Sapphire (Yellow)")
-// while the view follows the design, else the plain material name. Repeated as an expression in
-// `MaterialChip` and `MaterialLine`, since a component cannot export a function.
 
 // The "Previewing X: not the design's material" badge. Never shown unless the person asked for a
 // preview (`ViewportModel.previewing`); the caller wraps it in that `if`.
 export component PreviewBadge inherits Rectangle {
-    // Shorter wording for a narrow toolbar.
+    // The shorter wording, without "not the design's material".
     in property <bool> compact: false;
     in property <length> row_height: 32px;
-    // Widest the whole "Previewing <name>" text may grow before it elides (about 62px of it is the
-    // "Previewing " prefix). The wrapped toolbar row sets 280px, or 64px while its save-name row is
-    // open, so the Back to design button never leaves the row.
+    // The widest the text may grow before it elides; the Stone tab sets it, because the badge's
+    // width is the least width of the whole tab.
     in property <length> name_max_width: 10000px;
 
     height: root.row_height;
@@ -32,10 +28,10 @@ export component PreviewBadge inherits Rectangle {
     border-color: Theme.accent-amber;
 
     accessible-role: AccessibleRole.groupbox;
-    accessible-label: "Previewing " + ViewportModel.traced_material_name + ", not the design's material";
-    accessible-description: "The picture, exports and tilt videos use this preview material. Back to design returns to the design's own material.";
+    accessible-label: "Previewing " + ViewportModel.traced_material_text + ", not the design's material";
+    accessible-description: "The picture, exports and tilt videos use this preview material. Back to Design returns to the design's own material.";
 
-    Tooltip { text: @markdown("Previewing another material: the picture, exports and tilt videos use it, but the design keeps its own material. Press Back to design to return."); }
+    Tooltip { TooltipText { text: @markdown("Previewing another material: the picture, exports and tilt videos use it, but the design keeps its own material. Press Back to Design to return."); } }
 
     badge_row := HorizontalLayout {
         padding-left: 8px;
@@ -45,8 +41,8 @@ export component PreviewBadge inherits Rectangle {
         spacing: 8px;
         Text {
             text: root.compact
-                ? "Previewing " + ViewportModel.traced_material_name
-                : "Previewing " + ViewportModel.traced_material_name + ": not the design's material";
+                ? "Previewing " + ViewportModel.traced_material_text
+                : "Previewing " + ViewportModel.traced_material_text + ": not the design's material";
             font-size: 11px;
             font-weight: 600;
             color: Theme.text-primary;
@@ -65,8 +61,6 @@ export component PreviewBadge inherits Rectangle {
             accessible-label: "Back to Design";
             accessible-description: "Stop previewing and show the design's own material again.";
             accessible-action-default => { ViewportModel.preview_back_to_design(); }
-
-            Tooltip { text: @markdown("Stop previewing and show the design's own material again."); }
 
             back_focus := FocusScope {
                 key-pressed(event) => {
@@ -89,31 +83,31 @@ export component PreviewBadge inherits Rectangle {
                 mouse-cursor: pointer;
                 clicked => { ViewportModel.preview_back_to_design(); }
             }
+            Tooltip { TooltipText { text: @markdown("Stop previewing and show the design's own material again."); } }
         }
     }
 }
 
-// A read-only chip: colour dot, material, and optionally the refractive index. Pressing it opens
+// A read-only chip: color dot, material, and optionally the refractive index. Pressing it opens
 // the Stone tab, where the material is edited.
 export component MaterialChip inherits Rectangle {
-    // Drops the refractive index and narrows the name.
-    in property <bool> compact: false;
     in property <bool> show_ri: false;
     in property <length> row_height: 32px;
     // Extra words of the tooltip (where the chip is, and what the press does).
     in property <string> hint: "Press to open the Stone tab and change the material.";
+    // What a press does; a place that must finish something first sets its own.
+    callback clicked();
+    clicked => { ParametersModel.show_tab(0); }
 
-    // Asks for the colour readout when the chip appears; the editor asks again when the stone
+    // Asks for the color readout when the chip appears; the editor asks again when the stone
     // width or material changes.
     init => { ViewportModel.render_color_refresh(); }
 
-    property <string> label: (ViewportModel.render_color_targets_design && EditorModel.body_color_readout != "")
-        ? EditorModel.body_color_readout
-        : ViewportModel.traced_material_name;
-    property <string> ri_text: root.show_ri && !root.compact && EditorModel.effective_ri_text != "" ? "RI " + EditorModel.effective_ri_text : "";
+    property <string> label: EditorModel.shown_material();
+    property <string> ri_text: root.show_ri && EditorModel.effective_ri_text != "" ? "RI " + EditorModel.effective_ri_text : "";
 
     height: root.row_height;
-    width: min(chip_row.preferred-width, root.compact ? 150px : 300px);
+    width: min(chip_row.preferred-width, 300px);
     background: chip_touch.has-hover ? Theme.bg-elevated : Theme.hint-surface;
     border-radius: Theme.radius-sm;
     border-width: chip_focus.has-focus ? 2px : 1px;
@@ -122,14 +116,12 @@ export component MaterialChip inherits Rectangle {
     accessible-role: AccessibleRole.button;
     accessible-label: "Material: " + root.label;
     accessible-description: root.hint;
-    accessible-action-default => { ParametersModel.show_tab(0); }
-
-    Tooltip { text: @markdown("Material: \{root.label}. \{root.hint}"); }
+    accessible-action-default => { root.clicked(); }
 
     chip_focus := FocusScope {
         key-pressed(event) => {
             if event.text == Key.Space || event.text == Key.Return {
-                ParametersModel.show_tab(0);
+                root.clicked();
                 return accept;
             }
             return reject;
@@ -138,8 +130,9 @@ export component MaterialChip inherits Rectangle {
 
     chip_touch := TouchArea {
         mouse-cursor: pointer;
-        clicked => { ParametersModel.show_tab(0); }
+        clicked => { root.clicked(); }
     }
+    Tooltip { TooltipText { text: @markdown("Material: \{root.label}. \{root.hint}"); } }
 
     chip_row := HorizontalLayout {
         padding-left: 9px;
@@ -192,14 +185,14 @@ export component MaterialChip inherits Rectangle {
 export component MaterialLine inherits HorizontalLayout {
     spacing: 8px;
 
-    property <string> label: (ViewportModel.render_color_targets_design && EditorModel.body_color_readout != "")
-        ? EditorModel.body_color_readout
-        : ViewportModel.traced_material_name;
+    property <string> label: EditorModel.shown_material();
 
     accessible-role: AccessibleRole.text;
     accessible-label: "Material: " + root.label + (ViewportModel.previewing ? ", a preview, not the design's material" : "");
 
+    // The row is spoken by its own label, so its texts are silent.
     Text {
+        accessible-role: AccessibleRole.none;
         text: "Material";
         font-size: 11px;
         font-weight: 600;
@@ -207,6 +200,7 @@ export component MaterialLine inherits HorizontalLayout {
         vertical-alignment: center;
     }
     Text {
+        accessible-role: AccessibleRole.none;
         text: root.label;
         font-size: 11px;
         font-weight: 700;
@@ -215,6 +209,7 @@ export component MaterialLine inherits HorizontalLayout {
         overflow: elide;
     }
     if ViewportModel.previewing: Text {
+        accessible-role: AccessibleRole.none;
         text: "Preview: not the design's material";
         font-size: 11px;
         font-weight: 600;

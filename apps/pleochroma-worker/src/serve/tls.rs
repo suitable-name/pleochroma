@@ -1,6 +1,6 @@
 //! TLS transport setup for the viewer and worker listeners.
 //!
-//! [`Transport`] and [`Auth`] are decided once at [`crate::serve::run`] startup by
+//! [`Transport`] and [`Auth`] are decided once at [`crate::serve::start`] by
 //! [`build_transport_with_cert`]. Each connection then goes through [`accept_tls`] and [`check_auth`].
 //! See the "TLS" section of `crate::serve`'s module docs for the full picture.
 //!
@@ -12,21 +12,27 @@
 //!
 //! - the port's own role: the certificate must ALSO be on the port's allowlist (unless
 //!   `--trust-any-client-cert`), else the connection is dropped after logging why;
-//! - the other role: the allowlist is not consulted, and the connection is handed on with
-//!   its real role so the `HELLO` gate refuses it with `ROLE_REFUSED` and a message that
-//!   names the mix-up -- never served.
+//! - the other role: the certificate must be on its own role's list (read from
+//!   [`Auth::pki_dir`]) or it is dropped; a listed one is handed on with its real role and
+//!   refused with `ROLE_REFUSED` and a message that names the mix-up, before it takes a
+//!   connection slot -- never served. Monitor and administrator certificates on the viewer port
+//!   are handed on unjudged: the accept path admits them to remote administration (setting on
+//!   and certificate listed) or refuses them in plain words, also before a slot.
 
+use super::pre_hello_socket::PreHelloSocket;
 use crate::{
     certs::{self, SwappableCert},
     cli::ServeArgs,
     pki,
 };
-use pleochroma_net::messages::PeerRole;
+use pleochroma_net::{messages::PeerRole, tls::Fingerprint};
 use std::{
     net::{SocketAddr, TcpStream},
     path::{Path, PathBuf},
-    sync::Arc,
-    time::Instant,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 /// How [`accept_tls`] decides whether a client is trusted on one listener.
@@ -39,13 +45,174 @@ pub struct Auth {
     pub role: PeerRole,
     /// The fingerprint allowlist for [`Self::role`], RE-READ on every connection (not
     /// cached at startup) -- so revoking a client by deleting its line from the file
-    /// takes effect immediately, no restart required. `None` is
-    /// `--trust-any-client-cert`: any certificate that chains to the CA and carries the
-    /// right role is trusted. Never the silent default.
+    /// takes effect immediately, no restart required. It is kept while `--trust-any-client-cert`
+    /// (or the "Accept any certificate" switch) is on, so switching that off later has a list to
+    /// enforce. `None` is a listener that never had a list: it trusts any certificate that
+    /// chains to the CA and carries the right role while the switch is on, and nobody once it is
+    /// off.
     pub allowlist: Option<PathBuf>,
+    /// The live "accept any certificate" switch, shared by the viewer and the worker listener.
+    trust_any: TrustAny,
+    /// The folder of the per-role allowlists, when the listener knows it: a viewer or worker
+    /// certificate of the other port's role is then only answered (and refused at the `HELLO`
+    /// gate) when it is on its own role's list there, and dropped otherwise.
+    pub pki_dir: Option<PathBuf>,
 }
 
-/// How [`crate::serve::run`]'s accept loop wraps each accepted `TcpStream`, decided
+/// The "accept any certificate" switch of a running coordinator: while it is on, a certificate
+/// that chains to the CA and carries the listener's role is trusted without being on the
+/// allowlist (never without the role check). Clones share the switch, so one change reaches
+/// every listener's next handshake.
+#[derive(Clone, Default)]
+pub struct TrustAny {
+    on: Arc<AtomicBool>,
+    /// Test seam: runs once, right after an [`Auth::admit`] that was granted by the switch, so a
+    /// test can turn the switch off between a handshake and the check after the connection was
+    /// listed.
+    #[cfg(test)]
+    after_trusted: TrustedHook,
+}
+
+/// The shared slot of the [`TrustAny`] test seam: a one-shot hook that may be set or taken from
+/// any listener's thread.
+#[cfg(test)]
+type TrustedHook = Arc<std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>>;
+
+impl std::fmt::Debug for TrustAny {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("TrustAny").field(&self.is_on()).finish()
+    }
+}
+
+impl TrustAny {
+    /// A switch that starts `on`.
+    #[must_use]
+    pub fn new(on: bool) -> Self {
+        Self {
+            on: Arc::new(AtomicBool::new(on)),
+            #[cfg(test)]
+            after_trusted: Arc::default(),
+        }
+    }
+
+    /// Whether any certificate is trusted right now.
+    #[must_use]
+    pub fn is_on(&self) -> bool {
+        self.on.load(Ordering::Acquire)
+    }
+
+    /// Turns the switch on or off; the next handshake of every listener sees it.
+    pub fn set(&self, on: bool) {
+        self.on.store(on, Ordering::Release);
+    }
+
+    /// Runs `hook` once, right after the switch has granted a certificate.
+    #[cfg(test)]
+    pub fn on_next_trusted(&self, hook: impl FnOnce() + Send + 'static) {
+        *crate::blocks::lock::lock(&self.after_trusted) = Some(Box::new(hook));
+    }
+
+    #[cfg(test)]
+    fn fire_after_trusted(&self) {
+        let hook = crate::blocks::lock::lock(&self.after_trusted).take();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    /// Outside tests there is no hook to run.
+    #[cfg(not(test))]
+    const fn fire_after_trusted(&self) {
+        let _ = self;
+    }
+}
+
+impl Auth {
+    /// An authorization for `role` over `allowlist`; without a list every certificate of the
+    /// role is trusted (the switch starts on).
+    #[must_use]
+    pub fn new(role: PeerRole, allowlist: Option<PathBuf>) -> Self {
+        let trust_any = TrustAny::new(allowlist.is_none());
+        Self {
+            role,
+            allowlist,
+            trust_any,
+            pki_dir: None,
+        }
+    }
+
+    /// This authorization with the folder of the per-role allowlists (see [`Self::pki_dir`]).
+    #[must_use]
+    pub fn with_pki_dir(mut self, pki_dir: PathBuf) -> Self {
+        self.pki_dir = Some(pki_dir);
+        self
+    }
+
+    /// An authorization for `role` over `allowlist` that follows the shared `trust_any` switch.
+    #[must_use]
+    pub const fn with_trust(
+        role: PeerRole,
+        allowlist: Option<PathBuf>,
+        trust_any: TrustAny,
+    ) -> Self {
+        Self {
+            role,
+            allowlist,
+            trust_any,
+            pki_dir: None,
+        }
+    }
+
+    /// The live switch this authorization follows.
+    #[must_use]
+    pub const fn trust_switch(&self) -> &TrustAny {
+        &self.trust_any
+    }
+
+    /// Whether this listener trusts any certificate of its role right now.
+    #[must_use]
+    pub fn trusts_any(&self) -> bool {
+        self.trust_any.is_on()
+    }
+
+    /// Whether a certificate of this listener's own role with `fingerprint` is trusted now: the
+    /// switch is on, or the fingerprint is on the allowlist (read afresh).
+    ///
+    /// # Errors
+    ///
+    /// A human-readable message (naming the fingerprint) when it is not trusted, including when
+    /// the list cannot be read: a list that cannot be read trusts nobody.
+    pub fn admit(&self, fingerprint: &Fingerprint) -> Result<(), String> {
+        if self.trust_any.is_on() {
+            self.trust_any.fire_after_trusted();
+            return Ok(());
+        }
+        let hex = pleochroma_net::tls::fingerprint_to_hex(fingerprint);
+        let role = pki::role::role_name(self.role);
+        let Some(path) = &self.allowlist else {
+            return Err(format!(
+                "rejecting {role} certificate {hex}: this port has no list of trusted devices"
+            ));
+        };
+        let allowlist = pleochroma_net::tls::Allowlist::load(path).map_err(|e| {
+            format!(
+                "rejecting {role} certificate {hex}: could not (re-)load allowlist {}: {e}",
+                path.display()
+            )
+        })?;
+        if allowlist.contains(fingerprint) {
+            Ok(())
+        } else {
+            Err(format!(
+                "rejecting {role} certificate {hex}: not present in {} (run `pleochroma-worker cert \
+                 issue-client --role {role}` to trust it, or add this exact fingerprint by hand)",
+                path.display()
+            ))
+        }
+    }
+}
+
+/// How the viewer accept loop of [`crate::serve::start`] wraps each accepted `TcpStream`, decided
 /// once at startup from `ServeArgs` rather than per-connection.
 #[derive(Debug)]
 pub enum Transport {
@@ -76,16 +243,20 @@ pub fn server_config_with_resolver(
     ca: rustls::RootCertStore,
     resolver: Arc<SwappableCert>,
 ) -> Result<Arc<rustls::ServerConfig>, String> {
-    let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(ca))
-        .build()
-        .map_err(|e| e.to_string())?;
-    let config = rustls::ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+    let provider = pleochroma_net::tls::crypto_provider();
+    let verifier =
+        rustls::server::WebPkiClientVerifier::builder_with_provider(Arc::new(ca), provider.clone())
+            .build()
+            .map_err(|e| e.to_string())?;
+    let config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|e| e.to_string())?
         .with_client_cert_verifier(verifier)
         .with_cert_resolver(resolver);
     Ok(Arc::new(config))
 }
 
-/// Builds this process's viewer [`Transport`] from `args`, per [`crate::serve::run`]'s doc comment.
+/// Builds this process's viewer [`Transport`] from `args`, per [`crate::serve::start`]'s doc comment.
 ///
 /// Tests only: the server itself needs the certificate too and calls [`build_transport_with_cert`].
 #[cfg(all(test, feature = "worker"))]
@@ -101,7 +272,7 @@ pub fn build_transport_with_cert(
     args: &ServeArgs,
     bind_addr: SocketAddr,
 ) -> Result<(Transport, Option<Arc<SwappableCert>>), String> {
-    if args.insecure_no_tls {
+    if args.insecure_no_tls() {
         if !bind_addr.ip().is_loopback() {
             return Err(format!(
                 "refusing --insecure-no-tls on non-loopback bind address {bind_addr} -- serving plaintext with no \
@@ -138,13 +309,19 @@ pub fn build_transport_with_cert(
     let config = server_config_with_resolver(ca, Arc::clone(&server_cert))
         .map_err(|e| format!("failed to build TLS config: {e}"))?;
 
-    let allowlist = if args.trust_any_client_cert {
+    let trust = TrustAny::new(args.trust_any_client_cert());
+    let allowlist = if args.trust_any_client_cert() {
         tracing::warn!(
             "pleochroma-worker serve: --trust-any-client-cert -- the fingerprint allowlists are DISABLED; any client \
              certificate signed by {} (and carrying the port's role) will be accepted",
             ca_path.display()
         );
-        None
+        // Kept for the switch being turned off while running (and for listing devices).
+        Some(
+            args.allowlist
+                .clone()
+                .unwrap_or_else(|| pki::default_viewer_allowlist_path(&ca_path)),
+        )
     } else {
         let allowlist_path = if let Some(path) = &args.allowlist {
             path.clone()
@@ -173,10 +350,8 @@ pub fn build_transport_with_cert(
     Ok((
         Transport::Tls {
             config,
-            auth: Auth {
-                role: PeerRole::Viewer,
-                allowlist,
-            },
+            auth: Auth::with_trust(PeerRole::Viewer, allowlist, trust)
+                .with_pki_dir(pki::role::pki_dir_of(&ca_path)),
             certificate: Arc::clone(&server_cert),
         },
         Some(server_cert),
@@ -189,7 +364,7 @@ pub fn build_transport_with_cert(
 /// needs the coordinator running. An empty list trusts nobody, so every viewer is refused
 /// until one is paired. Only the default path is created: a missing `--allowlist` path given
 /// on the command line is likely a typo and still fails the start.
-fn create_missing_default_allowlist(path: &Path) -> Result<(), String> {
+pub(super) fn create_missing_default_allowlist(path: &Path) -> Result<(), String> {
     if path.exists() {
         return Ok(());
     }
@@ -218,18 +393,24 @@ fn create_missing_default_allowlist(path: &Path) -> Result<(), String> {
 /// most coordinators start before any worker is enrolled -- it only means every worker
 /// is refused until one is (logged at `info`). A malformed one still fails fast.
 #[cfg(feature = "worker")]
-pub fn worker_auth(args: &ServeArgs) -> Result<Auth, String> {
-    if args.trust_any_client_cert {
-        return Ok(Auth {
-            role: PeerRole::Worker,
-            allowlist: None,
-        });
-    }
-    let path = match (&args.worker_allowlist, &args.ca) {
-        (Some(path), _) => path.clone(),
+pub fn worker_auth(args: &ServeArgs, trust: &TrustAny) -> Result<Auth, String> {
+    let path = match (args.worker_allowlist(), &args.ca) {
+        (Some(path), _) => path.to_path_buf(),
         (None, Some(ca)) => pki::default_worker_allowlist_path(ca),
         (None, None) => return Err("\"serve\" requires --ca <path> for the worker port".into()),
     };
+    let pki_dir = args.ca.as_deref().map(pki::role::pki_dir_of);
+    let auth = |path: PathBuf| {
+        let auth = Auth::with_trust(PeerRole::Worker, Some(path), trust.clone());
+        match &pki_dir {
+            Some(dir) => auth.with_pki_dir(dir.clone()),
+            None => auth,
+        }
+    };
+    if args.trust_any_client_cert() {
+        // The list is kept for the switch being turned off while running.
+        return Ok(auth(path));
+    }
     if path.exists() {
         let list = pleochroma_net::tls::Allowlist::load(&path)
             .map_err(|e| format!("--worker-allowlist {}: {e}", path.display()))?;
@@ -245,10 +426,7 @@ pub fn worker_auth(args: &ServeArgs) -> Result<Auth, String> {
             path.display()
         );
     }
-    Ok(Auth {
-        role: PeerRole::Worker,
-        allowlist: Some(path),
-    })
+    Ok(auth(path))
 }
 
 /// Completes the TLS handshake for one just-accepted `stream` and checks the resulting
@@ -260,8 +438,35 @@ pub fn worker_auth(args: &ServeArgs) -> Result<Auth, String> {
 /// on the allowlist -- having already logged specifically why via `peer`. A certificate
 /// of the OTHER role comes back `Some` with that role, for the `HELLO` gate to refuse
 /// (see the module doc comment).
+///
+/// The pre-protocol budget is the default [`super::HANDSHAKE_TIMEOUT`]: the worker port keeps it.
+/// The viewer port calls [`accept_tls_within`] with its connection timeouts' `handshake`.
+#[cfg(feature = "worker")]
 pub fn accept_tls(
     stream: TcpStream,
+    config: &Arc<rustls::ServerConfig>,
+    auth: &Auth,
+    peer: Option<SocketAddr>,
+) -> Option<(TlsStream, PeerRole)> {
+    accept_tls_within(stream, config, auth, peer, super::HANDSHAKE_TIMEOUT)
+}
+
+/// [`accept_tls`] with the budget of the pre-protocol phase (the handshake and the `HELLO`
+/// after it) as a parameter.
+pub fn accept_tls_within(
+    stream: TcpStream,
+    config: &Arc<rustls::ServerConfig>,
+    auth: &Auth,
+    peer: Option<SocketAddr>,
+    budget: std::time::Duration,
+) -> Option<(TlsStream, PeerRole)> {
+    accept_tls_on(PreHelloSocket::within(stream, budget), config, auth, peer)
+}
+
+/// [`accept_tls`] over a socket that already carries its deadline (and the clock it is measured
+/// on).
+pub fn accept_tls_on(
+    socket: PreHelloSocket,
     config: &Arc<rustls::ServerConfig>,
     auth: &Auth,
     peer: Option<SocketAddr>,
@@ -273,34 +478,32 @@ pub fn accept_tls(
             return None;
         }
     };
-    let mut tls_stream = rustls::StreamOwned::new(conn, stream);
+    // The socket under the TLS stream carries ONE absolute deadline for the TLS handshake and
+    // the `HELLO` that follows (`PreHelloSocket`): rustls loops over socket reads inside one
+    // `read`, so a deadline checked above the stream could never cut off a peer that trickles
+    // bytes. The connection handler ends the deadline by setting its own timeouts once the
+    // `HELLO` is in.
+    let mut tls_stream = rustls::StreamOwned::new(conn, socket);
 
     // Force the handshake to complete now (not lazily on first read/write) so a
     // failure is diagnosed here with the peer address in hand, rustls's own error text
-    // naming the actual reason (expired, clock skew, wrong CA, no matching SAN).
-    //
-    // The accept loop's per-read idle timeout alone does not bound the handshake, because
-    // `complete_io` loops over reads and writes internally. `DeadlineSocket` enforces an
-    // absolute `HANDSHAKE_TIMEOUT` deadline, so a peer trickling bytes is cut off too. A
-    // timeout surfaces as `WouldBlock`/`TimedOut` and is logged at `debug`: it is a
-    // routine outcome of exposing a socket to the network.
-    let deadline = Instant::now() + super::HANDSHAKE_TIMEOUT;
-    let handshake_result = {
-        let mut io = super::DeadlineSocket::new(&tls_stream.sock, deadline);
-        tls_stream.conn.complete_io(&mut io)
-    };
+    // naming the actual reason (expired, clock skew, wrong CA, no matching SAN). A timeout
+    // surfaces as `WouldBlock`/`TimedOut` and is logged at `debug`: it is a routine outcome
+    // of exposing a socket to the network.
+    let handshake_result = tls_stream.conn.complete_io(&mut tls_stream.sock);
     if let Err(e) = handshake_result {
         if matches!(
             e.kind(),
             std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
         ) {
             tracing::debug!(
-                "connection {peer:?}: TLS handshake timed out after {:?} -- dropping (see \
-                 serve::HANDSHAKE_TIMEOUT)",
-                super::HANDSHAKE_TIMEOUT
+                "connection {peer:?}: TLS handshake timed out -- dropping (see \
+                 serve::HANDSHAKE_TIMEOUT)"
             );
         } else {
-            tracing::warn!("connection {peer:?}: TLS handshake failed: {e}");
+            // Anyone who can reach the port can fail a handshake as often as they like:
+            // `debug` for each, one rate-limited `warn` per minute (see `refusal_log`).
+            super::pre_auth_refusals().note(peer, "TLS handshake failed", &e.to_string());
         }
         return None;
     }
@@ -308,14 +511,15 @@ pub fn accept_tls(
     match check_auth(&tls_stream, auth) {
         Ok(role) => Some((tls_stream, role)),
         Err(msg) => {
-            tracing::warn!("connection {peer:?}: {msg}");
+            super::pre_auth_refusals().note(peer, "rejected", &msg);
             None
         }
     }
 }
 
-/// A server-side mutual-TLS stream over an accepted socket.
-pub type TlsStream = rustls::StreamOwned<rustls::ServerConnection, TcpStream>;
+/// A server-side mutual-TLS stream over an accepted socket, which holds the pre-`HELLO` deadline
+/// until the handler sets its own timeouts (see [`PreHelloSocket`]).
+pub type TlsStream = rustls::StreamOwned<rustls::ServerConnection, PreHelloSocket>;
 
 /// The authorization decision described in the module doc comment: CA-chain validity
 /// (already established by the completed handshake) is necessary but not sufficient,
@@ -342,36 +546,57 @@ fn check_auth(stream: &TlsStream, auth: &Auth) -> Result<PeerRole, String> {
         .map_err(|e| format!("rejecting client certificate {fingerprint_hex}: {e}"))?;
 
     if role != auth.role {
-        // Refused at HELLO with ROLE_REFUSED (see the module doc comment). The other
-        // role's allowlist is not consulted: `Auth` carries only this listener's own, and
-        // widening it would change every construction site. The residual cost is bounded:
-        // the connection has at most `HANDSHAKE_TIMEOUT` (a total deadline) to reach
-        // `HELLO`, and the HELLO frame is read with a 64 KiB cap (`MAX_HELLO_LEN`), so a
-        // wrong-role certificate holds one connection slot for a bounded time. A change
-        // that widens `Auth` could refuse certificates on neither list before taking a slot.
-        return Ok(role);
+        // A certificate of the OTHER port's role is answered with ROLE_REFUSED (the caller does
+        // that before it takes a connection slot), but only when it is on its own role's list:
+        // a certificate that is on no list is dropped here like any other unlisted one. Monitor
+        // and administrator certificates on the viewer port are judged by the caller instead,
+        // which has its own friendly refusals.
+        return foreign_role_verdict(auth, role, &fingerprint, &fingerprint_hex).map(|()| role);
     }
-    let Some(path) = &auth.allowlist else {
-        return Ok(role); // --trust-any-client-cert: CA chain + role are enough.
+    // The switch (CA chain + role are enough while it is on) or the allowlist, read afresh.
+    auth.admit(&fingerprint).map(|()| role)
+}
+
+/// Whether a certificate of the other port's role (`role`, not this listener's own) may go on to
+/// be answered at the `HELLO` gate.
+///
+/// Every role is judged here, and only when the listener knows the folder of the lists
+/// ([`Auth::pki_dir`]): such a certificate must be on its own role's list (or the "accept any
+/// certificate" switch must be on), else it is dropped like any unlisted certificate instead of
+/// holding a connection until its `HELLO`. A list that cannot be read trusts nobody.
+///
+/// The one exception is a monitor or administrator certificate on the viewer port, which may
+/// serve remote administration: the accept path judges it against the setting and the list
+/// before it takes a slot, and answers it in plain words ([`super::handshake::refuse_unadmitted_administrator`]).
+fn foreign_role_verdict(
+    auth: &Auth,
+    role: PeerRole,
+    fingerprint: &Fingerprint,
+    fingerprint_hex: &str,
+) -> Result<(), String> {
+    let judged_by_the_administration_gate =
+        auth.role == PeerRole::Viewer && matches!(role, PeerRole::Monitor | PeerRole::Admin);
+    if judged_by_the_administration_gate || auth.trust_any.is_on() {
+        return Ok(());
+    }
+    let Some(dir) = &auth.pki_dir else {
+        return Ok(());
     };
-
-    let allowlist = pleochroma_net::tls::Allowlist::load(path).map_err(|e| {
-        format!(
-            "rejecting {} certificate {fingerprint_hex}: could not (re-)load allowlist {}: {e}",
-            pki::role::role_name(role),
+    let name = pki::role::role_name(role);
+    let path = pki::role::allowlist_in(dir, role);
+    match pleochroma_net::tls::Allowlist::load(&path) {
+        Ok(list) if list.contains(fingerprint) => Ok(()),
+        Ok(_) => Err(format!(
+            "rejecting {name} certificate {fingerprint_hex} on this {} port: it is not on the {name} \
+             list either ({})",
+            pki::role::role_name(auth.role),
             path.display()
-        )
-    })?;
-
-    if allowlist.contains(&fingerprint) {
-        Ok(role)
-    } else {
-        Err(format!(
-            "rejecting {} certificate {fingerprint_hex}: not present in {} (run `pleochroma-worker cert \
-             issue-client --role {}` to trust it, or add this exact fingerprint by hand)",
-            pki::role::role_name(role),
-            path.display(),
-            pki::role::role_name(role)
-        ))
+        )),
+        Err(e) => Err(format!(
+            "rejecting {name} certificate {fingerprint_hex} on this {} port: could not load the \
+             {name} list {}: {e}",
+            pki::role::role_name(auth.role),
+            path.display()
+        )),
     }
 }

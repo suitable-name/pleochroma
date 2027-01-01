@@ -1,4 +1,4 @@
-//! Joint refinement of the zone boundaries: with the colours fitted by the solver, the boundary
+//! Joint refinement of the zone boundaries: with the colors fitted by the solver, the boundary
 //! offsets and radii are moved to lower the photo residual.
 //!
 //! # Method
@@ -8,11 +8,11 @@
 //! axes, phases and mesh shells are not refined.
 //!
 //! For a candidate geometry the forward tracer is run again (its disk cache makes a repeat of
-//! the same geometry free) and the colours of all zones are refitted (the fit of
+//! the same geometry free) and the colors of all zones are refitted (the fit of
 //! [`fit_records_with`] without the metamer search: the loop reads only the residuals), starting
 //! from the solution of the base geometry (see [`refine_zone_geometry`]); the
 //! residual vector is the whitened residual of the fit, pixel by pixel and channel by channel
-//! ("variable projection": the colours are always at their optimum for the geometry).
+//! ("variable projection": the colors are always at their optimum for the geometry).
 //!
 //! Each iteration then does one Gauss-Newton step on that vector: the Jacobian by forward
 //! differences with [`RefineOptions::step_mm`] (a backward difference when the forward step would
@@ -26,6 +26,15 @@
 //! Each iteration costs at most `parameters` Jacobian evaluations plus three trial evaluations,
 //! each of them a full trace and fit. A step whose every component is negligible is not tried: it
 //! would evaluate the unchanged geometry and the loop would stop on it anyway.
+//!
+//! Every evaluation traces the rig again, on purpose. The zones never steer a ray: they only
+//! split each interior leg into per-zone lengths. But the records of a pixel are its sample
+//! paths compressed in per-zone length space, so records for another geometry can only be
+//! rebuilt from the interior legs of every sample: about 2.6 GB per view of 60 000 pixels at 256
+//! samples and three legs (four times that with adaptive sampling), against at most about 8 MB of
+//! records. The trace is 0.1 % of an evaluation (measured at 32 and 64 pixels across, see
+//! `tests_timing_refine`); the inner fit is the rest, and it starts warm from the base
+//! evaluation (see [`refine_zone_geometry`]).
 //!
 //! The generic [`refine_with`] takes the evaluation as a closure that gets the candidate zoning
 //! and the base evaluation the candidate is a trial of (`None` for the first evaluation); the unit
@@ -164,14 +173,10 @@ impl Evaluation {
         let mut residuals = Vec::new();
         let mut valid = Vec::new();
         for map in &fit.residuals {
-            for p in 0..map.width * map.height {
-                let ok = map.valid[p];
-                for c in 0..3 {
-                    residuals.push(if ok {
-                        f64::from(map.whitened[p][c])
-                    } else {
-                        0.0
-                    });
+            let pixels = map.whitened.iter().zip(&map.valid);
+            for (rgb, &ok) in pixels.take(map.width * map.height) {
+                for &channel in rgb {
+                    residuals.push(if ok { f64::from(channel) } else { 0.0 });
                     valid.push(ok);
                 }
             }
@@ -305,8 +310,12 @@ fn paired_chi2(a: &Evaluation, b: &Evaluation) -> (f64, f64) {
     let mut sb = 0.0;
     for i in 0..a.residuals.len() {
         if a.valid[i] && b.valid[i] {
-            sa += a.residuals[i] * a.residuals[i];
-            sb += b.residuals[i] * b.residuals[i];
+            let (square_a, square_b) = (
+                a.residuals[i] * a.residuals[i],
+                b.residuals[i] * b.residuals[i],
+            );
+            sa += square_a;
+            sb += square_b;
         }
     }
     (sa, sb)
@@ -336,10 +345,13 @@ const fn check_flags(evaluation: &Evaluation) -> Result<(), RefineError> {
 /// Steps with every component below this (mm) leave the geometry as it is.
 const NEGLIGIBLE_STEP_MM: f64 = 1e-12;
 
+/// The closure that evaluates a geometry, given the evaluation it starts from when there is one.
+type EvaluateFn<'a> =
+    dyn FnMut(&ZonedAbsorption, Option<&Evaluation>) -> Result<Evaluation, RefineError> + 'a;
+
 /// The evaluation closure and the progress callback of one run, with the evaluations counted.
 struct Run<'a> {
-    evaluate:
-        &'a mut dyn FnMut(&ZonedAbsorption, Option<&Evaluation>) -> Result<Evaluation, RefineError>,
+    evaluate: &'a mut EvaluateFn<'a>,
     on_progress: &'a mut dyn FnMut(RefineProgress),
     evaluations: usize,
     /// The evaluations that were handed a base with a warm start.
@@ -420,9 +432,11 @@ fn normal_equations(
     for (k, &i) in rows.iter().enumerate() {
         let row = &jac[k * p..(k + 1) * p];
         for a in 0..p {
-            jtr[a] += row[a] * base.residuals[i];
+            let gradient_term = row[a] * base.residuals[i];
+            jtr[a] += gradient_term;
             for b in 0..p {
-                jtj[a * p + b] += row[a] * row[b];
+                let product = row[a] * row[b];
+                jtj[a * p + b] += product;
             }
         }
     }
@@ -446,7 +460,8 @@ fn damped_step(
     for _attempt in 0..3 {
         let mut m = normal.jtj.clone();
         for a in 0..p {
-            m[a * p + a] += lambda * normal.jtj[a * p + a].max(1e-12);
+            let damping = lambda * normal.jtj[a * p + a].max(1e-12);
+            m[a * p + a] += damping;
         }
         let mut delta: Vec<f64> = normal.jtr.iter().map(|v| -v).collect();
         if !super::geometry::solve_linear(p, &mut m, &mut delta) {
@@ -506,10 +521,7 @@ pub fn refine_with(
     options: &RefineOptions,
     cancel: &AtomicBool,
     on_progress: &mut dyn FnMut(RefineProgress),
-    evaluate: &mut dyn FnMut(
-        &ZonedAbsorption,
-        Option<&Evaluation>,
-    ) -> Result<Evaluation, RefineError>,
+    evaluate: &mut EvaluateFn<'_>,
 ) -> Result<RefineResult, RefineError> {
     options.validate()?;
     zoned.validate().map_err(RefineError::BadZoning)?;

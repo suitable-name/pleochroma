@@ -11,58 +11,46 @@
 //!
 //! The queue is bounded: past [`MAX_QUEUED`] the oldest request is dropped and reported
 //! back as [`Outcome::Stale`], so its row simply asks again the next time it is shown.
-//! A request whose step no longer exists in the current snapshot (the history moved on) is
+//! A request whose design the current snapshot no longer holds (the history moved on) is
 //! answered the same way instead of drawing the wrong design.
 
 use super::{
-    render::{Pixels, ThumbRenderer, render_step},
-    thumbs::{START_REVISION, ThumbKey},
+    render::{NoPicture, Pixels, ThumbRenderer, render_step},
+    thumbs::ThumbKey,
 };
+use crate::gui::thread_start::start_thread;
 use pleochroma_editor::HistorySnapshot;
 use std::{
-    panic::{AssertUnwindSafe, catch_unwind},
+    io,
     sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
-    thread,
 };
-use tracing::{error, warn};
 
 /// How many requests may wait for the thread. A little more than the rows that fit on a
 /// screen, so a fast scroll overflows it only with rows long since scrolled away.
 pub(super) const MAX_QUEUED: usize = 48;
 
-/// The design and history a picture is worked out from, and what it must still match.
+/// The design and history a picture is worked out from.
 pub(super) struct RenderSnapshot {
-    /// The design epoch the snapshot belongs to.
-    epoch: u64,
     /// The picture edge in physical pixels.
     edge_px: u32,
-    /// `revisions[p]` is the revision of step `p` (position 0 has [`START_REVISION`]).
-    revisions: Vec<u64>,
     session: HistorySnapshot,
 }
 
 impl RenderSnapshot {
-    /// A snapshot of `session` for design epoch `epoch`, drawing at `edge_px`.
+    /// A snapshot of `session`, drawing at `edge_px`.
     #[must_use]
-    pub(super) fn new(epoch: u64, edge_px: u32, session: HistorySnapshot) -> Self {
-        let revisions = std::iter::once(START_REVISION)
-            .chain(session.entries().iter().map(|entry| entry.revision))
-            .collect();
-        Self {
-            epoch,
-            edge_px,
-            revisions,
-            session,
-        }
+    pub(super) const fn new(edge_px: u32, session: HistorySnapshot) -> Self {
+        Self { edge_px, session }
     }
 
-    /// Whether `key` still names a picture this snapshot can draw: same design, same size,
-    /// and the step at that position is still the one the key was made for.
+    /// Where the design `key` names stands in this snapshot's history: `None` for another size,
+    /// another document or a design the history does not hold.
     #[must_use]
-    pub(super) fn accepts(&self, key: &ThumbKey) -> bool {
-        key.epoch == self.epoch
-            && key.edge_px == self.edge_px
-            && self.revisions.get(key.position) == Some(&key.revision)
+    pub(super) fn position_of(&self, key: &ThumbKey) -> Option<usize> {
+        if key.edge_px != self.edge_px {
+            return None;
+        }
+        self.session.position_of(&key.design)
     }
 }
 
@@ -70,8 +58,8 @@ impl RenderSnapshot {
 pub(super) enum Outcome {
     /// The picture.
     Ready(Pixels),
-    /// The design at that step cannot be drawn (it does not solve).
-    CannotDraw,
+    /// There is no picture of the design at that step, and why.
+    None(NoPicture),
     /// The request no longer matches the history; ask again if the row is still shown.
     Stale,
 }
@@ -156,25 +144,22 @@ impl Shared {
 /// it is on.
 pub(super) struct Worker {
     shared: Arc<Shared>,
+    /// The thread was started.
+    running: bool,
 }
 
 impl Worker {
-    /// Starts the thread. If it cannot be started the pictures simply never arrive (the
-    /// rows keep their "Drawing" placeholder) and a warning is logged.
+    /// A worker without a thread; the first [`Self::request`] starts it.
     #[must_use]
-    pub(super) fn spawn() -> Self {
+    pub(super) fn new() -> Self {
         let shared = Arc::new(Shared {
             state: Mutex::new(State::default()),
             wake: Condvar::new(),
         });
-        let thread_shared = Arc::clone(&shared);
-        if let Err(spawn_error) = thread::Builder::new()
-            .name("history-thumbnails".into())
-            .spawn(move || run(&thread_shared))
-        {
-            warn!("could not start the history thumbnail thread: {spawn_error}");
+        Self {
+            shared,
+            running: false,
         }
-        Self { shared }
     }
 
     /// Replaces the snapshot requests are worked out from.
@@ -182,8 +167,19 @@ impl Worker {
         self.shared.lock().snapshot = Some(snapshot);
     }
 
-    /// Queues a picture. Never blocks on the thread's work.
-    pub(super) fn request(&self, key: ThumbKey) {
+    /// Queues a picture, starting the thread when it does not run yet. Never blocks on the
+    /// thread's work.
+    ///
+    /// # Errors
+    ///
+    /// The system refused the thread. Nothing is queued then, and the next request tries
+    /// again.
+    pub(super) fn request(&mut self, key: ThumbKey) -> io::Result<()> {
+        if !self.running {
+            let shared = Arc::clone(&self.shared);
+            start_thread("history-thumbnails", move || run(&shared))?;
+            self.running = true;
+        }
         {
             let mut state = self.shared.lock();
             if let Some(dropped) = state.queue.push(key) {
@@ -194,6 +190,13 @@ impl Worker {
             }
         }
         self.shared.wake.notify_one();
+        Ok(())
+    }
+
+    /// How many requests wait for the thread.
+    #[cfg(test)]
+    pub(super) fn queued(&self) -> usize {
+        self.shared.lock().queue.len()
     }
 
     /// Takes every request the thread has finished since the last call.
@@ -220,28 +223,24 @@ fn run(shared: &Shared) {
 
 /// Draws the picture `key` names from `snapshot`, or says why not.
 ///
-/// A panic in the solver or the renderer is logged and answered as "cannot draw", so one bad
-/// design cannot silence the thread.
+/// A panic in the solver or the renderer is logged and answered as a fault, so one bad design
+/// cannot silence the thread.
 fn answer(
     renderer: &mut ThumbRenderer,
     snapshot: Option<&RenderSnapshot>,
     key: &ThumbKey,
 ) -> Outcome {
-    let Some(snapshot) = snapshot.filter(|snapshot| snapshot.accepts(key)) else {
+    let Some(snapshot) = snapshot else {
         return Outcome::Stale;
     };
-    match catch_unwind(AssertUnwindSafe(|| {
-        render_step(renderer, &snapshot.session, key.position, key.edge_px)
-    })) {
-        Ok(Some(pixels)) => Outcome::Ready(pixels),
-        Ok(None) => Outcome::CannotDraw,
-        Err(_) => {
-            error!(
-                "Drawing the history picture for step {} panicked; the row shows \"Does not solve\".",
-                key.position
-            );
-            Outcome::CannotDraw
-        }
+    let Some(position) = snapshot.position_of(key) else {
+        return Outcome::Stale;
+    };
+    match renderer
+        .guarded(|renderer| render_step(renderer, &snapshot.session, position, key.edge_px))
+    {
+        Ok(pixels) => Outcome::Ready(pixels),
+        Err(why) => Outcome::None(why),
     }
 }
 
@@ -249,17 +248,30 @@ fn answer(
 mod tests {
     use super::*;
     use pleochroma_cut_core::Edit;
-    use pleochroma_editor::EditorSession;
-    use std::time::{Duration, Instant};
+    use pleochroma_editor::{EditorSession, HistoryDesignId};
+    use std::{
+        thread,
+        time::{Duration, Instant},
+    };
 
-    fn key(position: usize, revision: u64) -> ThumbKey {
+    fn key(design: &HistoryDesignId) -> ThumbKey {
         ThumbKey {
-            epoch: 1,
-            position,
-            revision,
-            label: format!("step {position}"),
+            design: design.clone(),
             edge_px: 32,
         }
+    }
+
+    /// `count` different keys of one document.
+    fn keys(count: usize) -> Vec<ThumbKey> {
+        let mut session = EditorSession::fresh();
+        for step in 1..count {
+            session
+                .apply(Edit::SetPreformYOffset {
+                    y_offset: 0.05f64.mul_add(step as f64, 0.1),
+                })
+                .expect("edit must apply");
+        }
+        session.history_identities().iter().map(key).collect()
     }
 
     /// A session with two steps and a snapshot for it.
@@ -270,7 +282,7 @@ mod tests {
                 .apply(Edit::SetPreformYOffset { y_offset: offset })
                 .expect("edit must apply");
         }
-        let snapshot = Arc::new(RenderSnapshot::new(1, 32, session.history_snapshot()));
+        let snapshot = Arc::new(RenderSnapshot::new(32, session.history_snapshot()));
         (session, snapshot)
     }
 
@@ -287,74 +299,60 @@ mod tests {
     #[test]
     fn the_queue_hands_out_the_newest_request_first_and_ignores_duplicates() {
         let mut queue = WorkQueue::default();
-        for position in 1..=3 {
-            assert!(queue.push(key(position, 0)).is_none());
+        let keys = keys(3);
+        for key in &keys {
+            assert!(queue.push(key.clone()).is_none());
         }
-        assert!(queue.push(key(2, 0)).is_none());
+        assert!(queue.push(keys[1].clone()).is_none());
         assert_eq!(queue.len(), 3);
-        assert_eq!(queue.pop_newest(), Some(key(3, 0)));
-        assert_eq!(queue.pop_newest(), Some(key(2, 0)));
-        assert_eq!(queue.pop_newest(), Some(key(1, 0)));
+        assert_eq!(queue.pop_newest(), Some(keys[2].clone()));
+        assert_eq!(queue.pop_newest(), Some(keys[1].clone()));
+        assert_eq!(queue.pop_newest(), Some(keys[0].clone()));
         assert_eq!(queue.pop_newest(), None);
     }
 
     #[test]
     fn an_overflowing_queue_drops_its_oldest_request() {
         let mut queue = WorkQueue::default();
-        for position in 0..MAX_QUEUED {
-            assert!(queue.push(key(position, 0)).is_none());
+        let keys = keys(MAX_QUEUED + 1);
+        for key in &keys[..MAX_QUEUED] {
+            assert!(queue.push(key.clone()).is_none());
         }
-        assert_eq!(queue.push(key(MAX_QUEUED, 0)), Some(key(0, 0)));
+        assert_eq!(queue.push(keys[MAX_QUEUED].clone()), Some(keys[0].clone()));
         assert_eq!(queue.len(), MAX_QUEUED);
     }
 
     #[test]
-    fn a_snapshot_accepts_only_the_keys_that_still_match_its_history() {
-        let (session, snapshot) = two_step_snapshot();
-        let entries = session.history_entries();
-        let good = |position: usize| ThumbKey {
-            epoch: 1,
-            position,
-            revision: if position == 0 {
-                START_REVISION
-            } else {
-                entries[position - 1].revision
-            },
-            label: String::new(),
-            edge_px: 32,
-        };
-        assert!(snapshot.accepts(&good(0)));
-        assert!(snapshot.accepts(&good(2)));
-        let mut other_design = good(1);
-        other_design.epoch = 2;
-        assert!(!snapshot.accepts(&other_design));
-        let mut other_size = good(1);
+    fn a_snapshot_places_a_request_by_its_design() {
+        let (mut session, snapshot) = two_step_snapshot();
+        let ids = session.history_identities();
+        assert_eq!(snapshot.position_of(&key(&ids[0])), Some(0));
+        assert_eq!(snapshot.position_of(&key(&ids[1])), Some(1));
+        assert_eq!(snapshot.position_of(&key(&ids[2])), Some(2));
+
+        let mut other_size = key(&ids[1]);
         other_size.edge_px = 64;
-        assert!(!snapshot.accepts(&other_size));
-        let mut moved_on = good(1);
-        moved_on.revision += 1;
-        assert!(!snapshot.accepts(&moved_on));
-        let mut past_the_end = good(1);
-        past_the_end.position = 3;
-        assert!(!snapshot.accepts(&past_the_end));
+        assert_eq!(snapshot.position_of(&other_size), None);
+        let other = EditorSession::fresh().history_identities();
+        assert_eq!(snapshot.position_of(&key(&other[0])), None);
+
+        session.jump_to(1).expect("jump must work");
+        session
+            .apply(Edit::SetPreformYOffset { y_offset: 0.9 })
+            .expect("edit must apply");
+        let replaced = RenderSnapshot::new(32, session.history_snapshot());
+        assert_eq!(replaced.position_of(&key(&ids[2])), None);
     }
 
     #[test]
     fn the_thread_draws_requested_steps_and_stale_requests_are_answered_not_drawn() {
         let (session, snapshot) = two_step_snapshot();
-        let entries = session.history_entries();
-        let worker = Worker::spawn();
+        let ids = session.history_identities();
+        let mut worker = Worker::new();
         worker.set_snapshot(snapshot);
-        worker.request(ThumbKey {
-            epoch: 1,
-            position: 2,
-            revision: entries[1].revision,
-            label: entries[1].label.clone(),
-            edge_px: 32,
-        });
-        let mut stale = key(1, entries[0].revision + 100);
-        stale.edge_px = 32;
-        worker.request(stale.clone());
+        worker.request(key(&ids[2])).expect("the thread starts");
+        let stale = key(&EditorSession::fresh().history_identities()[0]);
+        worker.request(stale.clone()).expect("the thread starts");
         let finished = wait_for(&worker, 2);
         assert_eq!(finished.len(), 2, "both requests were answered");
         for done in finished {
@@ -368,8 +366,10 @@ mod tests {
 
     #[test]
     fn a_request_without_any_snapshot_is_answered_stale() {
-        let worker = Worker::spawn();
-        worker.request(key(1, 0));
+        let mut worker = Worker::new();
+        worker
+            .request(key(&EditorSession::fresh().history_identities()[0]))
+            .expect("the thread starts");
         let finished = wait_for(&worker, 1);
         assert_eq!(finished.len(), 1);
         assert!(matches!(finished[0].outcome, Outcome::Stale));

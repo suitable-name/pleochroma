@@ -1,6 +1,8 @@
 use super::*;
 use pleochroma_vault::local::{ImportKind, ImportedAsc, ImportedExtras, import_bytes};
 
+mod import_runs;
+
 const ID_A: &str = "886313e1-3b8a-5372-9b90-0c9aee199e5d";
 
 fn file(name: &str, bytes: &[u8]) -> AttachedFile {
@@ -26,6 +28,7 @@ fn parsed(file_name: &str, bytes: &[u8]) -> ImportedAsc {
             ..FacetingDiagramDetail::default()
         },
         derived_from_entry_id: None,
+        source_stamp: None,
         extras: ImportedExtras::default(),
     }
 }
@@ -132,6 +135,15 @@ fn side_keys_sort_by_variant_id_and_prefix_ranges_fence_one_design() {
 }
 
 #[test]
+fn a_planner_measure_lives_in_its_designs_planner_side_slot() {
+    assert_eq!(SideKind::PlannerMeasure.name(), "planner");
+    assert_eq!(
+        side_key(ID_A, SideKind::PlannerMeasure, None),
+        format!("{ID_A}/planner")
+    );
+}
+
+#[test]
 fn tags_are_trimmed_unique_and_sorted() {
     assert_eq!(
         normalize_tags(["  step ", "", "Brilliant", "step", "alpha"]),
@@ -159,13 +171,41 @@ fn a_new_import_is_keyed_by_the_url_uuid_and_keeps_bytes_out_of_the_summary() {
     assert_eq!(entry.item.shape.as_deref(), Some("Round"));
     assert!(entry.item.ignored);
     assert_eq!(entry.tags, vec!["round"]);
-    assert!(entry.detail.attached_files.is_empty());
+    assert_eq!(entry.detail.attached_files, [] as [AttachedFile; 0]);
     assert!(entry.detail.diagram_image_data.is_none());
     assert_eq!(entry.design_file.as_deref(), Some("round.asc"));
-    assert_eq!(store.attachments.len(), 1);
+    // The design file and the diagram image: the image's bytes are a row of their own.
+    assert_eq!(store.attachments.len(), 2);
     assert!(!store.replaced);
     assert!(entry.is_local());
     assert_eq!((entry.added_ms, entry.updated_ms), (1000.0, 1000.0));
+}
+
+/// The diagram image the vault lifted out of a design file stays among the
+/// entry's attachments, under the name the light detail keeps.
+#[test]
+fn a_stored_diagram_image_is_an_attachment_named_by_the_detail() {
+    let mut p = parsed("round.psdd", b"design text");
+    p.detail.diagram_image_name = Some("pic.png".to_owned());
+    let store = stored(plan_import(
+        p,
+        None,
+        None,
+        &LocalNames::default(),
+        1000.0,
+        true,
+    ));
+    assert_eq!(
+        store.entry.detail.diagram_image_name.as_deref(),
+        Some("pic.png")
+    );
+    assert!(store.entry.detail.diagram_image_data.is_none());
+    let image = store
+        .attachments
+        .iter()
+        .find(|file| file.name == "pic.png")
+        .expect("the image is an attachment");
+    assert_eq!(image.content, [1, 2, 3]);
 }
 
 #[test]
@@ -254,7 +294,8 @@ fn the_full_record_carries_the_detail_and_the_attachments() {
     let record = entry.full_record(store.attachments);
     assert_eq!(record.url, "local://round.asc");
     assert_eq!(record.shape.as_deref(), Some("Round"));
-    assert_eq!(record.attached_files.len(), 1);
+    // The design file and the diagram image the import lifted out of it.
+    assert_eq!(record.attached_files.len(), 2);
     assert_eq!(record.hand_edits, FieldSet::TITLE);
     assert_eq!(record.file_fields, entry.file_fields);
 }
@@ -565,6 +606,71 @@ fn another_design_under_a_taken_name_is_stored_beside_the_first() {
         true,
     ));
     assert_eq!(third.renamed_to.as_deref(), Some("round (3).asc"));
+}
+
+/// Importing two same-named different designs a second time leaves two entries: the
+/// second file is settled against its own numbered entry, and an edited copy replaces that entry
+/// under its own name.
+#[test]
+fn importing_two_same_named_designs_again_leaves_two_entries() {
+    let none = LocalNames::default();
+    let text_a = asc_text("Round", "1.54");
+    let text_b = asc_text("Oval", "1.54");
+    let first = stored(plan_import(
+        imported("round.asc", &text_a),
+        None,
+        None,
+        &none,
+        1.0,
+        true,
+    ));
+    let second = stored(plan_import(
+        imported("round.asc", &text_b),
+        None,
+        Some((&first.entry, &first.attachments)),
+        &names_of(&[&first.entry]),
+        2.0,
+        true,
+    ));
+    assert_eq!(second.renamed_to.as_deref(), Some("round (2).asc"));
+    let names = names_of(&[&first.entry, &second.entry]);
+    assert_eq!(
+        names.family("round.asc"),
+        [
+            first.entry.design_id.as_str(),
+            second.entry.design_id.as_str()
+        ]
+    );
+    let family = [
+        (&first.entry, first.attachments.as_slice()),
+        (&second.entry, second.attachments.as_slice()),
+    ];
+
+    let again = plan_import_among(
+        imported("round.asc", &text_b),
+        None,
+        &family,
+        &names,
+        3.0,
+        true,
+    );
+    assert!(
+        matches!(&again, ImportPlan::Identical { design_id } if *design_id == second.entry.design_id),
+        "found in its numbered entry, not stored as `round (3).asc`: {again:?}"
+    );
+
+    let edited = stored(plan_import_among(
+        imported("round.asc", &asc_text("Oval", "1.76")),
+        None,
+        &family,
+        &names,
+        4.0,
+        true,
+    ));
+    assert!(edited.replaced);
+    assert_eq!(edited.renamed_to, None);
+    assert_eq!(edited.entry.design_id, second.entry.design_id);
+    assert_eq!(edited.entry.item.url, "local://round (2).asc");
 }
 
 #[test]

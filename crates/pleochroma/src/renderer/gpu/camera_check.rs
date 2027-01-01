@@ -12,7 +12,8 @@ use crate::{
         buffers::GpuRay,
         gpu::{
             compute,
-            ulp::{ulp_distance, within_tolerance},
+            self_check_error::{InCheck, SelfCheck},
+            ulp::ulp_distance,
         },
     },
 };
@@ -93,7 +94,8 @@ impl CameraRayCase {
     /// The exact CPU reference ray for this case -- calls `Camera::new` +
     /// `Camera::generate_ray` directly, never a reimplementation.
     fn cpu_ray(self) -> crate::optics::raytracer::Ray {
-        let camera = Camera::new(self.yaw, self.pitch, self.distance, self.fov_deg);
+        let camera = Camera::new(self.yaw, self.pitch, self.distance, self.fov_deg)
+            .expect("a fixed pose is a valid camera");
         camera.generate_ray(
             self.screen_x,
             self.screen_y,
@@ -347,21 +349,27 @@ pub struct CameraRayUlpArgmax {
 pub struct CameraRayCheckResult {
     /// Total number of cases run.
     pub total_cases: usize,
-    /// Maximum tolerated ULP distance.
+    /// Maximum tolerated ULP distance (at the scale of each vector, see [`scale_tolerance`]).
     pub budget: u32,
-    /// Absolute magnitude below which differences are exempt from the ULP budget.
-    pub abs_floor: f32,
-    /// Max ULP among GENUINE disagreements (excluding absolute-floor-exempted ones --
-    /// see [`CAMERA_RAY_ABS_FLOOR`]'s doc comment).
+    /// Max ULP among comparisons inside their tolerance whose ULP distance is within the budget.
     pub max_ulp: u32,
     /// Max ULP across EVERY comparison, exempted or not -- purely informational.
     pub max_raw_ulp: u32,
-    /// Comparison with the largest ULP distance.
+    /// Comparison with the largest ULP distance among the failures.
     pub argmax: Option<CameraRayUlpArgmax>,
-    /// Number of comparisons that exceeded the budget.
+    /// Number of comparisons outside their tolerance (or non-finite).
     pub over_budget_count: usize,
-    /// Number of comparisons exempted by the absolute floor.
+    /// Number of comparisons inside their tolerance but past the ULP budget (a value near a
+    /// zero crossing, where the ULP distance means nothing).
     pub exempted_count: usize,
+    /// Worst absolute difference of any `dir` component (scale 1.0).
+    pub max_abs_dir: f32,
+    /// Worst absolute difference of any `origin` component.
+    pub max_abs_origin: f32,
+    /// The camera distance (the scale) of the case that produced [`Self::max_abs_origin`].
+    pub max_abs_origin_scale: f32,
+    /// Worst ratio of an absolute difference to its tolerance; 1.0 is the limit.
+    pub max_tolerance_ratio: f32,
 }
 
 impl CameraRayCheckResult {
@@ -387,25 +395,40 @@ impl CameraRayCheckResult {
 /// calibration approach).
 pub const CAMERA_RAY_ULP_BUDGET: u32 = 64;
 
-/// Absolute-difference floor exempting comparisons near a trig zero-crossing from
-/// [`CAMERA_RAY_ULP_BUDGET`] entirely (see [`crate::renderer::gpu::ulp::within_tolerance`]).
+/// The absolute tolerance of one component of a vector whose components are of order `scale`:
+/// [`CAMERA_RAY_ULP_BUDGET`] ULP of `scale` (the spacing just below it).
 ///
-/// At `yaw = PI` (an adversarial case in [`build_cases`]), `origin.x` is a product with
-/// `sin(PI_as_f32)`, which is about 8.7e-8 rather than zero. CPU and GPU trig round it to
-/// opposite sides of `0.0`, and an ULP distance through zero reports billions of ULP for under a
-/// millionth of absolute error (8.7e-8 times a camera distance of at most 8). `1e-6` covers that
-/// and is about 17 ULP at `0.5` and 8 at `1.0`, so for components of order one the ULP budget
-/// above still decides; a floor of `1e-4` would be about 1700 ULP there and make it inert.
-pub const CAMERA_RAY_ABS_FLOOR: f32 = 1e-6;
+/// Derivation: a unit-scale sine or cosine is wrong by a few ULP of one, and the origin is that
+/// unit-scale value times the camera distance, so its error is the same few ULP times the
+/// distance. The tolerance therefore grows with the scale and is the same number of ULP for
+/// every vector. A component near a trig zero-crossing (`sin(PI)` is 8.7e-8, not 0) has an
+/// ULP distance of millions, but its absolute error stays under this tolerance; a real algebra
+/// bug is thousands of ULP at the vector's own scale. Direction components use scale `1.0`;
+/// origin components use the camera distance.
+#[must_use]
+pub fn scale_tolerance(scale: f32) -> f32 {
+    CAMERA_RAY_ULP_BUDGET as f32 * (scale - scale.next_down())
+}
+
+/// Whether one CPU and GPU component agree within [`scale_tolerance`] of `scale`. A value that
+/// is not finite on either side never agrees.
+#[must_use]
+pub fn component_agrees(cpu: f32, gpu: f32, scale: f32) -> bool {
+    cpu.is_finite() && gpu.is_finite() && (cpu - gpu).abs() <= scale_tolerance(scale)
+}
 
 /// Runs the camera ray-generation self-test against a live GPU.
 ///
+/// # Errors
+///
+/// A [`SelfCheckError`](crate::renderer::gpu::self_check_error::SelfCheckError) naming the check
+/// when the dispatch or the readback fails or the context recorded a GPU failure.
+///
 /// # Panics
 ///
-/// Panics if the context recorded a GPU failure, and on `wgpu` API misuse (see
-/// [`crate::renderer::gpu::layout_check::run`]'s doc comment for the same rationale).
-#[must_use]
-pub fn run(ctx: &crate::renderer::gpu::GpuContext) -> CameraRayCheckResult {
+/// On `wgpu` API misuse (see [`crate::renderer::gpu::layout_check::run`]'s doc comment for the
+/// same rationale).
+pub fn run(ctx: &crate::renderer::gpu::GpuContext) -> SelfCheck<CameraRayCheckResult> {
     let cases = build_cases();
     let total = cases.len();
 
@@ -437,43 +460,84 @@ pub fn run(ctx: &crate::renderer::gpu::GpuContext) -> CameraRayCheckResult {
         &pipeline,
         &bind_group,
         (workgroups, 1, 1),
-    );
+    )
+    .in_check("camera_check::run")?;
 
-    let gpu_rays: Vec<GpuRay> = compute::readback(&ctx.device, &ctx.queue, &out_buf, total);
-    ctx.assert_no_failure("camera_check::run");
+    let gpu_rays: Vec<GpuRay> = ctx.checked_readback(&out_buf, total, "camera_check::run")?;
 
-    let mut max_ulp = 0u32;
-    let mut max_raw_ulp = 0u32;
-    let mut argmax = None;
-    let mut over_budget_count = 0usize;
-    let mut exempted_count = 0usize;
+    Ok(compare_rays(&cases, &gpu_rays))
+}
+
+/// Compares every GPU ray with the CPU reference of its case; each component is judged by
+/// [`component_agrees`] at its own scale (the camera distance for `origin`, `1.0` for `dir`).
+fn compare_rays(cases: &[CameraRayCase], gpu_rays: &[GpuRay]) -> CameraRayCheckResult {
+    let mut result = CameraRayCheckResult {
+        total_cases: cases.len(),
+        budget: CAMERA_RAY_ULP_BUDGET,
+        max_ulp: 0,
+        max_raw_ulp: 0,
+        argmax: None,
+        over_budget_count: 0,
+        exempted_count: 0,
+        max_abs_dir: 0.0,
+        max_abs_origin: 0.0,
+        max_abs_origin_scale: 0.0,
+        max_tolerance_ratio: 0.0,
+    };
+    let mut worst_failing_ulp = 0u32;
 
     for (idx, (&case, gpu_ray)) in cases.iter().zip(gpu_rays.iter()).enumerate() {
         let cpu_ray = case.cpu_ray();
-        let components: [(&'static str, f32, f32); 6] = [
-            ("origin.x", cpu_ray.origin.x, gpu_ray.origin[0]),
-            ("origin.y", cpu_ray.origin.y, gpu_ray.origin[1]),
-            ("origin.z", cpu_ray.origin.z, gpu_ray.origin[2]),
-            ("dir.x", cpu_ray.dir.x, gpu_ray.dir[0]),
-            ("dir.y", cpu_ray.dir.y, gpu_ray.dir[1]),
-            ("dir.z", cpu_ray.dir.z, gpu_ray.dir[2]),
+        let components: [(&'static str, f32, f32, f32); 6] = [
+            (
+                "origin.x",
+                cpu_ray.origin.x,
+                gpu_ray.origin[0],
+                case.distance,
+            ),
+            (
+                "origin.y",
+                cpu_ray.origin.y,
+                gpu_ray.origin[1],
+                case.distance,
+            ),
+            (
+                "origin.z",
+                cpu_ray.origin.z,
+                gpu_ray.origin[2],
+                case.distance,
+            ),
+            ("dir.x", cpu_ray.dir.x, gpu_ray.dir[0], 1.0),
+            ("dir.y", cpu_ray.dir.y, gpu_ray.dir[1], 1.0),
+            ("dir.z", cpu_ray.dir.z, gpu_ray.dir[2], 1.0),
         ];
-        for (component, cpu, gpu) in components {
+        for (component, cpu, gpu, scale) in components {
             let ulp = ulp_distance(cpu, gpu);
-            if ulp > max_raw_ulp {
-                max_raw_ulp = ulp;
+            result.max_raw_ulp = result.max_raw_ulp.max(ulp);
+            let diff = (cpu - gpu).abs();
+            if diff.is_finite() {
+                if component.starts_with("dir") {
+                    result.max_abs_dir = result.max_abs_dir.max(diff);
+                } else if diff > result.max_abs_origin {
+                    result.max_abs_origin = diff;
+                    result.max_abs_origin_scale = scale;
+                }
+                result.max_tolerance_ratio = result
+                    .max_tolerance_ratio
+                    .max(diff / scale_tolerance(scale));
             }
-            if within_tolerance(cpu, gpu, CAMERA_RAY_ULP_BUDGET, CAMERA_RAY_ABS_FLOOR) {
+            if component_agrees(cpu, gpu, scale) {
                 if ulp > CAMERA_RAY_ULP_BUDGET {
-                    exempted_count += 1;
+                    result.exempted_count += 1;
                 } else {
-                    max_ulp = max_ulp.max(ulp);
+                    result.max_ulp = result.max_ulp.max(ulp);
                 }
             } else {
-                over_budget_count += 1;
-                if ulp > max_ulp {
-                    max_ulp = ulp;
-                    argmax = Some(CameraRayUlpArgmax {
+                result.over_budget_count += 1;
+                if ulp >= worst_failing_ulp {
+                    worst_failing_ulp = ulp;
+                    result.max_ulp = result.max_ulp.max(ulp);
+                    result.argmax = Some(CameraRayUlpArgmax {
                         case_index: idx,
                         case,
                         component,
@@ -485,15 +549,37 @@ pub fn run(ctx: &crate::renderer::gpu::GpuContext) -> CameraRayCheckResult {
             }
         }
     }
+    result
+}
 
-    CameraRayCheckResult {
-        total_cases: total,
-        budget: CAMERA_RAY_ULP_BUDGET,
-        abs_floor: CAMERA_RAY_ABS_FLOOR,
-        max_raw_ulp,
-        exempted_count,
-        max_ulp,
-        argmax,
-        over_budget_count,
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The camera cases include non-square frames (the aspect term), and the
+    /// tolerance is `CAMERA_RAY_ULP_BUDGET` ULP of the vector's own scale: a sine error of
+    /// 7e-7 times a distance of 8 passes, 4e-5 fails, a direction component 4e-6 off fails, and
+    /// the tolerance at the unit scale is exactly 64 ULP of 0.75.
+    #[test]
+    fn the_camera_check_has_non_square_cases_and_a_floor_that_leaves_the_budget_in_charge() {
+        let cases = build_cases();
+        assert!(cases.iter().any(|case| case.width > case.height));
+        assert!(cases.iter().any(|case| case.width < case.height));
+        // (a) origin at distance 8.
+        assert!(component_agrees(0.0, 7e-7, 8.0));
+        assert!(!component_agrees(0.0, 4e-5, 8.0));
+        // (b) at scale 1 a difference of 4e-6 fails.
+        assert!(!component_agrees(0.0, 4e-6, 1.0));
+        // (c) 64 ULP exactly at 0.75 for dir.
+        let ulp_at_three_quarters = 0.75_f32 - 0.75_f32.next_down();
+        assert_eq!(
+            scale_tolerance(1.0).to_bits(),
+            (f32::from(u16::try_from(CAMERA_RAY_ULP_BUDGET).expect("small"))
+                * ulp_at_three_quarters)
+                .to_bits()
+        );
+        // A value that is not finite on either side never agrees.
+        assert!(!component_agrees(f32::NAN, 0.0, 1.0));
+        assert!(!component_agrees(0.0, f32::INFINITY, 8.0));
     }
 }

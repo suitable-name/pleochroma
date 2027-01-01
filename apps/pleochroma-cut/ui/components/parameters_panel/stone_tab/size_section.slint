@@ -1,0 +1,68 @@
+// The size of the open design on the Stone tab: one girdle width, the design's own. Typing sets it
+// in the design (one undo step); the Preform tab's Girdle Width is the same value.
+
+import { Theme } from "../../../theme.slint";
+import { EditorModel } from "../../../models/editor.slint";
+import { GuideModel } from "../../../models/guide.slint";
+import { SettingLabel } from "../../settings_dialog/setting_label.slint";
+import { TypedField } from "../../typed_field.slint";
+
+export component SizeSection inherits VerticalLayout {
+    in property <bool> unlocked;
+    property <string> lock_reason: root.unlocked ? "" : GuideModel.locked_hint;
+
+    spacing: 4px;
+    HorizontalLayout {
+        spacing: 10px;
+        height: 32px;
+        SettingLabel {
+            width: 104px;
+            text: "Girdle Width";
+            hint: "The width of the stone across the girdle in millimeters, the short\nside of a long outline. A bigger stone is physically deeper in color\n(twice the width, twice the optical density); the built-in colors are\ntuned for about 7 mm. It is saved in the design, you can undo it, and\nit is the same value as the Girdle Width in the Preform tab. The width is\nmeasured along the design's own axes, so a design turned about its\nvertical axis reports its axis-aligned extent. You can type arithmetic,\nfor example 6.5+0.25. It applies on Enter or when you leave the field; blank clears it.";
+        }
+        width_field := TypedField {
+            width: 110px;
+            draft_id: "stone-width";
+            saved: EditorModel.design_girdle_diameter_text;
+            label: "Girdle Width in Millimeters";
+            hint: "The design's girdle width. It applies on Enter or when you leave the field.";
+            placeholder: "not set";
+            enabled: root.unlocked;
+            reason: root.lock_reason;
+        }
+        Text {
+            text: "mm";
+            font-size: 11px;
+            color: Theme.text-muted;
+            vertical-alignment: center;
+        }
+        Rectangle { horizontal-stretch: 1; }
+    }
+    if width_field.problem != "": Text {
+        text: width_field.problem;
+        font-size: 10px;
+        color: Theme.danger;
+        wrap: word-wrap;
+        accessible-role: AccessibleRole.text;
+    }
+    Text {
+        // The saved width is the design's own value (pushed from Rust), never the typed
+        // text, which the Preform tab can also hold unapplied.
+        text: width_field.unapplied
+            ? "Not applied yet: press Enter or leave the field."
+            : (EditorModel.design_girdle_diameter_text == ""
+                ? "Not set in the design: colors are shown for 7 mm. Type a width to set it."
+                : "Saved in the design: " + EditorModel.design_girdle_diameter_text + " mm. A larger stone looks deeper in color.");
+        font-size: 10px;
+        color: Theme.text-muted;
+        wrap: word-wrap;
+        accessible-role: AccessibleRole.text;
+    }
+    Text {
+        text: "The same value as Girdle Width in the Preform tab of the Tiers tab's inspector.";
+        font-size: 10px;
+        color: Theme.text-muted;
+        wrap: word-wrap;
+        accessible-role: AccessibleRole.text;
+    }
+}

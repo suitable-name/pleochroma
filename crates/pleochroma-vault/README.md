@@ -53,7 +53,7 @@ opened. Tables:
 | `custom_gem_materials` | User-defined materials (name, RI, dispersion, birefringence, absorption, crystal system/optical character, per-axis dispersion, specific gravity) |
 | `shape_vocabulary` | The canonical shape picker list (`name`, `sort_order`) — seeded from `DEFAULT_SHAPES`, see below |
 | `diagram_previews` | Cached preview renders, keyed by `entry_id` (survives a `diagram_details` re-sync), with a `params_fingerprint` naming what they were rendered with (`NULL` on rows that predate it); blob columns last |
-| `diagram_tilt_curves` | Cached tilt-performance curves plus 6 precomputed global-min/max columns, keyed by `entry_id`, with a `params_fingerprint` naming what the sweep was computed with (`NULL` on rows that predate it); blob columns last |
+| `diagram_tilt_curves` | Cached tilt-performance curves plus 6 precomputed global-min/max columns, keyed by `entry_id`, with a `params_fingerprint` naming what the sweep was computed with (`NULL` on rows that predate it) and `figure_model`, the number of the figure model of the curves (`NULL` for a row of an older model; see "Figure model of the tilt curves"); blob columns last |
 | `diagram_solid_extents` | Cached finished-solid extents (widths, length, height, volume) for the Rough Planner, keyed by `entry_id`, with the measurement `source` and an `extents_version`; cascade-deleted with the entry |
 | `diagram_solid_hull` | Cached finished-solid convex hull (packed little-endian `f32` vertex triples, BLOB last) for the Rough Planner, keyed by `entry_id`, with a `hull_version`; cascade-deleted with the entry |
 | `saved_rough_plans` | Saved Rough Planner plans: `name`, `created_at`/`updated_at`, and a versioned text `payload`; not tied to any entry |
@@ -68,9 +68,13 @@ opened. Tables:
 | `diagram_preview_axes` | The crystal axis a design's own file sets, for the cached-render fingerprints; cascade-deleted with the entry |
 | `diagram_surface_finish` / `diagram_edge_abrasion` | The surface finish of a tier (or single facets) and the edge abrasion a design's own file states, for the cached renders and the batch views; cascade-deleted with the entry |
 | `diagram_inclusion_effects` | The inclusion and play-of-color choice a design's own file states; cascade-deleted with the entry |
+| `library_meta` | Key/value facts of the library: its stable catalogue identity (a UUID written once, kept by every copy of the file) |
+| `library_repairs` | The names of the one-time data repairs this library has had (a repair that needs no row left to repair is recorded too, so the next open reads no design file) |
 | `ri_ranges` | The traced refractive-index range per design, with the `threshold_version`, a hash of the facet planes and the index it was traced at; cascade-deleted with the entry |
 | `render_jobs` | The desktop render queue: a frozen copy of what to render (`snapshot`), its state and progress, and `revision`, the count of edits (last, so a migrated table has the same columns). No foreign key: a job outlives its design |
-| `stone_pose_choice` / `material_zoning` / `render_job_zoning` | The cutter's stone choice of a saved rough plan (pose, free pose, lock, Reason), the resolved color zones of a material, and the zones of a render job. Plain keyed rows without foreign keys, so an older build opens the file unchanged |
+| `rough_colour` / `rough_colour_photo` | The fitted color of a saved rough plan (zoned absorption and fit report, keyed by `plan_id`) and the working-resolution photos it was fitted from (BLOB last). Plain keyed rows without foreign keys |
+| `stone_pose_choice` / `material_zoning` / `render_job_zoning` | The cutter's stone choice of a saved rough plan (pose, free pose, lock, Reason), the resolved color zones of a material, and the zones an older build kept for a render job (read and deleted, no longer written). Plain keyed rows without foreign keys, so an older build opens the file unchanged |
+| `best_color_plan` | The saved rough plans whose Stone Orientation is Best Color, keyed by `plan_id`. Plain keyed rows without foreign keys |
 | `material_pattern` / `color_pattern_presets` | The Color Pattern of a custom material and the saved pattern presets (application-owned JSON) |
 | `material_color_variants` | The color variants a cutter saved for a material (application-owned JSON) |
 
@@ -104,10 +108,28 @@ whenever a BLOB column is not behind every other column (a column added later by
 `ALTER TABLE ... ADD COLUMN` lands behind the BLOB, so a migration that adds a column to one of
 these tables runs before that rebuild and the table definition lists it before the BLOB).
 `diagram_previews` reaches its final order through the rebuilds that add `params_fingerprint`
-and the material provenance pair. SQLite reads a row's columns in physical storage
+and the material provenance pair. The same rebuild runs for a `diagram_tilt_curves` without
+`figure_model`. SQLite reads a row's columns in physical storage
 order, so a query that never touches a BLOB still pays to skip its bytes if it sits
 earlier — measured: a `diagram_details` text search took 40.9 ms with `diagram_image_data` at
 column 5 and 16.5 ms with it last.
+
+### Figure model of the tilt curves
+
+`diagram_tilt_curves.figure_model` says which figure model a row's curves belong to; the number
+for current curves is `model::tilt_curves::TILT_FIGURE_MODEL`. A library without the column
+gains it through `migrate_blob_columns_last`, which copies a stamp that is there and leaves
+`NULL` otherwise: nothing is inferred from the values or the times of a row. The same step
+installs the trigger `TILT_FIGURE_MODEL_TRIGGER_SQL`, which sets `figure_model` to `NULL`
+whenever `curves` is updated, so a program that writes the file without knowing the column
+leaves no stamp on its curves. `save_tilt_curves` stamps the row in a second statement of the
+same savepoint, only when the first one wrote it.
+
+A row counts as tilt curves only when its stamp is `TILT_FIGURE_MODEL`. The performance
+filters, their count of excluded designs, `get_tilt_curves`, `tilt_curves_match` and the scan
+for designs to sweep all take a row that is missing, `NULL` or of another number for a design
+without curves. A library that is opened read-only and has no column counts every row that way
+and still opens, lists and searches.
 
 ### Search indexes
 
@@ -115,8 +137,8 @@ column 5 and 16.5 ms with it last.
 rows whose `notes` are not empty, which the notes match's `a.notes <> ''` lets the planner use),
 `idx_diagram_tag_links_tag_id`, and `idx_attached_files_detail_id` back the library search
 predicate's notes/tag-chip/attachment lookups — see `SEARCH_INDEXES_SQL`'s own doc comment for
-why each exists. `create_tables_if_not_exist` and `migrate_search_indexes` run the same
-`CREATE INDEX IF NOT EXISTS` text, so a second open creates nothing. `idx_diagram_details_designer`
+why each exists. `create_tables_if_not_exist` is their one place (`CREATE INDEX IF NOT
+EXISTS`), so a second open creates nothing. `idx_diagram_details_designer`
 is dropped by `migrate_drop_unused_designer_index`, since nothing in this workspace calls the
 lookup it served.
 
@@ -129,38 +151,59 @@ ordered sequence of private migration methods on every open — `create_tables_i
 then (in order) `migrate_numeric_columns`, `migrate_source_id_column`,
 `migrate_proportions_columns`, `migrate_designer_and_attachment_columns`,
 `migrate_drop_unused_designer_index`, `migrate_crystal_optics_columns`,
-`migrate_per_axis_dispersion_column`, the six `migrate_custom_material_*` column migrations
-(specific gravity, color recipe, dispersion model, absorption bands, crystal axis, inclusions)
-and `migrate_custom_material_gem_data`, `migrate_custom_material_name_nocase`,
+`migrate_per_axis_dispersion_column`, `migrate_custom_material_specific_gravity`,
+`migrate_custom_material_color_recipe`, `migrate_custom_material_dispersion_model`,
+`migrate_custom_material_absorption_bands`, `migrate_custom_material_crystal_axis`,
+`migrate_custom_material_inclusions`, `migrate_custom_material_gem_data`,
+`migrate_custom_material_name_nocase`,
 `migrate_shape_vocabulary`, `migrate_ignored_column`, `migrate_diagram_entries_timestamps`,
-`migrate_diagram_entries_provenance`, `migrate_diagram_previews_table`,
+`migrate_diagram_entries_provenance`, `migrate_stored_design_files` (stores embedded
+attachments and images in their own rows or columns and removes the duplicate payloads
+from readable design files), `migrate_diagram_previews_table`,
 `migrate_diagram_tilt_curves_table`, `migrate_preview_material_provenance`,
-`migrate_diagram_solid_extents_table`, `migrate_diagram_solid_hull_table`,
-`migrate_saved_rough_plans_table`, `migrate_planner_exclusion_table`,
-`migrate_diagram_frosting_table`, `migrate_preview_axis_table`,
-`migrate_surface_finish_tables`, `migrate_inclusion_effects_table`,
-`migrate_design_variants_table`, `migrate_design_cut_progress_table`,
-`migrate_design_lighting_table`, `migrate_render_jobs_table` (which also runs
+`migrate_saved_rough_plans_table`, `migrate_preview_axis_table`,
+`migrate_surface_finish_tables`, `migrate_inclusion_effects_table` (these three share
+`migrate_design_file_tables`: one transaction that creates whichever of the three side tables
+is missing and fills the new ones from the stored design files),
+`migrate_inclusion_effects_text` (rewrites the rows an older build stored in a different text
+form as the canonical `v1|` text, from the stored design files),
+`migrate_gear_twin_facets` (repairs finish and frosting rows that still match the old
+mapping of equivalent gear positions, preserving later edits),
+`migrate_render_jobs_table` (which also runs
 `add_render_job_revision`, gated on the column), `migrate_ri_ranges_table`,
-`migrate_zoning_tables`, `migrate_pattern_tables`, `migrate_color_variant_tables`,
+`migrate_zoning_tables` (which also runs `migrate_stone_choice_columns`, the nullable pose,
+lock and Reason columns of `stone_pose_choice`, each gated on `column_exists`), `migrate_pattern_tables`,
+`migrate_color_variant_tables`,
 `migrate_mirror_state_tombstone_column`, `migrate_prune_tilt_curve_aggregate_columns`,
 `migrate_concave_columns` (the four concave columns above, each gated on its own
 `column_exists`, one transaction; it precedes the rebuild so that the rebuild puts the
-columns ahead of the image BLOB in the same pass), `migrate_blob_columns_last`,
-`migrate_tag_tables` and finally `migrate_search_indexes` (see
+columns ahead of the image BLOB in the same pass), `migrate_import_identity_columns` (the
+`hand_edits` and `file_fields` columns of `diagram_entries`, `INTEGER NOT NULL DEFAULT 0`, each
+gated on its own `column_exists`, one transaction; it also precedes the rebuild),
+`migrate_catalogue_identity` (the `library_meta` table and the library's stable catalogue
+identity; a library that has its identity is not written to), `migrate_name_key_index` (the
+index over the local file name keys, rebuilt when it is missing or was made with another
+edition of the key), `migrate_derived_from_verified`
+(the nullable `derived_from_verified` column of `diagram_entries`), `migrate_material_override_hash`
+(the nullable `material_override_hash` column of `diagram_entries`),
+`migrate_blob_columns_last` (see
 `db/sqlite/migrations/mod.rs` and `db/sqlite/mod.rs` for the list in code and why the order
 matters). After them, the `library_writer` row is recorded. Most are
 self-gating: they check `PRAGMA table_info` for a column that would already exist if
 they had already run, and return immediately if so. On a brand-new database,
 `create_tables_if_not_exist` creates the base tables and every side table whose SQL
-text is shared with its migration (previews, tilt curves, the solid caches, saved plans,
-planner exclusions, frosting, per-design variants/progress/lighting, render jobs, RI ranges,
-tags and the search indexes) in its final shape, so each of those migrations is a no-op the
-very first time. The other side tables (crystal axis, surface finish, inclusion effects, the
+text is shared with a migration (previews, tilt curves, saved plans, render jobs, RI ranges)
+in its final shape, so each of those migrations is a no-op the very first time. It is also
+the only place of the tables that need no migration (the solid caches, planner exclusions,
+frosting, per-design variants/progress/lighting, tags) and of the search indexes: a library
+that lacks one gets it there, on the same open. The other side tables (crystal axis, surface finish, inclusion effects, the
 zoning, pattern and color-variant tables) exist only because their own migration creates
 them, on a fresh database and an old one alike. On an older database file, each migration
 actually runs its `ALTER TABLE`/backfill exactly once.
 Which migrations are transactional:
+
+- Each of the stored-file and gear-twin repairs commits its changes and its completion
+  record in `library_repairs` together. Later writable opens skip the completed repair.
 
 - One transaction each, so a crash partway through rolls back cleanly: the numeric
   retype plus `facets_count` split (`migrate_numeric_columns`), the table rebuild
@@ -175,18 +218,14 @@ Which migrations are transactional:
   migrations (`source_id`, `ignored`, per-axis dispersion, specific gravity,
   provenance).
 - Idempotent but not wrapped in a transaction: the `CREATE TABLE IF NOT EXISTS`
-  migrations for the side tables (previews, tilt curves, solid extents, solid hull,
-  saved plans, planner exclusions, the per-design variants/progress/lighting tables, tags),
-  `migrate_search_indexes` and
+  migrations for the side tables (previews, tilt curves, saved plans),
   `migrate_drop_unused_designer_index` (`CREATE/DROP INDEX IF EXISTS`), and
   `migrate_shape_vocabulary` (creates the table when it is missing, then seeds the names
   it lacks in one transaction, and writes nothing when none is missing) — see
   "Shape vocabulary" below.
 
-`migrate_planner_exclusion_table` creates `diagram_planner_exclusions` for a database that
-predates it, from the same SQL constant `create_tables_if_not_exist` uses for a fresh one.
-It runs right after `migrate_saved_rough_plans_table`, adds no column to an existing table,
-and leaves every pre-existing design unexcluded.
+`diagram_planner_exclusions` has no migration: `create_tables_if_not_exist` creates it on every
+open, adds no column to an existing table, and leaves every pre-existing design unexcluded.
 
 The numeric retype turns text that does not begin with a number (`'n/a'`, `'?'`, empty)
 into `NULL` rather than a fabricated `0`; text that does begin with one (`'96 index'`)
@@ -352,8 +391,9 @@ dynamic, parameterized SQL query: free-text `LIKE` match against title/designer/
 design-id/notes, optional exact shape/gear equality, and the numeric range bounds
 below — the query is capped at `SEARCH_RESULT_CAP` rows. `shape_filter` and `gear_filter`
 are `Option<&str>`: `None` is "no filter". A front end that holds the text of a choice
-(where the empty text and the literal "All" mean no filter) passes `filter_text(text)`, the
-one function that maps them to `None`. Everything but the tilt-performance
+(where blank text and the literal "All", after trimming, mean no filter) passes
+`filter_text(text)`, the one function that maps them to `None` and trims every other text.
+Everything but the tilt-performance
 filters is decided in that one query; a performance filter is narrowed in SQL (the
 precomputed global min/max columns) and then decided per design in Rust from the stored
 curves, which is why a search with performance filters pages through the query until a page
@@ -409,6 +449,10 @@ preview scan) that only wants to know what's already on file.
 
 ## Narrow metadata edits (`update_diagram_metadata`)
 
+`Database::apply_metadata_patch(conn, entry_id, &MetadataPatch)` changes single fields inside a
+transaction of the caller; `update_diagram_metadata` uses it too, so the marks of a hand edit are
+set in one place.
+
 ```rust
 pub struct MetadataUpdate {
     pub designer_info: Option<String>,
@@ -440,8 +484,8 @@ imported design that means erasing the very proportions its own import step meas
 
 `update_diagram_metadata` is the real fix for editing metadata a user might legitimately
 hand-correct (title, designer, shape, refractive index, index gear, facet count,
-symmetry order, mirror symmetry, and the proportion ratios): one `UPDATE` naming exactly
-`MetadataUpdate`'s fields (plus `facets`/`girdle_facets`, kept in sync with
+symmetry order, mirror symmetry, and the proportion ratios): it writes only those fields of
+`MetadataUpdate` whose stored value differs (plus `facets`/`girdle_facets`, kept in sync with
 `facets_count` as a deterministic re-parse of the same string — not the geometry
 recomputation this crate otherwise never does) and nothing else. Every other
 `diagram_details` column, and `angle_settings`/`attached_files` in their entirety, are
@@ -465,8 +509,9 @@ the `.asc` import) all use it.
 The tilt curves of a design are computed from its angle table, so `save_diagram_detail` deletes
 them in the same transaction when the table it stores differs from the one it replaces (a change
 of the notes alone keeps them). The other caches keyed by the entry (preview images, solid
-extents and hull) are removed by `Database::invalidate_design_caches`, which the caller runs
-after a geometry change.
+extents and hull) are removed in the same transaction by the writers that replace a design:
+`Database::store_import` (an import that brings another design) and
+`Database::save_design_with_frosting` (a sync over a url that existed).
 
 `save_diagram_entry` is a `url`-keyed upsert: a different design saved under a taken
 `url` lands on the owner's row and renames it, and the detail save then replaces that
@@ -505,8 +550,9 @@ field, not as something this crate ever dereferences.
 cargo test -p pleochroma-vault
 ```
 
-No `tests/` directory — everything is inline `#[cfg(test)]` coverage, concentrated
-in `db/sqlite/` (schema creation; the main migrations' correctness *and* idempotency
+Almost all coverage is inline `#[cfg(test)]` code, concentrated in `db/sqlite/`, plus the
+integration targets in `tests/` (the source rules, the doc facts that compare this README with
+the code, and `model_api.rs`). The inline tests cover schema creation; the main migrations' correctness *and* idempotency
 across two opens, using hand-seeded "pre-migration" fixture schemas, a comparison of a
 fresh schema with a migrated one, and the orphan-row, rollback and half-applied cases of the
 rebuilds; the writer generation and the read connections; entry/detail
@@ -514,6 +560,7 @@ save-and-search round trips; custom-material CRUD; `update_diagram_metadata` pro
 outside `MetadataUpdate` — including every field `FullDiagramRecord` can't even see —
 byte-for-byte unchanged), plus `local/` (`import_asc`/`reconstruct_asc_schedule_checked`), and `model/facets.rs` (parsing a packed `"55+6"`-style
 facet-count string). Most tests open their own temporary SQLite file in the operating
-system's temp folder (a failed assertion leaves it there), and some use `:memory:`; none of
+system's temp folder (a guard removes it, and its WAL files, when the test ends, after a failed
+assertion too), and some use `:memory:`; none of
 them touch the real `facet_diagrams.sqlite` working database that lives at the
 workspace root.

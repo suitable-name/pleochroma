@@ -3,7 +3,8 @@
 //! Loading certs/keys from PEM, building `rustls` configs against a private CA, and the
 //! client-certificate fingerprint allowlist that stands in for revocation. Pinned to
 //! TLS 1.3 -- `rustls`'s `tls12` feature is left disabled entirely, not merely
-//! unconfigured at runtime.
+//! unconfigured at runtime. The crypto provider is aws-lc-rs ([`crypto_provider`]), chosen for
+//! the post-quantum hybrid key exchange X25519MLKEM768.
 //!
 //! **Socket-free**: every function here takes bytes/paths in and returns a
 //! `rustls::ServerConfig`/`rustls::ClientConfig`/fingerprint out, none of it touching a
@@ -49,11 +50,26 @@ mod config_tests;
 #[cfg(feature = "pairing")]
 mod fixed_name;
 mod key_file;
-#[cfg(test)]
-pub(crate) mod test_pki;
+mod system_tools;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_pki;
 
-pub use allowlist::{Allowlist, AllowlistEntry, append_to_allowlist, sanitize_allowlist_label};
+pub use allowlist::{
+    Allowlist, AllowlistEntry, MAX_LABEL_BYTES, append_to_allowlist, append_to_allowlist_until,
+    sanitize_allowlist_label,
+};
 pub use key_file::write_private_key_pem;
+
+/// The one `rustls` crypto provider of this workspace: aws-lc-rs, with the post-quantum
+/// hybrid key exchange X25519MLKEM768 first (`prefer-post-quantum`).
+///
+/// Every config builder passes it explicitly. The workspace's `ureq` pulls in `rustls`'s
+/// `ring` feature too, and with both providers compiled in `rustls` cannot pick a process
+/// default by itself.
+#[must_use]
+pub fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+}
 
 /// The fixed DNS name every coordinator certificate carries, whatever addresses it has.
 ///
@@ -236,11 +252,15 @@ pub fn server_config(
     cert_chain: Vec<CertificateDer<'static>>,
     key: PrivateKeyDer<'static>,
 ) -> Result<Arc<rustls::ServerConfig>, TlsError> {
-    let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(ca))
-        .build()
-        .map_err(|e| TlsError::Rustls(rustls::Error::General(e.to_string())))?;
+    let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+        Arc::new(ca),
+        crypto_provider(),
+    )
+    .build()
+    .map_err(|e| TlsError::Rustls(rustls::Error::General(e.to_string())))?;
 
-    let config = rustls::ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+    let config = rustls::ServerConfig::builder_with_provider(crypto_provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_client_cert_verifier(verifier)
         .with_single_cert(cert_chain, key)?;
 
@@ -262,7 +282,8 @@ pub fn client_config(
     cert_chain: Vec<CertificateDer<'static>>,
     key: PrivateKeyDer<'static>,
 ) -> Result<Arc<rustls::ClientConfig>, TlsError> {
-    let config = rustls::ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+    let config = rustls::ClientConfig::builder_with_provider(crypto_provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_root_certificates(ca)
         .with_client_auth_cert(cert_chain, key)?;
 
@@ -289,7 +310,8 @@ pub fn client_config_fixed_name(
     key: PrivateKeyDer<'static>,
 ) -> Result<Arc<rustls::ClientConfig>, TlsError> {
     let verifier = Arc::new(fixed_name::FixedNameVerifier::new(ca)?);
-    let config = rustls::ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+    let config = rustls::ClientConfig::builder_with_provider(crypto_provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])?
         .dangerous()
         .with_custom_certificate_verifier(verifier)
         .with_client_auth_cert(cert_chain, key)?;

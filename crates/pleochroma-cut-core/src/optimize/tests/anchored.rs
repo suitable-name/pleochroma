@@ -9,6 +9,7 @@ use super::{
         space::{SearchSpace, measure_anchors},
     },
     fixtures::{imported_rbc, pinned_mast, rbc_445},
+    stand_ins::{imported, meet_derived, on_each},
 };
 use crate::design::{Design, mast_through, tier_hinges, tier_plane_ranges};
 use glam::DVec3;
@@ -79,6 +80,11 @@ fn first_plane(design: &Design, index: usize) -> (DVec3, f64) {
 
 #[test]
 fn the_fixture_gives_hinges_to_movable_tiers_only() {
+    // The stand-in: star, crown main, both breaks and pavilion main are movable; the table
+    // (0), the girdle (4) and the culet (7) are not.
+    let movable: Vec<usize> = hinge_points(&imported()).into_keys().collect();
+    assert_eq!(movable, [1, 2, 3, 5, 6]);
+
     let Some(design) = imported_rbc() else {
         return;
     };
@@ -96,15 +102,16 @@ fn the_fixture_gives_hinges_to_movable_tiers_only() {
 }
 
 /// With the angle left alone, a hinge that sits on the facet gives back the mast the
-/// facet already has: the convention (side, azimuth, gear reference angle) matches the
+/// facet already has: the convention (side, azimuth, gear index offset) matches the
 /// planes the solid is really built from.
 #[test]
 fn a_hinge_on_the_plane_gives_back_the_tiers_own_mast() {
-    let Some(design) = imported_rbc() else {
-        return;
-    };
-    let options = anchored_options(&design);
-    let (space, free) = space_for(&design, &options);
+    on_each(imported(), imported_rbc(), check_hinge_gives_own_mast);
+}
+
+fn check_hinge_gives_own_mast(design: &Design) {
+    let options = anchored_options(design);
+    let (space, free) = space_for(design, &options);
     assert_ne!(free.len(), 0);
     for index in free {
         let mut rewritten = design.clone();
@@ -113,7 +120,7 @@ fn a_hinge_on_the_plane_gives_back_the_tiers_own_mast() {
             "tier {index}: the hinge must give a usable mast"
         );
         let mast = pinned_mast(&rewritten, index).abs();
-        let expected = pinned_mast(&design, index).abs();
+        let expected = pinned_mast(design, index).abs();
         assert!(
             (mast - expected).abs() < 1e-5,
             "tier {index}: hinge mast {mast} differs from the tier's mast {expected}"
@@ -125,11 +132,12 @@ fn a_hinge_on_the_plane_gives_back_the_tiers_own_mast() {
 /// azimuth that `design::tier_hinges` reports for that tier.
 #[test]
 fn the_anchored_mast_is_the_retarget_hinge_mast() {
-    let Some(design) = imported_rbc() else {
-        return;
-    };
+    on_each(imported(), imported_rbc(), check_retarget_hinge_mast);
+}
+
+fn check_retarget_hinge_mast(design: &Design) {
     let solved = design.solve().expect("fixture must solve");
-    let hinges = tier_hinges(&design, &solved);
+    let hinges = tier_hinges(design, &solved);
     let (index, hinge) = hinges
         .iter()
         .find(|(index, _)| candidate::angle_is_variable(design.tiers[**index].angle_deg))
@@ -140,7 +148,7 @@ fn the_anchored_mast_is_the_retarget_hinge_mast() {
         ..OptimizeOptions::default()
     };
     options.anchor_hinges.insert(index, hinge.point);
-    let (space, free) = space_for(&design, &options);
+    let (space, free) = space_for(design, &options);
     assert_eq!(free, vec![index]);
 
     // A smaller magnitude on the tier's own side is a turn.
@@ -156,7 +164,7 @@ fn the_anchored_mast_is_the_retarget_hinge_mast() {
         pinned_mast(&turned, index)
     );
     assert!(
-        (expected - pinned_mast(&design, index).abs()).abs() > 1e-4,
+        (expected - pinned_mast(design, index).abs()).abs() > 1e-4,
         "turning 1.5 degrees must move the mast"
     );
 }
@@ -165,16 +173,17 @@ fn the_anchored_mast_is_the_retarget_hinge_mast() {
 /// through the hinge, with the mast moved to make it so.
 #[test]
 fn turning_an_anchored_tier_keeps_its_first_facet_on_the_hinge() {
-    let Some(design) = imported_rbc() else {
-        return;
-    };
-    let options = anchored_options(&design);
-    let (space, free) = space_for(&design, &options);
+    on_each(imported(), imported_rbc(), check_turn_keeps_hinge);
+}
+
+fn check_turn_keeps_hinge(design: &Design) {
+    let options = anchored_options(design);
+    let (space, free) = space_for(design, &options);
     assert_ne!(free.len(), 0);
 
     for &index in &free {
         let hinge = options.anchor_hinges[&index];
-        let original_mast = pinned_mast(&design, index);
+        let original_mast = pinned_mast(design, index);
         let turned_deg = design.tiers[index].angle_deg
             + if design.tiers[index].angle_deg > 0.0 {
                 -1.5
@@ -202,58 +211,86 @@ fn turning_an_anchored_tier_keeps_its_first_facet_on_the_hinge() {
 
 #[test]
 fn a_tier_without_a_hinge_keeps_its_mast_when_its_angle_is_written() {
-    let Some(design) = rbc_445() else {
-        return;
-    };
-    // Tier 8 is meet-derived and has no hinge: write_angle sets the angle and nothing
-    // else.
+    // The stand-in's star and RBC-445's tier 8 are meet-derived.
+    on_each(
+        (meet_derived(), 1, 17.5),
+        rbc_445().map(|design| (design, 8, 27.5)),
+        check_write_without_hinge,
+    );
+}
+
+/// A meet-derived tier without a hinge: `write_angle` sets the angle and nothing else.
+fn check_write_without_hinge((design, tier, angle_deg): &(Design, usize, f64)) {
+    let (tier, angle_deg) = (*tier, *angle_deg);
+    assert!(!matches!(
+        design.tiers[tier].constraint,
+        MeetConstraint::ScaleReference(_)
+    ));
+    assert_ne!(design.tiers[tier].angle_deg, angle_deg);
     let space = SearchSpace::default();
     let mut moved = design.clone();
-    assert!(space.write_angle(&mut moved, 8, 27.5));
-    assert_eq!(moved.tiers[8].angle_deg, 27.5);
-    assert_eq!(moved.tiers[8].constraint, design.tiers[8].constraint);
+    assert!(space.write_angle(&mut moved, tier, angle_deg));
+    assert_eq!(moved.tiers[tier].angle_deg, angle_deg);
+    assert_eq!(moved.tiers[tier].constraint, design.tiers[tier].constraint);
 }
 
 #[test]
 fn a_hinge_behind_the_plane_gives_no_mast() {
-    let Some(design) = imported_rbc() else {
-        return;
-    };
-    // Tier 7 is a crown tier: a point far below the girdle is behind its plane.
+    on_each(
+        (imported(), 2),
+        imported_rbc().map(|design| (design, 7)),
+        check_hinge_behind_plane,
+    );
+}
+
+/// For a crown tier, a point far below the girdle is behind its plane.
+fn check_hinge_behind_plane((design, tier): &(Design, usize)) {
+    let tier = *tier;
+    assert!(design.tiers[tier].angle_deg > 0.0, "a crown tier");
     let mut options = OptimizeOptions {
         vary_anchored: true,
         ..OptimizeOptions::default()
     };
-    options.anchor_hinges.insert(7, DVec3::new(0.0, -5.0, 0.0));
-    let (space, free) = space_for(&design, &options);
-    assert_eq!(free, vec![7]);
+    options
+        .anchor_hinges
+        .insert(tier, DVec3::new(0.0, -5.0, 0.0));
+    let (space, free) = space_for(design, &options);
+    assert_eq!(free, vec![tier]);
     let mut moved = design.clone();
-    assert!(!space.write_angle(&mut moved, 7, 30.0));
+    assert!(!space.write_angle(&mut moved, tier, 30.0));
 
     // A hinge that is not a finite point never frees the tier at all.
     options
         .anchor_hinges
-        .insert(7, DVec3::new(f64::NAN, 0.0, 0.0));
-    assert_eq!(free_tier_indices_with(&design, &options).len(), 0);
+        .insert(tier, DVec3::new(f64::NAN, 0.0, 0.0));
+    assert_eq!(free_tier_indices_with(design, &options).len(), 0);
 }
 
 #[test]
 fn a_cheater_offset_turns_the_normal_with_the_planes() {
-    let Some(mut design) = imported_rbc() else {
-        return;
-    };
-    design.cheater_offsets_deg.insert(0, 2.0);
+    on_each(
+        (imported(), 5),
+        imported_rbc().map(|design| (design, 0)),
+        check_cheater_offset,
+    );
+}
+
+/// `tier` is a pavilion main.
+fn check_cheater_offset((start, tier): &(Design, usize)) {
+    let tier = *tier;
+    let mut design = start.clone();
+    design.cheater_offsets_deg.insert(tier, 2.0);
     let options = anchored_options(&design);
     assert!(
-        options.anchor_hinges.contains_key(&0),
-        "tier 0 keeps a facet after a small turn"
+        options.anchor_hinges.contains_key(&tier),
+        "the tier keeps a facet after a small turn"
     );
     let (space, free) = space_for(&design, &options);
-    assert!(free.contains(&0));
+    assert!(free.contains(&tier));
     let mut rewritten = design.clone();
-    assert!(space.write_angle(&mut rewritten, 0, design.tiers[0].angle_deg));
+    assert!(space.write_angle(&mut rewritten, tier, design.tiers[tier].angle_deg));
     assert!(
-        (pinned_mast(&rewritten, 0).abs() - pinned_mast(&design, 0).abs()).abs() < 1e-5,
+        (pinned_mast(&rewritten, tier).abs() - pinned_mast(&design, tier).abs()).abs() < 1e-5,
         "the hinge of a rotated facet must give the facet's own mast back"
     );
 }
@@ -262,16 +299,22 @@ fn a_cheater_offset_turns_the_normal_with_the_planes() {
 
 #[test]
 fn select_candidate_directions_recomputes_the_mast_of_an_anchored_tier() {
-    let Some(design) = imported_rbc() else {
-        return;
-    };
-    let options = anchored_options(&design);
-    let (space, _free) = space_for(&design, &options);
-    let index = 0;
+    on_each(
+        (imported(), 5),
+        imported_rbc().map(|design| (design, 0)),
+        check_directions_recompute_mast,
+    );
+}
+
+fn check_directions_recompute_mast((design, index): &(Design, usize)) {
+    let index = *index;
+    let options = anchored_options(design);
+    let (space, free) = space_for(design, &options);
+    assert!(free.contains(&index), "the tier is an anchored variable");
     let original_deg = design.tiers[index].angle_deg;
 
     let survivors =
-        candidate::select_candidate_directions(&design, index, original_deg, 1.0, &space);
+        candidate::select_candidate_directions(design, index, original_deg, 1.0, &space);
     assert_eq!(survivors.len(), 2, "a one degree step is safe both ways");
     let hinge = options.anchor_hinges[&index];
     for (deg, candidate_design) in &survivors {
@@ -279,7 +322,7 @@ fn select_candidate_directions_recomputes_the_mast_of_an_anchored_tier() {
         let (normal, offset) = first_plane(candidate_design, index);
         assert!((normal.dot(hinge) - offset).abs() < 1e-5);
         assert!(
-            (pinned_mast(candidate_design, index) - pinned_mast(&design, index)).abs() > 1e-4,
+            (pinned_mast(candidate_design, index) - pinned_mast(design, index)).abs() > 1e-4,
             "the mast must follow the angle"
         );
     }
@@ -287,19 +330,25 @@ fn select_candidate_directions_recomputes_the_mast_of_an_anchored_tier() {
 
 #[test]
 fn build_free_angle_candidate_moves_masts_with_angles_and_leaves_other_tiers_alone() {
-    let Some(design) = imported_rbc() else {
-        return;
-    };
-    let mut options = anchored_options(&design);
+    // A crown and a pavilion tier: the two mains.
+    on_each(
+        (imported(), [2, 5]),
+        imported_rbc().map(|design| (design, [0, 8])),
+        check_built_candidate,
+    );
+}
+
+fn check_built_candidate((design, pair): &(Design, [usize; 2])) {
+    let mut options = anchored_options(design);
     options
         .anchor_hinges
-        .retain(|index, _| *index == 0 || *index == 8);
-    let (space, free) = space_for(&design, &options);
-    assert_eq!(free, vec![0, 8]);
+        .retain(|index, _| pair.contains(index));
+    let (space, free) = space_for(design, &options);
+    assert_eq!(free, pair);
     let reference: Vec<f64> = free.iter().map(|&i| design.tiers[i].angle_deg).collect();
     let angles: Vec<f64> = reference.iter().map(|&a| a + 0.5).collect();
-    // Tier 0 is a pavilion tier (negative), tier 8 a crown tier: +0.5 stays on each side.
-    let built = candidate::build_free_angle_candidate(&design, &free, &reference, &angles, &space)
+    // One tier is a pavilion tier (negative), one a crown tier: +0.5 stays on each side.
+    let built = candidate::build_free_angle_candidate(design, &free, &reference, &angles, &space)
         .expect("a half degree nudge is safe");
     for (index, tier) in design.tiers.iter().enumerate() {
         if free.contains(&index) {
@@ -320,40 +369,53 @@ fn bounded_space(tier: usize, low: f64, high: f64) -> SearchSpace {
 
 #[test]
 fn a_step_that_overshoots_the_bounds_is_clamped_to_the_edge() {
-    let Some(design) = rbc_445() else {
-        return;
-    };
-    // Tier 8 ("B") sits at 29.0; +/-2 would reach 31.0 and 27.0, outside (28.5, 29.5).
-    let space = bounded_space(8, 28.5, 29.5);
-    let survivors = candidate::select_candidate_directions(&design, 8, 29.0, 2.0, &space);
-    let mut degs: Vec<f64> = survivors.iter().map(|(deg, _)| *deg).collect();
-    degs.sort_by(f64::total_cmp);
-    assert_eq!(degs, vec![28.5, 29.5]);
+    on_clamp_cases(|design, tier, angle| {
+        // +/-2 would leave the range of half a degree either side.
+        let (low, high) = (angle - 0.5, angle + 0.5);
+        let mut degs = clamped_steps(design, tier, angle, (low, high));
+        degs.sort_by(f64::total_cmp);
+        assert_eq!(degs, vec![low, high]);
+    });
+}
+
+/// A crown tier and its angle: the stand-in's upper girdle, RBC-445's tier 8 ("B").
+fn on_clamp_cases(check: impl Fn(&Design, usize, f64)) {
+    on_each(
+        (meet_derived(), 3, 41.0),
+        rbc_445().map(|design| (design, 8, 29.0)),
+        |(design, tier, angle)| {
+            assert_eq!(design.tiers[*tier].angle_deg, *angle);
+            check(design, *tier, *angle);
+        },
+    );
+}
+
+/// The angles a step of 2 degrees either way proposes for `tier` inside `bounds`.
+fn clamped_steps(design: &Design, tier: usize, angle: f64, bounds: (f64, f64)) -> Vec<f64> {
+    let space = bounded_space(tier, bounds.0, bounds.1);
+    candidate::select_candidate_directions(design, tier, angle, 2.0, &space)
+        .iter()
+        .map(|(deg, _)| *deg)
+        .collect()
 }
 
 #[test]
 fn a_step_that_clamps_back_onto_the_tier_is_dropped() {
-    let Some(design) = rbc_445() else {
-        return;
-    };
-    // The lower bound IS the current angle: the minus step clamps to where the tier
-    // already is, so only the plus step is a move.
-    let space = bounded_space(8, 29.0, 31.0);
-    let survivors = candidate::select_candidate_directions(&design, 8, 29.0, 2.0, &space);
-    let degs: Vec<f64> = survivors.iter().map(|(deg, _)| *deg).collect();
-    assert_eq!(degs, vec![31.0]);
+    on_clamp_cases(|design, tier, angle| {
+        // The lower bound IS the current angle: the minus step clamps to where the tier
+        // already is, so only the plus step is a move.
+        let degs = clamped_steps(design, tier, angle, (angle, angle + 2.0));
+        assert_eq!(degs, vec![angle + 2.0]);
+    });
 }
 
 #[test]
 fn two_steps_that_clamp_to_the_same_angle_are_one_candidate() {
-    let Some(design) = rbc_445() else {
-        return;
-    };
-    // The tier is below the allowed range: both steps clamp to its lower edge.
-    let space = bounded_space(8, 33.0, 35.0);
-    let survivors = candidate::select_candidate_directions(&design, 8, 29.0, 2.0, &space);
-    let degs: Vec<f64> = survivors.iter().map(|(deg, _)| *deg).collect();
-    assert_eq!(degs, vec![33.0]);
+    on_clamp_cases(|design, tier, angle| {
+        // The tier is below the allowed range: both steps clamp to its lower edge.
+        let degs = clamped_steps(design, tier, angle, (angle + 4.0, angle + 6.0));
+        assert_eq!(degs, vec![angle + 4.0]);
+    });
 }
 
 #[test]
@@ -368,30 +430,68 @@ fn reversed_or_non_finite_bounds_are_read_sensibly() {
 
 #[test]
 fn a_polish_point_outside_the_bounds_is_rejected_not_clamped() {
-    let Some(design) = rbc_445() else {
-        return;
+    let stand_in = PolishCase {
+        design: meet_derived(),
+        free: [1, 3],
+        reference: [15.0, 41.0],
+        bounds: (40.8, 41.2),
+        inside: [15.2, 41.1],
+        outside: [15.2, 41.3],
     };
-    let free = vec![8, 9];
-    let mut options = OptimizeOptions::default();
-    options.angle_bounds.insert(9, (27.9, 28.3));
-    let space = SearchSpace::new(&options, BTreeMap::new());
-    let reference = vec![29.0, 28.1];
+    let library = rbc_445().map(|design| PolishCase {
+        design,
+        free: [8, 9],
+        reference: [29.0, 28.1],
+        bounds: (27.9, 28.3),
+        inside: [29.2, 28.2],
+        outside: [29.2, 28.4],
+    });
+    on_each(stand_in, library, check_polish_bounds);
+}
 
-    let inside =
-        candidate::build_free_angle_candidate(&design, &free, &reference, &[29.2, 28.2], &space);
-    assert!(inside.is_some());
-    let outside =
-        candidate::build_free_angle_candidate(&design, &free, &reference, &[29.2, 28.4], &space);
-    assert!(outside.is_none(), "28.4 is past tier 9's upper bound");
+/// Two free tiers at `reference`, the second one bounded.
+struct PolishCase {
+    design: Design,
+    free: [usize; 2],
+    reference: [f64; 2],
+    bounds: (f64, f64),
+    inside: [f64; 2],
+    outside: [f64; 2],
+}
+
+fn check_polish_bounds(case: &PolishCase) {
+    assert_eq!(
+        case.free.map(|tier| case.design.tiers[tier].angle_deg),
+        case.reference
+    );
+    let mut options = OptimizeOptions::default();
+    options.angle_bounds.insert(case.free[1], case.bounds);
+    let space = SearchSpace::new(&options, BTreeMap::new());
+    let build = |angles: &[f64]| {
+        candidate::build_free_angle_candidate(
+            &case.design,
+            &case.free,
+            &case.reference,
+            angles,
+            &space,
+        )
+    };
+    assert!(build(&case.inside).is_some());
+    assert!(
+        build(&case.outside).is_none(),
+        "past the second tier's upper bound"
+    );
 }
 
 /// The solver reads a pinned depth by its magnitude, so a depth stored with a negative sign
 /// is the same depth and the projection of the unchanged design still succeeds.
 #[test]
 fn a_pinned_depth_stored_with_a_negative_sign_still_projects() {
-    let Some(mut design) = imported_rbc() else {
-        return;
-    };
+    on_each(imported(), imported_rbc(), check_negative_depth);
+}
+
+fn check_negative_depth(start: &Design) {
+    let mut design = start.clone();
     let options = anchored_options(&design);
     let movable = *free_tier_indices_with(&design, &options)
         .first()
@@ -408,8 +508,37 @@ fn a_pinned_depth_stored_with_a_negative_sign_still_projects() {
     );
 }
 
-/// A tier is never stepped onto the angle that freezes it: the safe test and the variable
-/// test share the bound.
+/// A free tier whose start angle lies outside its own range would fail every projection
+/// of the unchanged design; the request is made usable first (the range widened to hold the
+/// start), after which the unchanged design projects.
+#[test]
+fn a_start_angle_outside_its_range_still_projects_once_the_request_is_made_usable() {
+    on_each(imported(), imported_rbc(), check_start_outside_range);
+}
+
+fn check_start_outside_range(design: &Design) {
+    let mut options = anchored_options(design);
+    let movable = *free_tier_indices_with(design, &options)
+        .first()
+        .expect("the fixture has a movable tier");
+    let start = design.tiers[movable].angle_deg;
+    options
+        .angle_bounds
+        .insert(movable, (start + 1.0, start + 2.0));
+
+    let usable = options.sanitised_for(design);
+    assert_eq!(usable.angle_bounds[&movable], (start, start + 2.0));
+    let projected = super::super::project_preserved_design(design, design, &usable, None)
+        .expect("the unchanged design projects once the range holds its start angle");
+    assert_eq!(
+        projected.tiers[movable].angle_deg.to_bits(),
+        start.to_bits(),
+        "the unchanged tier keeps its angle"
+    );
+}
+
+/// A tier is never stepped onto the angle that freezes it (89.5): the safe test and the
+/// variable test share the bound.
 #[test]
 fn the_safe_angle_and_the_variable_angle_share_the_vertical_bound() {
     let bound = candidate::MAX_SAFE_CANDIDATE_ANGLE_DEG;

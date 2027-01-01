@@ -276,10 +276,6 @@ pub enum Stage {
 /// `with_self_check` is whether the run ends with the test render (the compile then stops
 /// short of the top of the bar to leave room for it).
 #[must_use]
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "a kernel count of at most a few dozen is exact in f32"
-)]
 pub fn progress(stage: Stage, with_self_check: bool) -> f32 {
     const ADAPTER: f32 = 0.05;
     const LIMITS: f32 = 0.30;

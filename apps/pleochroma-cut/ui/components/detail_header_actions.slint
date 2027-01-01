@@ -1,0 +1,225 @@
+import { DiagramDetailData } from "../types.slint";
+import { Theme } from "../theme.slint";
+import { PopupPlace } from "../models/popup_place.slint";
+import { BuildDesignModel } from "../models/build_design.slint";
+import { GuideModel } from "../models/guide.slint";
+import { LibraryModel } from "../models/library.slint";
+import { KitPress } from "@pleochroma-kit/components/kit/press.slint";
+import { KitIcons } from "kit/icons.slint";
+import { KitMenu, KitMenuItem, KitMenuRule } from "@pleochroma-kit/components/kit/menu.slint";
+
+// One icon button of the header. Square by default; `flat` drops the fill and the border (the
+// chevron and the pencils). Never smaller than 20 px each way.
+export component HeaderAction inherits Rectangle {
+    in property <image> icon;
+    // What a screen reader calls it.
+    in property <string> label;
+    // One plain sentence: what pressing it does. Tooltip and screen-reader description.
+    in property <string> hint;
+    in property <bool> enabled: true;
+    // Why the button is greyed out, one sentence with its full stop.
+    in property <string> reason;
+    // Whether Tab stops here.
+    in property <bool> reachable: true;
+    // Takes the keyboard when it is created.
+    in property <bool> grab;
+    // Whether it has the keyboard.
+    out property <bool> held: act_touch.held;
+    in property <bool> flat: false;
+    in property <length> size: 28px;
+    in property <length> glyph: 12px;
+    in property <color> ink: Theme.text-secondary;
+    // The panel this button opens or closes (the header's collapse chevron).
+    in property <bool> expandable: false;
+    in property <bool> expanded: false;
+    callback clicked();
+
+    width: root.size;
+    height: root.size;
+    border-radius: root.flat ? 4px : Theme.radius-sm;
+    opacity: root.enabled ? 1.0 : 0.5;
+    background: root.flat
+        ? (act_touch.has_hover ? Theme.bg-elevated : transparent)
+        : (act_touch.has_hover ? Theme.bg-elevated : Theme.bg-input);
+    border-width: act_touch.held ? 2px : (root.flat ? 0px : 1px);
+    border-color: act_touch.held ? Theme.accent-cyan-hover : Theme.border-subtle;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-description: act_touch.said;
+    accessible-enabled: root.enabled;
+    accessible-expandable: root.expandable;
+    accessible-expanded: root.expanded;
+    accessible-action-default => {
+        if root.enabled {
+            root.clicked();
+        }
+    }
+
+    Image {
+        source: root.icon;
+        colorize: root.ink;
+        width: root.glyph;
+        height: root.glyph;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        image-fit: contain;
+    }
+    act_touch := KitPress {
+        enabled: root.enabled;
+        hint: root.hint;
+        reason: root.reason;
+        reachable: root.reachable;
+        grab: root.grab;
+        pressed => { root.clicked(); }
+    }
+}
+
+// The icon actions of the selected design, in the header's right cluster: Save (the original .asc,
+// always in view) and the "..." menu that holds the rest -- Open on the Web, Copy Link, Build This
+// Design, Edit Metadata, the Gem Cut Studio export and, last and apart, Delete. Instantiated TWICE by
+// `DetailHeaderView` (the one-line header and the full header) so the actions are defined once.
+// `with_metadata` adds the metadata editor, a modal of the window (both headers set it).
+//
+// Delete is never next to Save: it stands at the foot of the menu, below a rule. It closes the
+// menu, then Rust asks in a dialog (`gui::library::local::organize`).
+export component DetailActions inherits HorizontalLayout {
+    in property <DiagramDetailData> detail;
+    in property <bool> with_metadata: false;
+    callback open_url(string);
+    callback copy_url(string);
+    callback export_asc();
+    callback export_gcs();
+    callback edit_metadata();
+    callback delete_diagram();
+
+    // The entry that waits for the menu to close: an entry inside an `if` reaches this component
+    // only through the menu, which is gone once it has closed. "" for none.
+    property <string> picked;
+    function act_on_the_choice() {
+        let choice = root.picked;
+        root.picked = "";
+        if choice == "web" {
+            root.open_url(root.detail.url);
+        } else if choice == "link" {
+            root.copy_url(root.detail.url);
+        } else if choice == "metadata" {
+            root.edit_metadata();
+        } else if choice == "studio" {
+            root.export_gcs();
+        }
+    }
+
+    spacing: 4px;
+    alignment: end;
+
+    // This exports the design as the library holds it, without the changes in the editor.
+    // "Export Edited .asc" (`editor_command_bar/file_menu.slint`) is the other, unrelated export.
+    // The hint tells the two apart.
+    HeaderAction {
+        icon: @image-url("../icons/save.svg");
+        label: "Export .asc";
+        hint: "Save this design as an .asc file: the original from the library when it has one, else a file rebuilt from its cutting instructions. Edits in the editor are not in it.";
+        enabled: LibraryModel.asc_export_reason == "";
+        reason: LibraryModel.asc_export_reason;
+        clicked => { root.export_asc(); }
+    }
+
+    anchor := Rectangle {
+        // Read from the popup itself, so a framework dismissal (a click outside) can never leave
+        // the button reporting "expanded" while the menu is closed.
+        property <bool> menu_open: more_popup.is-open;
+        changed menu_open => { if !self.menu_open { root.act_on_the_choice(); } }
+        width: 28px;
+        height: 28px;
+
+        HeaderAction {
+            icon: @image-url("../icons/more.svg");
+            label: "More Actions";
+            hint: "Open on the web, copy the link, build this design as a lesson, edit its details, other exports, and delete.";
+            expandable: true;
+            expanded: anchor.menu_open;
+            clicked => { more_popup.show(); }
+        }
+
+        // The menu is a popup window, so it draws over the tab row and the rows below the header
+        // (a component cannot raise itself above its siblings). It closes on a press outside, on
+        // Escape and on a choice.
+        more_popup := PopupWindow {
+            // Right-aligned under the button: the cluster sits at the header's right end.
+            x: anchor.width - 252px;
+            y: PopupPlace.offset_y(anchor.absolute-position.y, anchor.height, self.height, 4px);
+            width: 252px;
+            height: PopupPlace.fit_height(anchor.absolute-position.y, anchor.height, list.wanted_height, 4px);
+            close-policy: PopupClosePolicy.close-on-click-outside;
+
+            list := KitMenu {
+                title: "Design Actions Menu";
+                close => { more_popup.close(); }
+
+                if root.detail.url != "" && !root.detail.is_local: KitMenuItem {
+                    icon: KitIcons.globe;
+                    ink: Theme.text-secondary;
+                    text: "Open on the Web";
+                    hint: "Open this design's page on the web, in your browser.";
+                    activated => { root.picked = "web"; more_popup.close(); }
+                }
+                if root.detail.url != "" && !root.detail.is_local: KitMenuItem {
+                    icon: KitIcons.copy;
+                    ink: Theme.text-secondary;
+                    text: "Copy Link";
+                    hint: "Copy the web address of this design to the clipboard.";
+                    activated => { root.picked = "link"; more_popup.close(); }
+                }
+                // "Build this design": turns this design into a step-by-step lesson that rebuilds it
+                // from an empty design, one tier at a time, and finishes by comparing the rebuild
+                // with the original (`BuildDesignModel`, Rust: `gui::editor::guide::build_design`).
+                // Works for local and remote designs.
+                KitMenuItem {
+                    icon: KitIcons.layers;
+                    ink: Theme.text-secondary;
+                    text: "Build This Design";
+                    hint: "A step-by-step lesson that rebuilds this design from an empty design, one tier at a time.";
+                    enabled: !BuildDesignModel.busy;
+                    activated => { more_popup.close(); BuildDesignModel.start_selected(); }
+                }
+                // Metadata editor: title, designer, shape, refractive index, index gear, facet count,
+                // symmetry order, mirror symmetry and the proportion ratios, everything the inline
+                // pencils do not cover. Local designs only (see `setup_save_metadata_callback` in
+                // `gui::library::detail::metadata`).
+                if root.with_metadata && root.detail.is_local: KitMenuItem {
+                    icon: KitIcons.info;
+                    ink: Theme.text-secondary;
+                    text: "Edit Metadata";
+                    hint: "Edit the title, designer, shape, refractive index, gear, facet count and proportions.";
+                    enabled: LibraryModel.edit_reason == "" && !LibraryModel.metadata_editor_opening;
+                    reason: LibraryModel.edit_reason;
+                    activated => { root.picked = "metadata"; more_popup.close(); }
+                }
+                // The library design's cutting instructions as a Gem Cut Studio file
+                // (`gui::library::local::export`). Advanced only.
+                if GuideModel.shows_advanced(): KitMenuItem {
+                    icon: KitIcons.save;
+                    ink: Theme.text-secondary;
+                    text: "Export Gem Cut Studio File";
+                    label: "Export Gem Cut Studio File";
+                    hint: "Save the cutting instructions as a Gem Cut Studio (.gcs) file.";
+                    enabled: LibraryModel.gcs_export_reason == "";
+                    reason: LibraryModel.gcs_export_reason;
+                    activated => { root.picked = "studio"; more_popup.close(); }
+                }
+                KitMenuRule { }
+                KitMenuItem {
+                    icon: KitIcons.trash;
+                    text: "Delete This Design...";
+                    label: "Delete This Design";
+                    hint: "Delete this design. You are asked to confirm first.";
+                    enabled: LibraryModel.delete_reason == "";
+                    reason: LibraryModel.delete_reason;
+                    danger: true;
+                    activated => { more_popup.close(); root.delete_diagram(); }
+                }
+            }
+        }
+    }
+}
+

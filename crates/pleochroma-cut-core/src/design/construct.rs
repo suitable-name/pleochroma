@@ -6,16 +6,45 @@
 use super::{ConcaveFrame, ConstraintTier, Design, ScheduleMeta};
 use crate::{material::MaterialSelection, native::RiRangeChoice, preform::PreformSpec};
 use pleochroma::geometry::meet_solver::{
-    Block, MeetConstraint, classify_blocks, meet_tier_inputs_from_asc,
+    Block, MeetConstraint, MeetTierInput, classify_blocks, meet_tier_inputs_from_asc,
 };
-use pleochroma_formats::asc::AscSchedule;
+use pleochroma_formats::asc::{AscSchedule, AscTier};
 use std::collections::BTreeMap;
 
-/// Everything [`Design::fresh_from_spec`] needs to build a brand-new design.
+/// Gives each of crown, pavilion and girdle that has no [`MeetConstraint::ScaleReference`] tier
+/// one: the recorded mast of the block's first tier.
+///
+/// `inputs[i]` was read from `original[i]` and is of block `blocks[i]`, so the mast written is
+/// the one of the tier the input itself was read from, wherever that tier lies in the lists. The
+/// three lists are parallel: lists of different lengths are a programming error (caught by a
+/// `debug_assert_eq!`; in a release build the walk stops at the shortest list).
+pub(super) fn anchor_blocks(inputs: &mut [MeetTierInput], blocks: &[Block], original: &[AscTier]) {
+    debug_assert_eq!(inputs.len(), blocks.len(), "one block per input");
+    debug_assert_eq!(inputs.len(), original.len(), "one schedule tier per input");
+    for block in [Block::Crown, Block::Pavilion, Block::Girdle] {
+        let anchored = inputs
+            .iter()
+            .zip(blocks)
+            .any(|(t, &b)| b == block && matches!(t.constraint, MeetConstraint::ScaleReference(_)));
+        if anchored {
+            continue;
+        }
+        let first = inputs
+            .iter_mut()
+            .zip(blocks)
+            .zip(original)
+            .find(|((_, b), _)| **b == block);
+        if let Some(((input, _), tier)) = first {
+            input.constraint = MeetConstraint::ScaleReference(tier.mast);
+        }
+    }
+}
+
+/// Everything [`Design::try_fresh_from_spec`] needs to build a brand-new design.
 ///
 /// That is the index-gear, symmetry and mirror settings a real `.asc` file would open with, the
 /// starting material selection, and the preform to cut it from. The editor's "New" dialog fills one
-/// of these directly. [`Design::fresh`] takes positional parameters and cannot set a material.
+/// of these directly. [`Design::try_fresh`] takes positional parameters and cannot set a material.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FreshDesignSpec {
     /// Number of teeth on the index gear.
@@ -107,10 +136,18 @@ impl Design {
     /// material's `n_D` takes precedence.
     ///
     /// The values are taken as given. A gear of 0 teeth, a symmetry order of 0 or a size that
-    /// is not above zero builds a design that cannot be solved or saved;
-    /// [`Self::try_fresh_from_spec`] refuses them.
+    /// is not above zero builds a design that cannot be solved or saved, so this constructor
+    /// exists for tests only (this crate's tests and the `test-fixtures` feature);
+    /// [`Self::try_fresh_from_spec`] refuses such a spec and is what the editors call.
+    #[cfg(any(test, feature = "test-fixtures"))]
     #[must_use]
     pub fn fresh_from_spec(spec: FreshDesignSpec) -> Self {
+        Self::build_from_spec(spec)
+    }
+
+    /// The design of a spec that was checked ([`Self::try_fresh_from_spec`]) or is known to be
+    /// usable (a test fixture).
+    fn build_from_spec(spec: FreshDesignSpec) -> Self {
         Self {
             preform: spec.preform,
             meta: ScheduleMeta {
@@ -144,7 +181,7 @@ impl Design {
         }
     }
 
-    /// [`Self::fresh_from_spec`] after checking `spec` the way `Edit::SetSchedule` and the design
+    /// A brand-new design from `spec`, after checking `spec` the way `Edit::SetSchedule` and the design
     /// file reader check theirs.
     ///
     /// # Errors
@@ -163,10 +200,10 @@ impl Design {
         if !spec.preform.sizes_usable() {
             return Err(FreshDesignError::BadPreform);
         }
-        Ok(Self::fresh_from_spec(spec))
+        Ok(Self::build_from_spec(spec))
     }
 
-    /// [`Self::fresh`] after the checks of [`Self::try_fresh_from_spec`] and a check that
+    /// A brand-new design with the checks of [`Self::try_fresh_from_spec`] and a check that
     /// `refractive_index` is a finite number above zero.
     ///
     /// # Errors
@@ -197,10 +234,11 @@ impl Design {
     /// with. No tiers yet -- see [`Design::planes`] and `fresh_design_alone_is_closed`
     /// for why that's still a fully renderable solid, not an empty viewport.
     ///
-    /// A thin wrapper over [`Design::fresh_from_spec`] (`mirror` always `true`, no
-    /// material selection) kept for source compatibility; call
-    /// [`Design::fresh_from_spec`] directly to set either. The values are taken as given;
+    /// A thin wrapper over `Design::fresh_from_spec` (`mirror` always `true`, no
+    /// material selection). The values are taken as given, so this constructor exists for
+    /// tests only (this crate's tests and the `test-fixtures` feature);
     /// [`Self::try_fresh`] refuses the ones a design cannot be built on.
+    #[cfg(any(test, feature = "test-fixtures"))]
     #[must_use]
     pub fn fresh(
         preform: PreformSpec,
@@ -259,7 +297,7 @@ impl Design {
                 };
                 ConstraintTier {
                     angle_deg: input.angle_deg,
-                    name: original.name.clone(),
+                    name: original.name().to_owned(),
                     indices: input.indices,
                     constraint: MeetConstraint::ScaleReference(original.mast),
                     imported_meet,
@@ -279,7 +317,7 @@ impl Design {
             meta: ScheduleMeta {
                 gemcad_version: schedule.gemcad_version.clone(),
                 gear_teeth: schedule.gear_teeth,
-                gear_reference_angle: schedule.gear_reference_angle,
+                gear_index_offset: schedule.gear_index_offset,
                 symmetry_order: schedule.symmetry_order,
                 mirror: schedule.mirror,
                 refractive_index: schedule.refractive_index,
@@ -331,23 +369,13 @@ impl Design {
     pub fn from_asc_schedule_with_meets(preform: PreformSpec, schedule: &AscSchedule) -> Self {
         let mut inputs = meet_tier_inputs_from_asc(schedule);
         let blocks = classify_blocks(&inputs);
-        for block in [Block::Crown, Block::Pavilion, Block::Girdle] {
-            let anchored = inputs.iter().zip(&blocks).any(|(t, &b)| {
-                b == block && matches!(t.constraint, MeetConstraint::ScaleReference(_))
-            });
-            if anchored {
-                continue;
-            }
-            if let Some(i) = (0..inputs.len()).find(|&i| blocks[i] == block) {
-                inputs[i].constraint = MeetConstraint::ScaleReference(schedule.tiers[i].mast);
-            }
-        }
+        anchor_blocks(&mut inputs, &blocks, &schedule.tiers);
         let tiers = inputs
             .into_iter()
             .zip(&schedule.tiers)
             .map(|(input, original)| ConstraintTier {
                 angle_deg: input.angle_deg,
-                name: original.name.clone(),
+                name: original.name().to_owned(),
                 indices: input.indices,
                 constraint: input.constraint,
                 imported_meet: None,
@@ -360,7 +388,7 @@ impl Design {
             ScheduleMeta {
                 gemcad_version: schedule.gemcad_version.clone(),
                 gear_teeth: schedule.gear_teeth,
-                gear_reference_angle: schedule.gear_reference_angle,
+                gear_index_offset: schedule.gear_index_offset,
                 symmetry_order: schedule.symmetry_order,
                 mirror: schedule.mirror,
                 refractive_index: schedule.refractive_index,

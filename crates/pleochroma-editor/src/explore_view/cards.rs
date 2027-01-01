@@ -8,29 +8,33 @@
 
 use super::{
     figures::{
-        Direction, FigureSpec, NOISE_TABLE_UP_POINTS, NOISE_TILT_POINTS, RockedPose, rocked_pose,
-        target_figure,
+        FigureSpec, RockedPose, best_gain, brilliance_spec, cost_spec, rated_tilt_spec,
+        rocked_pose, target_figure,
     },
+    observations::{finalist_coverage_text, has_measured_base},
     text::{
-        BASE_TILE_TITLE, EXPLORE_WITHOUT_MEET_POINTS_TEXT, NO_WEAKNESS_TEXT,
-        SHOW_IN_LIVE_RENDER_TEXT, TriedRowView, default_region, family_title, gallery_summary,
-        held_back_families, held_back_sentence, lower_first, move_phrase, number_word,
-        path_sentence, path_title, rated_tilt_caption, result_notice, scored_on_text, tried_line,
-        tried_rows, upper_first, weakness_is_reported_only, weakness_name, weakness_sentence,
-        weakness_tooltip,
+        EXPLORE_WITHOUT_MEET_POINTS_TEXT, NO_WEAKNESS_TEXT,
+        SHOW_LAYER_TEXT, TriedRowView, costs_by_size, fired, gallery_summary,
+        held_back_families, held_back_sentence, number_word, path_sentence, path_title,
+        rated_tilt_caption, result_notice, scored_on_text, tried_line, tried_rows,
+        weakness_is_reported_only, weakness_name, weakness_sentence, weakness_tooltip,
     },
 };
 use crate::live_deltas::DeltaTone;
-use pleochroma::optics::materials::GemMaterial;
+use pleochroma::observation::ObservationStatus;
 use pleochroma_cut_core::{
     DEFAULT_MIN_FACET_AREA_FRACTION_OF_W2,
     explore::{
-        BaseAnalysis, BaseSummary, Cost, ExploreResult, GirdleState, GuardedFigure, Path,
-        PathFigures, Region, SenseInputs, SenseResult, Weakness, WeaknessKind,
+        BaseSummary, EXPLORE_MODEL_VERSION, ExploreObservations, ExploreResult, GirdleState, Path,
+        PathFigures, ScoredOn, SenseResult, TriedSummary, Weakness, WeaknessKind,
     },
 };
 
-/// The amber limit of the smallest-facet badge, as a multiple of the polishing floor (blueprint 5.6).
+mod steps;
+
+pub use steps::{StepRowView, step_rows};
+
+/// The amber limit of the smallest-facet badge, as a multiple of the polishing floor.
 pub const SMALLEST_FACET_WARN_FACTOR: f64 = 3.0;
 
 /// The tone of a badge: its color on the card.
@@ -56,7 +60,7 @@ impl BadgeTone {
     }
 }
 
-/// One cuttability badge of a card (blueprint 5.6), built from the gate's facts, never from intent.
+/// One cuttability badge of a card, built from the gate's facts, never from intent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BadgeView {
     /// The badge's text: "Meet-point", "2 tiers without a meet point", "+12 facets".
@@ -67,7 +71,7 @@ pub struct BadgeView {
     pub tooltip: String,
 }
 
-/// One delta chip: a figure's value and its change against the base (blueprint 6.3).
+/// One delta chip: a figure's value and its change against the base.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChipView {
     /// The figure's caption: "Center reflection", "Rated tilt, to ±30°".
@@ -76,7 +80,7 @@ pub struct ChipView {
     pub value: String,
     /// The signed change, or "same" inside the noise band; empty on the "Your design now" tile.
     pub change: String,
-    /// The whole chip as one text: "Center reflection 6 % −21".
+    /// The whole chip as one text: "Center reflection 6 % −31".
     pub text: String,
     /// Better, worse or same: the chip's color.
     pub tone: DeltaTone,
@@ -84,7 +88,7 @@ pub struct ChipView {
     pub tooltip: String,
 }
 
-/// The layer of Optical Diagnostics a weakness row links to ("Show in Live Render").
+/// The layer of Optical Diagnostics a weakness row links to ("Show in Path-Traced").
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RockLayer {
     /// The row has no link.
@@ -105,6 +109,27 @@ impl RockLayer {
             Self::StaticWhenRocked => 2,
         }
     }
+
+    /// The layer's name on screen; empty for a row without a link.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::None => "",
+            Self::ViewerReflection => "Viewer's Reflection",
+            Self::StaticWhenRocked => "Static When Rocked",
+        }
+    }
+
+    /// The layer of a link's number; `None` for 0 (the row has no link) and for an unknown
+    /// number.
+    #[must_use]
+    pub const fn from_code(code: i32) -> Option<Self> {
+        match code {
+            1 => Some(Self::ViewerReflection),
+            2 => Some(Self::StaticWhenRocked),
+            _ => None,
+        }
+    }
 }
 
 /// One row of "WHAT THE APP SEES" (screen A, sheets 2 and 3), one weakness.
@@ -120,7 +145,7 @@ pub struct WeaknessRowView {
     pub severity: f32,
     /// A reported-only row: a muted dot, secondary text and no link, after all fired rows.
     pub reported_only: bool,
-    /// The link's text ("Show in Live Render"), empty when the row has none.
+    /// The link's text ("Show in Path-Traced"), empty when the row has none.
     pub link: String,
     /// The layer the link switches on, [`RockLayer::None`] without a link.
     pub layer: RockLayer,
@@ -135,15 +160,17 @@ pub struct CardView {
     pub title: String,
     /// The moves of this run in the path, at least 1; the card shows "N steps" above 1.
     pub steps: u32,
-    /// The "Addresses" line: "Addresses: viewer's reflection in the center".
+    /// The "Addresses" line: "Addresses: viewer's reflection in the center"; empty when the
+    /// addressed weakness did not fire on the base.
     pub addresses: String,
-    /// The one sentence of the path (5.5).
+    /// The one sentence of the path.
     pub sentence: String,
-    /// The second line, the cutting status in words (5.6): "Cuts to meet points; the girdle stays level."
+    /// The second line, the cutting status in words: "Cuts to meet points; the girdle stays level."
     pub status_line: String,
-    /// The cuttability badges, in the order of 5.6.
+    /// The cuttability badges, in their card order.
     pub badges: Vec<BadgeView>,
-    /// The delta chips, four at most: the target figure, brilliance, the rated tilt, the largest cost.
+    /// The delta chips, four at most: the target figure (or the figure the path improved most
+    /// when the target did not fire), brilliance, the rated tilt, the largest cost.
     pub chips: Vec<ChipView>,
     /// Whether the move is a control: the card may carry the tag "Angles only".
     pub angles_only: bool,
@@ -179,7 +206,7 @@ pub struct ResultView {
     pub base_tile: BaseTileView,
     /// The path cards in the order shown.
     pub cards: Vec<CardView>,
-    /// The sentence of a short or empty result, empty for three paths or more.
+    /// The outcome of a short or incomplete run and the finalist coverage.
     pub notice: String,
     /// The what-was-tried line.
     pub tried_line: String,
@@ -229,7 +256,7 @@ fn weakness_row(weakness: &Weakness) -> WeaknessRowView {
         link: if layer == RockLayer::None {
             String::new()
         } else {
-            SHOW_IN_LIVE_RENDER_TEXT.to_owned()
+            SHOW_LAYER_TEXT.to_owned()
         },
         layer,
     }
@@ -245,14 +272,6 @@ pub fn weakness_rows(weaknesses: &[Weakness]) -> Vec<WeaknessRowView> {
             .then_with(|| right.severity.total_cmp(&left.severity))
     });
     rows
-}
-
-/// The region the result gives a weakness of `kind`, else the detector's usual region.
-fn weakness_region(weaknesses: &[Weakness], kind: WeaknessKind) -> Region {
-    weaknesses
-        .iter()
-        .find(|weakness| weakness.kind == kind)
-        .map_or_else(|| default_region(kind), |weakness| weakness.region)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -290,70 +309,33 @@ fn chip_from(spec: &FigureSpec, with_change: bool) -> ChipView {
     }
 }
 
-/// Table-up brilliance, the second chip of every card.
-fn brilliance_spec(base: &PathFigures, path: &PathFigures) -> FigureSpec {
-    FigureSpec::new(
-        "Brilliance",
-        f64::from(base.table_up.brilliance_pct),
-        f64::from(path.table_up.brilliance_pct),
-        Direction::HigherBetter,
-        NOISE_TABLE_UP_POINTS,
-    )
+/// Whether both designs have a measured table-up pass and tilt poses. The figures of a stone with
+/// no geometry are placeholders: no chip shows them and no change is formed from them.
+pub(super) const fn both_measured(base: &PathFigures, path: &PathFigures) -> bool {
+    base.table_up.measured && path.table_up.measured
 }
 
-/// The rated tilt's brilliance, the third chip: "Rated tilt, to ±30° 71.6 +0.4".
-fn rated_tilt_spec(base: &PathFigures, path: &PathFigures) -> FigureSpec {
-    FigureSpec::new(
-        &rated_tilt_caption(path.tilt_rating_range_deg),
-        f64::from(base.tilt_means.brilliance),
-        f64::from(path.tilt_means.brilliance),
-        Direction::HigherBetter,
-        NOISE_TILT_POINTS,
-    )
-}
-
-/// The figure a guarded figure's cost is about, for the card's fourth chip.
-fn cost_spec(figure: GuardedFigure, base: &PathFigures, path: &PathFigures) -> Option<FigureSpec> {
-    match figure {
-        GuardedFigure::TableUpBrilliance => Some(brilliance_spec(base, path)),
-        GuardedFigure::TableUpWindowing => Some(FigureSpec::new(
-            "Windowing",
-            f64::from(base.table_up.windowing_pct),
-            f64::from(path.table_up.windowing_pct),
-            Direction::LowerBetter,
-            NOISE_TABLE_UP_POINTS,
-        )),
-        GuardedFigure::RatedTiltBrilliance => Some(rated_tilt_spec(base, path)),
-        GuardedFigure::RatedTiltWindowing => Some(FigureSpec::new(
-            &format!(
-                "{} windowing",
-                rated_tilt_caption(path.tilt_rating_range_deg)
-            ),
-            f64::from(base.tilt_means.windowing),
-            f64::from(path.tilt_means.windowing),
-            Direction::LowerBetter,
-            NOISE_TILT_POINTS,
-        )),
-        GuardedFigure::OtherWeakness(kind) => target_figure(kind, default_region(kind), base, path),
-        GuardedFigure::Yield => target_figure(WeaknessKind::YieldOrDepth, Region::Face, base, path),
-        GuardedFigure::FacetCount => {
-            target_figure(WeaknessKind::Cuttability, Region::Face, base, path)
-        }
-    }
-}
-
-/// The chips of a card: the target figure, brilliance, the rated tilt and the largest cost that is
-/// not one of those (blueprint 6.3).
-fn card_chips(path: &Path, region: Region) -> Vec<ChipView> {
+/// The chips of a card: the target figure when the addressed weakness fired on the base (else the
+/// figure the path improved most), brilliance, the rated tilt and the largest cost not already
+/// shown whose figure is worse past its noise band.
+fn card_chips(path: &Path, weaknesses: &[Weakness]) -> Vec<ChipView> {
     let (base, now) = (&path.base_figures, &path.figures);
     let mut specs: Vec<FigureSpec> = Vec::new();
-    specs.extend(target_figure(path.addresses, region, base, now));
-    specs.push(brilliance_spec(base, now));
-    specs.push(rated_tilt_spec(base, now));
-    let mut costs: Vec<&Cost> = path.costs.iter().filter(|cost| cost.cost > 0.0).collect();
-    costs.sort_by(|left, right| right.cost.total_cmp(&left.cost));
-    for cost in costs {
-        if let Some(spec) = cost_spec(cost.figure, base, now)
+    match fired(weaknesses, path.addresses) {
+        Some(weakness) => specs.extend(target_figure(path.addresses, weakness.region, base, now)),
+        None => specs.extend(best_gain(base, now)),
+    }
+    for spec in [brilliance_spec(base, now), rated_tilt_spec(base, now)]
+        .into_iter()
+        .flatten()
+    {
+        if !specs.iter().any(|shown| shown.label == spec.label) {
+            specs.push(spec);
+        }
+    }
+    for cost in costs_by_size(&path.costs) {
+        if let Some(spec) = cost_spec(cost.figure, weaknesses, base, now)
+            && spec.tone() == DeltaTone::Worse
             && !specs.iter().any(|shown| shown.label == spec.label)
         {
             specs.push(spec);
@@ -369,8 +351,10 @@ fn card_chips(path: &Path, region: Region) -> Vec<ChipView> {
 
 /// The tooltip of the badge for floating tiers: one sentence per tier, one per line.
 ///
-/// "P4 (culet facets, 39.0°) has no meet point on the stone as cut. Its depth is set by
-/// measurement on the sheet."
+/// Each floating tier is named by its code and, when it has a name, by that name exactly as the
+/// user wrote it, with its angle: "P4 (Culet Facets, 39.0°) has no meet point on the stone as
+/// cut. Its depth is set by measurement on the sheet." A tier without a name reads
+/// "P4 (39.0°) has no meet point ...".
 fn floating_tooltip(path: &Path) -> String {
     let codes = path.design.tier_codes();
     let lines: Vec<String> = path
@@ -380,13 +364,14 @@ fn floating_tooltip(path: &Path) -> String {
         .filter_map(|&tier| {
             let info = codes.flat.get(tier)?;
             let design_tier = path.design.tiers.get(tier)?;
-            let what = if path.params.tier_codes.contains(&info.code) {
-                lower_first(family_title(path.family))
+            let name = design_tier.name.trim();
+            let what = if name.is_empty() {
+                String::new()
             } else {
-                lower_first(&design_tier.name)
+                format!("{name}, ")
             };
             Some(format!(
-                "{} ({what}, {:.1}\u{b0}) has no meet point on the stone as cut. Its depth is set by measurement on the sheet.",
+                "{} ({what}{:.1}\u{b0}) has no meet point on the stone as cut. Its depth is set by measurement on the sheet.",
                 info.code,
                 design_tier.angle_deg.abs()
             ))
@@ -457,7 +442,8 @@ fn count_badge(path: usize, base: usize, one: &str, many: &str) -> Option<BadgeV
     })
 }
 
-/// "Smallest facet 0.4 mm", in the warning color below three times the polishing floor.
+/// "Smallest facet 0.41 mm", in the warning color below three times the polishing floor; two
+/// decimals, the same precision as the Stone row of the detail page.
 fn smallest_facet_badge(path: &Path) -> Option<BadgeView> {
     let shape = &path.figures.shape;
     let millimetres = shape.smallest_facet_mm?;
@@ -465,7 +451,7 @@ fn smallest_facet_badge(path: &Path) -> Option<BadgeView> {
         area < SMALLEST_FACET_WARN_FACTOR * DEFAULT_MIN_FACET_AREA_FRACTION_OF_W2
     });
     Some(BadgeView {
-        text: format!("Smallest facet {millimetres:.1} mm"),
+        text: format!("Smallest facet {millimetres:.2} mm"),
         tone: if small {
             BadgeTone::Warning
         } else {
@@ -479,7 +465,7 @@ fn smallest_facet_badge(path: &Path) -> Option<BadgeView> {
     })
 }
 
-/// The cuttability badges of a path, in the order of blueprint 5.6.
+/// The cuttability badges of a path, in their card order.
 fn card_badges(path: &Path, base: &BaseSummary) -> Vec<BadgeView> {
     let mut badges = vec![meet_badge(path, base)];
     if path.gated.table_set_by_size {
@@ -509,7 +495,7 @@ fn card_badges(path: &Path, base: &BaseSummary) -> Vec<BadgeView> {
     badges
 }
 
-/// The cutting status of a path in words (blueprint 5.6), the second line of a card.
+/// The cutting status of a path in words, the second line of a card.
 ///
 /// "Cuts to meet points; the girdle stays level." A path that needs a depth set by measurement
 /// where the base had none says "This path needs one depth set by measurement".
@@ -528,7 +514,7 @@ fn status_line(path: &Path, base: &BaseSummary) -> String {
         )
     } else {
         format!(
-            "{} without a meet point, as in your design",
+            "{} without a meet point, as before",
             if floating == 1 {
                 "One tier is".to_owned()
             } else {
@@ -547,7 +533,7 @@ fn status_line(path: &Path, base: &BaseSummary) -> String {
             parts.push("the girdle is not level".to_owned());
         }
         (GirdleState::NotLevel, _) => {
-            parts.push("the girdle is not level, as in your design".to_owned());
+            parts.push("the girdle is not level, as before".to_owned());
         }
         (GirdleState::None, _) => {}
     }
@@ -564,86 +550,28 @@ fn status_line(path: &Path, base: &BaseSummary) -> String {
 /// The card of one path of `result`.
 #[must_use]
 pub fn card_view(result: &ExploreResult, path: &Path) -> CardView {
-    let region = weakness_region(&result.weaknesses, path.addresses);
+    let target = fired(&result.weaknesses, path.addresses);
     let rocked = rocked_pose(&path.base_figures, &path.figures);
     let badges = card_badges(path, &result.base);
     CardView {
         id: path.id.0,
         title: path_title(&path.chain, path.family),
         steps: u32::try_from(path.steps.len().max(1)).unwrap_or(u32::MAX),
-        addresses: format!("Addresses: {}", weakness_name(path.addresses, region)),
-        sentence: path_sentence(path, region),
+        addresses: target.map_or_else(String::new, |weakness| {
+            format!(
+                "Addresses: {}",
+                weakness_name(path.addresses, weakness.region)
+            )
+        }),
+        sentence: path_sentence(path, &result.weaknesses),
         status_line: status_line(path, &result.base),
         has_warning: badges.iter().any(|badge| badge.tone == BadgeTone::Warning),
         badges,
-        chips: card_chips(path, region),
+        chips: card_chips(path, &result.weaknesses),
         angles_only: path.family.is_control(),
         rocked_axis: rocked.axis,
         rocked_tilt_deg: rocked.tilt_deg,
     }
-}
-
-/// One row of the detail page's Steps section: a step of a path and what it changed.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StepRowView {
-    /// The step's number within the path, from 1.
-    pub number: u32,
-    /// The move as a phrase with a capital: "Smaller table".
-    pub phrase: String,
-    /// What this step changed: the figure the path addresses, then brilliance or the rated tilt
-    /// when that one got worse. Empty when a step has no figures.
-    pub chips: Vec<ChipView>,
-    /// Whether this is the path's own last step.
-    pub last: bool,
-}
-
-/// The chips of one step: the addressed figure and the first of brilliance and the rated tilt that
-/// got worse, each against the design before the step.
-fn step_chips(
-    kind: WeaknessKind,
-    region: Region,
-    before: &PathFigures,
-    after: &PathFigures,
-) -> Vec<ChipView> {
-    let mut specs: Vec<FigureSpec> = Vec::new();
-    specs.extend(target_figure(kind, region, before, after));
-    let worse = [
-        brilliance_spec(before, after),
-        rated_tilt_spec(before, after),
-    ]
-    .into_iter()
-    .find(|spec| spec.tone() == DeltaTone::Worse);
-    if let Some(spec) = worse
-        && !specs.iter().any(|shown| shown.label == spec.label)
-    {
-        specs.push(spec);
-    }
-    specs.iter().map(|spec| chip_from(spec, true)).collect()
-}
-
-/// The rows of the Steps section of `path`: one per step of this run, in order.
-///
-/// Each row's chips compare the step's figures with those of the step before (the first step with
-/// the base's), so a row shows what that step changed. A step without figures has no chips.
-#[must_use]
-pub fn step_rows(result: &ExploreResult, path: &Path) -> Vec<StepRowView> {
-    let region = weakness_region(&result.weaknesses, path.addresses);
-    let mut before = Some(&path.base_figures);
-    let mut rows = Vec::with_capacity(path.steps.len());
-    for (index, step) in path.steps.iter().enumerate() {
-        let after = step.figures.as_ref();
-        let chips = before.zip(after).map_or_else(Vec::new, |(was, now)| {
-            step_chips(path.addresses, region, was, now)
-        });
-        before = after;
-        rows.push(StepRowView {
-            number: u32::try_from(index + 1).unwrap_or(u32::MAX),
-            phrase: upper_first(&move_phrase(&step.params)),
-            chips,
-            last: index + 1 == path.steps.len(),
-        });
-    }
-    rows
 }
 
 /// The cards of every path of `result`, in the order shown.
@@ -656,19 +584,50 @@ pub fn card_views(result: &ExploreResult) -> Vec<CardView> {
         .collect()
 }
 
-/// The "Your design now" tile of `result`.
+/// A result with the base and no path, made from a sensing alone: what the "Your design now"
+/// tile and the weakness rows need before any path exists. Its rating range is the one the look
+/// was rated over.
 #[must_use]
-pub fn base_tile(result: &ExploreResult) -> BaseTileView {
-    let figures = &result.base.figures;
-    let mut specs: Vec<FigureSpec> = Vec::new();
-    if let Some(first) = result.weaknesses.first() {
-        specs.extend(target_figure(first.kind, first.region, figures, figures));
+pub fn base_only_result(sense: &SenseResult) -> ExploreResult {
+    let figures = &sense.inputs.figures;
+    let shape = figures.shape;
+    ExploreResult {
+        observations: ExploreObservations {
+            base: ObservationStatus::Measured,
+            finalist_batches: Vec::new(),
+        },
+        base: BaseSummary {
+            figures: figures.clone(),
+            floating: Vec::new(),
+            girdle: GirdleState::None,
+            tier_count: shape.tier_count,
+            facet_count: shape.facet_count,
+        },
+        weaknesses: sense.weaknesses.clone(),
+        paths: Vec::new(),
+        tried: TriedSummary::default(),
+        stopped_early: false,
+        model_version: EXPLORE_MODEL_VERSION,
+        tilt_rating_range_deg: figures.tilt_rating_range_deg,
+        scored_on: ScoredOn::ThisComputer,
     }
-    specs.push(brilliance_spec(figures, figures));
-    specs.push(rated_tilt_spec(figures, figures));
+}
+
+/// The first tile of `result`, under `title`.
+#[must_use]
+pub fn base_tile(result: &ExploreResult, title: &str) -> BaseTileView {
+    let mut specs = Vec::new();
+    if has_measured_base(result) {
+        let figures = &result.base.figures;
+        if let Some(first) = result.weaknesses.first() {
+            specs.extend(target_figure(first.kind, first.region, figures, figures));
+        }
+        specs.extend(brilliance_spec(figures, figures));
+        specs.extend(rated_tilt_spec(figures, figures));
+    }
     let pose = RockedPose::FIRST;
     BaseTileView {
-        title: BASE_TILE_TITLE.to_owned(),
+        title: title.to_owned(),
         chips: specs.iter().map(|spec| chip_from(spec, false)).collect(),
         rocked_axis: pose.axis,
         rocked_tilt_deg: pose.tilt_deg,
@@ -677,20 +636,41 @@ pub fn base_tile(result: &ExploreResult) -> BaseTileView {
 
 /// Everything the Paths view and the gallery print for `result`.
 ///
-/// `size_label` is the run size's word ("Standard"), which the result does not carry.
+/// `size_label` is the run size's word ("Standard"), which the result does not carry;
+/// `base_title` is the title of the first tile.
 #[must_use]
-pub fn result_view(result: &ExploreResult, size_label: &str) -> ResultView {
+pub fn result_view(result: &ExploreResult, size_label: &str, base_title: &str) -> ResultView {
+    let measured = has_measured_base(result);
     let held = held_back_families(&result.tried);
+    let notice = result_notice(result)
+        .into_iter()
+        .chain(
+            result
+                .observations
+                .finalist_batches
+                .iter()
+                .map(finalist_coverage_text),
+        )
+        .collect::<Vec<_>>()
+        .join("\n");
     ResultView {
-        weaknesses: weakness_rows(&result.weaknesses),
-        no_weakness_text: if result.weaknesses.is_empty() {
+        weaknesses: if measured {
+            weakness_rows(&result.weaknesses)
+        } else {
+            Vec::new()
+        },
+        no_weakness_text: if measured && result.weaknesses.is_empty() {
             NO_WEAKNESS_TEXT.to_owned()
         } else {
             String::new()
         },
-        base_tile: base_tile(result),
-        cards: card_views(result),
-        notice: result_notice(result).unwrap_or_default(),
+        base_tile: base_tile(result, base_title),
+        cards: if measured {
+            card_views(result)
+        } else {
+            Vec::new()
+        },
+        notice,
         tried_line: tried_line(result),
         tried_rows: tried_rows(&result.tried),
         held_back: held_back_sentence(&held).unwrap_or_default(),
@@ -700,55 +680,16 @@ pub fn result_view(result: &ExploreResult, size_label: &str) -> ResultView {
             EXPLORE_WITHOUT_MEET_POINTS_TEXT.to_owned()
         },
         stopped_early: result.stopped_early,
-        summary: gallery_summary(result.paths.len(), size_label, result.stopped_early),
-        scored_on: scored_on_text(&result.scored_on).to_owned(),
+        summary: if measured {
+            gallery_summary(result.paths.len(), size_label, result.stopped_early)
+        } else {
+            String::new()
+        },
+        scored_on: if measured {
+            scored_on_text(&result.scored_on).to_owned()
+        } else {
+            String::new()
+        },
         rated_tilt: rated_tilt_caption(result.tilt_rating_range_deg),
     }
-}
-
-// ---------------------------------------------------------------------------------------------
-// Explore further
-// ---------------------------------------------------------------------------------------------
-
-/// The detectors' inputs for a path, so "Explore Further" shows the path's own weaknesses at once
-/// (blueprint 4.8, `[F-M19]`).
-///
-/// The figures are the path's stored figures; the warnings, meets, girdle level, yield report and
-/// material facts come from analysing the path's design (one solve and one meet walk, no optics).
-/// The fire reference carries over from `earlier`, the inputs of the base the run started from,
-/// because the material is the same. The region lightness (S12) is not stored per path, so it is
-/// `None` and S12 cannot fire. `None` when the path's design does not analyse.
-#[must_use]
-pub fn further_inputs(
-    path: &Path,
-    material: &GemMaterial,
-    earlier: &SenseInputs,
-) -> Option<SenseInputs> {
-    let analysis = BaseAnalysis::build(&path.design, material)?;
-    Some(SenseInputs {
-        figures: path.figures.clone(),
-        warnings: analysis.warnings,
-        cut_meets: analysis.cut_meets,
-        girdle_level: analysis.girdle_level,
-        yield_report: analysis.yield_report,
-        material: analysis.material,
-        reference_fire_index: earlier.reference_fire_index,
-        region_lightness: None,
-    })
-}
-
-/// The weaknesses of a path, found by running the detectors on its stored figures.
-///
-/// `detect` is `pleochroma_cut_core::explore::sense::detect`: it is handed in so that this module
-/// calls no detector itself. `None` when [`further_inputs`] is.
-#[must_use]
-pub fn further_weaknesses(
-    path: &Path,
-    material: &GemMaterial,
-    earlier: &SenseInputs,
-    detect: impl Fn(&SenseInputs) -> Vec<Weakness>,
-) -> Option<SenseResult> {
-    let inputs = further_inputs(path, material, earlier)?;
-    let weaknesses = detect(&inputs);
-    Some(SenseResult { inputs, weaknesses })
 }

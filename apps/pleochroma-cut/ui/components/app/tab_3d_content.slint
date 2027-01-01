@@ -1,6 +1,6 @@
 import { CompareModel } from "../../models/compare.slint";
-import { EditorModel } from "../../models/editor.slint";
-import { GuideModel } from "../../models/guide.slint";
+import { EditorModel, LayoutPart } from "../../models/editor.slint";
+import { GuideModel, GuidePane } from "../../models/guide.slint";
 import { LibraryModel } from "../../models/library.slint";
 import { ParametersModel } from "../../models/parameters.slint";
 import { PathsModel } from "../../models/paths.slint";
@@ -13,7 +13,6 @@ import { OptimizerComparePane } from "../optimizer_compare_pane.slint";
 import { PathsGallery } from "../paths_gallery.slint";
 import { SolidViewportView } from "../solid_viewport.slint";
 import { SplitHandle } from "../split_handle.slint";
-import { EditorViewportOverlay } from "viewport_overlay.slint";
 
 // The pane switch of the short narrow stack ("3D View" and the side panel's open tab: "Tier
 // Editor", "Stone", "Lighting" or "Render"); see `one_pane` below.
@@ -43,7 +42,7 @@ component PaneSwitch inherits KitSegmentBar {
             height: 24px;
             text: root.panel_tab == 0 ? "Tier Editor" : (root.panel_tab == 1 ? "Stone" : (root.panel_tab == 2 ? "Lighting" : "Render"));
             hint: root.panel_tab == 0
-                ? "Show the design settings, the tier list and the inspector."
+                ? "Show the design settings, the tier table and the inspector."
                 : "Show the side panel with its tabs for the tiers, the stone, the lighting and the render settings.";
             on: root.pane == 1;
             picked => { root.picked(1); }
@@ -73,20 +72,10 @@ export component Tab3dContent inherits VerticalLayout {
     in property <length> window_height: 0px;
     // The window's width: whether the pane switch and the status strip fit one row.
     in property <length> window_width: 1600px;
-    in property <[string]> recent_native_files: [];
+    // The Tiers tab's drawn width in the wide row and the widest it may be (`WindowState`).
+    in property <length> tiers_width: 640px;
+    in property <length> tiers_width_max: 1000px;
     callback open_recent_native_file(string);
-
-    // Re-clamps `EditorModel.dock_width` against `available` (the wide row's current width),
-    // with the same bounds as the `SplitHandle` drag handler below: the `600px`, `1000px` and
-    // `380px` limits must match that expression. `6px` is `SplitHandle`'s thickness.
-    function reclamp_dock_width(available: length) {
-        EditorModel.dock_width = clamp(
-            EditorModel.dock_width,
-            600px,
-            min(1000px, max(600px, available - 380px - 6px - 24px - (GuideModel.open ? 272px : 0px)))
-        );
-        EditorModel.layout_changed();
-    }
 
     // --- The narrow stack on a short window: one pane at a time ------------------------------
     // The narrow stack shares the body's height 2:3 between the 3D view and the dock. Under a
@@ -111,44 +100,23 @@ export component Tab3dContent inherits VerticalLayout {
     // A guide step that outlines something in the other pane brings that pane up, so a lesson
     // never points at a control that is not on screen.
     property <string> guide_pane_target: GuideModel.highlight_target;
-    // The pane the guide step's target is in: 0 the 3D view, 1 the side panel (its tabs and the
-    // Tiers tab's controls), -1 when the step points at neither (or no guide runs).
-    pure function guide_pane() -> int {
-        if root.guide_pane_target == "solid_viewport" || root.guide_pane_target == "cut_slider"
-            || root.guide_pane_target == "view_modes" {
-            return 0;
-        }
-        if root.guide_pane_target == "tier_table" || root.guide_pane_target == "design_settings"
-            || root.guide_pane_target == "inspector_tier" || root.guide_pane_target == "preform_tab"
-            || root.guide_pane_target == "optimize_tab" || root.guide_pane_target == "history_tab"
-            || root.guide_pane_target == "solve_button" || root.guide_pane_target == "auto_solve"
-            || root.guide_pane_target == "deep_solve_button" || root.guide_pane_target == "save_button"
-            || root.guide_pane_target == "open_button" || root.guide_pane_target == "load_button"
-            || root.guide_pane_target == "export_asc_button" || root.guide_pane_target == "export_menu"
-            || root.guide_pane_target == "retarget_button" || root.guide_pane_target == "cutting_mode_button"
-            || root.guide_pane_target == "snapshot_button" || root.guide_pane_target == "compare_button"
-            || root.guide_pane_target == "tune_accept_button"
-            || root.guide_pane_target == "paths_mode" || root.guide_pane_target == "paths_explore_button"
-            || root.guide_pane_target == "tiers_tab" || root.guide_pane_target == "stone_tab"
-            || root.guide_pane_target == "lighting_tab" || root.guide_pane_target == "render_output_tab" {
-            return 1;
-        }
-        return -1;
-    }
+    // The pane the guide step's control is in, `none` when the step points at neither (or no
+    // guide runs).
+    property <GuidePane> guide_pane: GuideModel.highlight_pane;
     function follow_guide_target() {
-        if root.guide_pane() >= 0 {
-            root.narrow_pane = root.guide_pane();
+        if !root.one_pane || root.guide_pane == GuidePane.none {
+            return;
         }
+        root.narrow_pane = root.guide_pane == GuidePane.picture ? 0 : 1;
     }
-    changed guide_pane_target => {
-        if root.one_pane {
-            root.follow_guide_target();
-        }
-    }
+    changed guide_pane_target => { root.follow_guide_target(); }
+    changed guide_pane => { root.follow_guide_target(); }
+    changed one_pane => { root.follow_guide_target(); }
     // An action asked for a pane (`EditorModel.request_pane`, see `models/editor.slint`). Read
     // here in `init` as well as on a change: this component is mounted only while the Design place
-    // shows, so a request made from the Cutting Instructions or Files place is waiting when it
-    // mounts. Only the one-pane layout acts on it; a guide step that points into a pane wins.
+    // shows (the placeholder of a library design on its way only covers it), so a request made
+    // from the Cutting Instructions or Files place is waiting when it mounts. Only the one-pane
+    // layout acts on it; a guide step that points into a pane wins.
     // Writing `narrow_pane` replaces its default binding, exactly as a pick on the switch does,
     // and a later pick still wins.
     property <int> pane_pulse: EditorModel.pane_pulse;
@@ -163,8 +131,8 @@ export component Tab3dContent inherits VerticalLayout {
         if !root.one_pane {
             return;
         }
-        if root.guide_pane() >= 0 {
-            root.narrow_pane = root.guide_pane();
+        if root.guide_pane != GuidePane.none {
+            root.follow_guide_target();
             return;
         }
         if EditorModel.pane_request != 0 && EditorModel.pane_request != 1 {
@@ -179,9 +147,14 @@ export component Tab3dContent inherits VerticalLayout {
         }
     }
     changed pane_pulse => { root.consume_pane_request(); }
+    // Rust reads the pane on screen from `EditorModel.pane_shown`.
+    property <int> pane_on_screen: root.one_pane ? root.narrow_pane : -1;
+    changed pane_on_screen => { EditorModel.pane_shown = root.pane_on_screen; }
     init => {
         root.consume_pane_request();
         PathsModel.cover_layout = !root.edit_wide;
+        root.follow_guide_target();
+        EditorModel.pane_shown = root.pane_on_screen;
     }
     // A pick on the pane switch: the user's choice, so a short visit has nothing to go back to.
     function pick_pane(pane: int) {
@@ -193,10 +166,10 @@ export component Tab3dContent inherits VerticalLayout {
     // view comes up, and the pane that was showing (the Paths view in the side panel) comes back
     // when the preview ends. -1 means there is nothing to go back to; a pick on the pane switch
     // clears it.
-    property <bool> preview_alone: PathsModel.preview_alone && PathsModel.previewed >= 0;
+    property <bool> viewport_alone: PathsModel.viewport_alone;
     property <int> preview_return: -1;
-    changed preview_alone => {
-        if root.preview_alone {
+    changed viewport_alone => {
+        if root.viewport_alone {
             if root.one_pane && root.narrow_pane != 0 {
                 root.preview_return = root.narrow_pane;
                 root.narrow_pane = 0;
@@ -219,11 +192,11 @@ export component Tab3dContent inherits VerticalLayout {
 
     // The Design place: the solid viewport and the resizable side panel side by side, with one
     // status strip below both (see `design_panel.slint` and `editor_status_strip.slint`). The
-    // split is dragged via `SplitHandle` (`ui/components/split_handle.slint`), bound to
-    // `EditorModel.dock_width`, and only while the panel shows its Tiers tab: the look tabs have
-    // a fixed width. Neither side sets a `min-width`: the viewport's is 0
-    // (`solid_viewport.slint`) and the panel's minimum comes from the clamp below, so no layout
-    // minimum can reach the window.
+    // split is dragged via `SplitHandle` (`ui/components/split_handle.slint`), which stores the
+    // chosen width in `EditorModel.dock_width`, and only while the panel shows its Tiers tab: the
+    // look tabs have a fixed width. Neither side sets a `min-width`: the viewport's is 0
+    // (`solid_viewport.slint`) and the panel is drawn `tiers_width` wide, so no layout minimum
+    // can reach the window.
     if EditorModel.enabled: VerticalLayout {
         spacing: 8px;
         vertical-stretch: 1;
@@ -236,17 +209,10 @@ export component Tab3dContent inherits VerticalLayout {
             spacing: 12px;
             vertical-stretch: 1;
 
-            // Re-clamps a persisted `EditorModel.dock_width` against this row's actual width,
-            // not only against the drag delta: a width saved on a wide monitor could otherwise
-            // leave the viewport under its 380px minimum on a narrow one. `6px` is
-            // `SplitHandle`'s fixed thickness on this axis (`split_handle.slint`).
-            init => { root.reclamp_dock_width(self.width); }
-            changed width => { root.reclamp_dock_width(self.width); }
-
             Rectangle {
                 horizontal-stretch: 1;
 
-                // The viewport, the comparison and the overlay take the part of the slot the Design
+                // The viewport and the comparison take the part of the slot the Design
                 // Paths gallery leaves (`wide_paths`): the whole slot with the gallery closed, the
                 // left `view_w` in split mode, the slot under the preview bar while a preview shows
                 // the viewport alone. Hidden while the gallery covers the slot: they stay mounted
@@ -257,6 +223,7 @@ export component Tab3dContent inherits VerticalLayout {
                     y: wide_paths.bar_h;
                     width: wide_paths.beside ? wide_paths.view_w : parent.width;
                     height: parent.height - wide_paths.bar_h;
+                    open_recent(path) => { root.open_recent_native_file(path); }
                 }
                 if CompareModel.optimizer_inline_open && !RetargetModel.is_open: OptimizerComparePane {
                     visible: !wide_paths.covers;
@@ -264,19 +231,6 @@ export component Tab3dContent inherits VerticalLayout {
                     y: wide_paths.bar_h;
                     width: wide_paths.beside ? wide_paths.view_w : parent.width;
                     height: parent.height - wide_paths.bar_h;
-                }
-
-                // Drawn over `solid_viewport.slint`: the empty-state card grid until a design is
-                // installed (`EditorModel.has_design`), then a small non-blocking "no tiers yet"
-                // hint (see `EditorViewportOverlay`).
-                EditorViewportOverlay {
-                    visible: !wide_paths.covers;
-                    x: 0px;
-                    y: wide_paths.bar_h;
-                    width: wide_paths.beside ? wide_paths.view_w : parent.width;
-                    height: parent.height - wide_paths.bar_h;
-                    recent_native_files: root.recent_native_files;
-                    open_recent(path) => { root.open_recent_native_file(path); }
                 }
 
                 // Design Paths: the gallery over the viewport's slot (whole-slot mode, or split mode
@@ -307,27 +261,31 @@ export component Tab3dContent inherits VerticalLayout {
 
             // Only while the panel is open on its Tiers tab: the look tabs and the rail have a
             // fixed width.
-            if ParametersModel.open && ParametersModel.tiers_shown: editor_split_handle := SplitHandle {
-                dragged(d) => {
-                    // Keeps the viewport itself at least
-                    // 380px: `max_dock` is the widest the
-                    // dock may get without pushing the
-                    // viewport narrower than that, given
-                    // this row's own current width, the
-                    // handle's own width, and the two
-                    // 12px gaps either side of it.
-                    EditorModel.dock_width = clamp(
-                        EditorModel.dock_width - d,
-                        600px,
-                        min(1000px, max(600px, parent.width - 380px - self.width - 24px - (GuideModel.open ? 272px : 0px)))
-                    );
-                    EditorModel.layout_changed();
+            if ParametersModel.open && ParametersModel.tiers_shown: editor_split_slot := Rectangle {
+                width: 6px;
+                // The row can run out of height when the window is forced below its minimum.
+                // Keep the column's width without exposing a handle that cannot be reached.
+                if editor_split_slot.height >= 1px: editor_split_handle := SplitHandle {
+                    width: parent.width;
+                    height: parent.height;
+                    label: "Side Panel Width";
+                    hint: "Drag to make the side panel wider or narrower. Left and Right do the same.";
+                    // The handle works with the drawn width, so a drag against the limit leaves a
+                    // larger chosen width alone.
+                    size: root.tiers_width;
+                    smallest: 600px;
+                    largest: root.tiers_width_max;
+                    resized(s) => {
+                        EditorModel.dock_width = s;
+                        EditorModel.layout_edited(LayoutPart.dock-width);
+                    }
                 }
             }
 
             // The one side panel at the right edge (a thin rail while folded): Tiers, Stone,
             // Lighting and Render. Its width follows the open tab (`DesignPanel`).
             DesignPanel {
+                tiers_width: root.tiers_width;
                 back_to_design => { root.edit_view_entered(); }
             }
         }
@@ -335,7 +293,7 @@ export component Tab3dContent inherits VerticalLayout {
         // The narrow stack (`!edit_wide`) has no drag handle, since nothing horizontal is left
         // to drag, so a fixed 2:3 (viewport:panel) `vertical-stretch` ratio takes its place. On a
         // short window only one of the two is mounted (`one_pane`, `narrow_pane` above).
-        // The Design Paths gallery covers the whole stack here (cover mode, blueprint 6.1 rule 1):
+        // The Design Paths gallery covers the whole stack here (cover mode):
         // the viewport and the panel stay mounted under it, so the stack wraps in a `Rectangle`
         // that carries the gallery over both. The wrapper hides the stack while the gallery covers
         // it (it stays mounted but leaves the keyboard focus and the screen reader) and starts it
@@ -363,20 +321,14 @@ export component Tab3dContent inherits VerticalLayout {
                         if !CompareModel.optimizer_inline_open || RetargetModel.is_open: SolidViewportView {
                             width: 100%;
                             height: 100%;
+                            open_recent(path) => { root.open_recent_native_file(path); }
                         }
                         if CompareModel.optimizer_inline_open && !RetargetModel.is_open: OptimizerComparePane {
                             width: 100%;
                             height: 100%;
                         }
-
-                        // Same overlay as the wide layout's copy above. The narrow stack has no room
-                        // for a docked guide column, so the guide floats instead (`GuideOverlayLayer`).
-                        EditorViewportOverlay {
-                            width: 100%;
-                            height: 100%;
-                            recent_native_files: root.recent_native_files;
-                            open_recent(path) => { root.open_recent_native_file(path); }
-                        }
+                        // The narrow stack has no room for a docked guide column, so the guide
+                        // floats instead (`GuideOverlayLayer`).
                     }
 
                     // The side panel under the picture at the full width. Folded it is a 40px strip

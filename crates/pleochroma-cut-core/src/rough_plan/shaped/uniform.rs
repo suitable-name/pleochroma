@@ -28,20 +28,20 @@ use glam::DVec3;
 use super::{
     clip::{CLASS_EXTERIOR, CLASS_INTERIOR, classify_box_in},
     ctx::ShapedCtx,
-    parallel::{Report, even_chunks, run_lanes},
     rows::{ClipRegion, PartialSolver, caliper_extents},
     tree::layout_from_tree_shaped,
 };
 use crate::rough_plan::{
     CandidateDesign, CutOrder, FitMesh, PlanProgress, PlanSettings, RoughBlock, RoughLayout,
     SHAPED_UNIFORM_DESIGNS,
+    parallel::{Report, even_chunks, run_lanes},
     piece::{ASSIGNMENTS, Norm, min_width_floor, stone_value, usable_rough},
     tree::{Bar, Leaf, Slab, Tree},
     uniform::{PER_DESIGN, UNIFORM_MAX_STONES, cell_size, enumerate_grids},
 };
 
 /// Grids whose geometry is classified between two progress reports.
-const GEOMETRY_POLL_GRIDS: usize = 16;
+pub(super) const GEOMETRY_POLL_GRIDS: usize = 16;
 
 /// The relative margin added to a dual scale before it rules an assignment out: ten times the
 /// tolerance within which the tests hold the dual and the tableau scales equal.
@@ -55,6 +55,8 @@ thread_local! {
     /// What the screen did on this thread: dual solves, assignments it ruled out, tableau solves.
     pub(super) static SCREEN_COUNTS: std::cell::Cell<[u64; 3]> =
         const { std::cell::Cell::new([0; 3]) };
+    /// How many grids `grid_geometry` was asked to classify on this thread.
+    pub(super) static GRIDS_CLASSIFIED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Whether a test has switched the dual screen off.
@@ -126,6 +128,8 @@ fn grid_geometry(
     usable_box: &[f64; 3],
     counts: [usize; 3],
 ) -> Option<GridGeom> {
+    #[cfg(test)]
+    GRIDS_CLASSIFIED.set(GRIDS_CLASSIFIED.get() + 1);
     let kerf = settings.kerf_mm;
     let allowance = settings.allowance_mm;
     let size = cell_size(usable_box, kerf, counts);
@@ -243,21 +247,21 @@ impl DesignEval<'_> {
             }
             #[cfg(test)]
             note_tableau_solve();
-            let Some((k, _)) =
-                self.solver
-                    .solve_with(&region, caliper_extents(&self.norm, orient), self.mesh)
-            else {
+            let Some((k, _)) = self.solver.solve_floored(
+                &region,
+                caliper_extents(&self.norm, orient),
+                self.mesh,
+                self.min_width,
+            ) else {
                 continue;
             };
-            if k < min_width_floor(self.min_width) {
-                continue;
-            }
             let value = self.norm.value_at(k, orient);
-            #[expect(
-                clippy::float_cmp,
-                reason = "exact tie-break: equal values must prefer the lower orientation, deterministically"
-            )]
-            let wins = best.is_none_or(|(v, o)| value > v || (value == v && orient < o));
+            // Equal values prefer the lower orientation, deterministically.
+            let wins = best.is_none_or(|(v, o)| match value.total_cmp(&v) {
+                std::cmp::Ordering::Greater => true,
+                std::cmp::Ordering::Equal => orient < o,
+                std::cmp::Ordering::Less => false,
+            });
             if value > 0.0 && wins {
                 best = Some((value, orient));
             }
@@ -549,6 +553,11 @@ pub fn shaped_uniform_layouts(
         even_chunks(shortlisted.len(), lanes),
         |chunk, report| pass.layouts_of(chunk, report),
         &mut forward,
-    )?;
+    )
+    // A lane thread the system refused was reported through `forward` by `run_lanes`.
+    .ok()?;
     Some(parts.into_iter().flatten().collect())
 }
+
+#[cfg(test)]
+mod tests;

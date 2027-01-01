@@ -1,21 +1,23 @@
 //! Where the saved remote can be reached: its address list and how its certificate is verified.
 //!
 //! The connection code takes a [`crate::settings::WorkerSettings`] (one `address`, one
-//! certificate folder). A paired remote has up to three addresses and is verified by its fixed
-//! certificate name, so the settings layer publishes that extra knowledge here, keyed by the
-//! certificate folder, whenever the saved endpoint loads, changes or is found at a new address
-//! ([`publish`]). [`super::remote_render`] asks [`lookup`] before it dials and before it builds the
-//! TLS configuration.
+//! certificate folder). A paired remote has up to three addresses, and its coordinator may prove
+//! itself with the fixed name every coordinator certificate carries, so that it is accepted at
+//! any address (a certificate without that name must carry the dialed one, and either way it
+//! must come from the saved certificate authority). The settings layer publishes that extra
+//! knowledge here, keyed by the certificate folder, whenever the saved endpoint loads, changes
+//! or is found at a new address ([`publish`]). [`super::remote_render`] asks [`lookup_for`]
+//! before it dials and builds the TLS configuration.
 //!
-//! A folder nothing was published for (a hand-entered remote, or a remote saved by 0.11.1)
-//! behaves exactly as before: one address, verified by the dialed name.
+//! A folder nothing was published for (a remote entered by hand) has one address and is
+//! verified by the dialed name.
 
 use std::{
     collections::BTreeMap,
     sync::{Mutex, PoisonError},
 };
 
-/// How many saved addresses one connection attempt dials (a pairing link carries three).
+/// How many current addresses a pairing link or a published route can supply.
 pub const MAX_DIALED_ADDRESSES: usize = 3;
 
 /// The reachability facts of one saved remote.
@@ -23,131 +25,124 @@ pub const MAX_DIALED_ADDRESSES: usize = 3;
 pub struct Route {
     /// `host:port` addresses in the order they are tried.
     pub addresses: Vec<String>,
-    /// Whether the coordinator is verified by its fixed certificate name, whatever IP is dialed.
-    /// On for a remote paired through a pairing link, off for one entered by hand.
+    /// Whether the coordinator may prove itself with the fixed name every coordinator
+    /// certificate carries, so that it is accepted at any address. A certificate without that
+    /// name must carry the dialed one. Either way it must come from the saved certificate
+    /// authority. On for a remote paired through a link.
     pub fixed_name: bool,
 }
 
 /// How many left-behind addresses are kept per remote.
 const MAX_RETIRED_ADDRESSES: usize = 8;
 
-static ROUTES: Mutex<BTreeMap<String, Route>> = Mutex::new(BTreeMap::new());
+/// Long-lived clients still locate a moved fixed-name worker through its retired addresses.
+struct PublishedRoute {
+    route: Route,
+    retired: Vec<String>,
+}
 
-/// Addresses a fixed-name remote has moved away from, by certificate folder. A long-lived holder
-/// (the library source, a mirror, the export capability probe) keeps the `WorkerSettings` it was
-/// built with; [`lookup_for`] still finds the moved remote's route for such an address, so the
-/// holder dials the new addresses too.
-static RETIRED: Mutex<BTreeMap<String, Vec<String>>> = Mutex::new(BTreeMap::new());
+static ROUTES: Mutex<BTreeMap<String, PublishedRoute>> = Mutex::new(BTreeMap::new());
 
-/// Remembers the route of the remote whose certificates live in `cert_dir`, replacing any
-/// earlier one. An empty `cert_dir` is ignored: there is nothing to key it by.
-///
-/// When a fixed-name remote is published with a different address list, the addresses it left
-/// are kept as retired ones (see [`lookup_for`]); any other change forgets them.
+/// Publishes both the current route and its retained address history under one lock.
 pub fn publish(cert_dir: &str, addresses: &[String], fixed_name: bool) {
     if cert_dir.trim().is_empty() {
         return;
     }
-    let left_behind: Vec<String> = {
-        let mut routes = ROUTES.lock().unwrap_or_else(PoisonError::into_inner);
-        let earlier = routes.insert(
-            cert_dir.to_owned(),
-            Route {
+    let mut routes = ROUTES.lock().unwrap_or_else(PoisonError::into_inner);
+    let unchanged = |address: &str| addresses.iter().any(|now| now.trim() == address.trim());
+    let mut retired = Vec::new();
+    if let Some(old) = routes.get_mut(cert_dir)
+        && old.route.fixed_name
+        && fixed_name
+    {
+        retired = std::mem::take(&mut old.retired);
+        retired.retain(|address| !unchanged(address));
+        for address in &old.route.addresses {
+            if !unchanged(address)
+                && !retired
+                    .iter()
+                    .any(|previous| previous.trim() == address.trim())
+            {
+                retired.push(address.clone());
+            }
+        }
+        let excess = retired.len().saturating_sub(MAX_RETIRED_ADDRESSES);
+        retired.drain(..excess);
+    }
+    routes.insert(
+        cert_dir.to_owned(),
+        PublishedRoute {
+            route: Route {
                 addresses: addresses.to_vec(),
                 fixed_name,
             },
-        );
-        drop(routes);
-        match earlier {
-            Some(old) if old.fixed_name && fixed_name => old
-                .addresses
-                .into_iter()
-                .filter(|a| !addresses.iter().any(|now| now.trim() == a.trim()))
-                .collect(),
-            _ => Vec::new(),
-        }
-    };
-    let mut retired = RETIRED.lock().unwrap_or_else(PoisonError::into_inner);
-    if !fixed_name {
-        retired.remove(cert_dir);
-        return;
-    }
-    let list = retired.entry(cert_dir.to_owned()).or_default();
-    list.retain(|a| !addresses.iter().any(|now| now.trim() == a.trim()));
-    for address in left_behind {
-        if !list.contains(&address) {
-            list.push(address);
-        }
-    }
-    if list.len() > MAX_RETIRED_ADDRESSES {
-        let excess = list.len() - MAX_RETIRED_ADDRESSES;
-        list.drain(..excess);
-    }
-    drop(retired);
+            retired,
+        },
+    );
 }
 
 /// The route published for `cert_dir`, if any.
-#[must_use]
-pub fn lookup(cert_dir: &str) -> Option<Route> {
+#[cfg(test)]
+fn lookup(cert_dir: &str) -> Option<Route> {
     ROUTES
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .get(cert_dir)
-        .cloned()
+        .map(|published| published.route.clone())
 }
 
-/// Forgets the route of `cert_dir`: the remote saved there was removed, so a later form that
-/// reuses the folder starts as a hand-entered remote again.
+/// Forgets the route of a removed remote, including its retired addresses.
 pub fn remove(cert_dir: &str) {
     ROUTES
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .remove(cert_dir);
-    RETIRED
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .remove(cert_dir);
 }
 
-/// The route published for `cert_dir`, but only when `address` is one of its addresses or, for
-/// a fixed-name remote, one it moved away from. A test of an unsaved form names its own
-/// address; it must not inherit the saved remote's other addresses or its fixed-name
-/// verification.
+/// Looks up only a current or retired address belonging to this folder's route. An unsaved
+/// form testing another address must not inherit the saved worker's verification setting.
 #[must_use]
 pub fn lookup_for(cert_dir: &str, address: &str) -> Option<Route> {
     let address = address.trim();
-    let route = lookup(cert_dir)?;
-    if route.addresses.iter().any(|a| a.trim() == address) {
-        return Some(route);
-    }
-    let was_retired = route.fixed_name
-        && RETIRED
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(cert_dir)
-            .is_some_and(|list| list.iter().any(|a| a.trim() == address));
-    was_retired.then_some(route)
+    let matches = |entry: &String| entry.trim() == address;
+    let routes = ROUTES.lock().unwrap_or_else(PoisonError::into_inner);
+    routes
+        .get(cert_dir)
+        .filter(|published| {
+            published.route.addresses.iter().any(matches)
+                || (published.route.fixed_name && published.retired.iter().any(matches))
+        })
+        .map(|published| published.route.clone())
 }
 
-/// The addresses to dial, in order: the worker's own `primary` address first, then the rest of
-/// the published route that differs from it, at most [`MAX_DIALED_ADDRESSES`] in all.
-///
-/// Pure, so the order is testable without a socket.
+/// The saved primary leads while it is current. A retired primary can locate the route
+/// but is tried only after all of its current addresses, which have their own limit.
 #[must_use]
 pub fn dial_order(primary: &str, route: Option<&Route>) -> Vec<String> {
-    let mut order: Vec<String> = Vec::new();
-    let candidates = std::iter::once(primary).chain(
-        route
+    let primary = primary.trim();
+    let mut order = Vec::new();
+    let Some(route) = route else {
+        return (!primary.is_empty())
+            .then(|| primary.to_owned())
             .into_iter()
-            .flat_map(|r| r.addresses.iter().map(String::as_str)),
-    );
-    for candidate in candidates {
-        let candidate = candidate.trim();
+            .collect();
+    };
+    let primary_is_current = route.addresses.iter().any(|a| a.trim() == primary);
+    let preferred = primary_is_current.then_some(primary);
+    for candidate in preferred
+        .into_iter()
+        .chain(route.addresses.iter().map(|a| a.trim()))
+    {
         if !candidate.is_empty() && !order.iter().any(|seen| seen == candidate) {
             order.push(candidate.to_owned());
+            if order.len() == MAX_DIALED_ADDRESSES {
+                break;
+            }
         }
     }
-    order.truncate(MAX_DIALED_ADDRESSES);
+    if route.fixed_name && !primary_is_current && !primary.is_empty() {
+        order.push(primary.to_owned());
+    }
     order
 }
 
@@ -186,6 +181,19 @@ mod tests {
     }
 
     #[test]
+    fn all_three_current_addresses_precede_the_retired_primary() {
+        let dir = "C:/certs/route-three-new";
+        publish(dir, &["old:1".into()], true);
+        publish(dir, &["new:1".into(), "new:2".into(), "new:3".into()], true);
+        let found = lookup_for(dir, "old:1").expect("retired primary still finds the route");
+        assert_eq!(
+            dial_order("old:1", Some(&found)),
+            ["new:1", "new:2", "new:3", "old:1"],
+        );
+        remove(dir);
+    }
+
+    #[test]
     fn duplicates_blanks_and_extra_addresses_are_dropped() {
         let r = route(&["a:1", " ", "a:1", "b:1", "c:1", "d:1"], false);
         assert_eq!(dial_order("a:1", Some(&r)), vec!["a:1", "b:1", "c:1"]);
@@ -201,6 +209,8 @@ mod tests {
         // A blank folder is never stored.
         publish("", &["y:1".to_owned()], true);
         assert_eq!(lookup(""), None);
+        remove("C:/certs/route-test");
+        assert_eq!(lookup("C:/certs/route-test"), None);
     }
 
     #[test]

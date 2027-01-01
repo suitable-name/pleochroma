@@ -47,12 +47,17 @@ export component BouncesPicker inherits VerticalLayout {
         }
     }
 
-    // Flat cost holds on CPU, but GPU threads run in lockstep, so the few long paths in the tail
-    // stall the whole workgroup at this rung range.
-    if SettingsModel.bounce_index >= 4: Text {
-        text: "Steeper on GPU: long paths stall the whole workgroup there.";
+    if SettingsModel.bounce_index < 0: Text {
+        text: "Custom (" + SettingsModel.bounce_count + " bounces)";
+        font-size: 11px;
+        color: Theme.text-secondary;
+    }
+    // The processor's time hardly grows with the cap. A graphics card traces many paths in step,
+    // so the few long ones hold up the others.
+    if SettingsModel.bounce_count >= 64 && SettingsModel.graphics_card_may_trace: Text {
+        text: "On a graphics card this many bounces take much longer.";
         font-size: 11px;
         color: Theme.text-muted;
-        overflow: elide;
+        wrap: word-wrap;
     }
 }

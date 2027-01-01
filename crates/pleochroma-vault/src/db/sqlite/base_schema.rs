@@ -176,8 +176,8 @@ pub(super) const CUSTOM_GEM_MATERIALS_TABLE_SQL: &str = "
         -- plain refractive index + dispersion path. See
         -- migrations::Database::migrate_custom_material_dispersion_model's doc comment.
         dispersion_model_json TEXT,
-        -- Nullable seven-band body colour (JSON rows); NULL means no bands (the legacy
-        -- triple colours the material). See
+        -- Nullable seven-band body color (JSON rows); NULL means no bands (the legacy
+        -- triple colors the material). See
         -- migrations::Database::migrate_custom_material_absorption_bands's doc comment.
         absorption_bands_json TEXT,
         -- Nullable default crystal-axis orientation (degrees); NULL means the material's

@@ -3,10 +3,6 @@
 //! adapter needed.
 
 use super::*;
-use crate::{
-    bridge::render_thread::local_preview::{AfterFinal, PreviewState},
-    settings::model::LiveComputeTarget,
-};
 use pleochroma::{
     geometry::cuts::StandardGemCuts,
     optics::raytracer::{BACKDROP_GREY, LightingPreset},
@@ -34,8 +30,18 @@ fn with_view<R>(
     environment: EnvironmentSource<'static>,
     check: impl FnOnce(&RayView<'_>) -> R,
 ) -> R {
+    with_view_words(material, environment, &[], check)
+}
+
+/// [`with_view`] with the requested surface `words`.
+fn with_view_words<R>(
+    material: &GemMaterial,
+    environment: EnvironmentSource<'static>,
+    words: &[FacetSurface],
+    check: impl FnOnce(&RayView<'_>) -> R,
+) -> R {
     let planes = StandardGemCuts::standard_round_brilliant();
-    let camera = Camera::new(0.3, 0.4, 5.0, 18.0);
+    let camera = Camera::new(0.3, 0.4, 5.0, 18.0).expect("a fixed pose is a valid camera");
     let view = RayView {
         width: SIZE.0,
         height: SIZE.1,
@@ -47,9 +53,11 @@ fn with_view<R>(
         tools: &[],
         fluorescence: Fluorescence::none(),
         facet_finishes: &[],
+        surface_words: words,
         material,
         max_bounces: 6,
         environment,
+        scene_generation: 1,
     };
     check(&view)
 }
@@ -188,6 +196,42 @@ fn a_stone_the_cache_cannot_serve_is_refused_until_the_pose_changes() {
     });
 }
 
+/// A ground surface word is a frosted facet in every Ray-Traced frame of the cut app.
+#[test]
+fn a_ground_word_reaches_the_frame_a_re_light_draws() {
+    let material = spinel();
+    let ground = [FacetSurface::ground(0.3, 1.0)];
+    with_view_words(&material, light_tent(), &ground, |ray| {
+        ray.with_frame((1, 0), |frame| {
+            assert!(frame.ray_surface_words[0].is_ground());
+            assert_eq!(frame.facet_finishes[0], FacetFinish::Frosted);
+            assert!(frame.surface.is_ideal(), "the engine still ignores polish");
+        });
+        // The path cache refuses a frosted stone, so there is nothing to re-light from.
+        let mut held = ReshadeView::default();
+        assert!(held.sync(want(1, true)));
+        assert!(!held.build(ray, &never()));
+        assert!(held.is_refused());
+        let mut engine = EngineAccumulator::default();
+        let mut accum = blank();
+        assert_eq!(
+            held.relight(ray, &mut engine, &job(TAPS, 1), &mut accum, &never()),
+            Relight::Unavailable
+        );
+    });
+    // The same view without the word still builds a cache.
+    with_view(&material, light_tent(), |ray| {
+        ray.with_frame((1, 0), |frame| {
+            assert_eq!(frame.ray_surface_words.len(), 0);
+            assert_eq!(frame.facet_finishes.len(), 0);
+        });
+        let mut held = ReshadeView::default();
+        assert!(held.sync(want(1, true)));
+        assert!(held.build(ray, &never()));
+        assert!(held.is_built());
+    });
+}
+
 #[test]
 fn a_cancelled_build_leaves_nothing_and_is_tried_again() {
     let material = spinel();
@@ -258,6 +302,11 @@ fn the_picture_is_a_sum_of_taps_for_the_display_to_divide() {
         );
         // The stone pixel is the same mean times the tap count: twice the taps, twice the sum.
         assert_eq!(centre(&eight), centre(&four) * 2.0);
+        let mut short = vec![Vec3::ZERO; blank().len() - 1];
+        assert_eq!(
+            held.relight(ray, &mut engine, &job(TAPS, 1), &mut short, &never()),
+            Relight::Unavailable
+        );
     });
 }
 
@@ -300,53 +349,27 @@ fn a_cancelled_re_light_says_so() {
 }
 
 #[test]
-fn a_light_change_after_a_final_picture_skips_the_bootstrap_only_when_asked() {
-    let select = |state: &mut PreviewState, generation, keep| {
-        state.select_keeping(
-            generation,
-            false,
-            false,
-            LiveComputeTarget::LocalOnly,
-            true,
-            AfterFinal::from_keep(keep),
-        )
-    };
-    let mut state = PreviewState::default();
-    assert_eq!(select(&mut state, 1, false).0, RenderPhase::Bootstrap);
-    state.published();
-    assert_eq!(select(&mut state, 1, false).0, RenderPhase::Final);
-
-    // Without the request, a new scene starts over with the bootstrap.
-    assert_eq!(select(&mut state, 2, false).0, RenderPhase::Bootstrap);
-    state.published();
-    assert_eq!(select(&mut state, 2, false).0, RenderPhase::Final);
-
-    // With it, the new scene is final at once, and the phase boundary is reported.
-    let (phase, changed) = select(&mut state, 3, true);
-    assert_eq!(phase, RenderPhase::Final);
-    assert!(changed, "a new scene is a reset either way");
-
-    // Never from a view that was not final.
-    let mut fresh = PreviewState::default();
-    assert_eq!(select(&mut fresh, 1, true).0, RenderPhase::Bootstrap);
-}
-
-#[test]
-fn select_is_select_keeping_without_the_request() {
-    let mut plain = PreviewState::default();
-    let mut keeping = PreviewState::default();
-    for generation in [1, 1, 2, 2, 3] {
-        let a = plain.select(generation, false, false, LiveComputeTarget::LocalOnly, true);
-        let b = keeping.select_keeping(
-            generation,
-            false,
-            false,
-            LiveComputeTarget::LocalOnly,
-            true,
-            AfterFinal::Restart,
-        );
-        assert_eq!(a, b);
-        plain.published();
-        keeping.published();
-    }
+fn a_re_light_writes_every_pixel_whatever_the_buffer_held() {
+    let material = spinel();
+    let mut held = ReshadeView::default();
+    let mut engine = EngineAccumulator::default();
+    assert!(held.sync(want(1, true)));
+    with_view(&material, light_tent(), |ray| {
+        assert!(held.build(ray, &never()));
+        let mut zeroed = blank();
+        let mut dirty = vec![Vec3::splat(-9.0); blank().len()];
+        for accum in [&mut zeroed, &mut dirty] {
+            assert_eq!(
+                held.relight(ray, &mut engine, &job(TAPS, 1), accum, &never()),
+                Relight::Done
+            );
+        }
+        let bits = |accum: &[Vec3]| -> Vec<[u32; 3]> {
+            accum
+                .iter()
+                .map(|pixel| pixel.to_array().map(f32::to_bits))
+                .collect()
+        };
+        assert_eq!(bits(&zeroed), bits(&dirty));
+    });
 }

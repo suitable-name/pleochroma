@@ -8,13 +8,27 @@
 //!
 //! The lessons count views the desktop's way (`Goal::ViewMode`: 0 Solid, 1 Path-Traced, 2 Solid
 //! with Path-Traced, 3 Diagram, 4 Ray-Traced, 5 Solid with Ray-Traced) and inspector tabs by
-//! number (0 Tier, 1 Preform, 2 Optimize, 3 Schedule, 4 History). The browser has three view
-//! tabs (0 Render, 1 Solid, 2 Diagram) and the same five inspector tabs. The Render tab shows
-//! either renderer, so it stands for both view modes 1 and 4.
+//! number (0 Tier, 1 Preform, 2 Optimize, 3 Cutting Instructions, 4 History, 5 Stone). The browser has three
+//! view tabs (0 Render, 1 Solid, 2 Diagram) and the same six inspector tabs. The Render tab stands
+//! for view mode 1 or 4, as its QUALITY pill says: Path-Traced is mode 1, Ray-Traced is mode 4.
+//!
+//! The History tab's view (`UiFact::HistoryView`) is reported for real from
+//! `InspectorModel.history-view` while the History tab shows: 0 Steps, 1 Variants, 2 Trials,
+//! the desktop's numbering (`VariantsModel.view`).
+//!
+//! The Optimize tab's view (`UiFact::OptimizeView`) is reported by number as the tab's
+//! `OptimizeModel.view-picked` callback numbers it: 0 Search, 1 Tune, 2 Paths.
+//!
+//! A step that outlines `keep_trial_button` wants the Solid tab: the figures card whose header
+//! carries Keep as Trial stands at the left of the Solid picture (`views/edit_figures.slint`).
 
-use pleochroma_cut_core::{Design, PreformSpec, ScheduleMeta};
-use pleochroma_editor::guide::{
-    Goal, GoalContext, Guide, GuideStep, Stage, StageView, goal_met, stage_for,
+use pleochroma_cut_core::{Design, ObjectivePreset, PreformSpec, ScheduleMeta};
+use pleochroma_editor::{
+    guide::{
+        Goal, GoalContext, Guide, GuideFacts, GuideStep, HistoryView, InspectorTab, Interface,
+        OptimizeView, Stage, StageView, UiFact, goal_met, stage_for,
+    },
+    optimize_view::parse_optimize_weights,
 };
 
 /// The web's Render, Solid and Diagram view tabs (`AppModel.view-tab`).
@@ -27,33 +41,144 @@ pub const DIAGRAM_TAB: i32 = 2;
 /// What the window shows besides the design, as numbers.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct UiFacts {
+    /// The current session's ticked flat tiers. Unknown when no design is open.
+    pub multi_selected: Option<std::collections::BTreeSet<usize>>,
     /// The editor's own solve verdict is "solved" and not a problem.
     pub solved_closed: bool,
     /// `AppModel.view-tab`.
     pub view_tab: i32,
-    /// `InspectorModel.tab`.
+    /// `InspectorModel.tab`; when `inspector_collapsed` is set, no tab is reported.
     pub inspector_tab: i32,
+    /// `InspectorModel.collapsed`: a folded inspector shows no tab and no History view.
+    pub inspector_collapsed: bool,
+    /// `RenderModel.engine`: 0 Path-Traced, 1 Ray-Traced.
+    pub render_engine: i32,
     /// The solved depth of every tier of the design, parallel to its tiers. Only supplied when
     /// the step's goal compares depths (`Goal::wants_solved_masts`) and the solve is closed.
     pub masts: Option<Vec<f64>>,
+    /// The Optimize tab's weights as the AIM FOR choice they equal, when they equal one.
+    pub optimize_aim: Option<ObjectivePreset>,
+    /// The interface the page shows: `PreferencesModel.simple-mode`, Simple when it is on.
+    pub interface: Option<Interface>,
+    /// Whether High Contrast is on: `PreferencesModel.high-contrast`.
+    pub high_contrast: Option<bool>,
+    /// Whether Larger Handles is on: `PreferencesModel.large-handles`.
+    pub larger_handles: Option<bool>,
+    /// `InspectorModel.history-view` as the history view it numbers
+    /// ([`HistoryView::from_index`]).
+    pub history_view: Option<HistoryView>,
+    /// The Optimize tab's view (`OptimizeModel.view-picked`), as [`optimize_view_of`] reads it:
+    /// 0 Search, 1 Tune, 2 Paths.
+    pub optimize_view: i32,
+    /// Whether the library's search or a filter narrows the list now, as
+    /// `pleochroma_web_core::guide_events::library_is_narrowed` says of the current query.
+    pub library_narrowed: Option<bool>,
+    /// The Rough Planner's rough has a Crystal Axis; `None` while the planner was never opened.
+    pub rough_axis_known: Option<bool>,
 }
 
-/// The lessons' view modes the web's view tab `view_tab` stands for.
+/// The AIM FOR choice the Optimize tab's weight boxes (`windowing`, `extinction`,
+/// `tilt_brilliance`) and `yield_weight` equal, or `None` when they match no preset or do not
+/// parse.
+///
+/// The web tab has no tone slider, so tone counts 0, as `build_params` sends it.
 #[must_use]
-pub const fn view_modes(view_tab: i32) -> &'static [i32] {
-    match view_tab {
-        SOLID_TAB => &[0],
-        DIAGRAM_TAB => &[3],
-        _ => &[1, 4],
+pub fn optimize_aim_of(
+    windowing: &str,
+    extinction: &str,
+    tilt_brilliance: &str,
+    yield_weight: f32,
+) -> Option<ObjectivePreset> {
+    let weights = parse_optimize_weights(
+        windowing,
+        extinction,
+        tilt_brilliance,
+        yield_weight,
+        0.0,
+        false,
+    )
+    .ok()?;
+    ObjectivePreset::matching(&weights)
+}
+
+/// The Optimize view the tab's view number `index` names: 0 Search, 1 Tune, 2 Paths; an
+/// unknown number is Search.
+#[must_use]
+pub const fn optimize_view_of(index: i32) -> OptimizeView {
+    match index {
+        1 => OptimizeView::Tune,
+        2 => OptimizeView::Paths,
+        _ => OptimizeView::Search,
     }
 }
 
-/// The browser's tab (Render, Solid, Diagram) that shows the shared view mode `mode`.
+/// The view number of `view`: the inverse of [`optimize_view_of`].
+#[must_use]
+pub const fn optimize_view_index(view: OptimizeView) -> i32 {
+    match view {
+        OptimizeView::Search => 0,
+        OptimizeView::Tune => 1,
+        OptimizeView::Paths => 2,
+    }
+}
+
+/// Whether the browser's [`UiFacts`] reports `fact`.
+///
+/// The web reports the History tab's view, the Optimize tab's view, whether the library
+/// results are narrowed, whether the Rough Planner's rough has a Crystal Axis, whether the
+/// Deep Solve button is usable, the Optimize weights, the interface mode, High Contrast and
+/// Larger Handles. Any other fact the web cannot report, so no web lesson waits for it.
+#[must_use]
+pub const fn web_reports(fact: &UiFact) -> bool {
+    matches!(
+        fact,
+        UiFact::HistoryView(_)
+            | UiFact::OptimizeView(_)
+            | UiFact::LibraryNarrowed(_)
+            | UiFact::RoughAxisKnown(_)
+            | UiFact::DeepSolveAvailable(_)
+            | UiFact::OptimizeAim(_)
+            | UiFact::Interface(_)
+            | UiFact::HighContrast(_)
+            | UiFact::LargerHandles(_)
+    )
+}
+
+/// The lessons' view modes the web's view tab `view_tab` stands for. The Render tab stands for
+/// the renderer its QUALITY pill chooses (`render_engine`: 0 Path-Traced is mode 1, 1
+/// Ray-Traced is mode 4).
+#[must_use]
+pub const fn view_modes(view_tab: i32, render_engine: i32) -> &'static [i32] {
+    match view_tab {
+        SOLID_TAB => &[0],
+        DIAGRAM_TAB => &[3],
+        _ if render_engine == 1 => &[4],
+        _ => &[1],
+    }
+}
+
+/// The browser's tab (Render, Solid, Diagram) that shows the shared view mode `mode`, whichever
+/// renderer the Render tab shows.
 #[must_use]
 pub fn tab_for_view_mode(mode: i32) -> Option<i32> {
     [RENDER_TAB, SOLID_TAB, DIAGRAM_TAB]
         .into_iter()
-        .find(|&tab| view_modes(tab).contains(&mode))
+        .find(|&tab| {
+            [0, 1]
+                .iter()
+                .any(|&engine| view_modes(tab, engine).contains(&mode))
+        })
+}
+
+/// The renderer the Render tab must show for view mode `mode` to be on screen: 0 Path-Traced
+/// for mode 1, 1 Ray-Traced for mode 4, and `None` for a mode that is not the Render tab's.
+#[must_use]
+pub const fn engine_for_view_mode(mode: i32) -> Option<i32> {
+    match mode {
+        1 => Some(0),
+        4 => Some(1),
+        _ => None,
+    }
 }
 
 /// Whether a goal can be judged with no design open.
@@ -81,8 +206,12 @@ fn placeholder_design() -> Design {
 /// Whether `step`'s goal is met by `design` (when one is open), the UI `facts` and the `events`
 /// reported since the step began.
 ///
-/// A reading step (`Goal::Manual`) is never met from state. A goal that compares the Render
-/// views is met when the Render tab shows, whichever renderer it uses.
+/// A reading step (`Goal::Manual`) is never met from state. A goal naming a view mode is met
+/// when the window shows that mode: the Render tab is view mode 1 or 4 as its QUALITY pill
+/// chooses. A step that asks for the History view is met while the History tab shows that
+/// view in an unfolded inspector. A step that waits for the library's list to be narrowed or
+/// widened reads [`UiFacts::library_narrowed`], and one that waits for the Rough Planner's
+/// rough to have a Crystal Axis reads [`UiFacts::rough_axis_known`].
 #[must_use]
 pub fn goal_is_met(
     step: &GuideStep,
@@ -99,16 +228,36 @@ pub fn goal_is_met(
     } else {
         return false;
     };
-    let mut ctx = GoalContext::new(design)
-        .solved_closed(facts.solved_closed)
-        .events(events)
-        .inspector_tab(facts.inspector_tab);
-    if let Some(masts) = facts.masts.as_deref() {
-        ctx = ctx.solved_masts(masts);
-    }
-    view_modes(facts.view_tab)
+    view_modes(facts.view_tab, facts.render_engine)
         .iter()
-        .any(|&mode| goal_met(&step.goal, &ctx.view_mode(mode)))
+        .any(|&mode| {
+            let folded = facts.inspector_collapsed;
+            // The History view shows only while the History tab itself shows, in an unfolded
+            // inspector.
+            let on_history = !folded && facts.inspector_tab == InspectorTab::History.index();
+            let reports = GuideFacts {
+                multi_selected: facts.multi_selected.clone(),
+                view_mode: Some(mode),
+                history_view: if on_history { facts.history_view } else { None },
+                optimize_view: Some(optimize_view_of(facts.optimize_view)),
+                library_narrowed: facts.library_narrowed,
+                rough_axis_known: facts.rough_axis_known,
+                optimize_aim: facts.optimize_aim,
+                interface: facts.interface,
+                high_contrast: facts.high_contrast,
+                larger_handles: facts.larger_handles,
+                ..GuideFacts::UNKNOWN
+            };
+            let mut ctx = GoalContext::new(design)
+                .solved_closed(facts.solved_closed)
+                .events(events)
+                .inspector_tab(if folded { -1 } else { facts.inspector_tab })
+                .facts(&reports);
+            if let Some(masts) = facts.masts.as_deref() {
+                ctx = ctx.solved_masts(masts);
+            }
+            goal_met(&step.goal, &ctx)
+        })
 }
 
 /// Which view tab(s) a step's stage asks for.
@@ -167,40 +316,45 @@ pub struct Wanted {
     /// The view tab.
     pub view: ViewWish,
     /// The inspector tab, if the step asks for one.
-    pub inspector_tab: Option<i32>,
-}
-
-/// Whether `goal` reads the inspector tab. Such a step's stage names the tab before the one the
-/// goal waits for, so the stage must not insist on it.
-fn reads_inspector_tab(goal: &Goal) -> bool {
-    match goal {
-        Goal::InspectorTab(_) => true,
-        Goal::All(goals) | Goal::Any(goals) => goals.iter().any(reads_inspector_tab),
-        _ => false,
-    }
+    pub inspector_tab: Option<InspectorTab>,
+    /// Keep the Design's Look on the Optimize tab, when the step's stage says how it stands.
+    pub keep_look: Option<bool>,
+    /// The History tab view the step's stage starts on, when it names one.
+    pub history_view: Option<HistoryView>,
 }
 
 /// The inspector tab of a highlight target in the browser, when the shared stage names none:
-/// the desktop's Deep Solve button sits in the command bar, the web's in the Optimize tab.
-fn web_inspector_tab_of(target: &str) -> Option<i32> {
+/// the desktop's Deep Solve button sits in the command bar, the web's in the Optimize tab;
+/// the desktop's Stone tab is the side panel's (`parameters_tab`), the web's the inspector's
+/// Stone tab.
+fn web_inspector_tab_of(target: &str) -> Option<InspectorTab> {
     match target {
-        "deep_solve_button" => Some(2),
+        "deep_solve_button" => Some(InspectorTab::Optimize),
+        "stone_tab" => Some(InspectorTab::Stone),
         _ => None,
     }
 }
 
-/// The view and inspector tab that `stage` of `step` asks for. The desktop's library panel,
-/// accordion sections, side panel and camera pose have no web counterpart and are ignored.
+/// The view, inspector tab and History view that `stage` of `step` asks for.
+///
+/// The desktop's library panel, accordion sections, side panel and camera pose have no web
+/// counterpart and are ignored. A step outlined on `keep_trial_button` wants the Solid tab
+/// whatever its stage says: the figures card with Keep as Trial in its header shows only in
+/// the Solid picture.
 #[must_use]
 pub fn wanted_of(stage: &Stage, step: &GuideStep) -> Wanted {
-    let view = match (stage.view, stage.solid_view_mode) {
-        (StageView::Look, _) => ViewWish::Render,
-        (StageView::Tiers | StageView::Either, Some(3)) => ViewWish::Diagram,
-        (StageView::Tiers | StageView::Either, Some(0)) => ViewWish::Solid,
-        (StageView::Tiers, _) => ViewWish::Edit,
-        (StageView::Either, _) => ViewWish::Any,
+    let view = if step.highlight_target == "keep_trial_button" {
+        ViewWish::Solid
+    } else {
+        match (stage.view, stage.solid_view_mode) {
+            (StageView::Look, _) => ViewWish::Render,
+            (StageView::Tiers | StageView::Either, Some(3)) => ViewWish::Diagram,
+            (StageView::Tiers | StageView::Either, Some(0)) => ViewWish::Solid,
+            (StageView::Tiers, _) => ViewWish::Edit,
+            (StageView::Either, _) => ViewWish::Any,
+        }
     };
-    let inspector_tab = if reads_inspector_tab(&step.goal) {
+    let inspector_tab = if step.goal.reads_inspector_tab() {
         None
     } else {
         stage
@@ -210,6 +364,8 @@ pub fn wanted_of(stage: &Stage, step: &GuideStep) -> Wanted {
     Wanted {
         view,
         inspector_tab,
+        keep_look: stage.keep_look,
+        history_view: stage.history_view,
     }
 }
 
@@ -220,25 +376,15 @@ pub fn wanted(guide: &Guide, index: usize) -> Wanted {
         Wanted {
             view: ViewWish::Any,
             inspector_tab: None,
+            keep_look: None,
+            history_view: None,
         },
         |step| wanted_of(&stage_for(guide, index), step),
     )
 }
 
-/// The name of inspector tab `tab`, as the web labels it.
-const fn inspector_tab_name(tab: i32) -> &'static str {
-    match tab {
-        0 => "Tier",
-        1 => "Preform",
-        2 => "Optimize",
-        3 => "Schedule",
-        4 => "History",
-        _ => "inspector",
-    }
-}
-
-/// What the window shows of the stage: the view tab, the inspector tab, whether the dock's
-/// inspector is folded away and whether the Render tab may be used (the step's lock groups).
+/// What the window shows of the stage: the view tab, the inspector tab and whether the dock's
+/// inspector is folded away.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Shown {
     /// `AppModel.view-tab`.
@@ -247,8 +393,6 @@ pub struct Shown {
     pub inspector_tab: i32,
     /// `InspectorModel.collapsed`.
     pub inspector_collapsed: bool,
-    /// `GuideModel.allows-view-tabs()`.
-    pub render_allowed: bool,
 }
 
 /// Joins the things the learner must do, e.g. "Switch to the Solid tab and open the Preform tab".
@@ -274,20 +418,16 @@ fn hint(actions: &[String]) -> String {
 
 /// What stands between the window and `wanted`: the hint for "Show Me Where", or `None` when
 /// the window already shows what the step asks for.
-///
-/// A step that asks for the Render tab while the step locks that tab asks for nothing the
-/// learner could do, so it is not reported.
 #[must_use]
 pub fn mismatch(wanted: &Wanted, shown: &Shown) -> Option<String> {
     let mut actions: Vec<String> = Vec::new();
-    let view_blocked = wanted.view == ViewWish::Render && !shown.render_allowed;
-    if !wanted.view.fits(shown.view_tab) && !view_blocked {
+    if !wanted.view.fits(shown.view_tab) {
         actions.push(wanted.view.action().to_owned());
     }
     if let Some(tab) = wanted.inspector_tab
-        && (shown.inspector_tab != tab || shown.inspector_collapsed)
+        && (shown.inspector_tab != tab.index() || shown.inspector_collapsed)
     {
-        actions.push(format!("open the {} tab", inspector_tab_name(tab)));
+        actions.push(format!("open the {} tab", tab.label()));
     }
     (!actions.is_empty()).then(|| hint(&actions))
 }
@@ -296,313 +436,17 @@ pub fn mismatch(wanted: &Wanted, shown: &Shown) -> Option<String> {
 /// is already right.
 #[must_use]
 pub fn moves(wanted: &Wanted, shown: &Shown) -> (Option<i32>, Option<i32>) {
-    let view = wanted.view.target().filter(|&tab| {
-        !wanted.view.fits(shown.view_tab) && (tab != RENDER_TAB || shown.render_allowed)
-    });
+    let view = if wanted.view.fits(shown.view_tab) {
+        None
+    } else {
+        wanted.view.target()
+    };
     let inspector = wanted
         .inspector_tab
+        .map(InspectorTab::index)
         .filter(|&tab| shown.inspector_tab != tab);
     (view, inspector)
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use pleochroma_cut_core::ConstraintTier;
-    use pleochroma_editor::guide::{
-        MANUAL, NEW_DESIGN_CREATED, WORKED_EXAMPLE_ID, WebFeatures, steps::STEPS,
-        worked_example_guide,
-    };
-
-    #[test]
-    fn a_view_mode_has_a_tab_exactly_when_the_plan_accepts_it() {
-        use crate::guide_perform::plan;
-        use pleochroma_editor::guide::Perform;
-        for mode in 0..=5 {
-            assert_eq!(
-                tab_for_view_mode(mode).is_some(),
-                plan(&Perform::ViewMode(mode)).is_ok(),
-                "view mode {mode}"
-            );
-        }
-        assert_eq!(tab_for_view_mode(0), Some(SOLID_TAB));
-        assert_eq!(tab_for_view_mode(3), Some(DIAGRAM_TAB));
-        assert_eq!(tab_for_view_mode(1), Some(RENDER_TAB));
-        assert_eq!(tab_for_view_mode(4), Some(RENDER_TAB));
-        assert_eq!(tab_for_view_mode(2), None);
-    }
-
-    fn facts(view_tab: i32, inspector_tab: i32) -> UiFacts {
-        UiFacts {
-            view_tab,
-            inspector_tab,
-            ..UiFacts::default()
-        }
-    }
-
-    fn design_with_girdle() -> Design {
-        let mut design = Design::new(
-            PreformSpec::cylinder(96, 1.5, 1.0, 1.5),
-            ScheduleMeta::standard_round_brilliant(),
-            ConstraintTier::standard_round_brilliant(),
-        );
-        design.material.name = Some("Diamond".to_owned());
-        design
-    }
-
-    fn step_with(goal: Goal) -> GuideStep {
-        GuideStep::new("Step", "Do it.").goal(goal, "it")
-    }
-
-    #[test]
-    fn the_render_tab_stands_for_both_renderers() {
-        assert_eq!(view_modes(RENDER_TAB), [1, 4]);
-        assert_eq!(view_modes(SOLID_TAB), [0]);
-        assert_eq!(view_modes(DIAGRAM_TAB), [3]);
-        let design = design_with_girdle();
-        let path = step_with(Goal::Any(vec![Goal::ViewMode(1), Goal::ViewMode(2)]));
-        let ray = step_with(Goal::Any(vec![Goal::ViewMode(4), Goal::ViewMode(5)]));
-        let diagram = step_with(Goal::ViewMode(3));
-        let solid = step_with(Goal::ViewMode(0));
-        for (tab, expected) in [
-            (RENDER_TAB, [true, true, false, false]),
-            (SOLID_TAB, [false, false, false, true]),
-            (DIAGRAM_TAB, [false, false, true, false]),
-        ] {
-            let got = [&path, &ray, &diagram, &solid]
-                .map(|step| goal_is_met(step, Some(&design), &facts(tab, 0), &[]));
-            assert_eq!(got, expected, "view tab {tab}");
-        }
-    }
-
-    #[test]
-    fn show_me_where_for_deep_solve_opens_the_optimize_tab() {
-        let step = GuideStep::new("Run it", "Run Deep Solve.").highlight("deep_solve_button");
-        let wanted = wanted_of(&Stage::default(), &step);
-        assert_eq!(wanted.inspector_tab, Some(2));
-        let plain = GuideStep::new("Read", "Read it.");
-        assert_eq!(wanted_of(&Stage::default(), &plain).inspector_tab, None);
-    }
-
-    #[test]
-    fn the_inspector_tab_is_compared_as_it_is() {
-        let design = design_with_girdle();
-        let preform = step_with(Goal::InspectorTab(1));
-        assert!(goal_is_met(&preform, Some(&design), &facts(1, 1), &[]));
-        assert!(!goal_is_met(&preform, Some(&design), &facts(1, 0), &[]));
-    }
-
-    #[test]
-    fn a_reading_step_is_never_met_from_state() {
-        let design = design_with_girdle();
-        let reading = GuideStep::new("Read", "Read it.");
-        assert!(!goal_is_met(&reading, Some(&design), &facts(1, 0), &[]));
-        assert!(!goal_is_met(&reading, None, &facts(1, 0), &[]));
-    }
-
-    #[test]
-    fn an_event_goal_needs_the_event_and_no_design() {
-        let waits = step_with(Goal::Event(NEW_DESIGN_CREATED.to_owned()));
-        let seen = [NEW_DESIGN_CREATED.to_owned()];
-        assert!(!goal_is_met(&waits, None, &facts(1, 0), &[]));
-        assert!(goal_is_met(&waits, None, &facts(1, 0), &seen));
-        let design = design_with_girdle();
-        assert!(goal_is_met(&waits, Some(&design), &facts(1, 0), &seen));
-        assert!(!goal_is_met(&waits, Some(&design), &facts(1, 0), &[]));
-    }
-
-    #[test]
-    fn a_goal_about_the_design_is_not_met_without_one() {
-        let fresh = step_with(Goal::FreshDesign {
-            gear_teeth: 96,
-            symmetry_order: 8,
-            mirror: true,
-        });
-        assert!(!goal_is_met(&fresh, None, &facts(1, 0), &[]));
-        let tier = step_with(Goal::tier("G1", 90.0));
-        assert!(!goal_is_met(&tier, None, &facts(1, 0), &[]));
-        assert!(!is_design_free(&Goal::SolvedClosed));
-        assert!(!is_design_free(&Goal::All(vec![
-            Goal::ViewMode(1),
-            Goal::Material("Diamond".to_owned())
-        ])));
-        assert!(is_design_free(&Goal::All(vec![
-            Goal::Event(NEW_DESIGN_CREATED.to_owned()),
-            Goal::ViewMode(3)
-        ])));
-    }
-
-    #[test]
-    fn the_solve_verdict_and_the_material_come_from_the_facts_and_the_design() {
-        let design = design_with_girdle();
-        let solved = step_with(Goal::SolvedClosed);
-        let mut shown = facts(1, 0);
-        assert!(!goal_is_met(&solved, Some(&design), &shown, &[]));
-        shown.solved_closed = true;
-        assert!(goal_is_met(&solved, Some(&design), &shown, &[]));
-        let diamond = step_with(Goal::Material("diamond".to_owned()));
-        assert!(goal_is_met(&diamond, Some(&design), &shown, &[]));
-        let ruby = step_with(Goal::Material("Ruby".to_owned()));
-        assert!(!goal_is_met(&ruby, Some(&design), &shown, &[]));
-    }
-
-    #[test]
-    fn the_walkthrough_keeps_its_ten_steps_locks_and_goals_on_the_web() {
-        let catalogue = pleochroma_editor::guide::GuideCatalog::new();
-        let web = catalogue
-            .web_guide(WORKED_EXAMPLE_ID, WebFeatures::ALL)
-            .expect("the walkthrough is offered");
-        assert_eq!(web.steps.len(), STEPS.len());
-        for (index, (step, shared)) in web.steps.iter().zip(STEPS).enumerate() {
-            assert_eq!(step.title, shared.title, "step {index}");
-            // The web may add freedom (the Render tab) but never locks more.
-            assert!(
-                shared.allow.iter().all(|group| step.allow.contains(group)),
-                "the locks of step {index}"
-            );
-            assert_eq!(
-                step.is_manual(),
-                shared.completion == MANUAL,
-                "step {index} is manual exactly where the shared step is"
-            );
-        }
-        let first = &web.steps[0];
-        assert_eq!(first.goal.events(), [NEW_DESIGN_CREATED]);
-        // It is the same guide the desktop shows, reworded: same number of steps.
-        assert_eq!(worked_example_guide().steps.len(), web.steps.len());
-    }
-
-    #[test]
-    fn a_wish_for_a_view_knows_which_tabs_fit() {
-        assert!(ViewWish::Any.fits(RENDER_TAB) && ViewWish::Any.fits(DIAGRAM_TAB));
-        assert!(ViewWish::Render.fits(RENDER_TAB) && !ViewWish::Render.fits(SOLID_TAB));
-        assert!(ViewWish::Edit.fits(SOLID_TAB) && ViewWish::Edit.fits(DIAGRAM_TAB));
-        assert!(!ViewWish::Edit.fits(RENDER_TAB));
-        assert!(ViewWish::Solid.fits(SOLID_TAB) && !ViewWish::Solid.fits(DIAGRAM_TAB));
-        assert!(ViewWish::Diagram.fits(DIAGRAM_TAB) && !ViewWish::Diagram.fits(SOLID_TAB));
-        assert_eq!(ViewWish::Any.target(), None);
-        assert_eq!(ViewWish::Edit.target(), Some(SOLID_TAB));
-        assert_eq!(ViewWish::Render.target(), Some(RENDER_TAB));
-    }
-
-    fn shown(view_tab: i32, inspector_tab: i32) -> Shown {
-        Shown {
-            view_tab,
-            inspector_tab,
-            inspector_collapsed: false,
-            render_allowed: true,
-        }
-    }
-
-    #[test]
-    fn a_step_on_the_wrong_tab_is_reported_with_what_to_do() {
-        let wanted = Wanted {
-            view: ViewWish::Edit,
-            inspector_tab: Some(1),
-        };
-        assert_eq!(mismatch(&wanted, &shown(SOLID_TAB, 1)), None);
-        assert_eq!(mismatch(&wanted, &shown(DIAGRAM_TAB, 1)), None);
-        assert_eq!(
-            mismatch(&wanted, &shown(RENDER_TAB, 1)).as_deref(),
-            Some("Switch to the Solid tab")
-        );
-        assert_eq!(
-            mismatch(&wanted, &shown(RENDER_TAB, 0)).as_deref(),
-            Some("Switch to the Solid tab and open the Preform tab")
-        );
-        assert_eq!(
-            mismatch(&wanted, &shown(SOLID_TAB, 3)).as_deref(),
-            Some("Open the Preform tab")
-        );
-        let folded = Shown {
-            inspector_collapsed: true,
-            ..shown(SOLID_TAB, 1)
-        };
-        assert_eq!(
-            mismatch(&wanted, &folded).as_deref(),
-            Some("Open the Preform tab"),
-            "a folded inspector shows no tab"
-        );
-    }
-
-    #[test]
-    fn the_render_tab_is_not_asked_for_while_the_step_locks_it() {
-        let wanted = Wanted {
-            view: ViewWish::Render,
-            inspector_tab: None,
-        };
-        let locked = Shown {
-            render_allowed: false,
-            ..shown(SOLID_TAB, 0)
-        };
-        assert_eq!(mismatch(&wanted, &locked), None);
-        assert_eq!(moves(&wanted, &locked), (None, None));
-        assert_eq!(
-            mismatch(&wanted, &shown(SOLID_TAB, 0)).as_deref(),
-            Some("Switch to the Render tab")
-        );
-        assert_eq!(
-            moves(&wanted, &shown(SOLID_TAB, 0)),
-            (Some(RENDER_TAB), None)
-        );
-    }
-
-    #[test]
-    fn show_me_where_moves_only_what_is_wrong() {
-        let wanted = Wanted {
-            view: ViewWish::Edit,
-            inspector_tab: Some(2),
-        };
-        assert_eq!(
-            moves(&wanted, &shown(RENDER_TAB, 0)),
-            (Some(SOLID_TAB), Some(2))
-        );
-        assert_eq!(moves(&wanted, &shown(DIAGRAM_TAB, 2)), (None, None));
-        assert_eq!(moves(&wanted, &shown(SOLID_TAB, 0)), (None, Some(2)));
-    }
-
-    #[test]
-    fn a_step_that_waits_for_an_inspector_tab_does_not_insist_on_one() {
-        let reading = step_with(Goal::InspectorTab(1));
-        let stage = Stage {
-            view: StageView::Tiers,
-            inspector_tab: Some(0),
-            ..Stage::default()
-        };
-        assert_eq!(wanted_of(&stage, &reading).inspector_tab, None);
-        let tier = step_with(Goal::tier("G1", 90.0));
-        assert_eq!(wanted_of(&stage, &tier).inspector_tab, Some(0));
-        let any_of = step_with(Goal::Any(vec![Goal::InspectorTab(2), Goal::ViewMode(0)]));
-        assert_eq!(wanted_of(&stage, &any_of).inspector_tab, None);
-    }
-
-    #[test]
-    fn the_stage_of_a_step_maps_onto_the_web_tabs() {
-        let step = step_with(Goal::SolvedClosed);
-        let of = |view, solid_view_mode| {
-            wanted_of(
-                &Stage {
-                    view,
-                    solid_view_mode,
-                    ..Stage::default()
-                },
-                &step,
-            )
-            .view
-        };
-        assert_eq!(of(StageView::Look, None), ViewWish::Render);
-        assert_eq!(of(StageView::Tiers, None), ViewWish::Edit);
-        assert_eq!(of(StageView::Tiers, Some(3)), ViewWish::Diagram);
-        assert_eq!(of(StageView::Tiers, Some(0)), ViewWish::Solid);
-        assert_eq!(of(StageView::Either, None), ViewWish::Any);
-        assert_eq!(of(StageView::Either, Some(3)), ViewWish::Diagram);
-    }
-
-    #[test]
-    fn a_step_past_the_end_of_a_lesson_asks_for_nothing() {
-        let guide = worked_example_guide();
-        let nothing = wanted(&guide, guide.steps.len() + 3);
-        assert_eq!(nothing.view, ViewWish::Any);
-        assert_eq!(nothing.inspector_tab, None);
-    }
-}
+mod tests;

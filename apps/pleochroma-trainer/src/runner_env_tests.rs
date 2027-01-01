@@ -31,8 +31,8 @@ a -0.000000 0.55000000 G Set stone size\n",
     };
     DatasetSplit::from_records(&[record], 0, 128)
         .unwrap()
-        .entries
-        .remove(0)
+        .entries[0]
+        .clone()
 }
 
 #[test]

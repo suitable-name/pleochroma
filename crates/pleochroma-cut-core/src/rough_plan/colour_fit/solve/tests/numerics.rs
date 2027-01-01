@@ -24,7 +24,7 @@ fn the_basis_derivative_matches_a_central_difference() {
                 let numeric =
                     (model.alpha(zone, lambda, &up) - model.alpha(zone, lambda, &down)) / (2.0 * h);
                 assert!(
-                    (out[p] - numeric).abs() <= 1e-7 + 1e-6 * numeric.abs(),
+                    (out[p] - numeric).abs() <= 1e-6f64.mul_add(numeric.abs(), 1e-7),
                     "zone {zone} param {p}"
                 );
             }

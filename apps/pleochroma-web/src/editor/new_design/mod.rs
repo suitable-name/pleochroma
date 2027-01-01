@@ -2,7 +2,7 @@
 //! Designs, Blank) and the two ways to create a design.
 //!
 //! - **A template card** (`GalleryModel.selected-index >= 1`): the gear, the material (the
-//!   template's own by default) and an optional stone width. Create builds the design with
+//!   template's own by default) and an optional girdle width. Create builds the design with
 //!   `create_from_template`, which remaps the gear and, when the material differs from the one
 //!   the template was designed for, adapts the pavilion angles through the retarget engine
 //!   (kept only when the result is valid; the toast says which).
@@ -34,9 +34,12 @@ use pleochroma_cut_core::FreshDesignSpec;
 use pleochroma_editor::{
     EditorSession,
     guide::viewing_events::DESIGN_REPLACED,
-    loading::{parse_new_design_form, parse_preform_form},
-    material::{builtin_preset_names, gear_choice_to_teeth},
-    templates::{GalleryCard, NewDesignChoice, create_from_template, gallery_cards, template_spec},
+    loading::{NewDesignField, new_design_field_problem, parse_new_design_form, parse_preform_form},
+    material::{builtin_preset_names, gear_choice_to_teeth, gear_option_labels},
+    templates::{
+        GalleryCard, NewDesignChoice, create_from_template, gallery_cards, parse_new_girdle_width,
+        template_spec,
+    },
 };
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 use std::rc::Rc;
@@ -45,7 +48,7 @@ use std::rc::Rc;
 const FIXED_CYLINDER_PREFORM_SIDES: usize = 96;
 
 /// A Slint string list.
-fn string_model(items: impl IntoIterator<Item = String>) -> ModelRc<SharedString> {
+pub(in crate::editor) fn string_model(items: impl IntoIterator<Item = String>) -> ModelRc<SharedString> {
     ModelRc::new(VecModel::from(
         items
             .into_iter()
@@ -201,15 +204,24 @@ fn create(ctx: &Ctx) {
 fn install_session(ctx: &Ctx, session: EditorSession, name: &str) {
     {
         let mut app = ctx.state.borrow_mut();
-        app.replace_design(DesignState::new(
-            session,
-            DesignSource::Template(name.to_string()),
-        ));
+        app.replace_design(
+            DesignState::new(session, DesignSource::Template(name.to_string())).with_design_uuid(
+                None,
+                || {
+                    pleochroma_web_core::design_meta::uuid_v4_from_bytes(
+                        crate::platform::random_bytes(),
+                    )
+                },
+            ),
+        );
         // A design the user just created is unsaved until the first save.
         if let Some(design) = app.design.as_mut() {
             design.session.mark_unsaved();
         }
     }
+    // The Rough Planner hides when a new design replaces the open one.
+    crate::planner::hide(ctx);
+    crate::editor::sweep::design_changed(ctx);
     if let Some(ui) = ctx.ui.upgrade() {
         ui.global::<GalleryModel>().set_open(false);
         push_all(&ui, &ctx.state.borrow());
@@ -219,6 +231,8 @@ fn install_session(ctx: &Ctx, session: EditorSession, name: &str) {
     show_message(ctx, MessageKind::Success, &format!("New design: {name}."));
     // A tutorial step may wait for a different design to replace the open one.
     crate::editor::guide::raise(ctx, DESIGN_REPLACED);
+    crate::render::design_lighting::design_opened(ctx);
+    crate::editor::raw_text::design_moved(ctx);
     // The guided walkthrough's first step waits for exactly this event.
     crate::editor::guide::notify(ctx, pleochroma_editor::guide::NEW_DESIGN_CREATED);
 }
@@ -227,7 +241,10 @@ fn install_session(ctx: &Ctx, session: EditorSession, name: &str) {
 fn install_empty(ctx: &Ctx, spec: FreshDesignSpec) {
     // Seeded directly on the fresh design, not through the history: a design's starting
     // state is not an edit.
-    install_session(ctx, EditorSession::from_template(spec, 0), "Empty");
+    match EditorSession::try_from_template(spec, 0) {
+        Ok(session) => install_session(ctx, session, "Empty"),
+        Err(error) => show_message(ctx, MessageKind::Error, &error.to_string()),
+    }
 }
 
 /// Installs the design a template choice asks for, once nothing unsaved is at stake: built
@@ -264,6 +281,7 @@ fn install_template(ctx: &Ctx, choice: &NewDesignChoice) {
 pub fn wire(ui: &AppWindow, ctx: &Ctx) {
     let model = ui.global::<NewDesignModel>();
     model.set_material_options(string_model(builtin_preset_names()));
+    model.set_gear_options(string_model(gear_option_labels()));
     let c = ctx.clone();
     model.on_create(move || create(&c));
     let c = ctx.clone();
@@ -272,4 +290,16 @@ pub fn wire(ui: &AppWindow, ctx: &Ctx) {
     model.on_template_chosen(move |template_index| template_chosen(&c, template_index));
     let c = ctx.clone();
     model.on_material_chosen(move |material_index| material_chosen(&c, material_index));
+    model.on_width_problem(|text| {
+        parse_new_girdle_width(&text)
+            .err()
+            .unwrap_or_default()
+            .into()
+    });
+    model.on_problem(|field, text| {
+        NewDesignField::from_index(field)
+            .and_then(|field| new_design_field_problem(field, &text))
+            .unwrap_or_default()
+            .into()
+    });
 }

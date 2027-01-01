@@ -141,11 +141,10 @@ pub struct DesignRecord {
     pub angle_settings: Vec<AngleSettingWire>,
     /// Metadata of the files attached to the design.
     pub attachments: Vec<AttachedFileMeta>,
-    /// Wire counterpart of `pleochroma_vault::model::preview::PreviewImages::material`
-    /// -- the `pleochroma` material preset the cached previews/tilt-curve were generated
-    /// with, or `None` if nothing's generated yet. Lets `apps/pleochroma-cut`'s Tilt
-    /// Performance dialog detect a stale cached curve
-    /// (`gui::tilt::tilt_profile::cached_curve_material_is_stale`) for a remote design too.
+    /// Wire counterpart of `pleochroma_vault::model::preview::PreviewImages::material`: the
+    /// material the stored previews were rendered in, `None` when there are none.
+    /// `apps/pleochroma-cut` tries it before the refractive index when it chooses the
+    /// material of a remote design.
     pub preview_material: Option<String>,
     /// Wire counterpart of `pleochroma_vault::model::entry::FullDiagramMeta::hw_ratio`.
     /// This and the seven fields below (`tw_ratio` through `designer`) back

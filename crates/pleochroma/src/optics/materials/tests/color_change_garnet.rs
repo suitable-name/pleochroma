@@ -1,5 +1,5 @@
 //! The built-in "Color-Change Garnet (Pyrope-Spessartine)": identity, optics and the
-//! daylight / incandescent colour swing that is the reason the entry exists.
+//! daylight / incandescent color swing that is the reason the entry exists.
 
 use crate::{
     color::{
@@ -12,15 +12,15 @@ use crate::{
 const NAME: &str = "Color-Change Garnet (Pyrope-Spessartine)";
 
 /// Reference path in model units (the garnets' band weights are tuned per model unit for a
-/// ~7 mm stone, see the entry's comments), the same scale the colour-change acceptance tests
+/// ~7 mm stone, see the entry's comments), the same scale the color-change acceptance tests
 /// feed `body_colors`.
 const REFERENCE_PATH: f64 = 2.0;
 
 fn material() -> GemMaterial {
-    GemMaterial::by_name(NAME).expect("the colour-change garnet must be a built-in material")
+    GemMaterial::by_name(NAME).expect("the color-change garnet must be a built-in material")
 }
 
-/// Display (sRGB-adapted) CIELAB of the transmitted body colour under `ill`.
+/// Display (sRGB-adapted) CIELAB of the transmitted body color under `ill`.
 fn display_lab(material: &GemMaterial, ill: Illuminant) -> [f64; 3] {
     let colors = body_colors(&material.absorption, REFERENCE_PATH, ill);
     srgb_to_lab(colors.unpolarised.srgb.map(|v| f64::from(v) / 255.0))
@@ -77,7 +77,7 @@ fn color_change_garnet_closes_the_blue_and_holds_the_yellow_green_below_the_red(
 }
 
 /// Hue swing between daylight and an incandescent lamp, same illuminant helper as the
-/// alexandrite / ruby colour-change tests (`body_colors` with `Illuminant::D65` and
+/// alexandrite / ruby color-change tests (`body_colors` with `Illuminant::D65` and
 /// `Illuminant::Planckian(3200.0)`).
 #[test]
 fn color_change_garnet_shifts_clearly_and_redder_under_incandescent() {
@@ -90,11 +90,11 @@ fn color_change_garnet_shifts_clearly_and_redder_under_incandescent() {
 
     assert!(
         de76 > 8.0,
-        "colour change D65 vs 3200 K must exceed dE76 8, got {de76:.2} (D65 {d65:?}, A {inc:?})"
+        "color change D65 vs 3200 K must exceed dE76 8, got {de76:.2} (D65 {d65:?}, A {inc:?})"
     );
     assert!(
         inc[1] > d65[1],
-        "the incandescent colour must be redder (higher a*): D65 a*={:.2}, 3200 K a*={:.2}",
+        "the incandescent color must be redder (higher a*): D65 a*={:.2}, 3200 K a*={:.2}",
         d65[1],
         inc[1]
     );

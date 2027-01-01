@@ -1,10 +1,15 @@
 //! The design's render physics for the live view and the export.
 //!
 //! They are inclusions, play-of-color, surface finish and abraded edge, read from the design
-//! file (view-only in the browser, so the page has no controls for them). A design that sets none
-//! gives `EffectsSpec::default()`, which changes nothing, bit for bit. The faceting machine is the
-//! default one: the browser has no machine preference. The record itself is built by
-//! `pleochroma_web_core::scene::design_effects_spec`, which the phone app calls too.
+//! file; the browser edits the inclusions and play-of-color on the Stone tab's Clarity and
+//! Play-of-Color (Schiller) cards, a tier's finish in the Tier tab and the Faceting Machine
+//! in Preferences. The Stone tab's Crystal Axis and Girdle & Edges cards and the Clarity
+//! card's Inclusion Haze edit the design's crystal axis, frosted girdle, edge rounding and
+//! haze too; those travel in the scene spec (`render_material` and
+//! `scene_spec_with_frosting`), not in this record. A design that sets none gives
+//! `EffectsSpec::default()`, which changes nothing, bit for bit.
+//! The record itself is built by `pleochroma_web_core::scene::design_effects_spec`, which the
+//! phone app calls too.
 
 use crate::app::Ctx;
 use pleochroma_web_core::{
@@ -14,7 +19,7 @@ use pleochroma_web_core::{
 
 /// The render physics of the open design, or the default record when there is no design, no
 /// matching solve or nothing is set.
-pub(in crate::render) fn live_effects(ctx: &Ctx) -> EffectsSpec {
+pub fn live_effects(ctx: &Ctx) -> EffectsSpec {
     let app = ctx.state.borrow();
     let Some(state) = &app.design else {
         return EffectsSpec::default();
@@ -30,6 +35,7 @@ pub(in crate::render) fn live_effects(ctx: &Ctx) -> EffectsSpec {
         design,
         traced.as_ref().map(|material| material.name.as_str()),
         &app.custom_materials,
-        app.current_solved(),
+        app.drawn_solved(),
+        app.faceting_machine.into(),
     )
 }

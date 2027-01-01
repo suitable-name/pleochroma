@@ -1,8 +1,9 @@
 //! Cost of the History tab refresh's session-side copies, per edit.
 //!
 //! The app's history panel `sync` runs on every edit, undo and redo while the tab is visible.
-//! It reads `EditorSession::history_entries`, takes `EditorSession::history_snapshot` (a deep
-//! clone of the design and the whole history) and builds the render revision list. The render
+//! It reads `EditorSession::history_entries`, takes `EditorSession::history_snapshot` (a copy
+//! of the design that shares the immutable history step records with the session) and builds
+//! the render revision list from the snapshot's revisions. The render
 //! snapshot type lives in the app crate, so `sync_work` reproduces its public-API part.
 //!
 //! Fixtures: a session on the Emerald Step Cut template, then 200 history steps.
@@ -11,8 +12,8 @@
 //! - `with_replace_schedule`: the same 200 steps, but every 25th is an
 //!   `Edit::ReplaceSchedule` (a boxed whole-schedule payload, 8 of them).
 //!
-//! The history clone is O(steps); the question is how much the large `ReplaceSchedule`
-//! payloads add on top.
+//! The snapshot copies only the design and takes a new pointer list of the shared step
+//! records; the question is how much the large `ReplaceSchedule` payloads add on top.
 //!
 //! Run: `cargo bench -p pleochroma-editor --bench history_snapshot`.
 
@@ -82,9 +83,7 @@ fn sync_work(bencher: divan::Bencher, replaces: bool) {
         let entries = black_box(&session).history_entries();
         let position = session.history_position();
         let snapshot = session.history_snapshot();
-        let revisions: Vec<u64> = std::iter::once(0)
-            .chain(snapshot.entries().iter().map(|entry| entry.revision))
-            .collect();
+        let revisions: Vec<u64> = std::iter::once(0).chain(snapshot.revisions()).collect();
         black_box((entries, position, snapshot, revisions))
     });
 }

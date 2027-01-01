@@ -119,9 +119,10 @@ pub fn alignment_summary(result: &AlignResult) -> String {
 fn point_summary(located: &Located) -> String {
     let [x, y, z] = located.point;
     let mut text = format!(
-        "Located at ({x:.2}, {y:.2}, {z:.2}) mm in the rough's own coordinates. Uncertainty {} RMS over {} views; suggested margin {}.",
+        "Located at ({x:.2}, {y:.2}, {z:.2}) mm in the rough's own coordinates. Rays agree to {} RMS over {} views; position uncertainty {}; suggested margin {}.",
         mm(located.rms_mm),
         located.used_views,
+        mm(located.uncertainty_mm),
         mm(located.suggested_margin_mm())
     );
     match located.inside {
@@ -140,9 +141,10 @@ fn point_summary(located: &Located) -> String {
 fn line_summary(line: &LocatedPolyline) -> String {
     let kind = if line.closed { "polygon" } else { "line" };
     format!(
-        "Located {kind} of {} vertices. Worst uncertainty {} RMS; suggested margin {}.",
+        "Located {kind} of {} vertices. Rays agree to {} RMS at worst; worst position uncertainty {}; suggested margin {}.",
         line.vertices.len(),
         mm(line.worst_rms_mm()),
+        mm(line.worst_uncertainty_mm()),
         mm(line.suggested_margin_mm())
     )
 }
@@ -203,9 +205,10 @@ pub fn line_rows(line: &LocatedPolyline) -> Vec<Row> {
         .map(|(index, vertex)| {
             let [x, y, z] = vertex.point;
             let text = format!(
-                "Vertex {}: ({x:.2}, {y:.2}, {z:.2}) mm, uncertainty {} RMS",
+                "Vertex {}: ({x:.2}, {y:.2}, {z:.2}) mm, rays agree to {} RMS, position uncertainty {}",
                 index + 1,
-                mm(vertex.rms_mm)
+                mm(vertex.rms_mm),
+                mm(vertex.uncertainty_mm)
             );
             if vertex.outlier_views().is_empty() {
                 Row::info(text)
@@ -233,13 +236,13 @@ pub fn reprojection_label(error_px: Option<f64>) -> String {
     error_px.map_or_else(String::new, px)
 }
 
-/// The label of a predicted ghost: how many reflections it takes.
+/// The label of a predicted reflected copy: how many reflections it takes.
 #[must_use]
 pub fn ghost_label(bounces: u8) -> String {
     if bounces == 1 {
-        "ghost, 1 reflection".to_owned()
+        "reflected copy, 1 reflection".to_owned()
     } else {
-        format!("ghost, {bounces} reflections")
+        format!("reflected copy, {bounces} reflections")
     }
 }
 
@@ -303,7 +306,7 @@ pub fn calibration_rows(calibrated: &Calibrated, views: &[ViewPose]) -> Vec<Row>
 mod tests {
     use super::*;
     use pleochroma_cut_core::rough_plan::locate::{
-        AlignResult, CalibrationResult, Projection, RigProfile, Rigid, ViewMisfit,
+        AlignResult, CalibrationResult, Projection, RigProfile, Rigid, ViewMisfit, ViewReport,
     };
 
     fn views() -> Vec<ViewPose> {
@@ -335,6 +338,25 @@ mod tests {
             note: (!accepted).then(|| "Check the outlines.".to_owned()),
             iterations: 5,
         }
+    }
+
+    /// Near-parallel rays agree exactly (residual 0) but fix the point
+    /// poorly; the headline shows the residual and the position uncertainty as two figures.
+    #[test]
+    fn a_located_point_reports_its_residual_and_its_uncertainty_separately() {
+        let located = Located {
+            point: [1.0, 2.0, 3.0],
+            rms_mm: 0.0,
+            sigma_mm: 0.0,
+            used_views: 2,
+            inside: InsideState::Inside,
+            views: Vec::new(),
+            uncertainty_mm: 0.5,
+        };
+        let text = point_summary(&located);
+        assert!(text.contains("Rays agree to 0.00 mm RMS"), "{text}");
+        assert!(text.contains("position uncertainty 0.50 mm"), "{text}");
+        assert!(!text.contains("Uncertainty 0.00"), "{text}");
     }
 
     #[test]
@@ -371,10 +393,41 @@ mod tests {
 
     #[test]
     fn ghost_and_reprojection_labels() {
-        assert_eq!(ghost_label(1), "ghost, 1 reflection");
-        assert_eq!(ghost_label(2), "ghost, 2 reflections");
+        assert_eq!(ghost_label(1), "reflected copy, 1 reflection");
+        assert_eq!(ghost_label(2), "reflected copy, 2 reflections");
         assert_eq!(reprojection_label(Some(3.26)), "3.3 px");
         assert_eq!(reprojection_label(None), "");
+    }
+
+    #[test]
+    fn the_window_has_one_word_for_a_reflected_copy() {
+        let located = Located {
+            point: [1.0, 2.0, 3.0],
+            rms_mm: 0.0,
+            sigma_mm: 0.0,
+            used_views: 2,
+            inside: InsideState::Inside,
+            views: vec![ViewReport {
+                view: 0,
+                status: ViewStatus::Used,
+                distance_mm: Some(1.0),
+                leave_one_out_mm: Some(2.0),
+                rms_without_mm: Some(0.1),
+                likely_outlier: true,
+                beyond_segment: false,
+            }],
+            uncertainty_mm: 0.5,
+        };
+        let row = point_rows(&located, &views()).remove(0);
+        assert!(row.warn);
+        let legend = include_str!("../../ui/locate_window.slint")
+            .lines()
+            .find(|line| line.contains("Hollow amber"))
+            .expect("the legend");
+        for text in [ghost_label(2).as_str(), row.text.as_str(), legend] {
+            assert!(text.contains("reflected copy"), "{text}");
+            assert!(!text.to_ascii_lowercase().contains("ghost"), "{text}");
+        }
     }
 
     #[test]

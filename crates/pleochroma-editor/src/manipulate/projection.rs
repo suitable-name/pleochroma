@@ -4,10 +4,6 @@
 use glam::Vec3;
 use pleochroma::optics::raytracer::{Camera, Ray};
 
-/// The rasterizer's near-plane guard (`pleochroma_solid::raster::NEAR_EPS`): a point
-/// whose depth along the camera's forward axis is at or below this does not project.
-const NEAR_EPS: f32 = 1e-4;
-
 /// A point in the pick frame: physical pixels of the solid raster, origin top-left.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct ScreenPoint {
@@ -70,8 +66,9 @@ impl ScreenSize {
     }
 }
 
-/// The exact algebraic inverse of [`Camera::generate_ray`] with zero jitter, op for op
-/// the rasterizer's `project`: the pick-frame pixel `p` lands on.
+/// The exact algebraic inverse of [`Camera::generate_ray`] with zero jitter: the
+/// pick-frame pixel `p` lands on. It is `pleochroma_solid::raster::project`, the one
+/// projection the rasterizer uses.
 ///
 /// `None` when `p` is behind (or within a hair of) the camera plane, or when `size` is
 /// not a positive frame.
@@ -80,20 +77,8 @@ pub fn project(camera: &Camera, p: Vec3, size: ScreenSize) -> Option<ScreenPoint
     if !size.is_valid() {
         return None;
     }
-    let delta = p - camera.origin;
-    let depth = delta.dot(camera.forward);
-    if depth <= NEAR_EPS {
-        return None;
-    }
-    let right_comp = delta.dot(camera.right);
-    let up_comp = delta.dot(camera.up);
-    let u_ratio = right_comp / depth;
-    let v_ratio = up_comp / depth;
-    let aspect = size.width / size.height;
-    Some(ScreenPoint::new(
-        size.width * (0.5 + u_ratio / (2.0 * aspect * camera.fov_tan)),
-        size.height * (0.5 - v_ratio / (2.0 * camera.fov_tan)),
-    ))
+    pleochroma_solid::raster::project(camera, p.as_dvec3(), size.width, size.height)
+        .map(|(x, y, _depth)| ScreenPoint::new(x, y))
 }
 
 /// The camera ray through the pick-frame pixel `p` -- [`Camera::generate_ray`] with

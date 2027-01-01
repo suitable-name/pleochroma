@@ -1,4 +1,8 @@
-use super::{build::weld, geometry::index_u32, repair, *};
+use super::{
+    build::{weld, weld_cell},
+    geometry::index_u32,
+    repair, *,
+};
 use crate::rough_plan::shape::mesh_fixture::{C_SHAPE_OBJ, CUBE_OBJ, icosphere, parse_obj};
 
 pub(super) fn mesh_of(text: &str) -> RoughMesh {
@@ -144,6 +148,9 @@ fn duplicate_vertices_are_welded() {
     assert!((mesh.volume() - 6000.0).abs() < 1e-9);
 }
 
+/// The cells count from the mesh's lowest corner, so the test puts its anchor at
+/// -5 quanta and asserts that the two copies really fall into different cells (5 and 6) with the
+/// weld's own cell function: it straddles a boundary, and the weld must still join them.
 #[test]
 fn copies_of_a_vertex_on_both_sides_of_a_weld_cell_boundary_still_weld() {
     // The cells are counted from the lowest point, here the anchor at x = -5 quanta, so a cell
@@ -156,6 +163,10 @@ fn copies_of_a_vertex_on_both_sides_of_a_weld_cell_boundary_still_weld() {
         DVec3::new(0.8 * quantum, 0.0, 0.0),
         DVec3::new(1.2 * quantum, 0.0, 0.0),
     ];
+    let cells = points.map(|p| weld_cell(p, points[0], quantum));
+    assert_eq!(cells[1], [5, 0, 0]);
+    assert_eq!(cells[2], [6, 0, 0], "the copies lie in two cells");
+    assert_ne!(cells[1], cells[2]);
     let (verts, welded) = weld(&points, &[[0, 1, 2]], scale);
     assert_eq!(verts, [points[0], points[1]]);
     assert_eq!(welded, [[0, 1, 1]]);
@@ -387,24 +398,23 @@ fn a_body_whose_apex_rests_on_another_shell_is_still_a_body() {
     }
 }
 
-#[expect(
-    clippy::float_cmp,
-    reason = "the probe coordinates are exact literals from the `at` table, compared with the same literals"
-)]
 #[test]
 fn points_inside_and_outside_are_told_apart_even_on_a_lattice_of_edges() {
     // Coordinates on the planes of the notch walls and the faces, so axis-aligned
     // rays would run along edges and through vertices; the fixed irrational rays
     // must not care.
     let mesh = mesh_of(C_SHAPE_OBJ);
-    let at = [2.5, 5.0, 7.5, 10.0, 12.5, 15.0, 17.5];
+    // Tenths of a millimetre, so the wall test is an integer comparison; `n / 10` of these
+    // values is exactly the literal (2.5, 5.0, ...).
+    let at = [25_i32, 50, 75, 100, 125, 150, 175];
+    let tenths = |n: i32| f64::from(n) / 10.0;
     let mut checked = 0;
     for &x in &at {
         for &y in &at {
             for &z in &at {
-                let p = DVec3::new(x, y, z);
+                let p = DVec3::new(tenths(x), tenths(y), tenths(z));
                 // Points on a wall may go either way.
-                let on_wall = x == 10.0 || y == 5.0 || y == 15.0;
+                let on_wall = x == 100 || y == 50 || y == 150;
                 if on_wall {
                     continue;
                 }

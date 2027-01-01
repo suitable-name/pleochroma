@@ -8,7 +8,7 @@ use super::{
 };
 use crate::optics::materials::ametrine_zoning;
 use glam::{DVec3, Vec3};
-use std::f64::consts::FRAC_PI_2;
+use std::f64::consts::{FRAC_PI_2, TAU};
 
 fn analytic_shapes() -> Vec<(&'static str, Vec<ZoneShape>)> {
     vec![
@@ -334,11 +334,11 @@ fn f32_twin_matches_f64_away_from_boundaries() {
             let mut differ = 0;
             for _ in 0..500 {
                 let p = rng.point(2.0);
-                #[expect(
-                    clippy::cast_possible_truncation,
-                    reason = "the f32 twin is queried at the nearest f32 point"
-                )]
-                let p32 = Vec3::new(p.x as f32, p.y as f32, p.z as f32);
+                let p32 = Vec3::new(
+                    crate::cast::f64_to_f32(p.x),
+                    crate::cast::f64_to_f32(p.y),
+                    crate::cast::f64_to_f32(p.z),
+                );
                 if k64.zone_index_at(p) != k32.zone_index_at(p32) {
                     differ += 1;
                 }
@@ -359,4 +359,43 @@ fn no_zones_is_the_base() {
     assert_eq!(k.zone_index_at(DVec3::new(1.0, 2.0, 3.0)), 0);
     let k32 = ZoneKernelF32::new(&z).expect("no mesh shell");
     assert_eq!(k32.zone_index_at(Vec3::new(1.0, 2.0, 3.0)), 0);
+}
+
+/// The side normals of a prism zone are evaluated once, when the kernel is built, and held
+/// in the zone table; the depth and span code reads that table instead of calling `cos` and `sin`
+/// at every quadrature point. The table holds the `(cos, sin)` of `phase + 2 pi k / n` bit for
+/// bit, one pair per side, and nothing for any other shape.
+#[test]
+fn a_prism_kernel_holds_its_side_normals_from_construction() {
+    let phase = 0.37;
+    for n_sides in [3_u32, 6] {
+        let z = build(
+            vec![ZoneShape::CoaxialPrism {
+                axis_point: DVec3::ZERO,
+                axis_dir: DVec3::Z,
+                n_sides,
+                r_in: 0.2,
+                r_out: 1.1,
+                phase,
+            }],
+            ZoneFrame::IDENTITY,
+            0.15,
+        );
+        let kernel = ZoneKernel::new(&z);
+        let held = kernel.side_normals_at(0);
+        assert_eq!(held.len(), n_sides as usize);
+        for (k, pair) in (0_u32..).zip(held) {
+            let angle = phase + TAU * f64::from(k) / f64::from(n_sides);
+            assert_eq!(*pair, [angle.cos(), angle.sin()], "side {k} of {n_sides}");
+        }
+    }
+    let half = build(
+        vec![ZoneShape::HalfSpace {
+            normal: DVec3::X,
+            offset: 0.0,
+        }],
+        ZoneFrame::IDENTITY,
+        0.15,
+    );
+    assert_eq!(ZoneKernel::new(&half).side_normals_at(0), [[0.0; 2]; 0]);
 }

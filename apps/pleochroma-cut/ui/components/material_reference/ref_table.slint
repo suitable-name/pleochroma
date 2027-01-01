@@ -1,14 +1,19 @@
 import { LineEdit, ListView } from "std-widgets.slint";
+import { KeyboardModel, KeyboardSurface } from "@pleochroma-kit/components/kit/keyboard.slint";
 import { Theme } from "../../theme.slint";
 import { KitButton, KitIcon, KitIcons, KitSegment, KitSegmentBar, KitSortHeader, KitTableRow } from "../kit/kit.slint";
 import { HelpButton } from "../help_button.slint";
+import { HelpTopics } from "../../models/help.slint";
 import { ChipToggle } from "../chip_toggle.slint";
 import { MaterialReferenceModel, RefRow } from "../../models/material_reference.slint";
-import { RefStyle, WrapText } from "common.slint";
+import { RefStyle } from "common.slint";
+import { WrapText } from "../kit/kit.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
+import { TipBox } from "../tip_box.slint";
 
 // The Material Reference table page: every material in one sortable, filterable table. A column
 // heading sorts (a second click reverses); the chips filter by origin with counts; the search box
-// matches name, system and cleavage. Narrow windows drop the less important columns: under 1000 px
+// matches name, species, crystal system, optic character and cleavage. Narrow windows drop the less important columns: under 1000 px
 // Optic Character and Biref. go, under 760 px also Crystal System and SG, so Material, RI, Disp.,
 // Hardness, Toughness and Cleavage stay.
 
@@ -247,7 +252,7 @@ component RefMaterialRow inherits KitTableRow {
             horizontal-stretch: 3;
             min-width: 70px;
             preferred-width: 0px;
-            Tooltip { text: @markdown("\{root.item.cleavage}"); }
+            Tooltip { TooltipText { text: @markdown("\{root.item.cleavage}"); } }
             RefCell {
                 width: parent.width;
                 height: parent.height;
@@ -260,9 +265,9 @@ component RefMaterialRow inherits KitTableRow {
 // The filter chips: All, Natural, Synthetic, Glass, My Materials, each with its count.
 component FilterChips inherits HorizontalLayout {
     spacing: 6px;
-    for name[i] in ["All", "Natural", "Synthetic", "Glass", "My Materials"]: ChipToggle {
+    for name[i] in MaterialReferenceModel.filter_labels: ChipToggle {
         text: name + "  " + (i < MaterialReferenceModel.filter_counts.length ? MaterialReferenceModel.filter_counts[i] : 0);
-        hint: i == 0 ? "Show every material." : "Show only the " + name + " materials.";
+        hint: MaterialReferenceModel.filter_hints[i];
         active: MaterialReferenceModel.filter == i;
         font_size: 11px;
         height: 28px;
@@ -297,7 +302,7 @@ component ScaleToggle inherits HorizontalLayout {
                     x: 0px;
                     width: parent.width;
                     text: name;
-                    hint: "B\u{2013}G: the figure gem references print, n at 430.8 nm minus n at 686.7 nm. F\u{2013}C: the optical figure, 486.1 to 656.3 nm, which the Material Editor uses. Both come from this material's index curve.";
+                    hint: MaterialReferenceModel.dispersion_hint;
                     on: (i == 0) == MaterialReferenceModel.dispersion_bg;
                     picked => {
                         MaterialReferenceModel.dispersion_bg = i == 0;
@@ -312,7 +317,7 @@ component ScaleToggle inherits HorizontalLayout {
 export component ReferencePage inherits Rectangle {
     property <bool> wide: root.width >= 1000px;
     // The fold below which Crystal System and SG go. The web editor folds at the same width
-    // (apps/pleochroma-web/ui/editor/material_reference.slint, `narrow`); the test
+    // (apps/pleochroma-web/ui/editor/material_reference_dialog.slint, `narrow`); the test
     // tests/narrow_breakpoints.rs keeps both at 760 px.
     property <bool> mid: root.width >= 760px;
     property <int> selected: MaterialReferenceModel.selected;
@@ -336,19 +341,44 @@ export component ReferencePage inherits Rectangle {
         }
     }
     changed selected => { root.reveal_selected(); }
+    property <int> reveal_request: MaterialReferenceModel.reveal_request;
+    changed reveal_request => { root.reveal_selected(); }
+
+    // The chosen row is brought into view as soon as the list has a height, and again when that
+    // height changes while the list still stands where this put it: a new page has its final
+    // height only after its first layout. `init` meets a list that has a height already, the
+    // handler one that gets or changes it later. Once the list was scrolled elsewhere, a new
+    // height moves nothing.
+    property <bool> placed: false;
+    property <length> placed_y;
+    property <length> room: list.visible-height;
+    function place() {
+        if root.room > 0px && (!root.placed || Math.abs(list.content-y - root.placed_y) < 0.5px) {
+            root.placed = true;
+            root.reveal_selected();
+            root.placed_y = list.content-y;
+        }
+    }
+    init => { root.place(); }
+    changed room => { root.place(); }
 
     function select(i: int) {
-        MaterialReferenceModel.selected = Math.max(0, Math.min(MaterialReferenceModel.rows.length - 1, i));
+        // An empty list selects nothing, so Down, End and Enter never open row 0 of no rows.
+        if MaterialReferenceModel.rows.length == 0 {
+            return;
+        }
+        MaterialReferenceModel.row_selected(Math.max(0, Math.min(MaterialReferenceModel.rows.length - 1, i)));
     }
 
-    page_keys := FocusScope {
+    page_keys := KeyboardSurface {
+        layer: 1;
         init => { self.focus(); }
         key-pressed(event) => {
-            if (event.modifiers.control || event.modifiers.meta) && event.text == "f" {
+            if KeyboardModel.chord(event, "f", false) {
                 search.focus();
                 return accept;
             }
-            if (event.modifiers.control || event.modifiers.meta) && event.text == "c" {
+            if KeyboardModel.chord(event, "c", false) {
                 MaterialReferenceModel.copy_table();
                 return accept;
             }
@@ -365,7 +395,7 @@ export component ReferencePage inherits Rectangle {
                 root.select(MaterialReferenceModel.rows.length - 1);
                 return accept;
             } else if event.text == Key.Return {
-                if MaterialReferenceModel.selected >= 0 {
+                if root.has_selection {
                     MaterialReferenceModel.row_opened(MaterialReferenceModel.selected);
                 }
                 return accept;
@@ -397,7 +427,7 @@ export component ReferencePage inherits Rectangle {
                 VerticalLayout {
                     alignment: center;
                     HelpButton {
-                        topic: "06-materials-and-refractive-index";
+                        topic: HelpTopics.materials;
                         hint: "Open the manual page on materials and the Material Reference";
                     }
                 }
@@ -415,19 +445,22 @@ export component ReferencePage inherits Rectangle {
                 spacing: 12px;
                 search_box := Rectangle {
                     min-width: root.wide ? 280px : 150px;
-                    max-width: root.wide ? 280px : 100000px;
-                    horizontal-stretch: root.wide ? 0 : 1;
+                    max-width: root.wide ? 400px : 100000px;
+                    horizontal-stretch: root.wide ? 3 : 1;
                     height: 32px;
-                    search := LineEdit {
+                    TipBox {
                         width: parent.width;
                         height: parent.height;
-                        text <=> MaterialReferenceModel.query;
-                        placeholder-text: "Search by name, system or cleavage";
-                        accessible-label: "Search materials";
-                        accessible-description: "Matches name, crystal system and cleavage. Ctrl+F focuses this field; Enter returns to the table.";
-                        font-size: 12px;
-                        edited(text) => { MaterialReferenceModel.query_edited(text); }
-                        accepted => { page_keys.focus(); }
+                        hint: MaterialReferenceModel.search_matches;
+                        search := LineEdit {
+                            text <=> MaterialReferenceModel.query;
+                            placeholder-text: MaterialReferenceModel.search_placeholder;
+                            accessible-label: "Search materials";
+                            accessible-description: MaterialReferenceModel.search_matches + " Ctrl+F focuses this field; Enter returns to the table.";
+                            font-size: 12px;
+                            edited(text) => { MaterialReferenceModel.query_edited(text); }
+                            accepted => { page_keys.focus(); }
+                        }
                     }
                 }
                 if root.wide: FilterChips { }
@@ -456,6 +489,7 @@ export component ReferencePage inherits Rectangle {
                     spacing: 2px;
                     RefHeadRow { wide: root.wide; mid: root.mid; }
                     list := ListView {
+                        content-y <=> MaterialReferenceModel.table_offset;
                         vertical-stretch: 1;
                         for entry[i] in MaterialReferenceModel.rows: RefMaterialRow {
                             item: entry;
@@ -466,10 +500,9 @@ export component ReferencePage inherits Rectangle {
                             ringed: page_keys.has-focus && MaterialReferenceModel.selected == i;
                             clicked => {
                                 page_keys.focus();
-                                MaterialReferenceModel.selected = i;
+                                MaterialReferenceModel.row_selected(i);
                             }
                             opened => {
-                                MaterialReferenceModel.selected = i;
                                 MaterialReferenceModel.row_opened(i);
                             }
                         }
@@ -488,7 +521,7 @@ export component ReferencePage inherits Rectangle {
                 if !root.wide: WrapText {
                     text: MaterialReferenceModel.footer;
                     font-size: 11px;
-                    ink: Theme.text-muted;
+                    text_color: Theme.text-muted;
                 }
                 HorizontalLayout {
                     height: 40px;
@@ -499,7 +532,7 @@ export component ReferencePage inherits Rectangle {
                         WrapText {
                             text: MaterialReferenceModel.footer;
                             font-size: 11px;
-                            ink: Theme.text-muted;
+                            text_color: Theme.text-muted;
                         }
                     }
                     if !root.wide: Rectangle { horizontal-stretch: 1; }

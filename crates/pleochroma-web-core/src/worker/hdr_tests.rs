@@ -37,10 +37,7 @@ fn metrics_job(job_id: u64, params: &MetricsParams) -> ToWorker {
 /// The metrics a Worker answered a job with.
 fn answered(reply: Option<FromWorker>) -> MetricsResultData {
     match reply {
-        Some(FromWorker::SolveResult {
-            response: SolveResponse::Metrics(metrics),
-            ..
-        }) => metrics,
+        Some(FromWorker::SolveResult { response, .. }) => computed(*response),
         other => panic!("expected metrics, got {other:?}"),
     }
 }

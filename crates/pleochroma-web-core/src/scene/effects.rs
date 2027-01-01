@@ -1,11 +1,11 @@
 //! [`EffectsSpec`]: the render physics of a design, riding beside the unchanged
 //! [`SceneSpec`](super::SceneSpec).
 //!
-//! The browser is view-only for these effects: the page reads the design's `[render_effects]`
-//! keys and sends them with `ToWorker::SetEffects`; there are no editing controls. The record
-//! has the same shape as the desktop remote protocol's `SceneEffects`
-//! (`pleochroma_net::scene::effects`), which this crate cannot depend on, so a design renders
-//! identically on the desktop, a remote worker and in the browser.
+//! The browser reads the design's `[render_effects]` keys and sends them with
+//! `ToWorker::SetEffects`; it edits a tier's finish in the Tier tab and the faceting machine
+//! in Preferences. The record has the same shape as the desktop remote protocol's
+//! `SceneEffects` (`pleochroma_net::scene::effects`), which this crate cannot depend on, so a
+//! design renders identically on the desktop, a remote worker and in the browser.
 //!
 //! Inclusions and play-of-color are applied to the scene's material
 //! ([`OwnedScene::set_effects`]). The facet surface words, the sender's faceting machine and
@@ -18,7 +18,10 @@ use glam::Vec3;
 use pleochroma::optics::{
     inclusions::{bragg::StructureSpec, spec::InclusionSpec},
     materials::GemMaterial,
-    raytracer::surface::{EdgeAbrasion, FacetSurface, FacetingMachine, SurfaceScene, SweepRange},
+    raytracer::surface::{
+        EdgeAbrasion, FacetSurface, FacetingMachine, SurfaceScene, SweepRange,
+        merged_facet_finishes,
+    },
 };
 use serde::{Deserialize, Serialize};
 
@@ -27,7 +30,8 @@ use super::OwnedScene;
 /// The longest preset name a record may carry.
 pub const MAX_PRESET_NAME_LEN: usize = 64;
 
-/// The most facet words a record may carry.
+/// The most facet words a record may carry: `pleochroma_net::scene::MAX_PLANES` (a facet word
+/// needs a plane); a test reads both numbers.
 pub const MAX_FACET_SURFACES: usize = 4096;
 
 /// The largest lap, mast distance or sweep radius a record may name, in millimetres.
@@ -80,6 +84,13 @@ impl Default for MachineSpec {
     /// The default machine: the arm points at the lap centre.
     fn default() -> Self {
         Self::from_machine(&FacetingMachine::DEFAULT)
+    }
+}
+
+impl From<FacetingMachine> for MachineSpec {
+    /// The record of `machine` ([`Self::from_machine`]).
+    fn from(machine: FacetingMachine) -> Self {
+        Self::from_machine(&machine)
     }
 }
 
@@ -151,6 +162,21 @@ impl EffectsSpec {
         !self.facet_surfaces.is_empty() || self.edge.to_abrasion().active()
     }
 
+    /// Whether `self` and `other` give the same trace: equal records, or both without a
+    /// surface finish -- then the machine is never read, so a machine-only difference changes
+    /// nothing and the render does not restart.
+    #[must_use]
+    pub fn same_trace(&self, other: &Self) -> bool {
+        if self.has_surface() || other.has_surface() {
+            return self == other;
+        }
+        self.inclusions == other.inclusions
+            && self.inclusion_second_axis == other.inclusion_second_axis
+            && self.structure == other.structure
+            && self.facet_surfaces == other.facet_surfaces
+            && self.edge == other.edge
+    }
+
     /// `material` with the inclusion and structure choices applied, in the desktop's order
     /// (`with_inclusion_spec`, then `with_structure_spec`); borrowed when neither is set.
     #[must_use]
@@ -177,6 +203,21 @@ impl EffectsSpec {
             .copied()
             .map(FacetSurface::from_packed)
             .collect()
+    }
+
+    /// The surface input of a trace over `words` (this record's [`Self::surfaces`]):
+    /// [`SurfaceScene::IDEAL`] without a surface finish.
+    #[must_use]
+    pub fn surface_scene<'a>(&self, words: &'a [FacetSurface]) -> SurfaceScene<'a> {
+        if !self.has_surface() {
+            return SurfaceScene::IDEAL;
+        }
+        SurfaceScene {
+            facet_surfaces: words,
+            machine: self.machine.to_machine(),
+            edge: self.edge.to_abrasion(),
+            scratch: pleochroma::optics::raytracer::surface::ScratchBasis::MODEL,
+        }
     }
 
     /// Rejects values out of range or non-finite. `planes` is the scene's plane count.
@@ -308,6 +349,8 @@ impl OwnedScene {
             spec: effects,
             base_material: Some(base),
         };
+        self.ray_finishes =
+            merged_facet_finishes(&self.finishes, self.surface_scene().facet_surfaces).into_owned();
         self.ray_prep.take();
         Ok(())
     }
@@ -323,18 +366,9 @@ impl OwnedScene {
     /// scene that never had a record.
     #[must_use]
     pub fn surface_scene(&self) -> SurfaceScene<'_> {
-        if !self.effects.spec.has_surface() {
-            return SurfaceScene::IDEAL;
-        }
-        SurfaceScene {
-            facet_surfaces: &self.effects.surfaces,
-            machine: self.effects.spec.machine.to_machine(),
-            edge: self.effects.spec.edge.to_abrasion(),
-            scratch: pleochroma::optics::raytracer::surface::ScratchBasis::MODEL,
-        }
+        self.effects.spec.surface_scene(&self.effects.surfaces)
     }
 }
 
 #[cfg(test)]
-#[path = "effects_tests.rs"]
 mod tests;

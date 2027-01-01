@@ -12,13 +12,13 @@ use crate::{
     retarget::{self, RetargetControls, RetargetJob},
 };
 use pleochroma_cut_core::{
-    CANONICAL_LIGHTING_PRESET,
+    MaterialSelection,
     design::{ConcaveTier, ConcaveTool, ToolMotion},
     templates::TEMPLATES,
 };
 use pleochroma_editor::{
     EditorSession,
-    optimize_view::{RunForm, RunPlan, build_run_plan},
+    optimize_view::{RunDraft, RunForm, Toggle, Toggles, read_run_form},
     retarget::CrownShift,
 };
 use std::sync::Arc;
@@ -53,8 +53,8 @@ fn state(concave: bool) -> AppState {
     state
 }
 
-fn plan(state: &AppState) -> RunPlan {
-    build_run_plan(
+fn draft(state: &AppState) -> RunDraft {
+    read_run_form(
         &state.session.design,
         &RunForm {
             preset_index: 0,
@@ -64,17 +64,14 @@ fn plan(state: &AppState) -> RunPlan {
             yield_weight: 0.0,
             tone: 0.0,
             weight_lively: 0.0,
-            vary_anchored: false,
-            keep_girdle: true,
-            keep_look: false,
+            toggles: Toggles::NONE.with(Toggle::KeepGirdle, true),
             budget_text: "200",
             starts: 1,
             seed_text: "1",
-            polish: false,
             candidates: 1,
             ranges: &[],
         },
-        CANONICAL_LIGHTING_PRESET,
+        None,
     )
     .expect("the default form is valid")
 }
@@ -92,10 +89,10 @@ fn controls() -> RetargetControls {
 fn optimize_captures_a_concave_design_exactly_when_the_flat_one_is_captured() {
     let mut flat = state(false);
     let mut concave = state(true);
-    let flat_plan = plan(&flat);
-    let concave_plan = plan(&concave);
-    let flat_result = OptimizationJob::capture(&mut flat, flat_plan, None).map(|_| ());
-    let concave_result = OptimizationJob::capture(&mut concave, concave_plan, None).map(|_| ());
+    let flat_draft = draft(&flat);
+    let concave_draft = draft(&concave);
+    let flat_result = OptimizationJob::capture(&mut flat, flat_draft).map(|_| ());
+    let concave_result = OptimizationJob::capture(&mut concave, concave_draft).map(|_| ());
     assert_eq!(
         concave_result.is_ok(),
         flat_result.is_ok(),
@@ -122,15 +119,48 @@ fn retarget_captures_a_concave_design_exactly_when_the_flat_one_is_captured() {
     }
 }
 
+/// finding: a Retarget target the catalog cannot resolve is refused with the catalog's sentence
+/// before any operation starts, instead of being traced as another material.
+#[test]
+fn retarget_refuses_a_target_the_catalog_cannot_resolve() {
+    let mut state = state(false);
+    let mut unknown = controls();
+    unknown.target.name = Some("Unobtainium".to_owned());
+    let Err(message) = RetargetJob::capture(&mut state, unknown) else {
+        panic!("an unknown target material must be refused");
+    };
+    assert!(
+        message.contains("Unobtainium") && message.contains("not in the library"),
+        "{message}"
+    );
+    assert!(state.operations.phase().is_none());
+}
+
+#[test]
+fn retarget_requires_a_choice_before_starting_a_mobile_operation() {
+    let mut state = state(false);
+    state.session.design.meta.refractive_index = 1.54;
+    let mut request = controls();
+    request.target = MaterialSelection::none();
+    assert_eq!(
+        RetargetJob::capture(&mut state, request.clone()).map(|_| ()),
+        Err("Pick a target material.".to_owned())
+    );
+    assert!(state.operations.phase().is_none());
+    request.target.refractive_index_override = Some(1.76);
+    assert!(RetargetJob::capture(&mut state, request).is_ok());
+    assert!(state.operations.phase().is_some());
+}
+
 #[test]
 fn the_tool_tier_is_part_of_both_operations_identity() {
     let flat = state(false);
     let mut concave = state(true);
-    let plan_flat = plan(&flat);
-    let before = optimization::fingerprint(&concave, &plan_flat, None).unwrap();
+    let draft_flat = draft(&flat);
+    let before = optimization::fingerprint(&concave, &draft_flat).unwrap();
     assert_ne!(
         before,
-        optimization::fingerprint(&flat, &plan_flat, None).unwrap(),
+        optimization::fingerprint(&flat, &draft_flat).unwrap(),
         "a design with a tool tier is another design for Optimize"
     );
     let retarget_before = retarget::fingerprint(&concave, &controls()).unwrap();
@@ -142,7 +172,7 @@ fn the_tool_tier_is_part_of_both_operations_identity() {
     concave.session.design.concave_tiers[0].diameter_ratio = 0.5;
     assert_ne!(
         before,
-        optimization::fingerprint(&concave, &plan_flat, None).unwrap()
+        optimization::fingerprint(&concave, &draft_flat).unwrap()
     );
     assert_ne!(
         retarget_before,

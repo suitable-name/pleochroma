@@ -1,4 +1,4 @@
-//! Tests of M9, the merge of two neighbouring tiers (blueprint 3.5), on the standard round
+//! Tests of M9, the merge of two neighbouring tiers, on the standard round
 //! brilliant, whose pavilion mains and lower girdle are the one pair that merges.
 
 use super::{LOWER_GIRDLE, PAVILION_MAIN, brilliant_base};
@@ -11,7 +11,8 @@ use crate::{
             merge::{MERGE_MAX_ANGLE_GAP_DEG, MergeParams, TierMerge, build},
         },
         types::{
-            ExploreOptions, GateFailure, GateFailureKind, GirdleState, MoveFamily, WeaknessKind,
+            ExploreOptions, GateFailure, GateFailureKind, GirdleState, MoveFamily, Switch,
+            Switches, WeaknessKind,
         },
     },
     orbit::{OrbitUnit, orbit_units},
@@ -154,7 +155,7 @@ fn the_options_and_the_block_restriction_narrow_the_seeds() {
     let base = brilliant_base();
     let mut off = SeedLimits::new(8);
     off.options = ExploreOptions {
-        remove_or_merge: false,
+        switches: Switches::ALL_ON.with(Switch::RemoveOrMerge, false),
         ..ExploreOptions::default()
     };
     assert_eq!(TierMerge.seeds(&base, &off), [] as [Seed; 0]);

@@ -1,9 +1,9 @@
-//! M5, crown height and angles: every crown tier turned by one factor on tan(angle) (blueprint 3.5).
+//! M5, crown height and angles: every crown tier turned by one factor on tan(angle).
 //!
 //! The move is a control: it changes angles only and applies to every design with a crown tier. A
 //! crown tier pinned to a depth turns about its hinge on the girdle (the same rule Optimize's
 //! "Vary Anchored Tiers" uses), so the girdle edge stays where it was; a tier that meets a corner
-//! keeps its meet and its depth follows. The table follows through H2: a pinned table is first
+//! keeps its meet and its depth follows. The table follows through `adopt_in_place`: a pinned table is first
 //! turned into a picked meet at the corner it already passes through, which moves no plane.
 
 use super::{
@@ -29,7 +29,7 @@ pub const CROWN_FACTORS: [f64; 4] = [0.85, 0.92, 1.08, 1.15];
 /// The smallest mast a hinge may give; a hinge behind the plane gives a mast at or below this.
 const MIN_MAST: f64 = 1e-9;
 
-/// The weaknesses M5 is tried for (blueprint 3.6): S6, S8 and S10.
+/// The weaknesses M5 is tried for: S6, S8 and S10.
 const CROWN_ADDRESSES: [WeaknessKind; 3] = [
     WeaknessKind::DarkPocket,
     WeaknessKind::WeakFire,
@@ -104,7 +104,7 @@ fn hold_girdle_edge(
 /// Builds the one crown seed that `params` describes.
 ///
 /// Every crown tier except the table is turned to the angle whose tangent is `params.factor` times
-/// its own; a pinned table is adopted first (H2) so that it follows. The gate is not run; the caller
+/// its own; a pinned table is adopted first so that it follows. The gate is not run; the caller
 /// runs it.
 ///
 /// # Errors

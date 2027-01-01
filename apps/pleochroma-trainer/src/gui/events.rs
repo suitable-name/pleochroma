@@ -15,8 +15,9 @@ use super::{
     worker_handle::ClosePhase,
 };
 use crate::{
+    runner::{CUDA_LABEL, GPU_LABEL},
     stats::IterationMetricPoint,
-    trainer_worker::runner::{CUDA_LABEL, GPU_LABEL},
+    trainer_worker::{DatabaseOutcome, RunRequest},
     ui_state::{DatasetInfo, ProgressSnapshot, WorkerEvent},
 };
 
@@ -32,7 +33,7 @@ impl Gui {
         timer
     }
 
-    fn tick(&self) {
+    pub(super) fn tick(&self) {
         let mut newest: Option<Box<ProgressSnapshot>> = None;
         let mut disconnected = false;
         loop {
@@ -41,6 +42,14 @@ impl Gui {
                 Ok(WorkerEvent::Metrics(snapshot)) => {
                     self.note_generation(snapshot.run_generation);
                     newest = Some(snapshot);
+                }
+                Ok(WorkerEvent::Database { request, result }) => {
+                    if self.database.get() == Some(request)
+                        && matches!(&result, Ok(DatabaseOutcome::Replaced { .. }))
+                    {
+                        newest = None;
+                    }
+                    self.handle_database(request, result);
                 }
                 Ok(event) => self.handle_event(event),
                 Err(TryRecvError::Empty) => break,
@@ -59,23 +68,25 @@ impl Gui {
         if disconnected && !self.dead.get() && self.phase.get() != ClosePhase::Stopping {
             self.worker_ended("the worker exited unexpectedly");
         }
-        if self.charts_dirty.get() {
-            self.refresh_charts();
-        }
+        self.refresh_charts();
         if self.logs_dirty.get() {
             self.sync_log_counts();
         }
+        self.poll_import_export();
         self.poll_stop();
     }
 
     /// A new run generation clears the live points and the figures derived from them.
     fn note_generation(&self, generation: u64) {
         if self.charts.borrow_mut().note_generation(generation) {
-            self.live.borrow_mut().point = None;
+            {
+                let mut live = self.live.borrow_mut();
+                live.point = None;
+                live.update_loss = None;
+            }
             if !self.viewing_import() {
                 self.with_c(|c| apply_point(c, None));
             }
-            self.charts_dirty.set(true);
         }
     }
 
@@ -107,11 +118,20 @@ impl Gui {
     fn handle_event(&self, event: WorkerEvent) {
         match event {
             // Snapshots are handled in `tick`.
-            WorkerEvent::Metrics(_) => {}
+            WorkerEvent::Metrics(_) | WorkerEvent::Database { .. } => {}
             WorkerEvent::Log { level, message } => self.log(&level, message),
             WorkerEvent::Point(point) => self.handle_point(*point),
+            WorkerEvent::Update { rollout, loss } => {
+                self.live.borrow_mut().update_loss = Some(loss);
+                if !self.viewing_import() {
+                    self.with_c(|c| super::apply::apply_loss(c, loss.value()));
+                }
+                self.charts.borrow_mut().push_update(rollout, loss.value());
+            }
             WorkerEvent::Busy(text) => {
-                self.with_c(|c| c.set_busy_text(text.unwrap_or_default().into()));
+                if self.phase.get() != ClosePhase::Stopping {
+                    self.with_c(|c| c.set_busy_text(text.unwrap_or_default().into()));
+                }
             }
             WorkerEvent::DeviceChanged(result) => self.handle_device(result),
             WorkerEvent::HyperparamsApplied => {
@@ -123,13 +143,19 @@ impl Gui {
                     c.set_hyper_editing(true);
                 });
             }
-            WorkerEvent::WeightsLoaded(result) => match result {
-                Ok(path) => self.notify(&format!("Loaded weights from {path}."), false),
-                Err(reason) => {
-                    self.notify(&format!("Failed to load weights: {reason}"), true);
-                }
-            },
+            WorkerEvent::WeightsPrepared { request, result } => {
+                self.handle_checkpoint_prepared(request, result);
+            }
+            WorkerEvent::WeightsLoaded { request, result } => {
+                self.handle_checkpoint_loaded(request, result);
+            }
             WorkerEvent::WeightsSaved(result) => self.handle_weights_saved(result),
+            WorkerEvent::RunControlAcknowledged(serial) => {
+                if self.run_pending.get() == Some(serial) {
+                    self.set_run_pending(None);
+                }
+            }
+            WorkerEvent::CloseSaved { request, result } => self.handle_close_saved(request, result),
             WorkerEvent::StatsExported(result) => match result {
                 Ok(path) => self.notify(&format!("Run exported to {path}."), false),
                 Err(reason) => self.notify(&format!("Export failed: {reason}"), true),
@@ -155,10 +181,14 @@ impl Gui {
     fn handle_point(&self, point: IterationMetricPoint) {
         self.live.borrow_mut().point = Some(point.clone());
         if !self.viewing_import() {
-            self.with_c(|c| apply_point(c, Some(&point)));
+            self.with_c(|c| {
+                apply_point(c, Some(&point));
+                if let Some(loss) = self.live.borrow().update_loss {
+                    super::apply::apply_loss(c, loss.value());
+                }
+            });
         }
         self.charts.borrow_mut().push(point);
-        self.charts_dirty.set(true);
     }
 
     fn handle_device(&self, result: Result<String, String>) {
@@ -184,18 +214,79 @@ impl Gui {
     }
 
     fn handle_weights_saved(&self, result: Result<String, String>) {
-        let closing = self.phase.get() == ClosePhase::SavingFirst;
         match result {
             Ok(path) => {
+                self.remember_saved_weights(&path);
                 self.notify(&format!("Weights saved to {path}."), false);
-                if closing {
-                    self.begin_stop();
-                }
             }
-            Err(reason) => {
-                self.phase.set(ClosePhase::Open);
-                self.notify(&format!("Saving the weights failed: {reason}"), true);
+            Err(reason) => self.notify(&format!("Saving the weights failed: {reason}"), true),
+        }
+    }
+
+    fn remember_saved_weights(&self, path: &str) {
+        if let Some(dir) = super::dialogs::parent_dir_text(std::path::Path::new(path)) {
+            self.update_settings(|settings| settings.weights_dir = Some(dir));
+        }
+    }
+
+    fn handle_close_saved(&self, request: RunRequest, result: Result<String, String>) {
+        if self.phase.get() != ClosePhase::SavingFirst(request) {
+            return;
+        }
+        if result.is_ok() {
+            self.handle_weights_saved(result);
+            self.begin_stop();
+        } else {
+            self.restore_close_prompt();
+            self.handle_weights_saved(result);
+        }
+    }
+
+    fn handle_database(&self, request: RunRequest, result: Result<DatabaseOutcome, String>) {
+        if self.database.get() != Some(request) {
+            return;
+        }
+        if matches!(result, Ok(DatabaseOutcome::NeedsDecision)) {
+            self.with_c(|c| c.set_database_prompt(true));
+            return;
+        }
+        self.clear_database_request();
+        match result {
+            Ok(DatabaseOutcome::Replaced {
+                info,
+                snapshot,
+                selected,
+                device,
+            }) => {
+                self.note_generation(snapshot.run_generation);
+                let selection = selected
+                    .and_then(|index| info.designs.get(index).map(|design| (index, design)));
+                self.with_c(|c| {
+                    if let Some((index, design)) = selection {
+                        c.set_current_db_index(clamp_i32(index));
+                        c.set_current_design_title(design.title.as_str().into());
+                        c.set_current_design_split(design.split.label().into());
+                    } else {
+                        c.set_current_db_index(-1);
+                        c.set_current_design_title("".into());
+                        c.set_current_design_split("".into());
+                    }
+                });
+                self.handle_dataset(Ok(info));
+                self.handle_device(Ok(device));
+                self.apply_snapshot(*snapshot);
             }
+            Err(reason) => self.notify(
+                &format!(
+                    "Could not replace the library: {reason}. Choose the library again to retry."
+                ),
+                true,
+            ),
+            Ok(
+                DatabaseOutcome::Unchanged
+                | DatabaseOutcome::Cancelled
+                | DatabaseOutcome::NeedsDecision,
+            ) => {}
         }
     }
 
@@ -232,6 +323,15 @@ impl Gui {
     /// The worker ended (error, panic or an unexpected exit): the window stays, the buttons stop.
     fn worker_ended(&self, reason: &str) {
         self.dead.set(true);
+        self.set_run_pending(None);
+        self.clear_database_request();
+        self.clear_checkpoint_request();
+        if matches!(
+            self.phase.get(),
+            ClosePhase::ChoosingFile(_) | ClosePhase::SavingFirst(_)
+        ) {
+            self.restore_close_prompt();
+        }
         self.log("ERROR", format!("The trainer stopped: {reason}"));
         self.with_c(|c| {
             c.set_worker_alive(false);
@@ -245,6 +345,7 @@ impl Gui {
     /// Closes the window once a requested shutdown has finished.
     fn poll_stop(&self) {
         if self.phase.get() == ClosePhase::Stopping
+            && self.import_export.borrow().is_none()
             && self.worker.borrow().is_finished()
             && let Some(window) = self.window.upgrade()
         {
@@ -254,6 +355,13 @@ impl Gui {
 
     fn handle_message(&self, message: UiMessage) {
         match message {
+            UiMessage::DatabaseChosen {
+                request,
+                path,
+                unchanged,
+            } => {
+                self.request_database(request, path, unchanged);
+            }
             UiMessage::ImportLoaded { path, result } => self.finish_import(&path, result),
             UiMessage::UpdateChecked { manual, result } => {
                 self.finish_update_check(manual, result);

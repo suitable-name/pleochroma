@@ -28,6 +28,8 @@ test-support = ["dep:sha2"]
 
 [dev-dependencies]
 pleochroma-formats = { workspace = true }
+# A second connection that sets a trigger, to make one write of the library fail.
+rusqlite = { workspace = true }
 sha2 = { workspace = true }
 
 [lints]

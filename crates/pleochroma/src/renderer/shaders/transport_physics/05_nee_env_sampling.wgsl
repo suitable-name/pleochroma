@@ -5,8 +5,8 @@
 // contributions, `hdr_env_radiance_at`, `intersect_ray`, `try_split_exit_channel`,
 // `shading_normal_near_edge`) are not here. A binding declared in this prelude would collide
 // with the binding numbers of the units it is concatenated into. Those functions live in the
-// per-unit pieces: `transport_bounce/` for the megakernel family, and standalone copies in
-// `transport_functions/08_nee_and_intersect.wgsl`. `balance_heuristic` takes two scalars and
+// per-unit pieces of `transport_bounce/`; the Tier 2 checks call them through
+// `shaders/nee_probe.wgsl`. `balance_heuristic` takes two scalars and
 // needs no binding, so it alone is shared.
 // ---------------------------------------------------------------------------------
 
@@ -27,10 +27,23 @@ fn balance_heuristic(pdf_a: f32, pdf_b: f32) -> f32 {
 // ---------------------------------------------------------------------------------
 
 fn hdr_direction_to_uv(dir: vec3<f32>) -> vec2<f32> {
-    let d = normalize(dir);
-    let cy = clamp(d.y, -1.0, 1.0);
-    let theta = atan2(sqrt(max((1.0 - cy) * (1.0 + cy), 0.0)), cy);
-    let phi = atan2(d.x, d.z);
+    // Scaling preserves the angles and keeps length calculations in range.
+    let magnitude = abs(dir);
+    let scale = max(magnitude.x, max(magnitude.y, magnitude.z));
+    if (!(scale > 0.0 && all(magnitude <= vec3<f32>(3.402823466e38)))) {
+        return vec2<f32>(0.0, 0.5);
+    }
+    let d = dir / scale;
+    // The horizontal components retain the polar angle even when d.y rounds to ±1.
+    let theta = atan2(length(d.xz), d.y);
+    // At a pole `atan2(0, 0)` is undefined on the GPU; Rust's `atan2(+-0, +0)` is +-0 and
+    // `atan2(+-0, -0)` is +-PI, so the pole reads u = 0, or u = 0.5 under a negative-zero z.
+    var phi = 0.0;
+    if (d.x != 0.0 || d.z != 0.0) {
+        phi = atan2(d.x, d.z);
+    } else if ((bitcast<u32>(d.z) >> 31u) == 1u) {
+        phi = PI;
+    }
     let v = theta / PI;
     let u = fract(phi / (2.0 * PI));
     return vec2<f32>(u, v);
@@ -178,7 +191,7 @@ const NUM_CHANNELS: u32 = 8u;
 const NORM_FACTOR: f32 = (400.0 / 8.0) / 106.85547;
 
 // cie_1931_cmf -- color::cie1931::cie_1931_cmf: CIE 1931 2-degree observer, tabulated at
-// 5nm (380-780nm, CIE_15_2004_CMF_TABLE) and linearly interpolated -- ported identically
+// 5nm (380-780nm, `cie_tables.cmf`) and linearly interpolated -- ported identically
 // to shaders/environment.wgsl / shaders/furnace.wgsl. See that Rust function's own doc
 // comment for why a WGSL port must stay bit-identical: plain f32 arithmetic in a fixed
 // order (floor, fraction, `lo + (hi - lo) * t`), no mul_add/fma, no f64 intermediate
@@ -190,96 +203,13 @@ const CIE_15_2004_CMF_START_NM: f32 = 380.0;
 const CIE_15_2004_CMF_STEP_NM: f32 = 5.0;
 const CIE_15_2004_CMF_LAST_INDEX: u32 = 80u;
 // CIE_15_2004_CMF_START_NM + 80.0 * CIE_15_2004_CMF_STEP_NM, precomputed since WGSL
-// `const` initializers can't call CIE_15_2004_CMF_TABLE.length() the way Rust's
-// `CIE_1931_TABLE.len()` can.
+// `const` initializers can't take the table length the way Rust's `CIE_1931_TABLE.len()` can.
 const CIE_15_2004_CMF_END_NM: f32 = 780.0;
 
-// CIE 15:2004 Table T.4 / CIE 1931 2-degree observer, 5nm, 380-780nm (81 entries) --
-// SAME values as `color::cie1931::CIE_1931_TABLE`, transcribed by hand from that array
-// (not generated), so a future edit to one must be mirrored into the other by hand too.
-const CIE_15_2004_CMF_TABLE: array<vec3<f32>, 81> = array<vec3<f32>, 81>(
-    vec3<f32>(0.0014, 0.0000, 0.0065), // 380nm
-    vec3<f32>(0.0022, 0.0001, 0.0105), // 385nm
-    vec3<f32>(0.0042, 0.0001, 0.0201), // 390nm
-    vec3<f32>(0.0076, 0.0002, 0.0362), // 395nm
-    vec3<f32>(0.0143, 0.0004, 0.0679), // 400nm
-    vec3<f32>(0.0232, 0.0006, 0.1102), // 405nm
-    vec3<f32>(0.0435, 0.0012, 0.2074), // 410nm
-    vec3<f32>(0.0776, 0.0022, 0.3713), // 415nm
-    vec3<f32>(0.1344, 0.0040, 0.6456), // 420nm
-    vec3<f32>(0.2148, 0.0073, 1.0391), // 425nm
-    vec3<f32>(0.2839, 0.0116, 1.3856), // 430nm
-    vec3<f32>(0.3285, 0.0168, 1.6230), // 435nm
-    vec3<f32>(0.3483, 0.0230, 1.7471), // 440nm
-    vec3<f32>(0.3481, 0.0298, 1.7826), // 445nm
-    vec3<f32>(0.3362, 0.0380, 1.7721), // 450nm
-    vec3<f32>(0.3187, 0.0480, 1.7441), // 455nm
-    vec3<f32>(0.2908, 0.0600, 1.6692), // 460nm
-    vec3<f32>(0.2511, 0.0739, 1.5281), // 465nm
-    vec3<f32>(0.1954, 0.0910, 1.2876), // 470nm
-    vec3<f32>(0.1421, 0.1126, 1.0419), // 475nm
-    vec3<f32>(0.0956, 0.1390, 0.8130), // 480nm
-    vec3<f32>(0.0580, 0.1693, 0.6162), // 485nm
-    vec3<f32>(0.0320, 0.2080, 0.4652), // 490nm
-    vec3<f32>(0.0147, 0.2586, 0.3533), // 495nm
-    vec3<f32>(0.0049, 0.3230, 0.2720), // 500nm
-    vec3<f32>(0.0024, 0.4073, 0.2123), // 505nm
-    vec3<f32>(0.0093, 0.5030, 0.1582), // 510nm
-    vec3<f32>(0.0291, 0.6082, 0.1117), // 515nm
-    vec3<f32>(0.0633, 0.7100, 0.0782), // 520nm
-    vec3<f32>(0.1096, 0.7932, 0.0573), // 525nm
-    vec3<f32>(0.1655, 0.8620, 0.0422), // 530nm
-    vec3<f32>(0.2257, 0.9149, 0.0298), // 535nm
-    vec3<f32>(0.2904, 0.9540, 0.0203), // 540nm
-    vec3<f32>(0.3597, 0.9803, 0.0134), // 545nm
-    vec3<f32>(0.4334, 0.9950, 0.0087), // 550nm
-    vec3<f32>(0.5121, 1.0000, 0.0057), // 555nm
-    vec3<f32>(0.5945, 0.9950, 0.0039), // 560nm
-    vec3<f32>(0.6784, 0.9786, 0.0027), // 565nm
-    vec3<f32>(0.7621, 0.9520, 0.0021), // 570nm
-    vec3<f32>(0.8425, 0.9154, 0.0018), // 575nm
-    vec3<f32>(0.9163, 0.8700, 0.0017), // 580nm
-    vec3<f32>(0.9786, 0.8163, 0.0014), // 585nm
-    vec3<f32>(1.0263, 0.7570, 0.0011), // 590nm
-    vec3<f32>(1.0567, 0.6949, 0.0010), // 595nm
-    vec3<f32>(1.0622, 0.6310, 0.0008), // 600nm
-    vec3<f32>(1.0456, 0.5668, 0.0006), // 605nm
-    vec3<f32>(1.0026, 0.5030, 0.0003), // 610nm
-    vec3<f32>(0.9384, 0.4412, 0.0002), // 615nm
-    vec3<f32>(0.8544, 0.3810, 0.0002), // 620nm
-    vec3<f32>(0.7514, 0.3210, 0.0001), // 625nm
-    vec3<f32>(0.6424, 0.2650, 0.0000), // 630nm
-    vec3<f32>(0.5419, 0.2170, 0.0000), // 635nm
-    vec3<f32>(0.4479, 0.1750, 0.0000), // 640nm
-    vec3<f32>(0.3608, 0.1382, 0.0000), // 645nm
-    vec3<f32>(0.2835, 0.1070, 0.0000), // 650nm
-    vec3<f32>(0.2187, 0.0816, 0.0000), // 655nm
-    vec3<f32>(0.1649, 0.0610, 0.0000), // 660nm
-    vec3<f32>(0.1212, 0.0446, 0.0000), // 665nm
-    vec3<f32>(0.0874, 0.0320, 0.0000), // 670nm
-    vec3<f32>(0.0636, 0.0232, 0.0000), // 675nm
-    vec3<f32>(0.0468, 0.0170, 0.0000), // 680nm
-    vec3<f32>(0.0329, 0.0119, 0.0000), // 685nm
-    vec3<f32>(0.0227, 0.0082, 0.0000), // 690nm
-    vec3<f32>(0.0158, 0.0057, 0.0000), // 695nm
-    vec3<f32>(0.0114, 0.0041, 0.0000), // 700nm
-    vec3<f32>(0.0081, 0.0029, 0.0000), // 705nm
-    vec3<f32>(0.0058, 0.0021, 0.0000), // 710nm
-    vec3<f32>(0.0041, 0.0015, 0.0000), // 715nm
-    vec3<f32>(0.0029, 0.0010, 0.0000), // 720nm
-    vec3<f32>(0.0020, 0.0007, 0.0000), // 725nm
-    vec3<f32>(0.0014, 0.0005, 0.0000), // 730nm
-    vec3<f32>(0.0010, 0.0004, 0.0000), // 735nm
-    vec3<f32>(0.0007, 0.0002, 0.0000), // 740nm
-    vec3<f32>(0.0005, 0.0002, 0.0000), // 745nm
-    vec3<f32>(0.0003, 0.0001, 0.0000), // 750nm
-    vec3<f32>(0.0002, 0.0001, 0.0000), // 755nm
-    vec3<f32>(0.0002, 0.0001, 0.0000), // 760nm
-    vec3<f32>(0.0001, 0.0000, 0.0000), // 765nm
-    vec3<f32>(0.0001, 0.0000, 0.0000), // 770nm
-    vec3<f32>(0.0001, 0.0000, 0.0000), // 775nm
-    vec3<f32>(0.0000, 0.0000, 0.0000), // 780nm
-);
+// The observer table (CIE 15:2004 Table T.4, 81 entries) is `cie_tables.cmf`, a uniform buffer at
+// `@group(0) @binding(220)`. `build.rs` declares it as the first piece of every unit built on this
+// prelude; the host fills it from `color/cie1931/table.rs`, the data file of
+// `color::cie1931::CIE_1931_TABLE`.
 
 fn cie_1931_cmf(l: f32) -> vec3<f32> {
     if (!(CIE_15_2004_CMF_START_NM <= l && l <= CIE_15_2004_CMF_END_NM)) {
@@ -289,33 +219,46 @@ fn cie_1931_cmf(l: f32) -> vec3<f32> {
     let index0 = min(u32(floor(position)), CIE_15_2004_CMF_LAST_INDEX - 1u);
     let index1 = index0 + 1u;
     let t = position - f32(index0);
-    let lo = CIE_15_2004_CMF_TABLE[index0];
-    let hi = CIE_15_2004_CMF_TABLE[index1];
+    let lo = cie_tables.cmf[index0].xyz;
+    let hi = cie_tables.cmf[index1].xyz;
     return lo + (hi - lo) * t;
 }
 
 // optics::raytracer::color::integrate_channels_to_xyz_families. Channel `k` is weighted by the
-// balance heuristic over its own MIS family (`compat[k]`: the hero choices under which channel
-// `k` would have stayed alive on this path), not over the hero's family. Shared by
-// `nee_contribution_hg_scatter`, which integrates a scattering-point deposit at that moment's
-// `path_pdf`/`compat`, and by `transport_finalize_ray` at the end of the trace.
-fn integrate_channels_to_xyz_family(radiance: array<f32, 8>, lambdas: array<f32, 8>, path_pdf: array<f32, 8>, compat: array<u32, 8>) -> vec3<f32> {
+// balance heuristic over its own MIS family (`RAY_COMPAT[k]`: the hero choices under which
+// channel `k` would have stayed alive on this path), not over the hero's family. It reads the
+// per-channel radiance from `INTEGRATE_IN`, which its caller fills right before the call.
+// Shared by `nee_contribution_hg_scatter`, which integrates a scattering-point deposit at that
+// moment's `RAY_PATH_PDF`/`RAY_COMPAT`, and by `transport_finalize_ray` at the end of the trace.
+fn integrate_channels_to_xyz_family() -> vec3<f32> {
     var xyz = vec3<f32>(0.0, 0.0, 0.0);
     for (var k: u32 = 0u; k < NUM_CHANNELS; k = k + 1u) {
         var family_pdf: f32 = 0.0;
         for (var j: u32 = 0u; j < NUM_CHANNELS; j = j + 1u) {
-            if ((compat[k] & (1u << j)) != 0u) {
-                family_pdf = family_pdf + path_pdf[j];
+            if ((RAY_COMPAT[k] & (1u << j)) != 0u) {
+                family_pdf = family_pdf + RAY_PATH_PDF[j];
             }
         }
         // Same "should not happen" fallback as the shared `spectral_mis_weight`.
         var weight_k: f32 = 1.0;
         if (family_pdf > 1e-12) {
-            weight_k = f32(NUM_CHANNELS) * path_pdf[0] / family_pdf;
+            weight_k = f32(NUM_CHANNELS) * RAY_PATH_PDF[0] / family_pdf;
         }
-        let cmf = cie_1931_cmf(lambdas[k]);
-        let weighted = radiance[k] * weight_k;
+        let cmf = cie_1931_cmf(RAY_LAMBDAS[k]);
+        let weighted = INTEGRATE_IN[k] * weight_k;
         xyz = xyz + cmf * (weighted * NORM_FACTOR);
     }
     return xyz;
+}
+
+// optics::raytracer::color::normalise_path_densities (the hero is channel 0): rescales the
+// spectral-MIS densities so the hero's is 1. A hero density that is zero or not finite leaves
+// them as they are.
+fn normalise_path_densities() {
+    let hero = RAY_PATH_PDF[0];
+    if (hero > 0.0 && hero <= 3.402823466e38) {
+        for (var k: u32 = 0u; k < NUM_CHANNELS; k = k + 1u) {
+            RAY_PATH_PDF[k] = RAY_PATH_PDF[k] / hero;
+        }
+    }
 }

@@ -1,0 +1,131 @@
+// The pairing part of the Remote Coordinator dialog (`components/remote_worker_dialog.slint`).
+
+import { LineEdit } from "std-widgets.slint";
+import { Theme } from "../../theme.slint";
+import { RemoteWorkerModel } from "../../models/remote_worker.slint";
+import { TipButton } from "../compact_controls.slint";
+import { TipBox } from "../tip_box.slint";
+
+// "Connect with a Pairing Link": paste the link the other computer shows under Connect a
+// computer, confirm who it names, and this computer pairs with it (the certificates arrive with
+// the pairing, so nothing is typed by hand). The pasted text goes to Rust at once and the field
+// is cleared; Rust keeps only the parsed offer (`gui::remote::pairing`).
+export component PairingLinkSection inherits VerticalLayout {
+    in-out property <string> link_text;
+    spacing: 6px;
+
+    Text {
+        text: "Connect with a Pairing Link";
+        font-size: 11px;
+        font-weight: 700;
+        color: Theme.text-primary;
+        accessible-role: AccessibleRole.text;
+    }
+
+    // Step 1: paste.
+    if RemoteWorkerModel.pair_stage == 0: VerticalLayout {
+        spacing: 6px;
+        Text {
+            text: "On the other computer, choose Connect a computer, copy the link, and paste it here.";
+            font-size: 10px;
+            color: Theme.text-muted;
+            wrap: word-wrap;
+            accessible-role: AccessibleRole.text;
+        }
+        HorizontalLayout {
+            spacing: 6px;
+            TipBox {
+                horizontal-stretch: 1;
+                hint: "Paste the pairing link from the other computer. It is used once and is not kept.";
+                LineEdit {
+                    placeholder-text: "Paste pairing link";
+                    input-type: InputType.password;
+                    text <=> root.link_text;
+                    accessible-label: "Pairing Link";
+                    accepted => {
+                        if (root.link_text != "") {
+                            RemoteWorkerModel.read_pairing_link(root.link_text);
+                            root.link_text = "";
+                        }
+                    }
+                }
+            }
+            TipButton {
+                text: "Review";
+                hint: "Read the link and show which computer it belongs to. Nothing connects yet.";
+                enabled: root.link_text != "";
+                clicked => {
+                    RemoteWorkerModel.read_pairing_link(root.link_text);
+                    root.link_text = "";
+                }
+            }
+        }
+    }
+
+    // Step 2: confirm, then pair.
+    if RemoteWorkerModel.pair_stage != 0: Rectangle {
+        background: Theme.surface-sunken;
+        border-radius: Theme.radius-sm;
+        border-width: 1px;
+        border-color: Theme.border-dialog;
+
+        VerticalLayout {
+            padding: 8px;
+            spacing: 4px;
+            Text {
+                text: "Pair with " + RemoteWorkerModel.pair_name + "?";
+                font-size: 12px;
+                font-weight: 700;
+                color: Theme.text-primary;
+                wrap: word-wrap;
+                accessible-role: AccessibleRole.text;
+            }
+            Text {
+                text: RemoteWorkerModel.pair_address_summary;
+                font-size: 10px;
+                color: Theme.text-muted;
+                overflow: elide;
+                accessible-role: AccessibleRole.text;
+            }
+            if RemoteWorkerModel.pair_replaces != "": Text {
+                text: "This replaces " + RemoteWorkerModel.pair_replaces;
+                font-size: 10px;
+                color: Theme.accent-amber;
+                wrap: word-wrap;
+                accessible-role: AccessibleRole.text;
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                TipButton {
+                    text: "Cancel";
+                    hint: "Do not pair. The link is forgotten.";
+                    horizontal-stretch: 1;
+                    enabled: !RemoteWorkerModel.saving_remote;
+                    clicked => { RemoteWorkerModel.cancel_pairing(); }
+                }
+                TipButton {
+                    text: RemoteWorkerModel.saving_remote ? "Saving..."
+                        : (RemoteWorkerModel.pair_stage == 3 ? "Save"
+                        : (RemoteWorkerModel.pair_stage == 2 ? "Pairing..."
+                        : (RemoteWorkerModel.pair_error != "" ? "Try Again" : "Pair")));
+                    hint: RemoteWorkerModel.pair_stage == 3
+                        ? "Save these certificates and use this coordinator."
+                        : "Redeem the pairing link from this computer.";
+                    horizontal-stretch: 1;
+                    primary: true;
+                    enabled: !RemoteWorkerModel.saving_remote
+                        && (RemoteWorkerModel.pair_stage == 1 || RemoteWorkerModel.pair_stage == 3);
+                    clicked => { RemoteWorkerModel.confirm_pairing(); }
+                }
+            }
+        }
+    }
+
+    if RemoteWorkerModel.pair_error != "": Text {
+        text: RemoteWorkerModel.pair_error;
+        font-size: 10px;
+        color: Theme.danger;
+        wrap: word-wrap;
+        accessible-role: AccessibleRole.text;
+    }
+}

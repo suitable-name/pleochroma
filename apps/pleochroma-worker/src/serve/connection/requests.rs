@@ -5,29 +5,31 @@
 //! TLS/TCP client but the PROTOCOL server: it reads `ClientMessage`s and answers `StreamEvent`s,
 //! exactly as here.
 
-#[cfg(feature = "beam")]
-use super::beam_tiles;
 #[cfg(feature = "adaptive-sampling")]
 use super::live_pass;
-use super::{NO_RENDER_CAPACITY_CODE, batch, handle_non_render_message};
+use super::{
+    NO_RENDER_CAPACITY_CODE, batch,
+    hdr_prepare::{HdrPin, Prepared, prepare_hdr},
+    next_message::{NextRequest, classify_message, read_next_message},
+    render_check::render_refusal,
+};
 use crate::{
-    assets::{self, AssetCache, Fetched, HdrRoute, HeldAsset},
+    assets::AssetCache,
+    blocks::clock::{Clock, SystemClock},
     cli::ComputeMode,
     control::renders::{self, ActiveRenderStart},
     coordinator::{self, CapabilityWatch, ViewerSession},
     serve::library::LibraryHandle,
-    stream_emit::{self, StreamOutcome, TimeoutRead, TimeoutWrite, is_stream_timeout},
-    validate,
+    stream_emit::{self, StreamOutcome, TimeoutRead, TimeoutWrite},
 };
 use pleochroma::renderer::gpu_backend::GpuBackend;
+#[cfg(feature = "adaptive-sampling")]
+use pleochroma_net::messages::LivePassRequest;
 use pleochroma_net::{
     admin::status::RenderKind,
-    framing::{FramingError, IDLE_READ_TIMEOUT},
     messages::{
-        BatchRenderRequest, BeamTileRequest, ClientMessage, ErrorMsg, FinalImageRequest,
-        JobRequest, LivePassRequest, NetError, PatternScoreRequest, PayloadEncoding, RenderRequest,
-        RequestIntent, RiRangeRequest, StreamEvent, TiltCurvesRequest, TransferMode,
-        adaptive::PeerLink, error_codes,
+        BatchRenderRequest, ErrorMsg, NetError, PayloadEncoding, RenderRequest, RequestIntent,
+        TransferMode, adaptive::PeerLink, error_codes,
     },
 };
 use std::{
@@ -36,7 +38,7 @@ use std::{
 };
 
 /// `<- ERROR`/`TiltCurvesResponse::Error` code for a request whose embedded scene failed
-/// [`validate::validate_scene`].
+/// [`crate::validate::validate_scene`].
 ///
 /// Shared verbatim between `RenderRequest` and `TiltCurvesRequest` validation failures even though
 /// the reply envelope differs.
@@ -86,8 +88,16 @@ pub struct RequestContext<'a> {
     /// How the process serves batched previews (`None`: the default setup, the stream pipeline
     /// without a hub).
     pub batch: Option<&'a crate::serve::stream_hub::BatchSetup>,
+    /// The time bounds of this connection: how long it may idle, and the write bound of its
+    /// requests (a `join`ed worker's connection runs on the defaults).
+    pub timeouts: crate::serve::ConnectionTimeouts,
     /// The batch credits this connection's handshake granted (`0`: none recorded).
     pub granted_credits: u16,
+    /// The GPU frame buffers of this connection's live passes: kept between its passes, never
+    /// shared with another connection, freed with it. Every constructor starts it with
+    /// `ConnectionFrames::default()`.
+    #[cfg(feature = "adaptive-sampling")]
+    pub frames: crate::render_core::live::ConnectionFrames,
 }
 
 /// What [`render_start`] reads off a request.
@@ -103,12 +113,13 @@ struct Facts {
     served: bool,
 }
 
-/// The registry entry for `next`, or `None` when this is not a viewer's connection, the
-/// request is not a render (a job is on the durable queue), or it is refused up front.
-fn render_start(next: &NextRequest, ctx: &RequestContext<'_>) -> Option<ActiveRenderStart> {
-    let viewer = ctx.viewer?;
+fn render_facts(next: &NextRequest, ctx: &RequestContext<'_>) -> Option<Facts> {
     let lane = ctx.own_lane;
     let coordinated = ctx.session.is_some();
+    // A coordinator's batch router serves a batch over every machine.
+    let routed = ctx
+        .session
+        .is_some_and(|session| session.coordinator.batches().is_some());
     let live_target =
         |samples: u32| (samples > 0 && samples < renders::OPEN_ENDED_SAMPLES).then_some(samples);
     let facts = match next {
@@ -151,15 +162,6 @@ fn render_start(next: &NextRequest, ctx: &RequestContext<'_>) -> Option<ActiveRe
             forwarded: true,
             served: lane || coordinated,
         },
-        NextRequest::BeamTiles(r) => Facts {
-            kind: RenderKind::BeamTiles,
-            width: r.scene.width,
-            height: r.scene.height,
-            is_ray: r.scene.engine.is_ray(),
-            target: None,
-            forwarded: true,
-            served: lane || coordinated,
-        },
         NextRequest::Batch(r) => {
             let first = r.items.first()?;
             Facts {
@@ -169,7 +171,7 @@ fn render_start(next: &NextRequest, ctx: &RequestContext<'_>) -> Option<ActiveRe
                 is_ray: first.scene.engine.is_ray(),
                 target: None,
                 forwarded: false,
-                served: lane,
+                served: lane || routed,
             }
         }
         // `RiRange` and `PatternScore` are not pictures: a design's RI range or pattern figures are
@@ -181,15 +183,23 @@ fn render_start(next: &NextRequest, ctx: &RequestContext<'_>) -> Option<ActiveRe
     if !facts.served {
         return None;
     }
+    Some(facts)
+}
+
+/// The registry entry for `next`, or `None` when this is not a viewer's connection, the
+/// request is not a render (a job is on the durable queue), or it is refused up front.
+fn render_start(next: &NextRequest, ctx: &RequestContext<'_>) -> Option<ActiveRenderStart> {
+    let viewer = ctx.viewer?;
+    let facts = render_facts(next, ctx)?;
     let route = match ctx.session {
         Some(session) if session.coordinator.own().is_none() => {
             let joined = session
                 .coordinator
                 .registry()
                 .map_or(0, |registry| registry.workers().len());
-            renders::route_text(false, if facts.forwarded { 1 } else { joined })
+            renders::RenderRoute::without_own_lane(if facts.forwarded { 1 } else { joined })
         }
-        _ => renders::route_text(true, 0),
+        _ => renders::RenderRoute::new(true, 0),
     };
     let (device, fingerprint) = renders::viewer_identity(viewer);
     Some(ActiveRenderStart {
@@ -204,60 +214,10 @@ fn render_start(next: &NextRequest, ctx: &RequestContext<'_>) -> Option<ActiveRe
     })
 }
 
-/// Writes the `UNSUPPORTED_REQUEST` reply for a well-formed request this server does
-/// not implement yet -- the connection stays open for the next one.
-fn refuse_unsupported<S: Write>(
-    stream: &mut S,
-    what: &str,
-    request_id: u32,
-) -> Result<(), NetError> {
-    tracing::info!("refusing an unsupported request: {what}");
-    pleochroma_net::messages::write_stream_event(
-        stream,
-        &StreamEvent::Error(ErrorMsg {
-            code: error_codes::UNSUPPORTED_REQUEST,
-            message: format!("{what} is not supported by this server (a plain worker)"),
-            request_id: Some(request_id),
-        }),
-        None,
-    )
-}
-
-/// The reply to a `RenderRequest` on a connection with no render lane and no
-/// coordinator behind it (its `WELCOME.render` was `None`, so a well-behaved viewer
-/// never sends one): `NO_RENDER_CAPACITY`. A coordinator's viewer connection never gets
-/// here -- [`coordinator::serve_render`] words its own refusals.
-fn refuse_without_own_lane<S: Write>(stream: &mut S, request_id: u32) -> Result<(), NetError> {
-    let error = ErrorMsg {
-        code: NO_RENDER_CAPACITY_CODE,
-        message: format!(
-            "RenderRequest (request_id={request_id}): this server has no render lane; its WELCOME \
-             advertised no render capability"
-        ),
-        request_id: Some(request_id),
-    };
-    tracing::info!("{}", error.message);
-    pleochroma_net::messages::write_stream_event(stream, &StreamEvent::Error(error), None)
-}
-
-/// The reply to a `LivePassRequest` in a build without the `adaptive-sampling` feature:
-/// `UNSUPPORTED_REQUEST`, naming the missing feature, and the connection keeps serving. A zoning
-/// payload sent ahead for the request is dropped (a coordinator already consumed it in
-/// `attach_zoning_on_coordinator`).
+mod refusals;
 #[cfg(not(feature = "adaptive-sampling"))]
-fn refuse_live_pass_unbuilt<S: Write>(stream: &mut S, request_id: u32) -> Result<(), NetError> {
-    let _ = crate::serve::zoning::take(request_id);
-    let error = ErrorMsg {
-        code: error_codes::UNSUPPORTED_REQUEST,
-        message: format!(
-            "LivePassRequest (request_id={request_id}): this server was built without adaptive \
-             sampling (the `adaptive-sampling` feature)"
-        ),
-        request_id: Some(request_id),
-    };
-    tracing::info!("{}", error.message);
-    pleochroma_net::messages::write_stream_event(stream, &StreamEvent::Error(error), None)
-}
+use refusals::refuse_live_pass_unbuilt;
+use refusals::{refuse_unsupported, refuse_without_own_lane};
 
 /// A `LivePassRequest` in a build with the `adaptive-sampling` feature: one chunk of an
 /// adaptive pass. A coordinator with a lane of its own traces it there; without one it
@@ -276,47 +236,7 @@ fn serve_live_pass_request<S: Read + Write + TimeoutRead + TimeoutWrite>(
         _ if ctx.own_lane || ctx.session.is_some() => {
             live_pass::serve_live_pass(stream, request, ctx)
         }
-        _ => refuse_without_own_lane(stream, request.request_id),
-    }
-}
-
-/// The reply to a `BeamTileRequest` in a build without the `beam` feature:
-/// `UNSUPPORTED_REQUEST`, naming the missing feature, and the connection keeps serving. A
-/// zoning payload sent ahead for the request is dropped (a coordinator already consumed it in
-/// `attach_zoning_on_coordinator`).
-#[cfg(not(feature = "beam"))]
-fn refuse_beam_tiles_unbuilt<S: Write>(stream: &mut S, request_id: u32) -> Result<(), NetError> {
-    let _ = crate::serve::zoning::take(request_id);
-    let error = ErrorMsg {
-        code: error_codes::UNSUPPORTED_REQUEST,
-        message: format!(
-            "BeamTileRequest (request_id={request_id}): this server was built without beam tracing \
-             (the `beam` feature)"
-        ),
-        request_id: Some(request_id),
-    };
-    tracing::info!("{}", error.message);
-    pleochroma_net::messages::write_stream_event(stream, &StreamEvent::Error(error), None)
-}
-
-/// A `BeamTileRequest` in a build with the `beam` feature, served like a live pass: a
-/// coordinator without a lane of its own forwards it whole to one idle joined worker, a
-/// connection with a lane traces it there, and any other connection refuses it with
-/// `NO_RENDER_CAPACITY`.
-#[cfg(feature = "beam")]
-fn serve_beam_tile_request<S: Read + Write + TimeoutRead + TimeoutWrite>(
-    stream: &mut S,
-    request: BeamTileRequest,
-    ctx: &RequestContext<'_>,
-) -> Result<(), NetError> {
-    match ctx.session {
-        Some(session) if session.coordinator.own().is_none() => {
-            coordinator::serve_beam_tiles(stream, &request, session)
-        }
-        _ if ctx.own_lane || ctx.session.is_some() => {
-            beam_tiles::serve_beam_tiles(stream, request, ctx)
-        }
-        _ => refuse_without_own_lane(stream, request.request_id),
+        _ => refuse_without_own_lane(stream, &ctx.timeouts.standing_replies(), request.request_id),
     }
 }
 
@@ -339,17 +259,22 @@ pub fn serve_requests<S: Read + Write + TimeoutRead + TimeoutWrite>(
     stream: &mut S,
     ctx: &RequestContext<'_>,
 ) -> Result<(), NetError> {
-    // A `RenderRequest` `run_stream` already pulled off the wire while streaming the
-    // previous request (client-pipelined ahead of its `DONE`), to be processed next
-    // iteration as if freshly read. `None` means read one instead.
-    let mut pending_request: Option<RenderRequest> = None;
+    // However this loop ends, the connection ends with it: a parked socket watcher of the last
+    // streamed request would otherwise keep the socket open after the stream is dropped (see
+    // `stream_emit::CloseOnDrop`). Shared by the viewer connection and the `join`ed session.
+    let _close = stream_emit::CloseOnDrop::of(&*stream);
+    // A request already in hand: a `RenderRequest` `run_stream` pulled off the wire while
+    // streaming the previous request (client-pipelined ahead of its `DONE`), or the message a
+    // batch session handed back from its idle linger. It is processed next iteration as if
+    // freshly read. `None` means read one instead.
+    let mut pending: Option<NextRequest> = None;
     // A coordinator viewer connection announces capacity changes between requests.
     let mut watch = ctx.session.and_then(CapabilityWatch::new);
 
     loop {
-        let mut next = if let Some(r) = pending_request.take() {
-            NextRequest::Render(r)
-        } else if let Some(n) = read_next_message(stream, ctx.db, watch.as_mut())? {
+        let mut next = if let Some(n) = pending.take() {
+            n
+        } else if let Some(n) = read_next_message(stream, ctx.db, watch.as_mut(), &ctx.timeouts)? {
             n
         } else {
             // The peer closing the connection is the normal end of this loop.
@@ -362,11 +287,24 @@ pub fn serve_requests<S: Read + Write + TimeoutRead + TimeoutWrite>(
         {
             watch.start_listening();
         }
+        // The payload of this request, if nothing below claimed it, is dropped when this turn
+        // ends however it ends (served, refused, skipped, the peer left): a request that takes no
+        // zones, or is refused before it attaches them, must not leave them for a later request
+        // that reuses the id.
+        let _claim = ZoningClaim(next.request_id());
         // A coordinator re-attaches the zones the viewer sent ahead of a picture request: its
         // own lane traces the scene as held, and its joined workers get them again
-        // ahead of every chunk (`coordinator::lanes::chunk`).
-        #[cfg(feature = "worker")]
-        if ctx.session.is_some() && !attach_zoning_on_coordinator(stream, &mut next)? {
+        // ahead of every chunk (`coordinator::lanes::chunk`). A plain worker with a lane does
+        // the same here, BEFORE its HDR map is fetched, so a payload that does not fit refuses
+        // the request without an asset transfer.
+        if (ctx.session.is_some() || ctx.own_lane)
+            && !attach_zoning_on_coordinator(stream, &ctx.timeouts.standing_replies(), &mut next)?
+        {
+            continue;
+        }
+        // The same for a tilt-curves, RI-range or pattern-score request, on every connection:
+        // without its zones a zoned material would be measured as its base material.
+        if !attach_zoning_for_analysis(stream, &mut next, &ctx.timeouts)? {
             continue;
         }
         // An HDR scene's map is resolved (and pinned for the whole request)
@@ -374,7 +312,7 @@ pub fn serve_requests<S: Read + Write + TimeoutRead + TimeoutWrite>(
         let hdr_pin = match prepare_hdr(stream, &next, ctx)? {
             Prepared::Serve(pin) => pin,
             Prepared::Skip(next_request) => {
-                pending_request = next_request.map(|next| *next);
+                pending = next_request.map(|request| NextRequest::Render(*request));
                 continue;
             }
             Prepared::Closed => return Ok(()),
@@ -382,81 +320,126 @@ pub fn serve_requests<S: Read + Write + TimeoutRead + TimeoutWrite>(
 
         // The request is listed as a running render exactly as long as it is served: the guard
         // goes with this iteration, however it ends (done, cancelled, the viewer left, a failure).
-        let _render_guard = render_start(&next, ctx).map(renders::begin);
+        // A batch is listed by its own session, only while a batch is unfinished: the session
+        // lingers after its last batch, which is not a running render.
+        let start = render_start(&next, ctx);
+        let (_render_guard, batch_listing) = if matches!(next, NextRequest::Batch(_)) {
+            (None, start)
+        } else {
+            (start.map(renders::begin), None)
+        };
 
-        pending_request = serve_next(stream, next, ctx, &hdr_pin)?;
+        pending = serve_next(stream, next, ctx, &hdr_pin, batch_listing)?;
         // The request is served, so its HDR map is unpinned.
         drop(hdr_pin);
     }
 }
 
-/// Serves one request of the loop in [`serve_requests`] and returns the render request the
-/// stream pulled off the wire ahead of its turn, if any.
+/// Drops the zoning payload stashed for a request id when one turn of [`serve_requests`] ends.
+struct ZoningClaim(Option<u32>);
+
+impl Drop for ZoningClaim {
+    fn drop(&mut self) {
+        if let Some(request_id) = self.0 {
+            crate::serve::zoning::discard(request_id);
+        }
+    }
+}
+
+fn serve_tilt<S: Read + Write + TimeoutRead + TimeoutWrite>(
+    stream: &mut S,
+    request: &pleochroma_net::messages::TiltCurvesRequest,
+    ctx: &RequestContext<'_>,
+) -> Result<(), NetError> {
+    match ctx.session {
+        Some(session) => coordinator::serve_tilt(stream, request, session, ctx.db, &ctx.timeouts),
+        None => {
+            crate::serve::tilt::handle_tilt_curves_request(stream, request, ctx.db, &ctx.timeouts)
+        }
+    }
+}
+
+fn serve_ri_range<S: Read + Write + TimeoutRead + TimeoutWrite>(
+    stream: &mut S,
+    request: &pleochroma_net::messages::RiRangeRequest,
+    ctx: &RequestContext<'_>,
+) -> Result<(), NetError> {
+    match ctx.session {
+        Some(session) => {
+            coordinator::serve_ri_range(stream, request, session, ctx.db, &ctx.timeouts)
+        }
+        None => crate::serve::handle_ri_range_request(stream, request, ctx.db, &ctx.timeouts),
+    }
+}
+
+fn serve_pattern_score<S: Read + Write + TimeoutRead + TimeoutWrite>(
+    stream: &mut S,
+    request: &pleochroma_net::messages::PatternScoreRequest,
+    ctx: &RequestContext<'_>,
+) -> Result<(), NetError> {
+    match ctx.session {
+        Some(session) => {
+            coordinator::serve_pattern_score(stream, request, session, ctx.db, &ctx.timeouts)
+        }
+        None => crate::serve::handle_pattern_score_request(stream, request, ctx.db, &ctx.timeouts),
+    }
+}
+
+/// Serves one request of the loop in [`serve_requests`] and returns the request that is
+/// already in hand for the next turn, if any: the render request the stream pulled off the
+/// wire ahead of its turn, or the message a batch session handed back.
 fn serve_next<S: Read + Write + TimeoutRead + TimeoutWrite>(
     stream: &mut S,
     next: NextRequest,
     ctx: &RequestContext<'_>,
     hdr_pin: &HdrPin,
-) -> Result<Option<RenderRequest>, NetError> {
+    batch_listing: Option<ActiveRenderStart>,
+) -> Result<Option<NextRequest>, NetError> {
     Ok(match (next, ctx.session) {
         (NextRequest::Render(request), Some(session)) => {
             coordinator::serve_render(stream, request, session, hdr_pin.held.clone())?
+                .map(NextRequest::Render)
         }
         (NextRequest::Render(request), None) if ctx.own_lane => {
-            serve_one_render(stream, request, ctx)?
+            serve_one_render(stream, request, ctx)?.map(NextRequest::Render)
         }
         (NextRequest::Render(request), None) => {
-            refuse_without_own_lane(stream, request.request_id)?;
+            refuse_without_own_lane(stream, &ctx.timeouts.standing_replies(), request.request_id)?;
             None
         }
         (NextRequest::FinalImage(request), Some(session)) => {
             coordinator::serve_final_image(stream, &request, session, hdr_pin.held.clone())?
+                .map(NextRequest::Render)
         }
         (NextRequest::FinalImage(request), None) => {
             refuse_unsupported(
                 stream,
+                &ctx.timeouts.standing_replies(),
                 &format!("FinalImageRequest (request_id={})", request.request_id),
                 request.request_id,
             )?;
             None
         }
-        (NextRequest::TiltCurves(tilt_request), Some(session)) => {
-            coordinator::serve_tilt(stream, &tilt_request, session)?;
+        (NextRequest::TiltCurves(request), _) => {
+            serve_tilt(stream, &request, ctx)?;
             None
         }
-        // A single request/response call (its own validation, catch_unwind, reply
-        // envelope) -- unlike the validate-then-stream dance of a render.
-        (NextRequest::TiltCurves(tilt_request), None) => {
-            crate::serve::tilt::handle_tilt_curves_request(stream, &tilt_request)?;
+        (NextRequest::RiRange(request), _) => {
+            serve_ri_range(stream, &request, ctx)?;
             None
         }
-        // One design's RI range: the same single request/response shape as tilt curves, on
-        // the own lane or (a coordinator without one) a joined worker.
-        (NextRequest::RiRange(ri_request), Some(session)) => {
-            coordinator::serve_ri_range(stream, &ri_request, session)?;
+        (NextRequest::PatternScore(request), _) => {
+            serve_pattern_score(stream, &request, ctx)?;
             None
         }
-        (NextRequest::RiRange(ri_request), None) => {
-            crate::serve::handle_ri_range_request(stream, &ri_request)?;
-            None
-        }
-        // The final scoring of one Design Paths candidate: the same single request/response shape,
-        // on the own lane or (a coordinator without one) a joined worker.
-        (NextRequest::PatternScore(score_request), Some(session)) => {
-            coordinator::serve_pattern_score(stream, &score_request, session)?;
-            None
-        }
-        (NextRequest::PatternScore(score_request), None) => {
-            crate::serve::handle_pattern_score_request(stream, &score_request)?;
-            None
-        }
-        // A batch of finished pictures, served on the own lane (a coordinator without one
-        // refuses it, and the viewer falls back to single requests). It keeps serving
-        // later batches that arrive while it runs, so it returns only once none is
-        // unfinished.
+        // A batch of finished pictures. A coordinator with a batch router routes it over all
+        // its machines (the joined computers and the own lane); otherwise it runs on the own
+        // lane, and a server with no render lane refuses it with `NO_RENDER_CAPACITY`. It
+        // keeps serving later batches that arrive while it runs, so it returns only once none
+        // is unfinished and the idle linger has passed, or a request that is not a batch
+        // arrives during the linger.
         (NextRequest::Batch(batch_request), _) => {
-            batch::serve_batches(stream, batch_request, ctx)?;
-            None
+            serve_batch_next(stream, batch_request, ctx, batch_listing)?
         }
         // One chunk of an adaptive pass ([`serve_live_pass_request`]). Without the
         // `adaptive-sampling` feature every one is refused and the connection keeps serving.
@@ -467,20 +450,11 @@ fn serve_next<S: Read + Write + TimeoutRead + TimeoutWrite>(
             }
             #[cfg(not(feature = "adaptive-sampling"))]
             {
-                refuse_live_pass_unbuilt(stream, request.request_id)?;
-            }
-            None
-        }
-        // Whole beam tiles ([`serve_beam_tile_request`]). Without the `beam` feature every
-        // one is refused and the connection keeps serving.
-        (NextRequest::BeamTiles(request), _) => {
-            #[cfg(feature = "beam")]
-            {
-                serve_beam_tile_request(stream, *request, ctx)?;
-            }
-            #[cfg(not(feature = "beam"))]
-            {
-                refuse_beam_tiles_unbuilt(stream, request.request_id)?;
+                refuse_live_pass_unbuilt(
+                    stream,
+                    &ctx.timeouts.standing_replies(),
+                    request.request_id,
+                )?;
             }
             None
         }
@@ -492,22 +466,51 @@ fn serve_next<S: Read + Write + TimeoutRead + TimeoutWrite>(
                 *job_request,
                 ctx.jobs.map(|jobs| &**jobs),
                 session.map(|session| &*session.viewer),
+                &ctx.timeouts,
             )?;
             None
         }
     })
 }
 
+/// Serves a batch session and returns what it handed back from its idle linger, sorted like a
+/// freshly read message: a request to serve next, or `None` when the message was handled here.
+fn serve_batch_next<S: Read + Write + TimeoutRead + TimeoutWrite>(
+    stream: &mut S,
+    request: BatchRenderRequest,
+    ctx: &RequestContext<'_>,
+    listing: Option<ActiveRenderStart>,
+) -> Result<Option<NextRequest>, NetError> {
+    let router = ctx
+        .session
+        .and_then(|session| session.coordinator.batches());
+    let handed_back = match router {
+        Some(router) => coordinator::serve_batches(
+            stream,
+            request,
+            router,
+            ctx.granted_credits,
+            listing,
+            &ctx.timeouts,
+        )?,
+        None => batch::serve_batches(stream, request, ctx, listing)?,
+    };
+    handed_back.map_or(Ok(None), |message| {
+        classify_message(stream, message, ctx.db, &ctx.timeouts)
+    })
+}
+
 /// Installs the zones the viewer sent ahead of `next` on its scene, on a coordinator
-/// connection; a plain worker does the same in [`serve_one_render`]. `Ok(false)` means the
+/// connection, and on a plain worker's own lane. `Ok(false)` means the
 /// payload did not fit the scene: the request was refused with `VALIDATION_FAILED` and must
 /// not be served.
 ///
-/// A batch is served on the own lane by `batch::serve_batches`, which attaches its own zones;
-/// a tilt-curves request and a job never carry any.
-#[cfg(feature = "worker")]
-fn attach_zoning_on_coordinator<S: Write>(
+/// A batch session attaches its own zones, whether it is the own lane's (`batch::serve_batches`)
+/// or the router's (`coordinator::serve_batches`); a tilt-curves request and a job never carry
+/// any.
+fn attach_zoning_on_coordinator<S: Write + TimeoutWrite, C: Clock>(
     stream: &mut S,
+    replies: &crate::serve::ReplyWrites<C>,
     next: &mut NextRequest,
 ) -> Result<bool, NetError> {
     let (request_id, scene) = match next {
@@ -516,8 +519,6 @@ fn attach_zoning_on_coordinator<S: Write>(
         // The zones are installed on the scene here; the own lane then finds no payload left
         // (an unzoned request as far as it can tell) and a joined worker is sent them again.
         NextRequest::LivePass(r) => (r.request_id, &mut r.scene),
-        // The same for beam tiles.
-        NextRequest::BeamTiles(r) => (r.request_id, &mut r.scene),
         NextRequest::TiltCurves(_)
         | NextRequest::RiRange(_)
         | NextRequest::PatternScore(_)
@@ -529,15 +530,63 @@ fn attach_zoning_on_coordinator<S: Write>(
     let Err(message) = crate::serve::zoning::attach_to_render(request_id, scene) else {
         return Ok(true);
     };
-    pleochroma_net::messages::write_stream_event(
-        stream,
-        &StreamEvent::Error(ErrorMsg {
-            code: VALIDATION_FAILED_CODE,
-            message,
-            request_id: Some(request_id),
-        }),
-        None,
-    )?;
+    replies.write_error(stream, VALIDATION_FAILED_CODE, message, request_id)?;
+    Ok(false)
+}
+
+/// Installs the zones the client sent ahead of a tilt-curves, RI-range or pattern-score request
+/// on its scene, before the request is validated or measured. `Ok(false)` means the
+/// payload did not fit the scene: the request was refused with `VALIDATION_FAILED`, in the reply
+/// envelope of its own kind, and must not be served. Any other request passes unchanged.
+///
+/// A coordinator then finds the zones on the scene: its own lane measures it as held, and a joined
+/// worker is sent them again ahead of the request ([`coordinator::forward`]).
+fn attach_zoning_for_analysis<S: Write + TimeoutWrite>(
+    stream: &mut S,
+    next: &mut NextRequest,
+    timeouts: &crate::serve::ConnectionTimeouts,
+) -> Result<bool, NetError> {
+    attach_zoning_for_analysis_on(stream, next, timeouts, SystemClock)
+}
+
+/// [`attach_zoning_for_analysis`] with the deadline of the refusal read against `clock`.
+pub(super) fn attach_zoning_for_analysis_on<S: Write + TimeoutWrite, C: Clock>(
+    stream: &mut S,
+    next: &mut NextRequest,
+    timeouts: &crate::serve::ConnectionTimeouts,
+    clock: C,
+) -> Result<bool, NetError> {
+    let (request_id, scene) = match next {
+        NextRequest::TiltCurves(r) => (r.request_id, &mut r.scene),
+        NextRequest::RiRange(r) => (r.request_id, &mut r.scene),
+        NextRequest::PatternScore(r) => (r.request_id, &mut r.scene),
+        _ => return Ok(true),
+    };
+    let Err(message) = crate::serve::zoning::attach_to_render(request_id, scene) else {
+        return Ok(true);
+    };
+    tracing::info!(request_id, %message, "refusing an analysis request");
+    let error = ErrorMsg {
+        code: VALIDATION_FAILED_CODE,
+        message,
+        request_id: Some(request_id),
+    };
+    // The refusal is one reply under one deadline for the whole of it, in the envelope of the
+    // request's own kind.
+    timeouts.write_reply_on(stream, 0, clock, "analysis refusal", |mut out| match next {
+        NextRequest::TiltCurves(_) => pleochroma_net::messages::write_single_reply(
+            &mut out,
+            &pleochroma_net::messages::TiltCurvesResponse::Error(error),
+        ),
+        NextRequest::RiRange(_) => pleochroma_net::messages::write_single_reply(
+            &mut out,
+            &pleochroma_net::messages::RiRangeResponse::Error(error),
+        ),
+        _ => pleochroma_net::messages::write_single_reply(
+            &mut out,
+            &pleochroma_net::messages::PatternScoreResponse::Error(error),
+        ),
+    })?;
     Ok(false)
 }
 
@@ -553,6 +602,7 @@ fn serve_one_render<S: Read + Write + TimeoutRead + TimeoutWrite>(
     if request.stream.transfer_mode == TransferMode::DisplayOnly {
         refuse_unsupported(
             stream,
+            &ctx.timeouts.standing_replies(),
             &format!(
                 "TransferMode::DisplayOnly (request_id={})",
                 request.request_id
@@ -562,42 +612,20 @@ fn serve_one_render<S: Read + Write + TimeoutRead + TimeoutWrite>(
         return Ok(None);
     }
 
-    // Re-attach the zones the viewer sent ahead of this request (they are
-    // `serde(skip)` in the scene). A payload that does not fit refuses the request.
-    #[cfg(feature = "worker")]
-    if let Err(message) =
-        crate::serve::zoning::attach_to_render(request.request_id, &mut request.scene)
-    {
-        pleochroma_net::messages::write_stream_event(
+    // The zones the viewer sent ahead of this request were re-attached to its scene by
+    // `serve_requests` (`attach_zoning_on_coordinator`), before the HDR map was resolved.
+    // `render_refusal` clamps `request.stream` in place.
+    if let Some(refusal) = render_refusal(
+        &request.scene,
+        request.first_sample,
+        request.samples,
+        &mut request.stream,
+    ) {
+        ctx.timeouts.standing_replies().write_error(
             stream,
-            &StreamEvent::Error(ErrorMsg {
-                code: VALIDATION_FAILED_CODE,
-                message,
-                request_id: Some(request.request_id),
-            }),
-            None,
-        )?;
-        return Ok(None);
-    }
-
-    // `validate_stream_config` takes `&mut request.stream` (it clamps `cadence_ms` in
-    // place) alongside `&request.scene` -- two disjoint field borrows.
-    if let Err(msg) =
-        validate::validate_request(&request.scene, request.first_sample, request.samples)
-            .and_then(|()| validate::validate_stream_config(&mut request.stream, &request.scene))
-    {
-        pleochroma_net::messages::write_stream_event(
-            stream,
-            &StreamEvent::Error(ErrorMsg {
-                code: if request.scene.engine.is_ray() {
-                    error_codes::UNSUPPORTED_REQUEST
-                } else {
-                    VALIDATION_FAILED_CODE
-                },
-                message: msg,
-                request_id: Some(request.request_id),
-            }),
-            None,
+            refusal.code,
+            refusal.message,
+            request.request_id,
         )?;
         return Ok(None);
     }
@@ -612,9 +640,12 @@ fn serve_one_render<S: Read + Write + TimeoutRead + TimeoutWrite>(
         ctx.threads,
         ctx.gpu,
         ctx.compute_mode,
-        ctx.payload_encoding,
-        ctx.link,
+        (ctx.payload_encoding, ctx.link),
+        &ctx.timeouts,
     )?;
+    // The emitter leaves the write bound off when it ends; the error reply below and every
+    // later reply are written under the connection's standing bound again.
+    ctx.timeouts.arm_standing_write(stream);
     // The one line a request that SUCCEEDS leaves on the console: without it "went
     // quiet" cannot tell "stopped being asked" from "stopped answering".
     tracing::info!(
@@ -627,8 +658,22 @@ fn serve_one_render<S: Read + Write + TimeoutRead + TimeoutWrite>(
         %outcome,
         "worker: served a render request"
     );
+    answer_outcome(stream, outcome, &request, &ctx.timeouts)?;
+    Ok(next)
+}
+
+/// Writes the one `ERROR` a stream that did not complete ends with; a completed one gets none.
+///
+/// A panicked tracer or a failed producer is not a fault of the connection: only a failed write
+/// is an `Err`, so the request loop goes on to the next request.
+fn answer_outcome<S: Write + TimeoutWrite>(
+    stream: &mut S,
+    outcome: StreamOutcome,
+    request: &RenderRequest,
+    timeouts: &crate::serve::ConnectionTimeouts,
+) -> Result<(), NetError> {
     let error = match outcome {
-        StreamOutcome::Completed => None,
+        StreamOutcome::Completed => return Ok(()),
         StreamOutcome::TracePanicked => {
             tracing::warn!(
                 "tracing panicked for a request that passed validation (request_id={}, first_sample={}, samples={})",
@@ -636,462 +681,23 @@ fn serve_one_render<S: Read + Write + TimeoutRead + TimeoutWrite>(
                 request.first_sample,
                 request.samples
             );
-            Some(ErrorMsg {
+            ErrorMsg {
                 code: TRACE_PANIC_CODE,
                 message: "internal error while tracing this request".to_string(),
                 request_id: Some(request.request_id),
-            })
+            }
         }
         // `stream_emit::run_stream` already stamped this error's `request_id`.
-        StreamOutcome::Failed(error) => Some(error),
+        StreamOutcome::Failed(error) => error,
     };
-    if let Some(error) = error {
-        pleochroma_net::messages::write_stream_event(stream, &StreamEvent::Error(error), None)?;
-    }
-    Ok(next)
+    timeouts.standing_replies().write_error(
+        stream,
+        error.code,
+        error.message,
+        request.request_id,
+    )?;
+    Ok(())
 }
 
-/// What a request holds while it is served: nothing (studio-lit), the decoded
-/// map (a plain or joined worker), or the job's [`HeldAsset`] (a coordinator; it also
-/// pins the own lane's decoded map, if any).
-struct HdrPin {
-    /// Only held (dropped when the request has been served).
-    _map: Option<Arc<pleochroma::renderer::env_map::EnvironmentMap>>,
-    /// A coordinator's job asset, handed to the job.
-    held: Option<Arc<HeldAsset>>,
-}
-
-impl HdrPin {
-    /// Nothing to hold (studio-lit, or refused elsewhere).
-    const NONE: Self = Self {
-        _map: None,
-        held: None,
-    };
-
-    /// A decoded map, pinned.
-    const fn map(map: Arc<pleochroma::renderer::env_map::EnvironmentMap>) -> Self {
-        Self {
-            _map: Some(map),
-            held: None,
-        }
-    }
-
-    /// A coordinator's held asset.
-    const fn held(held: Arc<HeldAsset>) -> Self {
-        Self {
-            _map: None,
-            held: Some(held),
-        }
-    }
-}
-
-/// What [`prepare_hdr`] decided for one request.
-enum Prepared {
-    /// Serve the request, holding this pin until it has been served.
-    Serve(HdrPin),
-    /// Do not serve it (refused, failed or cancelled -- the reply was already sent);
-    /// serve this pipelined request next, if any.
-    Skip(Option<Box<RenderRequest>>),
-    /// The peer closed the connection.
-    Closed,
-}
-
-/// Resolves the HDR map a render or final-image request names: the
-/// policy first ([`assets::hdr_route`]), then [`assets::ensure_environment`] -- or, on a
-/// coordinator's viewer connection, [`assets::ensure_held`] through the coordinator's
-/// own cache (decoding only for its own lane). A request that fails validation is
-/// passed through untouched -- its own path refuses it with the usual
-/// `VALIDATION_FAILED`, and no asset is fetched for it.
-fn prepare_hdr<S: Read + Write + TimeoutRead + TimeoutWrite>(
-    stream: &mut S,
-    next: &NextRequest,
-    ctx: &RequestContext<'_>,
-) -> Result<Prepared, NetError> {
-    let (request_id, scene, first_sample, samples, cadence_ms) = match next {
-        // Requests this connection refuses anyway (no own lane; a final picture on a
-        // plain worker) are not worth an asset transfer.
-        NextRequest::Render(_) if ctx.session.is_none() && !ctx.own_lane => {
-            return Ok(Prepared::Serve(HdrPin::NONE));
-        }
-        NextRequest::FinalImage(_) if ctx.session.is_none() => {
-            return Ok(Prepared::Serve(HdrPin::NONE));
-        }
-        // A batch item naming an HDR map fails by itself (`batch::check_item`); no asset is
-        // fetched for a batch (nor for a tilt-curves request).
-        // A live pass is studio-lit: one naming an HDR map is refused by its own validation.
-        NextRequest::Batch(_)
-        | NextRequest::TiltCurves(_)
-        | NextRequest::RiRange(_)
-        | NextRequest::PatternScore(_)
-        | NextRequest::Job(_)
-        | NextRequest::LivePass(_)
-        | NextRequest::BeamTiles(_) => {
-            return Ok(Prepared::Serve(HdrPin::NONE));
-        }
-        NextRequest::Render(r) => (
-            r.request_id,
-            &r.scene,
-            r.first_sample,
-            r.samples,
-            r.stream.cadence_ms,
-        ),
-        NextRequest::FinalImage(r) => (r.request_id, &r.scene, r.first_sample, r.samples, 1000),
-    };
-    let Some(hdr) = scene.hdr() else {
-        return Ok(Prepared::Serve(HdrPin::NONE));
-    };
-    if validate::validate_request(scene, first_sample, samples).is_err() {
-        return Ok(Prepared::Serve(HdrPin::NONE));
-    }
-    match assets::hdr_route(scene, ctx.assets, ctx.session) {
-        HdrRoute::NotHdr => return Ok(Prepared::Serve(HdrPin::NONE)),
-        HdrRoute::Refuse(error) => {
-            tracing::info!("request {request_id}: {}", error.message);
-            pleochroma_net::messages::write_stream_event(stream, &StreamEvent::Error(error), None)?;
-            return Ok(Prepared::Skip(None));
-        }
-        HdrRoute::Serve => {}
-    }
-    let pending = assets::Pending {
-        request_id,
-        cadence_ms,
-        hdr,
-    };
-    match (ctx.session, ctx.assets) {
-        (Some(session), _) => {
-            let coordinator = &session.coordinator;
-            let Some(cache) = coordinator.assets() else {
-                return Ok(Prepared::Serve(HdrPin::NONE)); // `hdr_route` refuses without one
-            };
-            let decode = coordinator.own().is_some();
-            let fetched = assets::ensure_held(stream, cache, pending, decode)?;
-            finish_prepare(stream, fetched, HdrPin::held)
-        }
-        (None, Some(cache)) => {
-            let fetched = assets::ensure_environment(stream, cache, pending)?;
-            finish_prepare(stream, fetched, HdrPin::map)
-        }
-        // `hdr_route` refuses without a cache.
-        (None, None) => Ok(Prepared::Serve(HdrPin::NONE)),
-    }
-}
-
-/// Turns a resolve's outcome into [`Prepared`], writing the error a failed one owes.
-fn finish_prepare<S: Write, T>(
-    stream: &mut S,
-    fetched: Fetched<T>,
-    pin: impl FnOnce(T) -> HdrPin,
-) -> Result<Prepared, NetError> {
-    Ok(match fetched {
-        Fetched::Ready(value) => Prepared::Serve(pin(value)),
-        Fetched::Failed(error) => {
-            pleochroma_net::messages::write_stream_event(stream, &StreamEvent::Error(error), None)?;
-            Prepared::Skip(None)
-        }
-        Fetched::Superseded(next_request) => Prepared::Skip(next_request),
-        Fetched::Closed => Prepared::Closed,
-    })
-}
-
-/// Answers a `PING` with the matching `PONG`, immediately.
-pub fn write_pong<S: Write>(stream: &mut S, nonce: u64) -> Result<(), NetError> {
-    pleochroma_net::messages::write_stream_event(stream, &StreamEvent::Pong { nonce }, None)
-}
-
-/// What [`read_next_message`] found once it stopped reading. `Cancel`/`Library`/`Ping`
-/// are fully handled inline before this ever returns, so this enum only carries the
-/// request kinds that end the read loop.
-enum NextRequest {
-    Render(RenderRequest),
-    TiltCurves(TiltCurvesRequest),
-    RiRange(RiRangeRequest),
-    PatternScore(PatternScoreRequest),
-    FinalImage(FinalImageRequest),
-    Batch(BatchRenderRequest),
-    Job(Box<JobRequest>),
-    LivePass(Box<LivePassRequest>),
-    BeamTiles(Box<BeamTileRequest>),
-}
-
-impl NextRequest {
-    /// Whether the reply is a run of `StreamEvent`s (a render stream, a final image, a batch,
-    /// a live pass, beam tiles), as opposed to one response message (tilt curves, an RI range,
-    /// pattern figures, a job).
-    const fn is_answered_with_events(&self) -> bool {
-        match self {
-            Self::Render(_)
-            | Self::FinalImage(_)
-            | Self::Batch(_)
-            | Self::LivePass(_)
-            | Self::BeamTiles(_) => true,
-            Self::TiltCurves(_) | Self::RiRange(_) | Self::PatternScore(_) | Self::Job(_) => false,
-        }
-    }
-}
-
-/// Reads the next message off `stream`: blocking, or -- on a coordinator viewer
-/// connection (`watch`) -- polling so capacity changes go out while it waits (see
-/// [`coordinator::read_message_watching`]). Dispatches `Cancel`/`Library`/`Ping` inline
-/// and keeps reading; only a request ends the wait (see [`NextRequest`]).
-///
-/// # Errors
-///
-/// Returns [`NetError`] for a transport-level failure (including a connection that ends
-/// inside a frame). `Ok(None)` (not an error) for a clean EOF between messages, and for
-/// a connection that sent nothing for [`IDLE_READ_TIMEOUT`], which is closed with a
-/// logged reason.
-fn read_next_message<S: Read + Write + TimeoutRead>(
-    stream: &mut S,
-    db: Option<&LibraryHandle>,
-    mut watch: Option<&mut CapabilityWatch>,
-) -> Result<Option<NextRequest>, NetError> {
-    loop {
-        let read = if let Some(watch) = watch.as_deref_mut() {
-            coordinator::read_message_watching(stream, watch)
-        } else {
-            // Arm the idle deadline for this wait: the emitter and the asset fetch
-            // reset the socket's read timeout to blocking after they finish. A
-            // `join`ed worker's connection has no database; its stream maps
-            // "blocking" to its own, shorter coordinator-liveness deadline, which
-            // must stay in force.
-            let idle = db.is_some().then_some(IDLE_READ_TIMEOUT);
-            let _ = stream.set_read_timeout(idle);
-            pleochroma_net::messages::read_control_message(stream).map(Some)
-        };
-        let msg: ClientMessage = match read {
-            Ok(Some(m)) => m,
-            Ok(None) => return Ok(None),
-            Err(NetError::Framing(FramingError::Io(e)))
-                if e.kind() == std::io::ErrorKind::UnexpectedEof =>
-            {
-                return Ok(None);
-            }
-            Err(NetError::Framing(FramingError::Io(e))) if is_stream_timeout(&e) => {
-                tracing::info!(
-                    "closing a connection that sent nothing for {} s (idle timeout)",
-                    IDLE_READ_TIMEOUT.as_secs()
-                );
-                return Ok(None);
-            }
-            Err(e) => return Err(e),
-        };
-        match msg {
-            ClientMessage::RenderRequest(r) => return Ok(Some(NextRequest::Render(*r))),
-            ClientMessage::TiltCurvesRequest(r) => {
-                return Ok(Some(NextRequest::TiltCurves(*r)));
-            }
-            ClientMessage::RiRangeRequest(r) => return Ok(Some(NextRequest::RiRange(*r))),
-            ClientMessage::PatternScore(r) => return Ok(Some(NextRequest::PatternScore(*r))),
-            ClientMessage::FinalImageRequest(r) => {
-                return Ok(Some(NextRequest::FinalImage(*r)));
-            }
-            ClientMessage::BatchRenderRequest(r) => return Ok(Some(NextRequest::Batch(*r))),
-            ClientMessage::Job(request) => return Ok(Some(NextRequest::Job(request))),
-            ClientMessage::LivePassRequest(request) => {
-                return Ok(Some(NextRequest::LivePass(request)));
-            }
-            ClientMessage::BeamTileRequest(request) => {
-                return Ok(Some(NextRequest::BeamTiles(request)));
-            }
-            ClientMessage::Ping { nonce } => write_pong(stream, nonce)?,
-            // The zones of the request that follows: kept for it.
-            #[cfg(feature = "worker")]
-            ClientMessage::ZoningPayload(payload) => crate::serve::zoning::stash(*payload),
-            // An asset nobody asked for: consume its payload frame.
-            ClientMessage::Asset(header) => assets::discard_asset(stream, &header)?,
-            // A stray contribution (e.g. arriving after this request's own DONE):
-            // consume its payload frame to stay in sync.
-            ClientMessage::Contribution(header) => {
-                pleochroma_net::messages::discard_contribution_payload(stream, &header)?;
-            }
-            other @ (ClientMessage::Cancel(_) | ClientMessage::Library(_)) => {
-                handle_non_render_message(stream, &other, db)?;
-            }
-        }
-    }
-}
-
-#[cfg(all(test, feature = "worker"))]
-mod zoning_tests {
-    use super::*;
-    use crate::serve::zoning::{ConnectionGuard, stash};
-    use pleochroma_net::messages::{BatchReply, ZoningPayload};
-
-    const fn batch(request_id: u32) -> NextRequest {
-        NextRequest::Batch(BatchRenderRequest {
-            request_id,
-            reply: BatchReply::FinalPng,
-            items: Vec::new(),
-        })
-    }
-
-    fn render(request_id: u32) -> NextRequest {
-        NextRequest::Render(RenderRequest {
-            request_id,
-            scene: crate::serve::tests::fixtures::tiny_scene(),
-            first_sample: 0,
-            samples: 1,
-            stream: crate::serve::tests::fixtures::final_only(0),
-            intent: pleochroma_net::messages::RequestIntent::Batch,
-        })
-    }
-
-    /// A payload that does not fit the request's scene is answered with `VALIDATION_FAILED`
-    /// naming the request, and its stash slot is consumed.
-    #[test]
-    fn an_unfitting_payload_on_a_coordinator_is_refused_loudly() {
-        let _guard = ConnectionGuard::new();
-        // No materials at all: `ZoningPayloadError::Empty`.
-        stash(ZoningPayload {
-            request_id: 12,
-            materials: Vec::new(),
-        });
-        let mut out = Vec::new();
-        assert!(!attach_zoning_on_coordinator(&mut out, &mut render(12)).unwrap());
-        let (event, _) =
-            pleochroma_net::messages::read_stream_event(&mut std::io::Cursor::new(out)).unwrap();
-        let StreamEvent::Error(error) = event else {
-            panic!("expected an error, got {event:?}");
-        };
-        assert_eq!(error.code, VALIDATION_FAILED_CODE);
-        assert_eq!(error.request_id, Some(12));
-        assert!(error.message.contains("request 12"), "{}", error.message);
-        // The payload was consumed: asking again finds nothing and serves the request.
-        let mut again = Vec::new();
-        assert!(attach_zoning_on_coordinator(&mut again, &mut render(12)).unwrap());
-        assert_eq!(again.len(), 0);
-    }
-
-    /// The zones the viewer sent are installed on the scene the coordinator then serves;
-    /// nothing is written.
-    ///
-    /// The scene is per-millimetre, as every zoned scene the app sends is (applying a pattern
-    /// switches the material to `PerMm`, zone lengths being millimetres): the fixture's
-    /// Diamond is a model-unit material, which the payload check refuses on purpose.
-    #[test]
-    fn a_coordinator_attaches_the_zones_to_the_scene_it_serves() {
-        let _guard = ConnectionGuard::new();
-        let mut per_mm = crate::serve::tests::fixtures::tiny_scene();
-        per_mm.material.absorption_unit = pleochroma::optics::materials::AbsorptionUnit::PerMm;
-        let mut zoned = per_mm.clone();
-        zoned.material =
-            zoned
-                .material
-                .with_zoning(pleochroma::optics::zoning::ZonedAbsorption::new(
-                    pleochroma::optics::zoning::ZoneAbsorption::per_mm(
-                        pleochroma::optics::absorption::AbsorptionTensor::isotropic(vec![]),
-                    ),
-                ));
-        stash(ZoningPayload::for_scene(5, &zoned).unwrap());
-        let mut next = render(5);
-        if let NextRequest::Render(request) = &mut next {
-            request.scene = per_mm;
-        }
-        let mut out = Vec::new();
-        assert!(attach_zoning_on_coordinator(&mut out, &mut next).unwrap());
-        assert_eq!(out, Vec::<u8>::new());
-        let NextRequest::Render(request) = next else {
-            unreachable!("built as a render request");
-        };
-        assert_eq!(request.scene.material.zoning, zoned.material.zoning);
-    }
-
-    /// A request without a payload, and a batch (served on the own lane, which attaches its
-    /// own zones), pass untouched.
-    #[test]
-    fn a_request_without_a_payload_passes_a_coordinator_untouched() {
-        let _guard = ConnectionGuard::new();
-        let mut out = Vec::new();
-        assert!(attach_zoning_on_coordinator(&mut out, &mut render(3)).unwrap());
-        stash(ZoningPayload {
-            request_id: 4,
-            materials: Vec::new(),
-        });
-        assert!(attach_zoning_on_coordinator(&mut out, &mut batch(4)).unwrap());
-        assert_eq!(out.len(), 0);
-    }
-}
-
-#[cfg(all(test, not(feature = "adaptive-sampling")))]
-mod live_pass_refusal_tests {
-    use super::*;
-    use crate::serve::zoning::{ConnectionGuard, stash, take};
-    use pleochroma_net::messages::ZoningPayload;
-
-    /// A build without the `adaptive-sampling` feature refuses live passes.
-    ///
-    /// The reply to a `LivePassRequest` is `UNSUPPORTED_REQUEST` (code 5 on the wire) carrying the
-    /// request id and naming the missing feature, exactly one frame is written, and the zoning
-    /// payload sent ahead for the request is dropped.
-    #[test]
-    fn a_build_without_adaptive_sampling_refuses_a_live_pass_request_as_unsupported() {
-        let _guard = ConnectionGuard::new();
-        stash(ZoningPayload {
-            request_id: 51,
-            materials: Vec::new(),
-        });
-        let mut out = Vec::new();
-        refuse_live_pass_unbuilt(&mut out, 51).unwrap();
-        let mut frames = std::io::Cursor::new(out);
-        let (event, payload) = pleochroma_net::messages::read_stream_event(&mut frames).unwrap();
-        let StreamEvent::Error(error) = event else {
-            panic!("expected an error, got {event:?}");
-        };
-        assert_eq!(error.code, error_codes::UNSUPPORTED_REQUEST);
-        assert_eq!(error.code, 5, "UNSUPPORTED_REQUEST keeps its wire value");
-        assert_eq!(error.request_id, Some(51));
-        assert!(
-            error.message.contains("adaptive-sampling"),
-            "{}",
-            error.message
-        );
-        assert!(error.message.contains("51"), "{}", error.message);
-        assert!(payload.is_none());
-        assert_eq!(
-            usize::try_from(frames.position()).unwrap(),
-            frames.get_ref().len(),
-            "exactly one frame was written"
-        );
-        assert!(take(51).is_none(), "the zoning payload is dropped");
-    }
-}
-
-#[cfg(all(test, not(feature = "beam")))]
-mod beam_refusal_tests {
-    use super::*;
-    use crate::serve::zoning::{ConnectionGuard, stash, take};
-    use pleochroma_net::messages::ZoningPayload;
-
-    /// A build without `beam` refuses beam tiles.
-    ///
-    /// The reply to a `BeamTileRequest` is `UNSUPPORTED_REQUEST` (code 5 on the wire) carrying
-    /// the request id and naming the missing feature, exactly one frame is written, and the
-    /// zoning payload sent ahead for the request is dropped.
-    #[test]
-    fn a_build_without_beam_refuses_a_beam_tile_request_as_unsupported() {
-        let _guard = ConnectionGuard::new();
-        stash(ZoningPayload {
-            request_id: 41,
-            materials: Vec::new(),
-        });
-        let mut out = Vec::new();
-        refuse_beam_tiles_unbuilt(&mut out, 41).unwrap();
-        let mut frames = std::io::Cursor::new(out);
-        let (event, payload) = pleochroma_net::messages::read_stream_event(&mut frames).unwrap();
-        let StreamEvent::Error(error) = event else {
-            panic!("expected an error, got {event:?}");
-        };
-        assert_eq!(error.code, error_codes::UNSUPPORTED_REQUEST);
-        assert_eq!(error.code, 5, "UNSUPPORTED_REQUEST keeps its wire value");
-        assert_eq!(error.request_id, Some(41));
-        assert!(error.message.contains("beam"), "{}", error.message);
-        assert!(error.message.contains("41"), "{}", error.message);
-        assert!(payload.is_none());
-        assert_eq!(
-            usize::try_from(frames.position()).unwrap(),
-            frames.get_ref().len(),
-            "exactly one frame was written"
-        );
-        assert!(take(41).is_none(), "the zoning payload is dropped");
-    }
-}
+#[cfg(test)]
+mod tests;

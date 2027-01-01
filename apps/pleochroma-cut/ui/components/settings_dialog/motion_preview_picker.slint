@@ -1,6 +1,7 @@
 import { SettingsModel } from "../../models/settings.slint";
 import { KitFillSegments } from "../kit/kit.slint";
 import { KitRowName } from "../kit/r2r.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
 
 // Motion Preview Resolution, off by default: a row of the Live View Details card. A discrete
 // choice, not a slider: only these three scales matter. Advanced: Simple mode hides it (the
@@ -28,6 +29,6 @@ export component MotionPreviewPicker inherits HorizontalLayout {
                 SettingsModel.local_preview_scale_changed(idx);
             }
         }
-        Tooltip { text: @markdown("Off traces at the full render resolution even while you drag. Half or Quarter\ntrace smaller while you drag the gem, then at full resolution once you stop."); }
+        Tooltip { TooltipText { text: @markdown("Off traces at the full render resolution even while you drag. Half or Quarter\ntrace smaller while you drag the gem, then at full resolution once you stop."); } }
     }
 }

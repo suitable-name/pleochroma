@@ -6,14 +6,18 @@
 //! schedule table. A design file next to a `.asc`/`.gem`/`.gcs` is attached to
 //! that design instead (see `design_attachment_position` for the cutting-instructions
 //! file the other readers use).
+//!
+//! The file itself is stored as the row's first attachment, without the payloads the row
+//! holds as files of their own (see `storage`).
 
 use super::{
-    ExtrasStated, ImportedAsc, ImportedExtras, catalogue_rows, inclusion_effects_of,
-    surface_finish_of,
+    ExtrasStated, ImportError, ImportedAsc, ImportedExtras, catalogue_rows, inclusion_effects_of,
+    material_override_hash_of, surface_finish::WheelMatch, surface_finish_of,
 };
 #[cfg(feature = "sqlite")]
 use crate::db::sqlite::Database;
 use crate::model::{
+    detail::FacetingDiagramDetail,
     file::AttachedFile,
     frosting::{StoredTierFrosting, normalised},
     preview::PreviewAxis,
@@ -51,23 +55,25 @@ pub(super) fn schedule_of(file: &DesignFile) -> AscSchedule {
     let tiers = file
         .tiers
         .iter()
-        .map(|tier| AscTier {
-            angle_deg: tier.angle_deg.unwrap_or(0.0),
-            mast: 0.0,
-            name: tier.name.clone(),
-            indices: tier.indices.clone().unwrap_or_default(),
-            index_names: Vec::new(),
-            notes: tier
-                .original_notes
-                .clone()
-                .or_else(|| tier.note.clone())
-                .unwrap_or_default(),
+        .map(|tier| {
+            AscTier::new(
+                tier.angle_deg.unwrap_or(0.0),
+                0.0,
+                tier.name.clone(),
+                tier.indices.clone().unwrap_or_default(),
+            )
+            .with_notes(
+                tier.original_notes
+                    .clone()
+                    .or_else(|| tier.note.clone())
+                    .unwrap_or_default(),
+            )
         })
         .collect();
     AscSchedule {
         gemcad_version: schedule.gemcad_version.clone(),
         gear_teeth: schedule.gear_teeth,
-        gear_reference_angle: schedule.gear_reference_angle,
+        gear_index_offset: schedule.gear_index_offset,
         symmetry_order: schedule.symmetry_order,
         mirror: schedule.mirror,
         refractive_index: schedule.refractive_index,
@@ -141,6 +147,7 @@ fn extras_of(file: &DesignFile) -> ImportedExtras {
         preview_axis: preview_axis_of(file),
         surface_finish: surface_finish_of(file),
         inclusion_effects: inclusion_effects_of(file),
+        material_override: material_override_hash_of(file),
     }
 }
 
@@ -168,18 +175,20 @@ pub fn extras_of_bytes(bytes: &[u8]) -> Option<ImportedExtras> {
     Some(extras_of(&parse_document(bytes)?))
 }
 
-/// Adds the design file's attachments to `imported`: the diagram image goes to the
+/// Adds the design file's attachments to `detail`: the diagram image goes to the
 /// row's image fields (when it has none yet), every other file becomes an attached
 /// file unless one of that name is already there. A design file carries at most the
 /// one `.asc` the row already holds from the schedule, so a second `.asc` is not added.
-fn apply_attachments(imported: &mut ImportedAsc, blobs: Vec<AttachmentBlob>) {
+/// Returns whether anything was added.
+fn apply_attachments(detail: &mut FacetingDiagramDetail, blobs: &[AttachmentBlob]) -> bool {
     let is_asc = |name: &str| name.to_ascii_lowercase().ends_with(".asc");
-    let detail = &mut imported.detail;
+    let mut added = false;
     for blob in blobs {
         if blob.role == AttachmentRole::DiagramImage {
             if detail.diagram_image_data.is_none() {
-                detail.diagram_image_name = Some(blob.name);
-                detail.diagram_image_data = Some(blob.data);
+                detail.diagram_image_name = Some(blob.name.clone());
+                detail.diagram_image_data = Some(blob.data.clone());
+                added = true;
             }
             continue;
         }
@@ -188,12 +197,14 @@ fn apply_attachments(imported: &mut ImportedAsc, blobs: Vec<AttachmentBlob>) {
             && detail.attached_files.iter().any(|f| is_asc(&f.name));
         if !duplicate && !second_asc {
             detail.attached_files.push(AttachedFile {
-                name: blob.name,
-                url: blob.source_url,
-                content: blob.data,
+                name: blob.name.clone(),
+                url: blob.source_url.clone(),
+                content: blob.data.clone(),
             });
+            added = true;
         }
     }
+    added
 }
 
 /// Fills `imported`'s library row from the design file `file`, whose attachments are decoded and
@@ -204,16 +215,22 @@ fn apply_attachments(imported: &mut ImportedAsc, blobs: Vec<AttachmentBlob>) {
 /// `[[attachments]]` file becomes an attachment. The caller's parse decoded and hashed the
 /// attachments once; nothing here decodes them again.
 ///
+/// The attached file named `design_name` (the design file itself) is then replaced by its
+/// stored form: the payloads the row now holds as files of their own are dropped from it; a
+/// file without such a payload stays as it was.
+///
 /// Everything the file does NOT store is left as the schedule import produced it, so
 /// the derived columns are recomputed exactly as for any other import.
 pub fn apply_verified_design_file_meta(
     imported: &mut ImportedAsc,
+    design_name: &str,
     file: &DesignFile,
-    blobs: Vec<AttachmentBlob>,
+    blobs: &[AttachmentBlob],
 ) {
     apply_meta(imported, &file.meta);
     imported.extras = extras_of(file);
-    apply_attachments(imported, blobs);
+    apply_attachments(&mut imported.detail, blobs);
+    storage::store_named_design_file(&mut imported.detail, design_name, file, blobs);
 }
 
 /// Reads the design file `bytes` found beside a schedule and applies it to `imported` as
@@ -221,29 +238,39 @@ pub fn apply_verified_design_file_meta(
 /// file states what that file states: the `[meta]` fields, the tags and marks, the frosting, the
 /// crystal axis, the surface finish and the inclusion choice.
 ///
+/// `design_name` is the name the file is attached under (it is stored without the payloads the
+/// row holds, as [`apply_verified_design_file_meta`] does).
+///
 /// Returns `false`, leaving `imported` as it was, for bytes that are not a readable design file
 /// (not UTF-8, another format, a newer version, a failed attachment check): such a file stays
 /// attached to the row and sets nothing.
-pub(super) fn apply_beside_design_file(imported: &mut ImportedAsc, bytes: &[u8]) -> bool {
+pub(super) fn apply_beside_design_file(
+    imported: &mut ImportedAsc,
+    design_name: &str,
+    bytes: &[u8],
+) -> bool {
     let Ok(text) = std::str::from_utf8(bytes) else {
         return false;
     };
     let Ok((file, blobs)) = design::parse_verified(text) else {
         return false;
     };
-    apply_verified_design_file_meta(imported, &file, blobs);
+    apply_verified_design_file_meta(imported, design_name, &file, &blobs);
     true
 }
 
-/// Two index-wheel positions this close are the same facet (the editor's own tolerance for
-/// naming a frosted facet; the surface-finish reader uses it too).
-pub(super) const SAME_INDEX_EPSILON: f64 = 1e-6;
-
 /// The frosting `file`'s tiers state (`frosted` for a whole tier, `frosted_facets` for single
 /// facets), by tier position and by facet slot in the tier's `indices`: the form the library
-/// stores. A frosted facet position that is none of the tier's `indices` names nothing and is
-/// dropped.
+/// stores. A frosted facet position names the slot whose index is the same wheel position on
+/// the file's gear (a position at the gear is the position 0); one that is none of the tier's
+/// `indices` names nothing and is dropped.
 fn frosting_of(file: &DesignFile) -> Vec<StoredTierFrosting> {
+    frosting_of_with(file, WheelMatch::OnGear)
+}
+
+/// [`frosting_of`] with the wheel rule chosen (see [`WheelMatch`]).
+pub(super) fn frosting_of_with(file: &DesignFile, matching: WheelMatch) -> Vec<StoredTierFrosting> {
+    let gear = f64::from(file.schedule.gear_teeth.unsigned_abs());
     let rows = file
         .tiers
         .iter()
@@ -260,7 +287,7 @@ fn frosting_of(file: &DesignFile) -> Vec<StoredTierFrosting> {
                 .filter(|&(_, &index)| {
                     tier.frosted_facets
                         .iter()
-                        .any(|&frosted| (frosted - index).abs() < SAME_INDEX_EPSILON)
+                        .any(|&frosted| matching.same(frosted, index, gear))
                 })
                 .filter_map(|(slot, _)| u32::try_from(slot).ok())
                 .collect();
@@ -328,6 +355,7 @@ pub fn apply_imported_extras(
         db.set_preview_axis(entry_id, extras.preview_axis)?;
         db.set_diagram_surface_finish(entry_id, &extras.surface_finish)?;
         db.set_diagram_inclusion_effects(entry_id, extras.inclusion_effects.as_deref())?;
+        db.set_material_override_hash(entry_id, Some(extras.material_override))?;
     }
     for tag in &extras.tags {
         db.add_tag_to_entry(entry_id, tag)?;
@@ -359,7 +387,8 @@ pub(super) fn design_file_stem(file_name: &str) -> &str {
 }
 
 /// Parses one design file's (`.psdd`) `bytes` into an [`ImportedAsc`] ready to save into
-/// the local library, with the file itself as its first attachment.
+/// the local library, with the file itself as its first attachment, without the payloads the row
+/// holds as files of their own.
 ///
 /// The `[meta]` table and the `[[attachments]]` fill the row through
 /// [`apply_verified_design_file_meta`]; the ratios, volume, facet count and angle table come
@@ -372,12 +401,12 @@ pub(super) fn design_file_stem(file_name: &str) -> &str {
 ///
 /// # Errors
 ///
-/// A human-readable message when `bytes` is not UTF-8 text, is not a design file, or
-/// is one this build cannot read (a newer major version, a malformed table).
-pub fn import_native_design(file_name: &str, bytes: &[u8]) -> Result<ImportedAsc, String> {
-    let text = std::str::from_utf8(bytes)
-        .map_err(|e| format!("the design file is not UTF-8 text: {e}"))?;
-    let (file, blobs) = design::parse_verified(text).map_err(|e| e.to_string())?;
+/// [`ImportError::DesignNotUtf8`] when `bytes` is not UTF-8 text, and [`ImportError::Design`]
+/// when it is not a design file or is one this build cannot read (a newer major version, a
+/// malformed table); the reader's own error is the cause.
+pub fn import_native_design(file_name: &str, bytes: &[u8]) -> Result<ImportedAsc, ImportError> {
+    let text = std::str::from_utf8(bytes).map_err(ImportError::DesignNotUtf8)?;
+    let (file, blobs) = design::parse_verified(text).map_err(ImportError::Design)?;
     let schedule = schedule_of(&file);
     let stem = design_file_stem(file_name);
     let mut imported = catalogue_rows(
@@ -390,7 +419,7 @@ pub fn import_native_design(file_name: &str, bytes: &[u8]) -> Result<ImportedAsc
             content: bytes.to_vec(),
         }],
     );
-    apply_verified_design_file_meta(&mut imported, &file, blobs);
+    apply_verified_design_file_meta(&mut imported, file_name, &file, &blobs);
     // The angle table holds the flat tiers only; the file's concave tiers are counted here so
     // the "concave only" filter finds the design wherever it was imported.
     imported.detail.concave_tiers = u32::try_from(file.concave_tiers.len()).unwrap_or(u32::MAX);
@@ -402,5 +431,16 @@ pub fn import_native_design(file_name: &str, bytes: &[u8]) -> Result<ImportedAsc
     Ok(imported)
 }
 
+mod storage;
+#[cfg(feature = "sqlite")]
+pub use storage::stored_detail_form;
+pub use storage::{
+    AssembleError, assembled_design_file, merge_attachment_blobs, row_attachment_blobs,
+    store_design_files,
+};
+#[cfg(test)]
+mod attachment_tests;
+#[cfg(test)]
+mod stored_file_tests;
 #[cfg(test)]
 pub mod tests;

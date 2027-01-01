@@ -116,6 +116,9 @@ impl RewardConfig {
         if values.iter().any(|value| !value.is_finite()) {
             return Err("reward settings must be finite");
         }
+        if self.shape_drift_weight < 0.0 {
+            return Err("shape_drift_weight must be non-negative");
+        }
         if self.reward_clip <= 0.0 {
             return Err("reward_clip must be positive");
         }
@@ -123,11 +126,10 @@ impl RewardConfig {
     }
 }
 
-/// Validity, safety and gate outcomes of one step, as the reward evaluator consumes them.
-#[allow(
-    clippy::struct_excessive_bools,
-    reason = "five independent gate outcomes; a flags struct replaces a positional bool list"
-)]
+/// Compatibility input to [`RewardEvaluator::compute_step_reward`].
+///
+/// A safety failure takes precedence over invalid geometry. Both refusals leave
+/// the gate flags irrelevant, while the terminal bonus stays independent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StepFlags {
     /// The proposal produced a closing, solvable solid.
@@ -153,8 +155,32 @@ impl StepFlags {
     };
 }
 
+/// The proposal state consumed by the evaluator. Refusals have no gate outcomes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ProposalOutcome {
+    Unsafe,
+    Invalid,
+    Evaluated {
+        girdle_ok: bool,
+        manufacturability_ok: bool,
+    },
+}
+
+impl From<StepFlags> for ProposalOutcome {
+    fn from(flags: StepFlags) -> Self {
+        match (flags.is_safe_bounds, flags.is_valid_solid) {
+            (false, _) => Self::Unsafe,
+            (true, false) => Self::Invalid,
+            (true, true) => Self::Evaluated {
+                girdle_ok: flags.girdle_ok,
+                manufacturability_ok: flags.manufacturability_ok,
+            },
+        }
+    }
+}
+
 /// Evaluator computing step rewards from geometric and optical transitions.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct RewardEvaluator {
     config: RewardConfig,
 }
@@ -179,26 +205,49 @@ impl RewardEvaluator {
         flags: StepFlags,
         shape_penalty: f32,
     ) -> f32 {
-        let StepFlags {
-            is_valid_solid,
-            is_safe_bounds,
-            girdle_ok,
-            manufacturability_ok,
-            is_new_best,
-        } = flags;
-        if !is_safe_bounds {
-            return self.clip(self.config.safety_bound_penalty);
+        self.compute_reward(
+            score_before,
+            score_after,
+            flags.into(),
+            flags.is_new_best,
+            shape_penalty,
+        )
+    }
+
+    pub(super) fn compute_reward(
+        &self,
+        score_before: f32,
+        score_after: f32,
+        outcome: ProposalOutcome,
+        ended_improved: bool,
+        shape_penalty: f32,
+    ) -> f32 {
+        let mut reward = self.proposal_reward(score_before, score_after, outcome, shape_penalty);
+        if ended_improved && self.config.new_best_bonus != 0.0 {
+            reward += self.config.new_best_bonus;
         }
-        if !is_valid_solid
-            || !score_before.is_finite()
-            || !score_after.is_finite()
-            || !shape_penalty.is_finite()
-        {
-            return self.clip(self.config.invalid_geometry_penalty);
+        self.clip(reward)
+    }
+
+    fn proposal_reward(
+        &self,
+        score_before: f32,
+        score_after: f32,
+        outcome: ProposalOutcome,
+        shape_penalty: f32,
+    ) -> f32 {
+        let (girdle_ok, manufacturability_ok) = match outcome {
+            ProposalOutcome::Unsafe => return self.config.safety_bound_penalty,
+            ProposalOutcome::Invalid => return self.config.invalid_geometry_penalty,
+            ProposalOutcome::Evaluated {
+                girdle_ok,
+                manufacturability_ok,
+            } => (girdle_ok, manufacturability_ok),
+        };
+        if !score_before.is_finite() || !score_after.is_finite() || !shape_penalty.is_finite() {
+            return self.config.invalid_geometry_penalty;
         }
 
-        // Optical score delta: positive when the score decreased (improved); a loss is
-        // soft-bounded, see `score_term`.
         let mut r = self.config.step_cost + self.score_term(score_before - score_after);
 
         // Constraint penalties
@@ -209,15 +258,7 @@ impl RewardEvaluator {
             r += self.config.manufacturability_regression_penalty;
         }
 
-        // Shape preservation penalty
-        r = shape_penalty.mul_add(-self.config.shape_drift_weight, r);
-
-        // Terminal bonus for an episode that improved on the base design
-        if is_new_best {
-            r += self.config.new_best_bonus;
-        }
-
-        self.clip(r)
+        shape_penalty.mul_add(-self.config.shape_drift_weight, r)
     }
 
     /// The reward contribution of `score_delta = score_before - score_after`: linear for a gain,
@@ -293,10 +334,67 @@ mod tests {
     }
 
     #[test]
+    fn shape_weight_is_finite_and_nonnegative() {
+        for weight in [-0.01, f32::NAN, f32::INFINITY] {
+            let config = RewardConfig {
+                shape_drift_weight: weight,
+                ..RewardConfig::default()
+            };
+            assert!(config.validate().is_err());
+        }
+    }
+
+    #[test]
     fn non_finite_score_is_invalid_geometry() {
         let evaluator = RewardEvaluator::new(RewardConfig::default());
         let r = evaluator.compute_step_reward(50.0, f32::NAN, StepFlags::ALL_OK, 0.0);
         assert_eq!(r, RewardConfig::default().invalid_geometry_penalty);
+    }
+
+    #[test]
+    fn legacy_contradictory_flags_keep_refusal_precedence_and_terminal_bonus() {
+        let evaluator = RewardEvaluator::new(RewardConfig {
+            safety_bound_penalty: -4.0,
+            invalid_geometry_penalty: -3.0,
+            new_best_bonus: 0.5,
+            ..RewardConfig::default()
+        });
+        let both_refusals = StepFlags {
+            is_safe_bounds: false,
+            is_valid_solid: false,
+            girdle_ok: false,
+            manufacturability_ok: false,
+            is_new_best: true,
+        };
+        assert_eq!(
+            evaluator.compute_step_reward(f32::NAN, 1.0, both_refusals, 0.0),
+            -3.5,
+        );
+        let invalid = StepFlags {
+            is_safe_bounds: true,
+            ..both_refusals
+        };
+        assert_eq!(evaluator.compute_step_reward(2.0, 1.0, invalid, 0.0), -2.5);
+    }
+
+    #[test]
+    fn evaluated_reward_preserves_gate_penalty_addition_order() {
+        // With this cancellation, applying the smaller manufacturability
+        // penalty first would round it away in the sum.
+        let evaluator = RewardEvaluator::new(RewardConfig {
+            step_cost: 4.0e8,
+            knife_edge_penalty: -4.0e8,
+            manufacturability_regression_penalty: -0.5,
+            ..RewardConfig::default()
+        });
+        let failed_both = ProposalOutcome::Evaluated {
+            girdle_ok: false,
+            manufacturability_ok: false,
+        };
+        assert_eq!(
+            evaluator.compute_reward(42.0, 42.0, failed_both, false, 0.0),
+            -0.5
+        );
     }
 
     #[test]

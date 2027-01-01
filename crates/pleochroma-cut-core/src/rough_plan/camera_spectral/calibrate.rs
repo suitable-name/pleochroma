@@ -163,6 +163,244 @@ pub fn backlight_weights(backlight: &[f64; GRID_LEN]) -> Result<[f64; GRID_LEN],
     Ok(weights)
 }
 
+/// The linear system of one calibration: the design matrix (one row per filter and the white
+/// row), its normal matrix and the roughness matrix, all row-major.
+struct System {
+    /// Grid points (columns of the design matrix).
+    size: usize,
+    /// Data rows: the filters and the white row.
+    rows: usize,
+    /// The design matrix, `rows x size`.
+    design: Vec<f64>,
+    /// `A^T A`, `size x size`.
+    ata: Vec<f64>,
+    /// The roughness matrix `D^T D` of the second difference, `size x size`.
+    dtd: Vec<f64>,
+    /// The mean diagonal of `A^T A`.
+    scale: f64,
+}
+
+impl System {
+    /// The system of `filters` under the backlight weights `omega`.
+    ///
+    /// # Errors
+    /// [`SpectralError::Singular`] when the normal matrix has no positive scale.
+    fn new(filters: &[ReferenceFilter], omega: &[f64; GRID_LEN]) -> Result<Self, SpectralError> {
+        let size = GRID_LEN;
+        let rows = filters.len() + 1;
+        let mut design = vec![0.0; rows * size];
+        for (row, filter) in filters.iter().enumerate() {
+            for col in 0..size {
+                design[row * size + col] = omega[col] * filter.transmission[col];
+            }
+        }
+        for col in 0..size {
+            design[filters.len() * size + col] = omega[col];
+        }
+        // Normal matrix A^T A, roughness matrix D^T D.
+        let mut ata = vec![0.0; size * size];
+        for row in 0..rows {
+            for col in 0..size {
+                let entry = design[row * size + col];
+                for other in 0..size {
+                    ata[col * size + other] =
+                        entry.mul_add(design[row * size + other], ata[col * size + other]);
+                }
+            }
+        }
+        let scale = (0..size).map(|col| ata[col * size + col]).sum::<f64>() / size as f64;
+        if scale <= 0.0 || !scale.is_finite() {
+            return Err(SpectralError::Singular);
+        }
+        let mut dtd = vec![0.0; size * size];
+        for centre in 1..(size - 1) {
+            let idx = [centre - 1, centre, centre + 1];
+            let coef = [1.0, -2.0, 1.0];
+            for (p, &ip) in idx.iter().enumerate() {
+                for (q, &iq) in idx.iter().enumerate() {
+                    dtd[ip * size + iq] = f64::mul_add(coef[p], coef[q], dtd[ip * size + iq]);
+                }
+            }
+        }
+        Ok(Self {
+            size,
+            rows,
+            design,
+            ata,
+            dtd,
+            scale,
+        })
+    }
+
+    /// The regularised normal matrix at the smoothness weight `lambda`.
+    fn normal_matrix(&self, lambda: f64) -> Vec<f64> {
+        let size = self.size;
+        let mut normal = vec![0.0; size * size];
+        for (slot, (&rough, &data)) in normal.iter_mut().zip(self.dtd.iter().zip(&self.ata)) {
+            *slot = lambda.mul_add(rough, data);
+        }
+        for col in 0..size {
+            normal[col * size + col] = RIDGE.mul_add(self.scale, normal[col * size + col]);
+        }
+        normal
+    }
+
+    /// `A^T rhs` for a right-hand side of `rows` entries.
+    fn at_times(&self, rhs: &[f64]) -> Vec<f64> {
+        let size = self.size;
+        let mut out = vec![0.0; size];
+        for row in 0..self.rows {
+            for col in 0..size {
+                out[col] = self.design[row * size + col].mul_add(rhs[row], out[col]);
+            }
+        }
+        out
+    }
+
+    /// `A s`: the fitted value of every data row.
+    fn apply_design_matrix(&self, response: &[f64]) -> Vec<f64> {
+        let size = self.size;
+        (0..self.rows)
+            .map(|row| {
+                let mut sum = 0.0;
+                for col in 0..size {
+                    sum = self.design[row * size + col].mul_add(response[col], sum);
+                }
+                sum
+            })
+            .collect()
+    }
+}
+
+/// The right-hand sides per channel: the measured transmittances of the filters, then 1 for the
+/// white row.
+fn targets_of(filters: &[ReferenceFilter]) -> [Vec<f64>; 3] {
+    let rows = filters.len() + 1;
+    let mut targets = [vec![0.0; rows], vec![0.0; rows], vec![0.0; rows]];
+    for (channel, column) in targets.iter_mut().enumerate() {
+        for (row, filter) in filters.iter().enumerate() {
+            column[row] = filter.measured_rgb[channel];
+        }
+        column[filters.len()] = 1.0;
+    }
+    targets
+}
+
+/// The result of the cross-validation over the smoothness weights.
+struct LambdaSearch {
+    grid: [f64; LAMBDA_GRID_LEN],
+    gcv: [f64; LAMBDA_GRID_LEN],
+    /// The trace of the hat matrix per candidate.
+    traces: [f64; LAMBDA_GRID_LEN],
+    /// The chosen candidate.
+    index: usize,
+}
+
+/// Generalised cross-validation of the unconstrained fit over the fixed lambda grid.
+///
+/// # Panics
+/// Panics if the lambda grid index does not fit `i32`, which the fixed grid length never
+/// produces.
+fn search_lambda(system: &System, targets: &[Vec<f64>; 3]) -> LambdaSearch {
+    let (size, rows) = (system.size, system.rows);
+    let mut grid = [0.0; LAMBDA_GRID_LEN];
+    let mut gcv = [f64::INFINITY; LAMBDA_GRID_LEN];
+    let mut traces = [0.0; LAMBDA_GRID_LEN];
+    let rows_f = rows as f64;
+    for candidate in 0..LAMBDA_GRID_LEN {
+        grid[candidate] = system.scale
+            * 10f64.powi(
+                LAMBDA_FIRST_EXPONENT
+                    + i32::try_from(candidate)
+                        .expect("the lambda grid index is far below i32::MAX"),
+            );
+        let Some(factor) = cholesky(&system.normal_matrix(grid[candidate]), size) else {
+            continue;
+        };
+        let mut rss = 0.0;
+        for column in targets {
+            let response = cholesky_solve(&factor, size, &system.at_times(column));
+            let fitted = system.apply_design_matrix(&response);
+            for row in 0..rows {
+                let residual = column[row] - fitted[row];
+                rss = f64::mul_add(residual, residual, rss);
+            }
+        }
+        let mut trace = 0.0;
+        for row in 0..rows {
+            let design_row = &system.design[row * size..(row + 1) * size];
+            let solved = cholesky_solve(&factor, size, design_row);
+            trace += design_row
+                .iter()
+                .zip(&solved)
+                .map(|(p, q)| p * q)
+                .sum::<f64>();
+        }
+        traces[candidate] = trace;
+        let free = rows_f - trace;
+        if free > GCV_MIN_DOF_FRACTION * rows_f {
+            let denominator = free / rows_f;
+            gcv[candidate] = (rss / (3.0 * rows_f)) / (denominator * denominator);
+        }
+    }
+    let mut index = LAMBDA_GRID_LEN - 1;
+    let mut best = f64::INFINITY;
+    for (candidate, &score) in gcv.iter().enumerate() {
+        if score < best {
+            best = score;
+            index = candidate;
+        }
+    }
+    LambdaSearch {
+        grid,
+        gcv,
+        traces,
+        index,
+    }
+}
+
+/// The final non-negative fit of every channel.
+struct FinalFit {
+    sensitivity: [[f64; GRID_LEN]; 3],
+    channel_rms: [f64; 3],
+    square_sum: f64,
+}
+
+/// Final non-negative fit per channel. The white row (`sum omega s = 1`) is one least-squares
+/// row among the others, so the fit does not meet it exactly; the model's ratios are
+/// `fitted_k / fitted_white`. The response is rescaled to meet the white row, which leaves
+/// those ratios as they are, and the residuals are those of the ratios.
+fn final_fit(
+    system: &System,
+    normal: &[f64],
+    targets: &[Vec<f64>; 3],
+    filter_count: usize,
+) -> FinalFit {
+    let mut fit = FinalFit {
+        sensitivity: [[0.0; GRID_LEN]; 3],
+        channel_rms: [0.0; 3],
+        square_sum: 0.0,
+    };
+    for (channel, column) in targets.iter().enumerate() {
+        let mut response = nnls_normal(normal, &system.at_times(column), system.size);
+        let fitted = system.apply_design_matrix(&response);
+        let white_fit = fitted[filter_count];
+        let norm = if white_fit > 0.0 { white_fit } else { 1.0 };
+        let mut channel_sum = 0.0;
+        for row in 0..filter_count {
+            let residual = column[row] - fitted[row] / norm;
+            channel_sum = f64::mul_add(residual, residual, channel_sum);
+        }
+        fit.square_sum += channel_sum;
+        fit.channel_rms[channel] = (channel_sum / filter_count as f64).sqrt();
+        for value in &mut response {
+            *value /= norm;
+        }
+        fit.sensitivity[channel].copy_from_slice(&response);
+    }
+    fit
+}
+
 /// Solve for the camera response from reference filters (tier 2).
 ///
 /// The returned response is normalised so that `sum omega_i S_c(i) = 1` for each channel
@@ -172,15 +410,6 @@ pub fn backlight_weights(backlight: &[f64; GRID_LEN]) -> Result<[f64; GRID_LEN],
 /// Fewer than [`MIN_REFERENCE_FILTERS`] filters, an invalid backlight, a numerically
 /// singular system, or filters that are too alike to constrain the response (effective degrees
 /// of freedom below [`MIN_EFFECTIVE_DOF`]).
-///
-/// # Panics
-/// Panics if the lambda grid index does not fit `i32`, which the fixed grid length never
-/// produces.
-#[allow(
-    clippy::many_single_char_names,
-    clippy::too_many_lines,
-    reason = "one linear-algebra derivation (A, b, H, s, n as in the module docs) read top to bottom"
-)]
 pub fn calibrate_from_filters(
     filters: &[ReferenceFilter],
     backlight: &[f64; GRID_LEN],
@@ -191,177 +420,35 @@ pub fn calibrate_from_filters(
             required: MIN_REFERENCE_FILTERS,
         });
     }
-    let n = GRID_LEN;
     let omega = backlight_weights(backlight)?;
-    let rows = filters.len() + 1;
-
-    // Design matrix (row-major rows x n) and right-hand sides per channel.
-    let mut a = vec![0.0; rows * n];
-    for (k, filter) in filters.iter().enumerate() {
-        for i in 0..n {
-            a[k * n + i] = omega[i] * filter.transmission[i];
-        }
-    }
-    for i in 0..n {
-        a[filters.len() * n + i] = omega[i];
-    }
-    let mut b = [vec![0.0; rows], vec![0.0; rows], vec![0.0; rows]];
-    for (c, column) in b.iter_mut().enumerate() {
-        for (k, filter) in filters.iter().enumerate() {
-            column[k] = filter.measured_rgb[c];
-        }
-        column[filters.len()] = 1.0;
-    }
-
-    // Normal matrix A^T A, roughness matrix D^T D.
-    let mut ata = vec![0.0; n * n];
-    for k in 0..rows {
-        for i in 0..n {
-            let aki = a[k * n + i];
-            for j in 0..n {
-                ata[i * n + j] = aki.mul_add(a[k * n + j], ata[i * n + j]);
-            }
-        }
-    }
-    let scale = (0..n).map(|i| ata[i * n + i]).sum::<f64>() / n as f64;
-    if scale <= 0.0 || !scale.is_finite() {
-        return Err(SpectralError::Singular);
-    }
-    let mut dtd = vec![0.0; n * n];
-    for k in 1..(n - 1) {
-        let idx = [k - 1, k, k + 1];
-        let coef = [1.0, -2.0, 1.0];
-        for (p, &ip) in idx.iter().enumerate() {
-            for (q, &iq) in idx.iter().enumerate() {
-                dtd[ip * n + iq] = f64::mul_add(coef[p], coef[q], dtd[ip * n + iq]);
-            }
-        }
-    }
-
-    let normal_matrix = |lambda: f64| -> Vec<f64> {
-        let mut h = vec![0.0; n * n];
-        for i in 0..n * n {
-            h[i] = lambda.mul_add(dtd[i], ata[i]);
-        }
-        for i in 0..n {
-            h[i * n + i] = RIDGE.mul_add(scale, h[i * n + i]);
-        }
-        h
-    };
-    let at_times = |rhs: &[f64]| -> Vec<f64> {
-        let mut out = vec![0.0; n];
-        for k in 0..rows {
-            for i in 0..n {
-                out[i] = a[k * n + i].mul_add(rhs[k], out[i]);
-            }
-        }
-        out
-    };
-    let apply_design_matrix = |s: &[f64]| -> Vec<f64> {
-        (0..rows)
-            .map(|k| {
-                let mut sum = 0.0;
-                for i in 0..n {
-                    sum = a[k * n + i].mul_add(s[i], sum);
-                }
-                sum
-            })
-            .collect()
-    };
-
-    // Generalised cross-validation of the unconstrained fit over the fixed lambda grid.
-    let mut lambda_grid = [0.0; LAMBDA_GRID_LEN];
-    let mut gcv = [f64::INFINITY; LAMBDA_GRID_LEN];
-    let mut traces = [0.0; LAMBDA_GRID_LEN];
-    let rows_f = rows as f64;
-    for j in 0..LAMBDA_GRID_LEN {
-        lambda_grid[j] = scale
-            * 10f64.powi(
-                LAMBDA_FIRST_EXPONENT
-                    + i32::try_from(j).expect("the lambda grid index is far below i32::MAX"),
-            );
-        let Some(factor) = cholesky(&normal_matrix(lambda_grid[j]), n) else {
-            continue;
-        };
-        let mut rss = 0.0;
-        for column in &b {
-            let s = cholesky_solve(&factor, n, &at_times(column));
-            let fitted = apply_design_matrix(&s);
-            for k in 0..rows {
-                let r = column[k] - fitted[k];
-                rss = f64::mul_add(r, r, rss);
-            }
-        }
-        let mut trace = 0.0;
-        for k in 0..rows {
-            let row = &a[k * n..(k + 1) * n];
-            let x = cholesky_solve(&factor, n, row);
-            trace += row.iter().zip(&x).map(|(p, q)| p * q).sum::<f64>();
-        }
-        traces[j] = trace;
-        let free = rows_f - trace;
-        if free > GCV_MIN_DOF_FRACTION * rows_f {
-            let denominator = free / rows_f;
-            gcv[j] = (rss / (3.0 * rows_f)) / (denominator * denominator);
-        }
-    }
-    let mut lambda_index = LAMBDA_GRID_LEN - 1;
-    let mut best = f64::INFINITY;
-    for (j, &score) in gcv.iter().enumerate() {
-        if score < best {
-            best = score;
-            lambda_index = j;
-        }
-    }
-    let lambda = lambda_grid[lambda_index];
-    let h = normal_matrix(lambda);
-    if cholesky(&h, n).is_none() {
+    let system = System::new(filters, &omega)?;
+    let targets = targets_of(filters);
+    let search = search_lambda(&system, &targets);
+    let lambda = search.grid[search.index];
+    let normal = system.normal_matrix(lambda);
+    if cholesky(&normal, system.size).is_none() {
         return Err(SpectralError::Singular);
     }
     // Copies of one filter satisfy the filter count and leave the prior to decide the answer:
     // the fit must be able to use at least this many independent combinations of the data.
-    if traces[lambda_index] < MIN_EFFECTIVE_DOF {
+    if search.traces[search.index] < MIN_EFFECTIVE_DOF {
         return Err(SpectralError::DegenerateFilters {
-            effective_dof: traces[lambda_index],
+            effective_dof: search.traces[search.index],
             required: MIN_EFFECTIVE_DOF,
         });
     }
-
-    // Final non-negative fit per channel. The white row (`sum omega s = 1`) is one least-squares
-    // row among the others, so the fit does not meet it exactly; the model's ratios are
-    // `fitted_k / fitted_white`. The response is rescaled to meet the white row, which leaves
-    // those ratios as they are, and the residuals are those of the ratios.
-    let mut sensitivity = [[0.0; GRID_LEN]; 3];
-    let mut channel_rms = [0.0; 3];
-    let mut square_sum = 0.0;
-    for (c, column) in b.iter().enumerate() {
-        let mut s = nnls_normal(&h, &at_times(column), n);
-        let fitted = apply_design_matrix(&s);
-        let white_fit = fitted[filters.len()];
-        let norm = if white_fit > 0.0 { white_fit } else { 1.0 };
-        let mut channel_sum = 0.0;
-        for k in 0..filters.len() {
-            let r = column[k] - fitted[k] / norm;
-            channel_sum = f64::mul_add(r, r, channel_sum);
-        }
-        square_sum += channel_sum;
-        channel_rms[c] = (channel_sum / filters.len() as f64).sqrt();
-        for value in &mut s {
-            *value /= norm;
-        }
-        sensitivity[c].copy_from_slice(&s);
-    }
+    let fit = final_fit(&system, &normal, &targets, filters.len());
     let report = CalibrationReport {
         filter_count: filters.len(),
-        lambda_grid,
-        gcv,
-        lambda_index,
+        lambda_grid: search.grid,
+        gcv: search.gcv,
+        lambda_index: search.index,
         lambda,
-        effective_dof: traces[lambda_index],
-        residual_rms: (square_sum / (3.0 * filters.len() as f64)).sqrt(),
-        channel_residual_rms: channel_rms,
-        condition_estimate: condition_estimate(&h, n),
+        effective_dof: search.traces[search.index],
+        residual_rms: (fit.square_sum / (3.0 * filters.len() as f64)).sqrt(),
+        channel_residual_rms: fit.channel_rms,
+        condition_estimate: condition_estimate(&normal, system.size),
     };
-    let response = CameraResponse::from_grid(sensitivity, ResponseTier::FilterCalibrated)?;
+    let response = CameraResponse::from_grid(fit.sensitivity, ResponseTier::FilterCalibrated)?;
     Ok((response, report))
 }

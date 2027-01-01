@@ -38,29 +38,25 @@ pub(super) fn reference_ordinary_mode_fields(
 /// Extraordinary mode fields at normal-component `q`: `D = k x (k x c)`, `E = eps^-1 D`,
 /// `H = k x E`.
 #[must_use]
-#[expect(
-    clippy::similar_names,
-    reason = "n_o2/n_e2 are the established ordinary/extraordinary squared-index names"
-)]
 pub(super) fn reference_extraordinary_mode_fields(
-    n_o: f32,
-    n_e: f32,
+    n_ord: f32,
+    n_ext: f32,
     c_axis: Vec3,
     that: Vec3,
     zhat: Vec3,
     tangential: f32,
     q: Cplx,
 ) -> ReferenceModeFields {
-    let n_o2 = n_o * n_o;
-    let n_e2 = n_e * n_e;
-    let deleps = n_e2 - n_o2;
+    let n_ord2 = n_ord * n_ord;
+    let n_ext2 = n_ext * n_ext;
+    let deleps = n_ext2 - n_ord2;
     let k = CVec3::wavevector(that, zhat, tangential, q);
-    let d_o = k.cross_real(c_axis);
-    let d_e = k.cross(d_o);
-    let c_dot_de = d_e.dot_real(c_axis);
-    let e = d_e
-        .scale_real(1.0 / n_o2)
-        .add(CVec3::from_real(c_axis).scale_complex(c_dot_de.scale(-(deleps / (n_o2 * n_e2)))));
+    let disp_ord = k.cross_real(c_axis);
+    let disp_ext = k.cross(disp_ord);
+    let c_dot_de = disp_ext.dot_real(c_axis);
+    let e = disp_ext
+        .scale_real(1.0 / n_ord2)
+        .add(CVec3::from_real(c_axis).scale_complex(c_dot_de.scale(-(deleps / (n_ord2 * n_ext2)))));
     let h = k.cross(e);
     ReferenceModeFields { e, h }
 }
@@ -123,27 +119,23 @@ pub(super) struct ReferenceInternal {
 
 /// The pivoted 4x4 solve of the crystal-to-air event, with world-space mode fields.
 #[must_use]
-#[expect(
-    clippy::similar_names,
-    reason = "ordinary/extraordinary and s/p pairs (f_o_bwd/f_e_bwd, es_t/ep_t, flux_ro/flux_re, flux_ts/flux_tp) are the established mode names"
-)]
 pub(super) fn reference_internal_solve(
     n_mode_inc: f32,
-    n_o: f32,
-    n_e: f32,
+    n_ord: f32,
+    n_ext: f32,
     c_axis: Vec3,
     frame: &UniaxialFrame,
     incident_is_ordinary: bool,
 ) -> ReferenceInternal {
     let k_tan = n_mode_inc * frame.sin_i;
-    let roots = uniaxial_q_roots(n_o, n_e, frame, k_tan);
+    let roots = uniaxial_q_roots(n_ord, n_ext, frame, k_tan);
 
     let f_inc = if incident_is_ordinary {
-        reference_ordinary_mode_fields(n_o, c_axis, frame.that, frame.zhat, k_tan, roots.qo_plus)
+        reference_ordinary_mode_fields(n_ord, c_axis, frame.that, frame.zhat, k_tan, roots.qo_plus)
     } else {
         reference_extraordinary_mode_fields(
-            n_o,
-            n_e,
+            n_ord,
+            n_ext,
             c_axis,
             frame.that,
             frame.zhat,
@@ -151,11 +143,17 @@ pub(super) fn reference_internal_solve(
             roots.qe_plus,
         )
     };
-    let f_o_bwd =
-        reference_ordinary_mode_fields(n_o, c_axis, frame.that, frame.zhat, k_tan, roots.qo_minus);
-    let f_e_bwd = reference_extraordinary_mode_fields(
-        n_o,
-        n_e,
+    let f_ord_bwd = reference_ordinary_mode_fields(
+        n_ord,
+        c_axis,
+        frame.that,
+        frame.zhat,
+        k_tan,
+        roots.qo_minus,
+    );
+    let f_ext_bwd = reference_extraordinary_mode_fields(
+        n_ord,
+        n_ext,
         c_axis,
         frame.that,
         frame.zhat,
@@ -176,48 +174,54 @@ pub(super) fn reference_internal_solve(
     };
     let k_iso = CVec3::wavevector(frame.that, frame.zhat, k_tan, cos_t.scale(n2));
     let s_axis_c = CVec3::from_real(frame.s_axis);
-    let es_t = s_axis_c;
-    let hs_t = k_iso.cross(es_t);
-    let ep_t = k_iso.cross(s_axis_c).scale_real(-1.0 / (n2 * n2));
-    let hp_t = k_iso.cross(ep_t);
-    let f_s_t = ReferenceModeFields { e: es_t, h: hs_t };
-    let f_p_t = ReferenceModeFields { e: ep_t, h: hp_t };
+    let e_perp_t = s_axis_c;
+    let h_perp_t = k_iso.cross(e_perp_t);
+    let e_par_t = k_iso.cross(s_axis_c).scale_real(-1.0 / (n2 * n2));
+    let h_par_t = k_iso.cross(e_par_t);
+    let f_perp_t = ReferenceModeFields {
+        e: e_perp_t,
+        h: h_perp_t,
+    };
+    let f_par_t = ReferenceModeFields {
+        e: e_par_t,
+        h: h_par_t,
+    };
 
     let inc_c = reference_tangential_components(&f_inc, frame.that, frame.s_axis);
-    let eo_c = reference_tangential_components(&f_o_bwd, frame.that, frame.s_axis);
-    let ee_c = reference_tangential_components(&f_e_bwd, frame.that, frame.s_axis);
-    let es_c = reference_tangential_components(&f_s_t, frame.that, frame.s_axis);
-    let ep_c = reference_tangential_components(&f_p_t, frame.that, frame.s_axis);
+    let ord_comp = reference_tangential_components(&f_ord_bwd, frame.that, frame.s_axis);
+    let ext_comp = reference_tangential_components(&f_ext_bwd, frame.that, frame.s_axis);
+    let perp_comp = reference_tangential_components(&f_perp_t, frame.that, frame.s_axis);
+    let par_comp = reference_tangential_components(&f_par_t, frame.that, frame.s_axis);
 
     let mut a = [[Cplx::ZERO; 4]; 4];
     let mut b = [Cplx::ZERO; 4];
     for i in 0..4 {
         a[i] = [
-            eo_c[i],
-            ee_c[i],
-            Cplx::ZERO.sub(es_c[i]),
-            Cplx::ZERO.sub(ep_c[i]),
+            ord_comp[i],
+            ext_comp[i],
+            Cplx::ZERO.sub(perp_comp[i]),
+            Cplx::ZERO.sub(par_comp[i]),
         ];
         b[i] = Cplx::ZERO.sub(inc_c[i]);
     }
     let sol = solve4(a, b);
-    let [r_o, r_e, t_s, t_p] = sol;
+    let [r_ord, r_ext, t_perp, t_par] = sol;
 
-    let flux_ro = reference_poynting_z_unit(&f_o_bwd, frame.zhat).abs();
-    let flux_re = reference_poynting_z_unit(&f_e_bwd, frame.zhat).abs();
-    let flux_ts = reference_poynting_z_unit(&f_s_t, frame.zhat).abs();
-    let flux_tp = reference_poynting_z_unit(&f_p_t, frame.zhat).abs();
+    let flux_ord = reference_poynting_z_unit(&f_ord_bwd, frame.zhat).abs();
+    let flux_ext = reference_poynting_z_unit(&f_ext_bwd, frame.zhat).abs();
+    let flux_perp = reference_poynting_z_unit(&f_perp_t, frame.zhat).abs();
+    let flux_par = reference_poynting_z_unit(&f_par_t, frame.zhat).abs();
     let flux_inc = reference_poynting_z_unit(&f_inc, frame.zhat).abs();
 
     ReferenceInternal {
-        r_o,
-        r_e,
-        t_s,
-        t_p,
-        flux_ro,
-        flux_re,
-        flux_ts,
-        flux_tp,
+        r_o: r_ord,
+        r_e: r_ext,
+        t_s: t_perp,
+        t_p: t_par,
+        flux_ro: flux_ord,
+        flux_re: flux_ext,
+        flux_ts: flux_perp,
+        flux_tp: flux_par,
         flux_inc,
     }
 }
@@ -251,35 +255,31 @@ struct ReferenceIncidence {
 }
 
 /// The incident and reflected isotropic (s, p) modes, built as world-space fields.
-#[expect(
-    clippy::similar_names,
-    reason = "k_fwd/k_bwd and ep_fwd/ep_bwd are the established forward/backward mode names"
-)]
 fn reference_incidence_frame(n1: f32, frame: &UniaxialFrame) -> ReferenceIncidence {
     let k_tan = n1 * frame.sin_i;
     let k_fwd = CVec3::wavevector(frame.that, frame.zhat, k_tan, Cplx::re(n1 * frame.cos_i));
-    let k_bwd = CVec3::wavevector(frame.that, frame.zhat, k_tan, Cplx::re(-n1 * frame.cos_i));
+    let k_back = CVec3::wavevector(frame.that, frame.zhat, k_tan, Cplx::re(-n1 * frame.cos_i));
     let s_axis_c = CVec3::from_real(frame.s_axis);
-    let es_fwd = s_axis_c;
-    let hs_fwd = k_fwd.cross(es_fwd);
-    let ep_bwd = k_bwd.cross(s_axis_c).scale_real(-1.0 / (n1 * n1));
-    let ep_fwd = k_fwd.cross(s_axis_c).scale_real(-1.0 / (n1 * n1));
+    let e_perp_fwd = s_axis_c;
+    let h_perp_fwd = k_fwd.cross(e_perp_fwd);
+    let e_par_back = k_back.cross(s_axis_c).scale_real(-1.0 / (n1 * n1));
+    let e_par_fwd = k_fwd.cross(s_axis_c).scale_real(-1.0 / (n1 * n1));
 
     let inc_s = ReferenceModeFields {
-        e: es_fwd,
-        h: hs_fwd,
+        e: e_perp_fwd,
+        h: h_perp_fwd,
     };
     let inc_p = ReferenceModeFields {
-        e: ep_fwd,
-        h: k_fwd.cross(ep_fwd),
+        e: e_par_fwd,
+        h: k_fwd.cross(e_par_fwd),
     };
     let refl_s = ReferenceModeFields {
         e: s_axis_c,
-        h: k_bwd.cross(s_axis_c),
+        h: k_back.cross(s_axis_c),
     };
     let refl_p = ReferenceModeFields {
-        e: ep_bwd,
-        h: k_bwd.cross(ep_bwd),
+        e: e_par_back,
+        h: k_back.cross(e_par_back),
     };
 
     ReferenceIncidence {

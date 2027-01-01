@@ -1,22 +1,25 @@
 //! The dedicated display thread: owns the À-Trous denoiser, its scratch buffers, and
 //! the `FramebufferTransfer`, so denoise+tonemap+push never blocks the render thread's
-//! own trace loop. See `spawn_render_thread`'s send site for when the loop hands off a
-//! cycle.
+//! own trace loop. `LiveLoop::send_cycle` in `worker/present.rs` decides when a cycle is
+//! handed over.
 
 use super::{
+    context::wake::LoopWake,
     denoise::{DenoiseScratch, FirstHitSnapshot},
-    frame_helpers::{FrameActivityFlags, FramePayload, TraceActivitySink, push_frame_to_ui},
+    frame_helpers::{FrameActivityFlags, FramePayload, push_frame_to_ui},
+    metrics_worker::{NOT_YET_EVALUATED, ViewFigures},
     redraw_gate::RedrawGate,
+    trace_state::{TraceActivitySink, TraceStamp},
 };
-use crate::bridge::pixel_buffer::FramebufferTransfer;
+use crate::{
+    bridge::pixel_buffer::FramebufferTransfer,
+    gui::{background::panic_text, thread_start::{refusal_sentence, start_view_worker}},
+};
 use glam::Vec3;
-use pleochroma::{
-    color::metrics::GemOpticalMetrics,
-    renderer::{
-        denoise::{AtrousDenoiser, AtrousParams},
-        frame_denoise::denoise_and_tonemap_frame_with_params_into_cancellable,
-        tonemap::tonemap_to_rgba_into,
-    },
+use pleochroma::renderer::{
+    denoise::{AtrousDenoiser, AtrousParams},
+    frame_denoise::denoise_and_tonemap_frame_with_params_threads_into_cancellable,
+    tonemap::tonemap_to_rgba_with_threads_into,
 };
 use slint::Weak;
 use std::{
@@ -29,18 +32,36 @@ use std::{
     time::Duration,
 };
 
-/// One frame's gemological metrics, angular-profile graphs, and camera pitch --
-/// bundled because [`DisplayWork::fill`] and [`push_frame_to_ui`] just copy these five
-/// values through to the UI update callback. `Copy` so reading `work.metrics_snapshot`
-/// out of a `&DisplayWork` copies rather than partially moving out of it (which is
-/// sent back to the render loop's pool right after).
+mod delivery;
+pub(super) use delivery::{Delivery, Receipt};
+
+/// Which cycle a work belongs to and what makes it obsolete.
+pub(super) struct CycleTicket {
+    /// [`DisplayHandle::current_generation`] when the picture was copied.
+    pub(super) generation: u64,
+    pub(super) scene_generation: u64,
+    /// Raised by the first edit after the picture was copied.
+    pub(super) cancel: Arc<AtomicBool>,
+}
+
+/// The first-hit guide buffers the denoiser reads.
 #[derive(Clone, Copy)]
-pub(super) struct FrameMetricsSnapshot {
-    pub(super) metrics: GemOpticalMetrics,
-    pub(super) graph_brilliance: [f32; 19],
-    pub(super) graph_extinction: [f32; 19],
-    pub(super) graph_windowing: [f32; 19],
-    pub(super) cam_pitch_deg: f32,
+pub(super) struct GuideSlices<'a> {
+    pub(super) depth: &'a [f32],
+    pub(super) normal: &'a [Vec3],
+    pub(super) facet_id: &'a [i32],
+    pub(super) path_sig: &'a [u32],
+}
+
+/// The picture of one cycle, read from the render loop's buffers.
+pub(super) struct CycleSource<'a> {
+    pub(super) size: (u32, u32),
+    /// How many samples the sum holds: its divisor, and what the denoiser's strength follows.
+    pub(super) samples: u32,
+    /// Writes the running sum into the cycle's own buffer.
+    pub(super) sum: &'a dyn Fn(&mut Vec<Vec3>),
+    /// The first-hit guides; `None` shows the picture without the denoiser.
+    pub(super) guides: Option<GuideSlices<'a>>,
 }
 
 /// One display cycle's worth of inputs, copied out of the render loop's buffers under
@@ -65,19 +86,18 @@ pub(super) struct DisplayWork {
     normal: Vec<Vec3>,
     facet_id: Vec<i32>,
     path_sig: Vec<u32>,
-    metrics_snapshot: FrameMetricsSnapshot,
+    /// The figures of the view card, copied through to the UI callback.
+    figures: ViewFigures,
     /// Camera movement and convergence at hand-off time (see
     /// [`FrameActivityFlags`]). Defaults to "camera moving, not converged" so
     /// [`Self::empty`]'s never-filled state cannot spuriously start an activity.
     activity_flags: FrameActivityFlags,
     cancel: Option<Arc<AtomicBool>>,
+    /// The answer owed for this cycle, set by [`DisplayHandle::send`].
+    receipt: Option<Receipt>,
 }
 
 impl DisplayWork {
-    pub(super) fn set_cancel(&mut self, cancel: Arc<AtomicBool>) {
-        self.cancel = Some(cancel);
-    }
-
     fn cancelled(&self) -> bool {
         self.cancel
             .as_ref()
@@ -89,11 +109,12 @@ impl DisplayWork {
     fn render_rgba(
         &self,
         scratch: &mut DenoiseScratch<'_>,
+        threads: usize,
         rgba: &mut [u8],
         cancel: &AtomicBool,
     ) -> bool {
         if self.denoise_enabled {
-            denoise_and_tonemap_frame_with_params_into_cancellable(
+            denoise_and_tonemap_frame_with_params_threads_into_cancellable(
                 FirstHitSnapshot {
                     width: self.width,
                     height: self.height,
@@ -108,6 +129,7 @@ impl DisplayWork {
                 &display_params(
                     self.activity_flags.phase.is_preview() || self.activity_flags.camera_moving,
                 ),
+                threads,
                 rgba,
                 cancel,
             )
@@ -115,7 +137,7 @@ impl DisplayWork {
             // The plain running average (what `tonemap_running_average` computes),
             // with a zero sample count read as one.
             let inv_samples = 1.0 / self.current_sample_count.max(1) as f32;
-            tonemap_to_rgba_into(&self.accum, inv_samples, rgba);
+            tonemap_to_rgba_with_threads_into(&self.accum, inv_samples, threads, rgba);
             true
         }
     }
@@ -128,6 +150,7 @@ impl DisplayWork {
             generation: 0,
             scene_generation: 0,
             cancel: None,
+            receipt: None,
             width: 0,
             height: 0,
             current_sample_count: 0,
@@ -141,62 +164,49 @@ impl DisplayWork {
                 phase: super::local_preview::RenderPhase::Bootstrap,
                 samples: 0,
                 target_samples: 0,
-                pass_elapsed: Duration::ZERO,
                 camera_moving: true,
                 converged: false,
+                stamp: TraceStamp::NONE,
             },
-            metrics_snapshot: FrameMetricsSnapshot {
-                metrics: GemOpticalMetrics {
-                    brilliance_pct: 0.0,
-                    fire_index: 0.0,
-                    scintillation_pct: 0.0,
-                    windowing_pct: 0.0,
-                    extinction_pct: 0.0,
-                    doubling_arcmin: 0.0,
-                    aset: None,
-                    measured: false,
-                    fire_and_scintillation_measured: false,
-                },
-                graph_brilliance: [0.0; 19],
-                graph_extinction: [0.0; 19],
-                graph_windowing: [0.0; 19],
-                cam_pitch_deg: 0.0,
-            },
+            figures: NOT_YET_EVALUATED,
         }
     }
 
-    /// Overwrites every field from this frame's live render-loop state, reusing the heap
-    /// buffers. The guide buffers are copied only when the denoiser will read them;
+    /// Overwrites every field of the cycle from this frame's live render-loop state, reusing
+    /// the heap buffers. The guide buffers are copied only when the denoiser will read them;
     /// otherwise they are emptied.
     pub(super) fn fill(
         &mut self,
-        generation: u64,
-        scene_generation: u64,
-        denoise_enabled: bool,
-        frame: FirstHitSnapshot<'_>,
-        metrics_snapshot: &FrameMetricsSnapshot,
+        ticket: CycleTicket,
+        source: &CycleSource<'_>,
+        figures: ViewFigures,
         activity_flags: FrameActivityFlags,
     ) {
+        let CycleTicket {
+            generation,
+            scene_generation,
+            cancel,
+        } = ticket;
         self.generation = generation;
         self.scene_generation = scene_generation;
-        self.width = frame.width;
-        self.height = frame.height;
-        self.current_sample_count = frame.current_sample_count;
-        self.denoise_enabled = denoise_enabled;
+        self.cancel = Some(cancel);
+        (self.width, self.height) = source.size;
+        self.current_sample_count = source.samples;
+        self.denoise_enabled = source.guides.is_some();
         self.activity_flags = activity_flags;
         self.accum.clear();
-        self.accum.extend_from_slice(frame.accum_buffer);
+        (source.sum)(&mut self.accum);
         self.depth.clear();
         self.normal.clear();
         self.facet_id.clear();
         self.path_sig.clear();
-        if denoise_enabled {
-            self.depth.extend_from_slice(frame.first_hit_depth);
-            self.normal.extend_from_slice(frame.first_hit_normal);
-            self.facet_id.extend_from_slice(frame.first_hit_facet_id);
-            self.path_sig.extend_from_slice(frame.first_hit_path_sig);
+        if let Some(guides) = source.guides {
+            self.depth.extend_from_slice(guides.depth);
+            self.normal.extend_from_slice(guides.normal);
+            self.facet_id.extend_from_slice(guides.facet_id);
+            self.path_sig.extend_from_slice(guides.path_sig);
         }
-        self.metrics_snapshot = *metrics_snapshot;
+        self.figures = figures;
     }
 
     /// Adds a remote contribution into this cycle's accumulator copy and counts its samples,
@@ -214,6 +224,63 @@ impl DisplayWork {
     }
 }
 
+/// What the tests of the render loop read of a work they hold, and how they answer it.
+#[cfg(test)]
+impl DisplayWork {
+    /// The scene ticket carried to the display queue by the live loop.
+    #[cfg(all(feature = "gpu", feature = "render-bench"))]
+    pub(super) const fn scene_generation(&self) -> u64 {
+        self.scene_generation
+    }
+
+    pub(super) const fn samples(&self) -> u32 {
+        self.current_sample_count
+    }
+
+    pub(super) fn sum(&self) -> &[Vec3] {
+        &self.accum
+    }
+
+    pub(super) const fn flags(&self) -> FrameActivityFlags {
+        self.activity_flags
+    }
+
+    pub(super) const fn converged(&self) -> bool {
+        self.flags().converged
+    }
+
+    /// Answers the cycle and wakes the render loop, as the window does.
+    pub(super) fn settle(self, delivery: Delivery) {
+        if let Some(receipt) = self.receipt {
+            receipt.settle_from_window(delivery);
+        }
+    }
+}
+
+/// The far end of a [`DisplayHandle::held`] handle: the works wait here for the test.
+#[cfg(test)]
+pub(super) struct HeldDisplay {
+    works: Receiver<DisplayWork>,
+    in_flight: Arc<AtomicBool>,
+    told: Sender<(TraceStamp, Delivery)>,
+}
+
+#[cfg(test)]
+impl HeldDisplay {
+    /// Takes the next work and frees the handle.
+    pub(super) fn next(&self) -> Option<DisplayWork> {
+        let work = self.works.try_recv().ok()?;
+        self.in_flight.store(false, Ordering::Release);
+        Some(work)
+    }
+
+    /// Puts an answer of any stamp into the channel.
+    pub(super) fn tell(&self, stamp: TraceStamp, delivery: Delivery) {
+        // A loop that has ended listens no more.
+        let _ = self.told.send((stamp, delivery));
+    }
+}
+
 /// The render loop's handle onto the dedicated display thread: hands off a cycle,
 /// reclaims a pooled buffer, and coordinates the generation/in-flight state that keeps
 /// at most one cycle running and a reset from letting a stale frame through. See
@@ -223,9 +290,84 @@ pub(super) struct DisplayHandle {
     pool_rx: Receiver<DisplayWork>,
     in_flight: Arc<AtomicBool>,
     generation: Arc<AtomicU64>,
+    /// Why there is no display thread, when the system refused it: the refusal line says so
+    /// and the render loop traces nothing.
+    unstarted: Option<String>,
+    /// Handed to the receipt of every cycle.
+    told: Sender<(TraceStamp, Delivery)>,
+    /// What became of the cycles, see [`Self::settled`].
+    deliveries: Receiver<(TraceStamp, Delivery)>,
+    /// The wake of the render loop, for an answer given by the window.
+    wake: Arc<LoopWake>,
+    /// Every cycle is answered with [`Delivery::Shown`] at once.
+    #[cfg(test)]
+    answers: bool,
+}
+
+/// What the refusal line says when the system refuses the display thread.
+fn unstarted_sentence(error: &std::io::Error) -> String {
+    let sentence = refusal_sentence("The live view cannot be drawn", error);
+    format!("{sentence} Restart the program to try again.")
 }
 
 impl DisplayHandle {
+    /// Why nothing sent here is ever shown; `None` with a display thread.
+    pub(super) fn unstarted(&self) -> Option<&str> {
+        self.unstarted.as_deref()
+    }
+
+    /// The handle a refused display thread leaves behind.
+    #[cfg(test)]
+    pub(super) fn refused(error: &std::io::Error) -> Self {
+        Self {
+            unstarted: Some(unstarted_sentence(error)),
+            ..Self::detached()
+        }
+    }
+
+    /// A handle with no display thread behind it, for a test that drives the render loop: a
+    /// cycle sent into it counts as shown at once, is dropped and never leaves the handle busy.
+    #[cfg(test)]
+    pub(super) fn detached() -> Self {
+        let (handle, _work_rx, _pool_tx) = Self::unthreaded(Arc::default());
+        Self {
+            answers: true,
+            ..handle
+        }
+    }
+
+    /// A handle whose works wait until the test takes and answers them.
+    #[cfg(test)]
+    pub(super) fn held(wake: Arc<LoopWake>) -> (Self, HeldDisplay) {
+        let (handle, works, _pool_tx) = Self::unthreaded(wake);
+        let held = HeldDisplay {
+            works,
+            in_flight: Arc::clone(&handle.in_flight),
+            told: handle.told.clone(),
+        };
+        (handle, held)
+    }
+
+    /// A handle without a display thread, with both far ends of its channels.
+    #[cfg(test)]
+    fn unthreaded(wake: Arc<LoopWake>) -> (Self, Receiver<DisplayWork>, Sender<DisplayWork>) {
+        let (work_tx, work_rx) = channel::<DisplayWork>();
+        let (pool_tx, pool_rx) = channel::<DisplayWork>();
+        let (told, deliveries) = channel();
+        let handle = Self {
+            work_tx,
+            pool_rx,
+            in_flight: Arc::new(AtomicBool::new(false)),
+            generation: Arc::new(AtomicU64::new(0)),
+            unstarted: None,
+            told,
+            deliveries,
+            wake,
+            answers: false,
+        };
+        (handle, work_rx, pool_tx)
+    }
+
     /// Wait for the final display slot, but yield immediately to a new camera.
     pub(super) fn wait_until_ready(&self, cancel: &AtomicBool) -> bool {
         let start = std::time::Instant::now();
@@ -272,12 +414,30 @@ impl DisplayHandle {
     ///
     /// A failed send means the display thread has exited. `in_flight` is cleared in that
     /// case, because nothing would clear it later and [`Self::busy`] would stay `true`,
-    /// blocking the render loop's convergence wait.
-    pub(super) fn send(&self, work: DisplayWork) {
+    /// blocking the render loop's convergence wait. The dropped work's receipt says
+    /// [`Delivery::Failed`] by itself.
+    pub(super) fn send(&self, mut work: DisplayWork) {
+        work.receipt = Some(Receipt::new(
+            work.activity_flags.stamp,
+            self.told.clone(),
+            Arc::clone(&self.wake),
+        ));
+        #[cfg(test)]
+        if self.answers {
+            if let Some(receipt) = work.receipt.take() {
+                receipt.settle(Delivery::Shown);
+            }
+            return;
+        }
         self.in_flight.store(true, Ordering::Release);
         if self.work_tx.send(work).is_err() {
             self.in_flight.store(false, Ordering::Release);
         }
+    }
+
+    /// What became of the cycles since the last read, by the stamp of their picture.
+    pub(super) fn settled(&self) -> impl Iterator<Item = (TraceStamp, Delivery)> {
+        self.deliveries.try_iter()
     }
 }
 
@@ -293,6 +453,21 @@ impl Drop for InFlightGuard<'_> {
     }
 }
 
+/// Ends a display cycle: the buffers go back for the render loop to reuse (a failed send means
+/// the render loop is already gone), and only then does dropping the guard release `in_flight`,
+/// once, so a job started in between keeps its busy flag. `wake` is told last: a parked render
+/// loop may hold a metrics result or a remote frame back until the display is free.
+fn finish_cycle(
+    guard: InFlightGuard<'_>,
+    pool_tx: &Sender<DisplayWork>,
+    work: DisplayWork,
+    wake: &LoopWake,
+) {
+    let _ = pool_tx.send(work);
+    drop(guard);
+    wake.notify();
+}
+
 /// Number of A-Trous passes while the camera is moving. The two widest passes (strides 8
 /// and 16) cost 40 % of the denoiser and only refine a frame the next orbit step replaces,
 /// so they run once the camera settles.
@@ -300,11 +475,7 @@ const MOVING_DENOISE_PASSES: u32 = 3;
 
 /// Reports a panicking display cycle without terminating the display thread.
 fn report_display_panic(payload: &(dyn std::any::Any + Send), width: u32, height: u32) {
-    let message = payload
-        .downcast_ref::<&str>()
-        .map(|s| (*s).to_string())
-        .or_else(|| payload.downcast_ref::<String>().cloned())
-        .unwrap_or_else(|| "<non-string panic payload>".to_string());
+    let message = panic_text(payload);
     tracing::error!(
         width,
         height,
@@ -323,6 +494,99 @@ fn display_params(camera_moving: bool) -> AtrousParams {
     params
 }
 
+/// Tells the render loop that a cycle's picture will not be shown.
+fn withdraw(receipt: Option<Receipt>) {
+    if let Some(receipt) = receipt {
+        receipt.settle(Delivery::Withdrawn);
+    }
+}
+
+/// The denoiser, its scratch buffers and the framebuffer of the display thread.
+struct CycleBuffers {
+    denoiser: AtrousDenoiser,
+    avg_color_buf: Vec<Vec3>,
+    filtered_buf: Vec<Vec3>,
+    fb_transfer: FramebufferTransfer,
+    width: u32,
+    height: u32,
+}
+
+impl CycleBuffers {
+    const fn new() -> Self {
+        Self {
+            denoiser: AtrousDenoiser::new(),
+            avg_color_buf: Vec::new(),
+            filtered_buf: Vec::new(),
+            fb_transfer: FramebufferTransfer::new(1, 1),
+            width: 0,
+            height: 0,
+        }
+    }
+
+    /// Has the next cycle build its framebuffer anew.
+    const fn forget_size(&mut self) {
+        self.width = 0;
+        self.height = 0;
+    }
+
+    /// Filters and tone-maps `work` into a new picture; `None` when it became obsolete
+    /// meanwhile.
+    fn filter(
+        &mut self,
+        work: &DisplayWork,
+        generation: &AtomicU64,
+    ) -> Option<slint::SharedPixelBuffer<slint::Rgba8Pixel>> {
+        if work.width != self.width || work.height != self.height {
+            self.fb_transfer = FramebufferTransfer::new(work.width, work.height);
+            self.width = work.width;
+            self.height = work.height;
+        }
+
+        // The frame is tone-mapped straight into the buffer handed to Slint:
+        // no intermediate byte vector and no second copy.
+        let uncancelled = AtomicBool::new(false);
+        let cancel = work.cancel.as_deref().unwrap_or(&uncancelled);
+        let mut completed = true;
+        let display_start = std::time::Instant::now();
+        let _lease = pleochroma::renderer::tonemap::live_cpu_budget::single_core_lease();
+        // Once converged, lend the tracing partition to the final
+        // filter. The lease keeps a newly started trace from competing;
+        // camera cancellation still interrupts the obsolete filter.
+        let _final_lease = work
+            .activity_flags
+            .converged
+            .then(pleochroma::renderer::tonemap::live_cpu_budget::trace_lease);
+        let display_threads = if work.activity_flags.converged {
+            pleochroma::renderer::tonemap::effective_thread_count(0)
+        } else {
+            pleochroma::renderer::tonemap::live_cpu_budget::partition().1
+        };
+        let image = self.fb_transfer.fill_with(|rgba| {
+            completed = work.render_rgba(
+                &mut DenoiseScratch {
+                    denoiser: &mut self.denoiser,
+                    avg_color_buf: &mut self.avg_color_buf,
+                    filtered_buf: &mut self.filtered_buf,
+                },
+                display_threads,
+                rgba,
+                cancel,
+            );
+        });
+        if !completed || work.cancelled() || work.generation != generation.load(Ordering::Acquire)
+        {
+            return None;
+        }
+        tracing::debug!(
+            width = work.width,
+            height = work.height,
+            elapsed_ms = display_start.elapsed().as_millis(),
+            "live display pass completed"
+        );
+        Some(image)
+    }
+}
+
 /// Spawns the dedicated display thread and returns the render loop's [`DisplayHandle`].
 ///
 /// The display thread owns the `AtrousDenoiser`, its scratch buffers, and the
@@ -337,13 +601,14 @@ pub(super) fn spawn_display_thread<T, F, M>(
     ui_weak: Weak<T>,
     update_image: F,
     update_metrics: M,
+    wake: Arc<LoopWake>,
 ) -> DisplayHandle
 where
     // `TraceActivitySink` lets `push_frame_to_ui` reach `ActivityModel` while
     // staying generic over `T`.
     T: TraceActivitySink + 'static,
     F: Fn(&T, slint::SharedPixelBuffer<slint::Rgba8Pixel>, u64) + Send + 'static + Clone,
-    M: Fn(&T, GemOpticalMetrics, [f32; 19], [f32; 19], [f32; 19], f32) + Send + 'static + Clone,
+    M: Fn(&T, ViewFigures) + Send + 'static + Clone,
 {
     let (work_tx, work_rx) = channel::<DisplayWork>();
     let (pool_tx, pool_rx) = channel::<DisplayWork>();
@@ -351,89 +616,42 @@ where
     let generation = Arc::new(AtomicU64::new(0));
     let in_flight_thread = Arc::clone(&in_flight);
     let generation_thread = Arc::clone(&generation);
+    let (told, deliveries) = channel();
+    let handle_wake = Arc::clone(&wake);
 
     // Coalesces a burst of finished display cycles into at most one pending Slint
     // UI-thread closure -- see `push_frame_to_ui`/`RedrawGate`: `in_flight`/`busy()`
     // only bounds cycles being CONVERTED, not results already queued in Slint's event loop.
     let redraw_gate: Arc<RedrawGate<FramePayload>> = Arc::new(RedrawGate::new());
 
-    thread::spawn(move || {
-        let mut denoiser = AtrousDenoiser::new();
-        let mut avg_color_buf: Vec<Vec3> = Vec::new();
-        let mut filtered_buf: Vec<Vec3> = Vec::new();
-        let mut fb_transfer = FramebufferTransfer::new(1, 1);
-        let mut last_width = 0u32;
-        let mut last_height = 0u32;
+    // Refused, the closure and its receiver are dropped: `DisplayHandle::send` treats that as
+    // a gone display thread, so no cycle stays marked in flight.
+    let started = start_view_worker("display", move || {
+        let mut buffers = CycleBuffers::new();
 
-        while let Ok(work) = work_rx.recv() {
-            // Safety net: clears in_flight even if the cycle panics, in addition
-            // to the normal-path clear done explicitly below.
-            let _in_flight_guard = InFlightGuard(&in_flight_thread);
+        while let Ok(mut work) = work_rx.recv() {
+            // Clears in_flight exactly once, whichever way the cycle ends (also a panic
+            // outside the catch below), and only after the buffers went back.
+            let in_flight_guard = InFlightGuard(&in_flight_thread);
+            let receipt = work.receipt.take();
 
             // A reset landing after this item was snapshotted means its pose/
             // accumulation no longer matches what belongs on screen -- drop it.
             let stale =
                 work.cancelled() || work.generation != generation_thread.load(Ordering::Acquire);
 
-            if !stale {
+            if stale {
+                withdraw(receipt);
+            } else {
                 // Catch panics in denoise/tonemap/framebuffer-copy/UI-push so a bad
                 // frame only costs that one frame, not the entire session (which would
-                // wedge the convergence wait forever if in_flight gets stuck true).
+                // wedge the convergence wait forever if in_flight gets stuck true). The
+                // receipt is moved in: a panic drops it, which says the picture was lost.
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    if work.width != last_width || work.height != last_height {
-                        fb_transfer = FramebufferTransfer::new(work.width, work.height);
-                        last_width = work.width;
-                        last_height = work.height;
-                    }
-
-                    // The frame is tone-mapped straight into the buffer handed to Slint:
-                    // no intermediate byte vector and no second copy.
-                    let uncancelled = AtomicBool::new(false);
-                    let cancel = work.cancel.as_deref().unwrap_or(&uncancelled);
-                    let mut completed = true;
-                    let display_start = std::time::Instant::now();
-                    let _lease =
-                        pleochroma::renderer::tonemap::live_cpu_budget::single_core_lease();
-                    // Once converged, lend the tracing partition to the final
-                    // filter. The lease keeps a newly started trace from competing;
-                    // camera cancellation still interrupts the obsolete filter.
-                    let _final_lease = work
-                        .activity_flags
-                        .converged
-                        .then(pleochroma::renderer::tonemap::live_cpu_budget::trace_lease);
-                    let display_threads = if work.activity_flags.converged {
-                        pleochroma::renderer::tonemap::effective_thread_count(0)
-                    } else {
-                        pleochroma::renderer::tonemap::live_cpu_budget::partition().1
-                    };
-                    let image = pleochroma::renderer::tonemap::live_cpu_budget::with_limit(
-                        display_threads,
-                        || {
-                            fb_transfer.fill_with(|rgba| {
-                                completed = work.render_rgba(
-                                    &mut DenoiseScratch {
-                                        denoiser: &mut denoiser,
-                                        avg_color_buf: &mut avg_color_buf,
-                                        filtered_buf: &mut filtered_buf,
-                                    },
-                                    rgba,
-                                    cancel,
-                                );
-                            })
-                        },
-                    );
-                    if !completed
-                        || work.cancelled()
-                        || work.generation != generation_thread.load(Ordering::Acquire)
-                    {
+                    let Some(image) = buffers.filter(&work, &generation_thread) else {
+                        withdraw(receipt);
                         return;
-                    }
-                    tracing::debug!(
-                        width = work.width,
-                        height = work.height,
-                        elapsed_ms = display_start.elapsed().as_millis(),
-                        "live display pass completed"
-                    );
+                    };
                     push_frame_to_ui(
                         &ui_weak,
                         &update_image,
@@ -442,27 +660,28 @@ where
                         FramePayload {
                             image,
                             scene_generation: work.scene_generation,
-                            metrics_snapshot: work.metrics_snapshot,
+                            figures: work.figures.clone(),
                             activity_flags: work.activity_flags,
                             cancel: work.cancel.clone(),
+                            receipt,
                         },
                     );
                 }));
                 if let Err(payload) = outcome {
                     report_display_panic(payload.as_ref(), work.width, work.height);
-                    // `fb_transfer`/`last_width`/`last_height` may have been left mid
-                    // update by the unwind; forcing a rebuild next cycle is cheap and
-                    // guarantees they can never stay mismatched with a future `work`.
-                    last_width = 0;
-                    last_height = 0;
+                    // The framebuffer and its size may have been left mid update by the
+                    // unwind; forcing a rebuild next cycle is cheap and guarantees they can
+                    // never stay mismatched with a future `work`.
+                    buffers.forget_size();
                 }
             }
 
-            in_flight_thread.store(false, Ordering::Release);
-            // Return the buffers for the render loop to reuse. A failed send means the
-            // render loop is already gone -- this thread is about to exit too.
-            let _ = pool_tx.send(work);
+            finish_cycle(in_flight_guard, &pool_tx, work, &wake);
         }
+    });
+    let unstarted = started.err().map(|error| {
+        tracing::error!("the display thread could not be created: {error}");
+        unstarted_sentence(&error)
     });
 
     DisplayHandle {
@@ -470,117 +689,21 @@ where
         pool_rx,
         in_flight,
         generation,
+        unstarted,
+        told,
+        deliveries,
+        wake: handle_wake,
+        #[cfg(test)]
+        answers: false,
     }
 }
 
-/// Poll interval of [`spawn_render_thread`]'s convergence wait. The frame reaching
-/// `target_samples` must display exactly once, so its send site waits on
-/// [`DisplayHandle::busy`] with this short sleep instead of skipping the frame.
+/// Poll interval of [`DisplayHandle::wait_until_ready`].
+///
+/// The final picture and the first preview are not skipped while the display thread is busy:
+/// their send waits for a free display thread, until a cancel or
+/// `pacing::DISPLAY_BUSY_WAIT_TIMEOUT`.
 pub(super) const CONVERGENCE_WAIT_POLL: Duration = Duration::from_millis(1);
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn merged_remote_samples_drive_display_progress_and_final_filter() {
-        let mut work = DisplayWork::empty();
-        work.accum.push(Vec3::splat(4.0));
-        work.current_sample_count = 4;
-        work.activity_flags.phase = super::super::local_preview::RenderPhase::Final;
-        work.activity_flags.target_samples = 16;
-        work.activity_flags.samples = 4;
-        assert_eq!(
-            work.add_remote(|accum| {
-                accum[0] += Vec3::splat(12.0);
-                12
-            }),
-            12
-        );
-        assert_eq!(work.accum[0], Vec3::splat(16.0));
-        assert_eq!(work.current_sample_count, 16);
-        assert_eq!(work.activity_flags.samples, 16);
-        assert!(work.activity_flags.converged);
-    }
-
-    #[test]
-    fn preview_remote_snapshot_never_reports_final_samples() {
-        let mut work = DisplayWork::empty();
-        work.activity_flags.target_samples = 16;
-        work.add_remote(|_| 16);
-        assert_eq!(work.activity_flags.samples, 0);
-        assert!(!work.activity_flags.converged);
-    }
-
-    #[test]
-    fn preview_filter_is_cheap_and_final_filter_keeps_full_quality() {
-        assert_eq!(display_params(true).num_passes, MOVING_DENOISE_PASSES);
-        assert_eq!(
-            display_params(false).num_passes,
-            AtrousParams::default().num_passes
-        );
-    }
-
-    #[test]
-    fn a_camera_change_invalidates_queued_display_work() {
-        let cancel = Arc::new(AtomicBool::new(false));
-        let mut work = DisplayWork::empty();
-        work.set_cancel(Arc::clone(&cancel));
-        assert!(!work.cancelled());
-        cancel.store(true, Ordering::Release);
-        assert!(work.cancelled());
-    }
-
-    /// Verifies that a failed send to a dead receiver clears `in_flight` instead of
-    /// leaving it stuck true, which would wedge the convergence wait forever.
-    /// Simulates the dead-thread case directly rather than panicking inside
-    /// `spawn_display_thread`'s Slint-coupled closure.
-    #[test]
-    fn send_to_a_dead_receiver_does_not_leave_in_flight_stuck() {
-        let (work_tx, work_rx) = channel::<DisplayWork>();
-        let (_pool_tx, pool_rx) = channel::<DisplayWork>();
-        let handle = DisplayHandle {
-            work_tx,
-            pool_rx,
-            in_flight: Arc::new(AtomicBool::new(false)),
-            generation: Arc::new(AtomicU64::new(0)),
-        };
-        // The display thread is "dead": nothing will ever receive from `work_rx`,
-        // exactly like what's left behind once that thread's closure ends -- whether
-        // a clean shutdown or an uncaught panic outside the per-cycle `catch_unwind`.
-        drop(work_rx);
-
-        assert!(!handle.busy(), "must start idle");
-        handle.send(DisplayWork::empty());
-        assert!(
-            !handle.busy(),
-            "a send into a dead receiver must not leave `in_flight` stuck `true`"
-        );
-        // And a SECOND send must behave identically -- not just the first one after
-        // the receiver died.
-        handle.send(DisplayWork::empty());
-        assert!(!handle.busy());
-    }
-
-    /// The ordinary path (a live receiver) must still mark a cycle in flight --
-    /// only the dead-receiver edge case above gets the special handling.
-    #[test]
-    fn send_to_a_live_receiver_still_marks_busy() {
-        let (work_tx, work_rx) = channel::<DisplayWork>();
-        let (_pool_tx, pool_rx) = channel::<DisplayWork>();
-        let handle = DisplayHandle {
-            work_tx,
-            pool_rx,
-            in_flight: Arc::new(AtomicBool::new(false)),
-            generation: Arc::new(AtomicU64::new(0)),
-        };
-
-        handle.send(DisplayWork::empty());
-        assert!(
-            handle.busy(),
-            "a send with the receiver still alive must mark a cycle in flight"
-        );
-        // Keep `work_rx` alive until here, or it would look dead to `send` too.
-        drop(work_rx);
-    }
-}
+mod tests;

@@ -1,7 +1,9 @@
 // ---------------------------------------------------------------------------------
 // optics::birefringence::BiaxialIndicatrix: per-function checks for the biaxial path.
 // Each case carries the three principal indices and `gamma_axis`, not the derived `axes`
-// frame, so `biaxial_axes` is under test too, as in `BiaxialIndicatrix::from_gamma_axis`.
+// frame, so `biaxial_axes` is under test too, as in `BiaxialIndicatrix::from_oriented_frame`:
+// the wave-index, eigen-polarization, mode-Poynting and entry-mode cases also carry the optional
+// alpha-axis pin `a_axis_and_flag` (all zero: the gamma-only completion).
 // ---------------------------------------------------------------------------------
 
 struct BiaxialWaveIndicesCase {
@@ -43,6 +45,8 @@ struct BiaxialEigenPolarizationCase {
     _pad1: f32,
     wave_normal: vec3<f32>,
     _pad2: f32,
+    // Alpha-axis pin as in `BiaxialWaveIndicesCase`: `.xyz` the direction, `.w` 1.0 when set.
+    a_axis_and_flag: vec4<f32>,
 }
 
 @group(0) @binding(38) var<storage, read> biaxial_eigen_polarization_cases: array<BiaxialEigenPolarizationCase>;
@@ -55,7 +59,7 @@ fn biaxial_eigen_polarization_main(@builtin(global_invocation_id) gid: vec3<u32>
         return;
     }
     let c = biaxial_eigen_polarization_cases[idx];
-    let ax = biaxial_axes(c.gamma_axis, vec3<f32>(0.0, 0.0, 0.0), 0.0);
+    let ax = biaxial_axes(c.gamma_axis, c.a_axis_and_flag.xyz, c.a_axis_and_flag.w);
     let eig = biaxial_eigen_polarizations(c.n_alpha, c.n_beta, c.n_gamma, ax.ax0, ax.ax1, ax.ax2, c.wave_normal);
     biaxial_eigen_polarization_out[idx * 6u + 0u] = eig.d_slow.x;
     biaxial_eigen_polarization_out[idx * 6u + 1u] = eig.d_slow.y;
@@ -74,6 +78,8 @@ struct BiaxialModePoyntingCase {
     _pad1: f32,
     wave_normal: vec3<f32>,
     want_slow: u32,
+    // Alpha-axis pin as in `BiaxialWaveIndicesCase`: `.xyz` the direction, `.w` 1.0 when set.
+    a_axis_and_flag: vec4<f32>,
 }
 
 @group(0) @binding(40) var<storage, read> biaxial_mode_poynting_cases: array<BiaxialModePoyntingCase>;
@@ -86,7 +92,7 @@ fn biaxial_mode_poynting_main(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let c = biaxial_mode_poynting_cases[idx];
-    let ax = biaxial_axes(c.gamma_axis, vec3<f32>(0.0, 0.0, 0.0), 0.0);
+    let ax = biaxial_axes(c.gamma_axis, c.a_axis_and_flag.xyz, c.a_axis_and_flag.w);
     let dir = biaxial_mode_poynting_dir(c.n_alpha, c.n_beta, c.n_gamma, ax.ax0, ax.ax1, ax.ax2, c.wave_normal, c.want_slow != 0u);
     biaxial_mode_poynting_out[idx * 3u + 0u] = dir.x;
     biaxial_mode_poynting_out[idx * 3u + 1u] = dir.y;
@@ -108,6 +114,8 @@ struct BiaxialResolveEntryModeCase {
     n_seed: f32,
     want_slow: u32,
     _pad4: f32,
+    // Alpha-axis pin as in `BiaxialWaveIndicesCase`: `.xyz` the direction, `.w` 1.0 when set.
+    a_axis_and_flag: vec4<f32>,
 }
 
 @group(0) @binding(42) var<storage, read> biaxial_resolve_entry_mode_cases: array<BiaxialResolveEntryModeCase>;
@@ -120,7 +128,7 @@ fn biaxial_resolve_entry_mode_main(@builtin(global_invocation_id) gid: vec3<u32>
         return;
     }
     let c = biaxial_resolve_entry_mode_cases[idx];
-    let ax = biaxial_axes(c.gamma_axis, vec3<f32>(0.0, 0.0, 0.0), 0.0);
+    let ax = biaxial_axes(c.gamma_axis, c.a_axis_and_flag.xyz, c.a_axis_and_flag.w);
     let result = biaxial_resolve_entry_mode(
         c.n_alpha, c.n_beta, c.n_gamma, ax.ax0, ax.ax1, ax.ax2,
         c.incident_dir, c.normal, c.cos_i, c.n_seed, c.want_slow != 0u,
@@ -159,11 +167,15 @@ fn scatter_or_extinguish_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (idx >= arrayLength(&scatter_cases)) {
         return;
     }
-    let c = scatter_cases[idx];
-    var stokes: array<vec4<f32>, 8> = c.stokes_in;
-    var path_pdf: array<f32, 8> = c.path_pdf_in;
+    for (var k: u32 = 0u; k < 8u; k = k + 1u) {
+        RAY_STOKES[k] = scatter_cases[idx].stokes_in[k];
+        RAY_PATH_PDF[k] = scatter_cases[idx].path_pdf_in[k];
+        SEG_ALPHAS[k] = scatter_cases[idx].alphas[k];
+    }
     let result = maybe_scatter_or_extinguish(
-        c.alphas, c.sigma_s, c.g, c.ray_dir, c.hit_t, c.path_scale, c.rng_seed, c.bounce, &stokes, &path_pdf,
+        scatter_cases[idx].sigma_s, scatter_cases[idx].g, scatter_cases[idx].ray_dir,
+        scatter_cases[idx].hit_t, scatter_cases[idx].path_scale, scatter_cases[idx].rng_seed,
+        scatter_cases[idx].bounce,
     );
     let base = idx * 45u;
     scatter_out[base + 0u] = f32(result.scattered);
@@ -172,13 +184,13 @@ fn scatter_or_extinguish_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     scatter_out[base + 3u] = result.new_dir.y;
     scatter_out[base + 4u] = result.new_dir.z;
     for (var k: u32 = 0u; k < 8u; k = k + 1u) {
-        scatter_out[base + 5u + k * 4u + 0u] = stokes[k].x;
-        scatter_out[base + 5u + k * 4u + 1u] = stokes[k].y;
-        scatter_out[base + 5u + k * 4u + 2u] = stokes[k].z;
-        scatter_out[base + 5u + k * 4u + 3u] = stokes[k].w;
+        scatter_out[base + 5u + k * 4u + 0u] = RAY_STOKES[k].x;
+        scatter_out[base + 5u + k * 4u + 1u] = RAY_STOKES[k].y;
+        scatter_out[base + 5u + k * 4u + 2u] = RAY_STOKES[k].z;
+        scatter_out[base + 5u + k * 4u + 3u] = RAY_STOKES[k].w;
     }
     for (var k: u32 = 0u; k < 8u; k = k + 1u) {
-        scatter_out[base + 37u + k] = path_pdf[k];
+        scatter_out[base + 37u + k] = RAY_PATH_PDF[k];
     }
 }
 

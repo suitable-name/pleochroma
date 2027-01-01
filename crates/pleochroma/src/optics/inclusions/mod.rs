@@ -7,7 +7,8 @@
 //! stone keeps as its stored Second Axis turn (the "Silk Turn", which the optics never read for
 //! a uniaxial material), into world directions, so the silk follows the Crystal Axis in every
 //! consumer. [`InclusionSet`] is the resolved result the tracer reads
-//! (`GemMaterial::inclusions`); a material without one renders bit for bit as before.
+//! (`GemMaterial::inclusions`); a material without one renders bit for bit like the plain host
+//! (no inclusion code runs).
 //!
 //! * [`catalogue`]: the built-in presets, keyed by material name.
 //! * [`spec`]: the per-design choice (preset, density, turn, sheen, color) and its resolution.
@@ -20,6 +21,10 @@
 //! The estimator that uses the set lives in `optics::raytracer::scattering::oriented`.
 
 pub mod bragg;
+#[cfg(test)]
+mod bragg_profile_tests;
+#[cfg(all(test, feature = "serde"))]
+mod bragg_serde_tests;
 #[cfg(test)]
 mod bragg_tests;
 pub mod catalogue;

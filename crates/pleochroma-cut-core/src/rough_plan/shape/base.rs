@@ -26,7 +26,7 @@ pub const COARSE_PEBBLE_FREQUENCY: usize = 2;
 pub const FINE_PEBBLE_FREQUENCY: usize = 4;
 
 /// The starting shape of the rough, before any cut. All lengths in mm.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum RoughBase {
     /// An axis-aligned block `x_mm x y_mm x z_mm`.
     Block {
@@ -253,6 +253,13 @@ impl RoughBase {
         };
         hull::vertices(id).map(|v| v.iter().map(DVec3::to_array).collect())
     }
+
+    /// Whether the rough has a mesh beside its outline. Only an imported hull can have one, and
+    /// nothing is built to answer (see [`hull::has_mesh`]).
+    #[must_use]
+    pub fn has_mesh(&self) -> bool {
+        matches!(*self, Self::Hull { id, .. } if hull::has_mesh(id))
+    }
 }
 
 /// Generates the six bounding halfspaces of a block in the exact order:
@@ -391,6 +398,13 @@ fn unit_pebble(frequency: usize) -> Option<&'static UnitPebble> {
             .as_ref(),
         _ => None,
     }
+}
+
+/// The cached directions of the unit polytope of `frequency`, for the test that they are
+/// computed once.
+#[cfg(test)]
+pub(super) fn cached_pebble_directions(frequency: usize) -> Option<&'static [[f64; 3]]> {
+    unit_pebble(frequency).map(|unit| unit.directions.as_slice())
 }
 
 /// Builds the unit polytope with `offsets` over the directions of `frequency`.

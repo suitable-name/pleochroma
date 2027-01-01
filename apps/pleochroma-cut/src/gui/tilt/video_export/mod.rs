@@ -11,9 +11,9 @@
 //! selection and the bundled bitmap font), [`template`] (the output folder-name
 //! template), [`render`] (per-frame rendering, sharing the still-image export's own
 //! local/remote core), [`encode`] (PNG -> MP4/GIF/README), and [`run`] (the background
-//! thread tying all of those together). This file keeps only the UI-thread wiring:
-//! reading `TiltVideoExportModel`'s settings, validating them, and handing a
-//! fully-resolved request to `run::spawn`.
+//! thread tying all of those together) and [`settings`] (the section's values, read in one
+//! place). This file keeps only the UI-thread wiring: validating those settings and handing
+//! a fully-resolved request to `run::spawn`.
 //!
 //! # Same compute configuration as the still-image export
 //!
@@ -28,42 +28,56 @@
 //! (`ComputeTarget::LocalOnly`/`RemoteOnly`/`Both`, see [`compute_target_of`]). The pill
 //! is shown only with a remote configured and defaults to `Both`; without a remote the
 //! video is `LocalOnly`. `RemoteOnly` is how a long video is sent away without taking
-//! this computer's CPU and GPU: `frames::render_frames` then acquires no GPU backend,
+//! this computer's CPU and GPU: `frames::render_frames_tapped` then acquires no GPU backend,
 //! and the render core runs no local lane, so this computer only receives, merges and
 //! saves frames and encodes the video. A remote that is missing or drops fails the
 //! frame (and so the video) with a message rather than falling back to local tracing.
 //! Because a `LocalOnly` or `Both` sweep shares the GPU adapter and remote workers with
 //! the rest of the app, it pauses the live viewport for its own duration exactly as a
-//! still-image export does (`RenderContext::export_active_count`, see `run`'s own doc comment)
+//! still-image export does (a `LiveViewHold`, see the module doc of `run`)
 //! -- never running two GPU programs at once. `RemoteOnly` does NOT pause it
 //! (`ComputeTarget::pauses_live_viewport`): nothing local is traced, so the person keeps
 //! working in the app while the remote renders.
 
 // `pub`: the render job executor (`gui::render_jobs`) drives the same frame loop,
 // encoder and sweep maths. `overlay` and `render` stay private to this group.
+mod advanced_in_use;
+mod direct;
 pub mod encode;
+pub(in crate::gui) mod finish;
 pub mod frames;
 pub mod metrics;
 mod overlay;
+pub(in crate::gui) mod ownership;
 pub mod params;
 mod pose_preview;
 mod render;
 pub mod run;
+mod settings;
 pub mod template;
 
+use advanced_in_use::HiddenTiltVideoSettings;
 use crate::{
-    ActivityModel, ExportModel, ExportRunModel, LibraryModel, MainWindow, TiltModel,
-    TiltVideoExportModel,
+    ActivityModel, ExportModel, HiddenTiltVideoValues, MainWindow, TiltModel, TiltVideoExportModel,
     bridge::{
         export_thread::{
             ComputeTarget, RemoteSelection, SceneSnapshot, filename_template::TemplateContext,
         },
         render_thread::RenderContext,
     },
+    gui::{
+        background::{Lost, run_in_background},
+        model_sync::tracked_rows,
+        render::output_defaults::tilt_run_key,
+    },
     settings::{ExportTransfer, SettingsPersister, TiltVideoCompute},
 };
-use pleochroma::color::{ColorSpace, metrics::PROFILE_AZIMUTHS_DEG};
+use pleochroma::{
+    cast::f64_to_f32,
+    color::metrics::PROFILE_AZIMUTHS_DEG,
+};
 use pleochroma_solid::preview::StoneGeometryBuf;
+use settings::{VideoSettings, axis_order, model_sweep, selected_axes};
 use slint::{ComponentHandle, Model};
 use std::{
     path::PathBuf,
@@ -103,67 +117,54 @@ pub(in crate::gui) fn setup_video_export_callback(
     // The axis chips' order (`toggle_video_axis`): the order they are clicked in.
     setup_axis_order(ui);
 
-    // Only how many axes are chosen changes the count, not which or in what order: no axis
-    // chosen is the chart's one axis (`selected_axes`).
+    // What the section says about ffmpeg, before anything is rendered.
+    setup_encoder_check(ui);
+
     ui.global::<TiltVideoExportModel>()
         .on_frame_count(|start, end, step, chosen| {
-            let axes: Vec<usize> = (0..axis_order(chosen.iter()).len().max(1)).collect();
-            let frames =
-                params::pose_count(&axes, f64::from(start), f64::from(end), f64::from(step));
-            i32::try_from(frames).unwrap_or(i32::MAX)
+            params::frame_count(start, end, &step, &tracked_rows(&chosen))
         });
-
-    // How many of those frames are rendered: the way back of a rocking axis is copied.
     ui.global::<TiltVideoExportModel>()
         .on_rendered_frame_count(|start, end, step, chosen| {
-            let axes: Vec<usize> = (0..axis_order(chosen.iter()).len().max(1)).collect();
-            let frames = params::rendered_pose_count(
-                &axes,
-                f64::from(start),
-                f64::from(end),
-                f64::from(step),
-            );
-            i32::try_from(frames).unwrap_or(i32::MAX)
+            params::rendered_frame_count(start, end, &step, &tracked_rows(&chosen))
         });
 
     ui.global::<TiltVideoExportModel>()
-        .on_parse_step_deg(|raw| parse_step_deg(&raw));
+        .on_asks_first(params::asks_first);
+    ui.global::<TiltVideoExportModel>()
+        .on_advanced_in_use(|held: HiddenTiltVideoValues| {
+            HiddenTiltVideoSettings {
+                color_space_index: held.color_space_index,
+                bounce_index: held.bounce_index,
+                transfer_index: held.transfer_index,
+                uses_coordinator: held.uses_coordinator,
+                filename_template: held.filename_template.as_str(),
+            }
+            .in_use()
+        });
+    let ui_weak_key = ui.as_weak();
+    ui.global::<TiltVideoExportModel>().on_run_key(move |axis| {
+        ui_weak_key
+            .upgrade()
+            .map_or_default(|ui| tilt_run_key(&ui, axis).into())
+    });
+
+    ui.global::<TiltVideoExportModel>()
+        .on_step_problem(|text| {
+            params::step_of_text(&text)
+                .err()
+                .unwrap_or_default()
+                .into()
+        });
+    ui.global::<TiltVideoExportModel>().on_step_value(|text| {
+        params::step_of_text(&text).map_or(0.0, |step| f64_to_f32(step.degrees()))
+    });
 
     setup_remember_on_close(ui, settings_store);
 
-    // The single source of truth for "which `resolution_preset` index means Custom" --
-    // `performance_graph_dialog.slint`'s combo-box custom-size fields read this instead
-    // of hard-coding the preset table's length a second time.
-    ui.global::<TiltVideoExportModel>()
-        .on_custom_resolution_index(|| params::CUSTOM_RESOLUTION_INDEX);
+    setup_resolution_callbacks(ui);
 
-    // Builds the SAME `TemplateContext`/`VideoTemplateExtras` pair `build_request`
-    // uses for the real export (`build_video_template_context`, shared below),
-    // from the currently open design/material/settings and the axis the dialog
-    // passes in, so the "Resolves to" preview always names the design actually
-    // open rather than a fixed placeholder. `selected_axis_index` is dialog-local
-    // Slint state (`performance_graph_dialog.slint`'s own doc comment on that
-    // property), not something `TiltModel`/`TiltVideoExportModel` track, so it
-    // travels as this callback's second argument rather than being re-derived here.
-    let ui_weak_preview = ui.as_weak();
-    let render_ctx_preview = render_ctx.clone();
-    // The third argument is `video_axes`, passed so the preview updates when the chips or
-    // their order change; `live_template_context` reads it off the model.
-    ui.global::<TiltVideoExportModel>()
-        .on_preview_video_folder_name(move |raw_template, axis_index, _chosen| {
-            let Some(ui) = ui_weak_preview.upgrade() else {
-                // No live window to read settings from (e.g. mid-teardown) -- falls
-                // back to the fixed sample rather than panicking.
-                return template::resolve_folder_name(
-                    &raw_template,
-                    &sample_template_context(),
-                    &sample_template_extras(),
-                )
-                .into();
-            };
-            let (ctx, extras) = live_template_context(&ui, &render_ctx_preview, axis_index);
-            template::resolve_folder_name(&raw_template, &ctx, &extras).into()
-        });
+    setup_name_preview(ui, render_ctx);
 
     let ui_weak_start = ui.as_weak();
     let render_ctx_start = render_ctx.clone();
@@ -174,7 +175,7 @@ pub(in crate::gui) fn setup_video_export_callback(
             let Some(ui) = ui_weak_start.upgrade() else {
                 return;
             };
-            handle_start_video_export(
+            direct::handle_start_video_export(
                 &ui,
                 &render_ctx_start,
                 &settings_store_start,
@@ -225,185 +226,89 @@ pub(in crate::gui) fn setup_video_export_callback(
     });
 }
 
-/// `on_start_video_export`'s handler body: validates every setting, and either starts
-/// the background render (`run::spawn`) or reports why it couldn't.
+/// Wires the "Resolves to" preview of the folder name.
 ///
-/// The folder picker of [`resolve_export_directory_then`] runs off the UI thread, so this
-/// function is continuation-passing: the folder is resolved first, then [`build_request`]
-/// validates everything else (angle range, curves ready, resolution and fps). A cutter with no
-/// remembered folder therefore picks one before learning that the sweep is still computing.
-fn handle_start_video_export(
-    ui: &MainWindow,
-    render_ctx: &Arc<Mutex<RenderContext>>,
-    settings_store: &Arc<SettingsPersister>,
-    current_run: &CurrentExportRun,
-    axis_index: i32,
-) {
-    let model = ui.global::<TiltVideoExportModel>();
-    if model.get_is_exporting() {
-        // The Start button is disabled while exporting (`performance_graph_dialog.slint`),
-        // so this is only reachable via a stray double-invoke -- guarded defensively
-        // rather than trusted to the UI alone.
-        return;
-    }
-    // One export at a time (the Start button is disabled too).
-    if refuse_while_busy(ui) {
-        return;
-    }
-
+/// It builds the `TemplateContext`/`VideoTemplateExtras` pair as `build_request` does for the
+/// real export ([`build_video_template_context`]), from the open design, material and settings
+/// and the axis the dialog passes in. `selected_axis_index` is Slint-local state of the dialog
+/// that no model tracks, so it travels as the callback's second argument.
+fn setup_name_preview(ui: &MainWindow, render_ctx: &Arc<Mutex<RenderContext>>) {
+    let ui_weak = ui.as_weak();
     let render_ctx = Arc::clone(render_ctx);
-    let settings_store = settings_store.clone();
-    let current_run = Arc::clone(current_run);
-    let settings_store_dir = Arc::clone(&settings_store);
-    resolve_export_directory_then(ui, &settings_store_dir, move |ui, export_dir| {
-        let Some(export_dir) = export_dir else {
-            // The cutter's own explicit cancel -- no error banner.
+    // A template with `{distance}` measures the stone once, not once for each typed key.
+    let kept_radius = KeptRadius::default();
+    // The name follows every setting by itself: Rust reads the properties while the text is
+    // computed, and Slint notes each of them. `video_axes` is passed because a list that
+    // changes in place is seen only through `tracked_rows`. The request key is not read.
+    ui.global::<TiltVideoExportModel>()
+        .on_preview_video_folder_name(move |raw_template, axis_index, chosen, _request_key| {
+            // Registers the chips: the name is read off the model, but the preview must follow
+            // a chip changed in place.
+            let _ = tracked_rows(&chosen);
+            let Some(ui) = ui_weak.upgrade() else {
+                // No live window to read settings from (e.g. mid-teardown) -- falls
+                // back to the fixed sample rather than panicking.
+                return template::resolve_folder_name(
+                    &raw_template,
+                    &sample_template_context(),
+                    &sample_template_extras(),
+                )
+                .into();
+            };
+            let Some((ctx, extras)) =
+                live_template_context(&ui, &render_ctx, axis_index, &raw_template, &kept_radius)
+            else {
+                return slint::SharedString::default();
+            };
+            template::resolve_folder_name(&raw_template, &ctx, &extras).into()
+        });
+}
+
+/// Wires the question whether an MP4 can be made. It runs a program, so it never runs here.
+fn setup_encoder_check(ui: &MainWindow) {
+    let ui_weak = ui.as_weak();
+    ui.global::<TiltVideoExportModel>().on_check_encoder(move || {
+        let Some(ui) = ui_weak.upgrade() else {
             return;
         };
-        // The video shows the FINISHED gem whatever the Cut slider says (the tilt curves
-        // were swept for it too -- see `gui::editor::finished_stone`). With the slider cut
-        // back and no current solve in the editor's cache, the stone is solved on the
-        // editor's solve worker and the request is built when it lands: a solve never runs
-        // on the UI thread.
-        let render_ctx_later = Arc::clone(&render_ctx);
-        crate::gui::editor::finished_stone_then(
-            ui,
-            &render_ctx,
-            |ui| {
-                let model = ui.global::<TiltVideoExportModel>();
-                model.set_has_error(false);
-                model.set_status_message("Preparing the finished stone...".into());
-            },
-            move |ui, finished| match finished {
-                Ok(finished) => start_video_run(
-                    ui,
-                    render_ctx_later,
-                    &settings_store,
-                    &current_run,
-                    axis_index,
-                    &export_dir,
-                    finished.as_ref(),
-                ),
-                // The design does not solve, or changed while its stone was prepared: never
-                // render the half-cut stone the render context holds.
-                Err(withheld) => {
-                    let model = ui.global::<TiltVideoExportModel>();
-                    model.set_has_error(true);
-                    model.set_status_message(withheld.export_message().into());
-                }
-            },
+        run_in_background(
+            "video-encoder-check",
+            &ui,
+            encode::mp4_support,
+            show_encoder,
         );
     });
 }
 
-/// Refuses a start while another export runs: says why in the section's status line and a
-/// toast, and returns `true`.
-fn refuse_while_busy(ui: &MainWindow) -> bool {
-    let Some(reason) = crate::gui::export_run::busy_refusal(ui) else {
-        return false;
-    };
-    let model = ui.global::<TiltVideoExportModel>();
-    model.set_has_error(true);
-    model.set_status_message(reason.into());
-    crate::gui::show_toast(ui, reason, "info");
-    true
-}
-
-/// [`handle_start_video_export`]'s tail, once the export folder and the finished stone are
-/// known: builds the request and starts the background render, or reports why it could
-/// not.
-fn start_video_run(
-    ui: &MainWindow,
-    render_ctx: Arc<Mutex<RenderContext>>,
-    settings_store: &Arc<SettingsPersister>,
-    current_run: &CurrentExportRun,
-    axis_index: i32,
-    export_dir: &std::path::Path,
-    finished: Option<&StoneGeometryBuf>,
-) {
-    let model = ui.global::<TiltVideoExportModel>();
-    if model.get_is_exporting() {
-        // A second click while the finished stone was being solved: the first one is
-        // already running.
-        return;
-    }
-    // A still export or a queue job may have started while the folder or the finished stone
-    // was being prepared.
-    if refuse_while_busy(ui) {
-        return;
-    }
-    let mut request = match build_request(
-        ui,
-        &render_ctx,
-        settings_store,
-        axis_index,
-        export_dir,
-        finished,
-    ) {
-        Ok(request) => request,
-        Err(message) => {
-            model.set_has_error(true);
-            model.set_status_message(message.into());
-            return;
+/// Shows what ffmpeg can make of the video. A question that got no answer shows nothing; it
+/// never blocks a start.
+fn show_encoder(ui: &MainWindow, answer: Result<encode::Mp4Support, Lost>) {
+    let note = match answer {
+        Ok(support) => support.note(),
+        Err(lost) => {
+            tracing::warn!("{}", lost.sentence("ffmpeg could not be looked for"));
+            ""
         }
     };
-    // "Last used": the section opens with these values next time (and the Render & Output tab
-    // lists them). The transfer only counts when this run actually sends work to the remote.
-    crate::gui::render::output_defaults::remember_tilt(
-        ui,
-        settings_store,
-        sends_to_remote(&request),
-    );
-    // `build_request` names the folder but does not touch the disk (a queued video must not
-    // create it), so the direct export finds a free name and creates the folder itself.
-    request.out_dir = template::unique_folder_path(export_dir, &request.out_name);
-    if let Err(e) = std::fs::create_dir_all(&request.out_dir) {
-        model.set_has_error(true);
-        model.set_status_message(
-            format!("Could not create {}: {e}", request.out_dir.display()).into(),
-        );
-        return;
-    }
+    ui.global::<TiltVideoExportModel>()
+        .set_encoder_note(note.into());
+}
 
-    let cancel = Arc::new(AtomicBool::new(false));
-    // Real progress (`run::run`'s own frame counter -- frames done / total,
-    // `report_progress`) and a real cancel handle -- registered only once
-    // the request itself is known good, so a request that fails to build
-    // (an unset curve) never leaves an orphaned activity behind.
-    let activity_id = ui.global::<ActivityModel>().invoke_start_external(
-        "tilt_video".into(),
-        "Tilt video export".into(),
-        true,
-    );
-    *current_run
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((activity_id, cancel.clone()));
-
-    model.set_is_exporting(true);
-    model.set_has_error(false);
-    model.set_status_message("Rendering...".into());
-    model.set_current_frame(0);
-    model.set_total_frames(i32::try_from(request.total_frames).unwrap_or(i32::MAX));
-    model.set_progress(0.0);
-    model.set_eta_text(String::new().into());
-
-    // Pauses the live viewport for the WHOLE video, matching the still-image
-    // export's own `export_active_count` increment in `gui::render::render_export::
-    // wiring::finish_start_export` -- `run::spawn`'s every exit path (completion,
-    // cancel, error, caught panic) decrements this exactly once, mirroring
-    // `finish_export_queue`'s single decrement point. Not under Remote only: that run
-    // traces nothing here, so the viewport keeps working (`run::pauses_viewport`).
-    let pausing = run::pauses_viewport(&request);
-    if pausing {
-        RenderContext::lock(&render_ctx).export_active_count += 1;
-    }
-    // The header indicator says so while the viewport is held still.
-    ui.global::<ExportRunModel>().set_live_view_paused(pausing);
-    run::spawn(ui.as_weak(), render_ctx, request, cancel, activity_id);
+/// Wires what the section asks about its resolution.
+fn setup_resolution_callbacks(ui: &MainWindow) {
+    let model = ui.global::<TiltVideoExportModel>();
+    // The single source of truth for "which `resolution_preset` index means Custom" --
+    // the custom-size fields of `performance_graph/tilt_video_export_section.slint` read this
+    // instead of hard-coding the preset table's length a second time.
+    model.on_custom_resolution_index(|| params::CUSTOM_RESOLUTION_INDEX);
+    model.on_video_size_note(|preset, width, height| {
+        let (width, height) = params::resolve_resolution(preset, width, height);
+        params::size_note(width, height).into()
+    });
 }
 
 /// The queue's "Add to Queue" entry for a tilt video: resolves the export folder and the
-/// finished stone like [`handle_start_video_export`], then builds the request with
+/// finished stone like [`direct::handle_start_video_export`], then builds the request with
 /// [`build_request`] and hands it to `on_ready` without starting or creating anything.
 ///
 /// `on_ready` gets `Ok(Some(request))` (its `out_dir` is only the candidate folder),
@@ -417,6 +322,11 @@ pub(in crate::gui) fn prepare_queued_video(
     axis_index: i32,
     on_ready: impl FnOnce(&MainWindow, Result<Option<run::VideoExportRequest>, String>) + 'static,
 ) {
+    // Before the folder is asked: a text that is no step makes no video.
+    if let Some(reason) = step_refusal(ui) {
+        on_ready(ui, Err(reason));
+        return;
+    }
     let render_ctx = Arc::clone(render_ctx);
     let settings_store = Arc::clone(settings_store);
     let settings_store_dir = Arc::clone(&settings_store);
@@ -425,6 +335,9 @@ pub(in crate::gui) fn prepare_queued_video(
             on_ready(ui, Ok(None));
             return;
         };
+        if !crate::gui::editor::drain_pending_edits(ui) {
+            return;
+        }
         let render_ctx_later = Arc::clone(&render_ctx);
         crate::gui::editor::finished_stone_then(
             ui,
@@ -454,7 +367,10 @@ pub(in crate::gui) fn prepare_queued_video(
                     }
                     on_ready(ui, request.map(Some));
                 }
-                Err(withheld) => on_ready(ui, Err(withheld.export_message())),
+                Err(withheld) => on_ready(
+                    ui,
+                    Err(withheld.message(crate::gui::editor::Refused::AddToQueue)),
+                ),
             },
         );
     });
@@ -484,23 +400,26 @@ const fn sends_to_remote(request: &run::VideoExportRequest) -> bool {
 fn metric_selection(ui: &MainWindow) -> metrics::MetricSelection {
     let model = ui.global::<TiltVideoExportModel>();
     let show = model.get_show_values();
-    metrics::MetricSelection {
-        brilliance: show && model.get_metric_brilliance(),
-        windowing: show && model.get_metric_windowing(),
-        extinction: show && model.get_metric_extinction(),
-        tilt_brilliance: show && model.get_metric_tilt_brilliance(),
-        angle: show && model.get_metric_angle(),
-    }
+    let chosen = [
+        model.get_metric_brilliance(),
+        model.get_metric_windowing(),
+        model.get_metric_extinction(),
+        model.get_metric_tilt_brilliance(),
+        model.get_metric_angle(),
+    ];
+    metrics::MetricSelection::of(
+        metrics::Metric::ALL
+            .into_iter()
+            .zip(chosen)
+            .filter(|&(_, checked)| show && checked)
+            .map(|(metric, _)| metric),
+    )
 }
 
 /// Gathers and validates every `TiltVideoExportModel` setting into a fully-resolved
 /// [`run::VideoExportRequest`], or an `Err` message for whichever setting made the request
 /// unrunnable (an empty sweep or a not-yet-computed curve). The caller resolves `export_dir`
 /// (see [`resolve_export_directory_then`]), because the folder picker runs off the UI thread.
-#[expect(
-    clippy::too_many_lines,
-    reason = "one flat read of UI properties into the request"
-)]
 fn build_request(
     ui: &MainWindow,
     render_ctx: &Arc<Mutex<RenderContext>>,
@@ -509,55 +428,116 @@ fn build_request(
     export_dir: &std::path::Path,
     finished: Option<&StoneGeometryBuf>,
 ) -> Result<run::VideoExportRequest, String> {
+    let video = VideoSettings::from_model(ui, axis_index)?;
     let model = ui.global::<TiltVideoExportModel>();
-
-    let start_deg = params::clamp_angle_deg(f64::from(model.get_start_angle_deg()));
-    let end_deg = params::clamp_angle_deg(f64::from(model.get_end_angle_deg()));
-    let step_deg = params::clamp_step_deg(f64::from(model.get_step_deg()));
-    // (`start_angle_deg`/`end_angle_deg` are `int` in Slint -- `SpinBox`'s own
-    // `-90..=90` bounds already keep them in range; `clamp_angle_deg` here is
-    // defense-in-depth, not the primary guard.)
-    let axes = selected_axes(ui, axis_index);
-    let total_frames = params::pose_count(&axes, start_deg, end_deg, step_deg);
+    let total_frames = video.total_frames;
     if total_frames == 0 {
         return Err("The angle range/step must produce at least one frame.".to_string());
     }
     if total_frames > params::CONFIRM_FRAME_THRESHOLD {
         // The dialog itself already made the user confirm a run this large
-        // (`confirmed_large_run`/`needs_confirmation` in `tilt_video_export_section.slint`)
+        // (`confirmed_request`/`needs_start_confirmation` in `tilt_video_export_section.slint`)
         // -- this is just an observability breadcrumb for whoever reads the log of a
         // multi-hour run, not a second gate.
         tracing::info!("Starting a large tilt video export: {total_frames} frames");
     }
 
-    let curves = axes
+    // The rows on screen are the video's curves only when the sweep that produced them was
+    // measured for exactly the scene being exported; rows left from another design (an
+    // unmeasurable input, a sweep still running) never reach the frames.
+    if super::tilt_profile::current_measurements(ui, render_ctx, finished).is_none() {
+        return Err(
+            "The tilt curves on screen are not measured for this design yet; wait for the sweep to finish."
+                .to_string(),
+        );
+    }
+    let curves = video
+        .axes
         .iter()
         .map(|&axis| read_axis_curves(ui, axis))
         .collect::<Option<Vec<_>>>()
         .ok_or_else(|| "The tilt sweep hasn't finished computing yet.".to_string())?;
 
-    let fps = params::resolve_fps(model.get_fps_index());
-    let (width, height) = params::resolve_resolution(
-        model.get_resolution_preset(),
-        model.get_custom_width(),
-        model.get_custom_height(),
-    );
-    let engine = crate::gui::render::output_defaults::tilt_engine(ui);
-    let samples_per_pixel = engine.target_samples(samples_per_pixel_from_exponent(
-        model.get_sample_exponent_raw(),
-    ));
-    let max_bounces = params::resolve_max_bounces(model.get_selected_bounce_index());
-    let color_space = crate::gui::color_space_from_index(model.get_selected_color_space_index());
+    let engine = video.engine;
+    let scene = video_scene(ui, render_ctx, finished, engine, video.max_bounces)?;
+    // The scene capture has already released its lock, so the lock here is short.
+    let local_compute = RenderContext::lock(render_ctx).local_compute_target;
+    let remote = video_remote(ui, settings_store, engine);
 
-    // The export's own bounce cap, not the live viewport's: the same rule as the still
-    // export's `apply_export_bounce_cap` (`gui::render::render_export::queue`).
-    //
-    // The video shows the FINISHED gem whatever the Cut slider says (the tilt curves above
-    // were swept for it too): `finished` is that stone, resolved by the caller (see
-    // `gui::editor::finished_stone`).
-    //
-    // The capture is taken for the video's own engine, so the render physics follow it and not
-    // the engine the view shows.
+    let selection = metric_selection(ui);
+
+    let raw_template = model.get_filename_template();
+    let raw_template = if raw_template.is_empty() {
+        template::DEFAULT_VIDEO_TEMPLATE
+    } else {
+        raw_template.as_str()
+    };
+    let named = NamedScene::of_snapshot(&scene);
+    let distance = named_distance(raw_template, (video.width, video.height), || {
+        frames::stone_radius(&named.planes)
+    });
+    let (template_ctx, extras) = build_video_template_context(
+        &crate::gui::render::render_export::wiring::design_naming(ui, render_ctx),
+        &named,
+        &video,
+        distance,
+    );
+    let folder_name = template::resolve_folder_name(raw_template, &template_ctx, &extras);
+    // The candidate folder only: the direct export makes it unique and creates it on its own
+    // thread (`run::spawn`), the queue reserves it against its other jobs (`render_jobs`).
+    let out_dir = export_dir.join(&folder_name);
+
+    Ok(run::VideoExportRequest {
+        scene,
+        axes: video.axes,
+        start_deg: video.sweep.start_deg,
+        end_deg: video.sweep.end_deg,
+        step_deg: video.sweep.step.degrees(),
+        total_frames,
+        fps: video.fps,
+        width: video.width,
+        height: video.height,
+        samples_per_pixel: video.samples_per_pixel,
+        color_space: video.color_space,
+        out_dir,
+        out_name: folder_name,
+        selection,
+        curves,
+        keep_frames: model.get_keep_frames(),
+        remote,
+        local_compute,
+        // "Adaptive Sampling" for every frame: the samples above are its cap.
+        adaptive: crate::gui::render::output_defaults::tilt_adaptive(
+            ui,
+            engine,
+            video.samples_per_pixel,
+        ),
+        // "Path Cache" for every frame; "Keep Path Cache for This Video" persists them.
+        path_cache: crate::gui::render::output_defaults::tilt_path_cache(ui, engine),
+    })
+}
+
+/// The scene every frame of the video starts from, captured for the video's own `engine` (so
+/// the render physics follow it and not the engine the view shows) with the section's choices
+/// applied.
+///
+/// The export's own bounce cap, `max_bounces`, not the live viewport's: the same rule as the
+/// still export's `apply_export_bounce_cap` (`gui::render::render_export::queue`). The video
+/// shows the FINISHED gem whatever the Cut slider says (the tilt curves were swept for it too):
+/// `finished` is that stone, resolved by the caller (see `gui::editor::finished_stone`).
+///
+/// # Errors
+///
+/// The capture's reason, or the optical diagnostics' refusal, said before the first frame
+/// renders and not after it.
+fn video_scene(
+    ui: &MainWindow,
+    render_ctx: &Arc<Mutex<RenderContext>>,
+    finished: Option<&StoneGeometryBuf>,
+    engine: pleochroma::renderer::engine::EngineSpec,
+    max_bounces: u32,
+) -> Result<SceneSnapshot, String> {
+    let model = ui.global::<TiltVideoExportModel>();
     let mut scene = SceneSnapshot::capture_finished_for_engine(render_ctx, finished, engine)?;
     // A tilt video shows the stone as designed, whatever the Stone Pose.
     scene.clear_stone_pose();
@@ -583,18 +563,22 @@ fn build_request(
     if !scene.engine.is_ray() && ui.global::<crate::OpticalModel>().get_include_video() {
         scene.optical_diagnostics = Some(crate::bridge::optical_overlay::presentation(ui));
     }
-    // Refused here, before the first frame renders, not after it.
     if let Some(reason) = crate::bridge::optical_overlay::export::refusal(&scene) {
         return Err(reason.to_string());
     }
+    Ok(scene)
+}
 
-    // The same compute configuration the still-image export reads (see this module's doc):
-    // the app's persisted CPU/CPU+GPU/GPU setting, and the one configured remote endpoint.
-    // The scene capture above has already released its lock, so this lock is short.
-    // `compute_target` is the section's own "Compute" pill.
-    let local_compute = RenderContext::lock(render_ctx).local_compute_target;
+/// The same compute configuration the still-image export reads (see this module's doc): the one
+/// configured remote endpoint, the section's own "Transfer" choice and its "Compute" pill.
+fn video_remote(
+    ui: &MainWindow,
+    settings_store: &Arc<SettingsPersister>,
+    engine: pleochroma::renderer::engine::EngineSpec,
+) -> RemoteSelection {
+    let model = ui.global::<TiltVideoExportModel>();
     let worker = settings_store.snapshot().settings.remote_worker();
-    let remote = RemoteSelection {
+    RemoteSelection {
         compute_target: compute_target_of(
             model.get_compute_target_index(),
             crate::bridge::render_thread::remote_allowed(engine)
@@ -606,70 +590,9 @@ fn build_request(
         contribute_local: settings_store
             .snapshot()
             .settings
+            .remote_flags
             .contribute_to_final_picture,
-    };
-
-    let selection = metric_selection(ui);
-
-    let detail = ui.global::<LibraryModel>().get_current_detail();
-    let (template_ctx, extras) = build_video_template_context(
-        detail.title.as_str(),
-        detail.designer.as_str(),
-        detail.shape.as_str(),
-        detail.ri.as_str(),
-        scene.material.name.as_str(),
-        &scene,
-        VideoTemplateSettings {
-            axis_label: axes_label(&axes),
-            fps,
-            width,
-            height,
-            spp: samples_per_pixel,
-            bounces: max_bounces,
-            color_space,
-            step_deg,
-            start_deg,
-            end_deg,
-            total_frames,
-        },
-    );
-    let raw_template = model.get_filename_template();
-    let raw_template = if raw_template.is_empty() {
-        template::DEFAULT_VIDEO_TEMPLATE
-    } else {
-        raw_template.as_str()
-    };
-    let folder_name = template::resolve_folder_name(raw_template, &template_ctx, &extras);
-    // The candidate folder only: the direct export makes it unique and creates it
-    // (`start_video_run`), the queue reserves it against its other jobs (`render_jobs`).
-    let out_dir = export_dir.join(&folder_name);
-
-    Ok(run::VideoExportRequest {
-        scene,
-        axes,
-        start_deg,
-        end_deg,
-        step_deg,
-        total_frames,
-        fps,
-        width,
-        height,
-        samples_per_pixel,
-        color_space,
-        out_dir,
-        out_name: folder_name,
-        selection,
-        curves,
-        keep_frames: model.get_keep_frames(),
-        remote,
-        local_compute,
-        // "Adaptive Sampling" for every frame: the samples above are its cap.
-        adaptive: crate::gui::render::output_defaults::tilt_adaptive(ui, engine, samples_per_pixel),
-        // "Path Cache" for every frame; "Keep Path Cache for This Video" persists them.
-        path_cache: crate::gui::render::output_defaults::tilt_path_cache(ui, engine),
-        // "Beam Tracing (Faceted Stones)" for every frame.
-        beam: crate::gui::render::output_defaults::tilt_beam(ui, engine),
-    })
+    }
 }
 
 /// The engines a video uses for the section's "Compute" pill index (0 = Local only,
@@ -718,10 +641,10 @@ fn resolve_export_directory_then(
     settings_store: &Arc<SettingsPersister>,
     on_done: impl FnOnce(&MainWindow, Option<PathBuf>) + 'static,
 ) {
-    let export_model = ui.global::<ExportModel>();
-    let current = export_model.get_directory();
-    if !current.is_empty() {
-        on_done(ui, Some(PathBuf::from(current.as_str())));
+    if let Some(dir) = crate::gui::render::render_export::chosen_export_dir(
+        ui.global::<ExportModel>().get_directory().as_str(),
+    ) {
+        on_done(ui, Some(dir));
         return;
     }
     // Stored as the export folder, like a folder chosen in the still export dialog.
@@ -733,7 +656,7 @@ fn resolve_export_directory_then(
             title: Some("Choose an Export Folder".to_string()),
             filters: Vec::new(),
             default_file_name: None,
-            starting_dir: None,
+            start_at: None,
         },
         move |ui, dir| {
             if let Some(dir) = &dir {
@@ -746,57 +669,9 @@ fn resolve_export_directory_then(
     );
 }
 
-/// The samples-per-pixel count behind the dialog's log2 slider (`2^round(exponent)`).
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "the slider exponent is a small non-negative value, so 2^exponent is a positive integer far below u32::MAX"
-)]
-fn samples_per_pixel_from_exponent(exponent: f32) -> u32 {
-    exponent.round().exp2().round() as u32
-}
-
-/// Parses the dialog's step field in degrees, falling back to 1 degree, clamped.
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "f32 is the Slint property precision; the clamped step is a small degree value"
-)]
-fn parse_step_deg(raw: &str) -> f32 {
-    raw.trim()
-        .parse::<f64>()
-        .map_or(1.0, params::clamp_step_deg) as f32
-}
-
-/// The video's axes in the order it plays them, from the section's axis chips (`video_axes`,
-/// chart-axis indices in the order they were chosen): the chosen ones, or the chart's
-/// `fallback_axis` alone when none is chosen.
-pub(in crate::gui) fn selected_axes(ui: &MainWindow, fallback_axis: i32) -> Vec<usize> {
-    let axes = axis_order(ui.global::<TiltVideoExportModel>().get_video_axes().iter());
-    if axes.is_empty() {
-        vec![chart_axis(fallback_axis)]
-    } else {
-        axes
-    }
-}
-
-/// The chart's axis as an index into `PROFILE_AZIMUTHS_DEG`, clamped into it.
-fn chart_axis(axis: i32) -> usize {
-    usize::try_from(axis).map_or(0, |axis| axis.min(PROFILE_AZIMUTHS_DEG.len() - 1))
-}
-
-/// The chips' play order from `video_axes`: the valid chart-axis indices, each once (its first
-/// place counts), in the order given.
-pub(in crate::gui) fn axis_order(chosen: impl IntoIterator<Item = i32>) -> Vec<usize> {
-    let mut order: Vec<usize> = Vec::new();
-    for axis in chosen {
-        if let Ok(axis) = usize::try_from(axis)
-            && axis < PROFILE_AZIMUTHS_DEG.len()
-            && !order.contains(&axis)
-        {
-            order.push(axis);
-        }
-    }
-    order
+/// Why the step field stops a video, `None` when it holds a step.
+fn step_refusal(ui: &MainWindow) -> Option<String> {
+    model_sweep(&ui.global::<TiltVideoExportModel>()).err()
 }
 
 /// The play order after a click on `axis`'s chip, the order the chips were clicked in: an axis
@@ -842,17 +717,17 @@ fn setup_axis_order(ui: &MainWindow) {
         });
 }
 
+/// The azimuth of one chart axis in whole degrees, `"0"` for an index off the chart.
+fn axis_degrees(index: usize) -> String {
+    PROFILE_AZIMUTHS_DEG
+        .get(index)
+        .map_or_else(|| "0".to_string(), |deg| format!("{deg:.0}"))
+}
+
 /// The axes' azimuth labels for `{axis}` in the folder-name template: `"45"` for one
 /// axis, `"0+90"` for several.
 fn axes_label(axes: &[usize]) -> String {
-    let labels: Vec<String> = axes
-        .iter()
-        .map(|&index| {
-            PROFILE_AZIMUTHS_DEG
-                .get(index)
-                .map_or_else(|| "0".to_string(), |deg| format!("{deg:.0}"))
-        })
-        .collect();
+    let labels: Vec<String> = axes.iter().map(|&index| axis_degrees(index)).collect();
     if labels.is_empty() {
         "0".to_string()
     } else {
@@ -860,38 +735,10 @@ fn axes_label(axes: &[usize]) -> String {
     }
 }
 
-/// `ColorSpace`'s display label, with the same names the still export uses. A local copy.
-const fn colorspace_label(cs: ColorSpace) -> &'static str {
-    match cs {
-        ColorSpace::Srgb => "sRGB",
-        ColorSpace::DisplayP3 => "Display P3",
-        ColorSpace::Rec2020 => "Rec.2020",
-        ColorSpace::AcesCg => "ACEScg",
-    }
-}
-
-/// Plain, already-resolved settings for [`build_video_template_context`], grouped into one struct
-/// to keep that function's argument list short.
-#[derive(Debug, Clone)]
-struct VideoTemplateSettings {
-    /// `{axis}`: [`axes_label`] of the video's axes.
-    axis_label: String,
-    fps: u32,
-    width: u32,
-    height: u32,
-    spp: u32,
-    bounces: u32,
-    color_space: ColorSpace,
-    step_deg: f64,
-    start_deg: f64,
-    end_deg: f64,
-    total_frames: usize,
-}
-
 mod naming;
 use naming::{
-    build_video_template_context, live_template_context, sample_template_context,
-    sample_template_extras,
+    KeptRadius, NamedScene, build_video_template_context, live_template_context, named_distance,
+    sample_template_context, sample_template_extras,
 };
 
 #[cfg(test)]

@@ -1,6 +1,6 @@
 //! Storage for the catalogue's flat tag set (`tags`/`diagram_tag_links`).
 //!
-//! See [`Database::migrate_tag_tables`](super::Database::migrate_tag_tables)'s doc comment for the
+//! See `TAG_TABLES_SQL` in `migrations::schema` for the
 //! schema and why this is a side-table pair rather than a column on `diagram_entries`.
 
 use super::Database;
@@ -8,6 +8,24 @@ use crate::model::tag::Tag;
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::HashMap;
+
+/// The error [`Database::rename_tag`] returns when no `tags` row has the id.
+///
+/// A caller tells "that tag does not exist" from a database failure with
+/// `error.downcast_ref::<TagNotFound>()`; the message is the text of the error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TagNotFound {
+    /// The id no tag has.
+    pub tag_id: i64,
+}
+
+impl std::fmt::Display for TagNotFound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "No tag with id {}.", self.tag_id)
+    }
+}
+
+impl std::error::Error for TagNotFound {}
 
 impl Database {
     /// Every diagram entry's tag names, alphabetical within each entry, in ONE query
@@ -36,12 +54,7 @@ impl Database {
                 Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
             })
             .context("Failed to run tags-by-entry query")?;
-
-        let mut map: HashMap<i64, Vec<String>> = HashMap::new();
-        for (entry_id, name) in rows.flatten() {
-            map.entry(entry_id).or_default().push(name);
-        }
-        Ok(map)
+        Self::group_tag_rows(rows)
     }
 
     /// [`Self::tags_by_entry`] restricted to `entry_ids`: the same shape and ordering
@@ -77,24 +90,40 @@ impl Database {
                 Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
             })
             .context("Failed to run tags-for-entries query")?;
+        Self::group_tag_rows(rows)
+    }
 
+    /// The `(entry_id, name)` rows of a tag query grouped by entry, in row order. A row that
+    /// does not decode fails the call: a damaged file is reported, not shown with a tag missing.
+    fn group_tag_rows(
+        rows: impl Iterator<Item = rusqlite::Result<(i64, String)>>,
+    ) -> Result<HashMap<i64, Vec<String>>> {
         let mut map: HashMap<i64, Vec<String>> = HashMap::new();
-        for (entry_id, name) in rows.flatten() {
+        for row in rows {
+            let (entry_id, name) = row.context("Failed to read a tag row")?;
             map.entry(entry_id).or_default().push(name);
         }
         Ok(map)
     }
 
-    /// Every tag in the catalogue, alphabetical (case-insensitive, and ignoring accents on
-    /// Latin letters) -- the chip filter row's own option list.
+    /// The tags carried by at least one design, including ignored designs. They are ordered
+    /// alphabetically, ignoring case and accents on Latin letters.
     ///
     /// # Errors
     ///
     /// Returns an error if preparing or running the underlying `SELECT` fails.
-    pub fn list_tags(&self) -> Result<Vec<Tag>> {
+    pub fn tags_in_use(&self) -> Result<Vec<Tag>> {
         let mut stmt = self
             .conn
-            .prepare("SELECT id, name FROM tags ORDER BY sort_key(name) ASC, name ASC")
+            .prepare(
+                "SELECT t.id, t.name FROM tags t
+                 WHERE EXISTS (
+                     SELECT 1 FROM diagram_tag_links l
+                     JOIN diagram_entries e ON e.id = l.entry_id
+                     WHERE l.tag_id = t.id
+                 )
+                 ORDER BY sort_key(t.name) ASC, t.name ASC",
+            )
             .context("Failed to prepare tag list query")?;
         let rows = stmt
             .query_map([], |row| {
@@ -104,8 +133,8 @@ impl Database {
                 })
             })
             .context("Failed to run tag list query")?
-            .filter_map(std::result::Result::ok)
-            .collect();
+            .collect::<rusqlite::Result<Vec<Tag>>>()
+            .context("Failed to read a tag row")?;
         Ok(rows)
     }
 
@@ -133,8 +162,8 @@ impl Database {
                 })
             })
             .context("Failed to run tags-for-entry query")?
-            .filter_map(std::result::Result::ok)
-            .collect();
+            .collect::<rusqlite::Result<Vec<Tag>>>()
+            .context("Failed to read a tag row")?;
         Ok(rows)
     }
 
@@ -156,7 +185,7 @@ impl Database {
             .conn
             .unchecked_transaction()
             .context("Failed to start the add-tag transaction")?;
-        let tag = Self::add_tag_to_entry_conn(&tx, entry_id, tag_name)?;
+        let (tag, _) = Self::add_tag_to_entry_conn(&tx, entry_id, tag_name)?;
         tx.commit()
             .context("Failed to commit the add-tag transaction")?;
         Ok(tag)
@@ -166,14 +195,17 @@ impl Database {
     /// lookup, the insert and the link are one change): it opens none itself, so
     /// [`Self::save_design_with_extras`] can write the tags of an import in its own.
     ///
+    /// Returns the tag as stored and whether the link is new. `updated_at` stays, because a tag
+    /// does not change the design.
+    ///
     /// # Errors
     ///
     /// As [`Self::add_tag_to_entry`].
-    pub(super) fn add_tag_to_entry_conn(
+    pub fn add_tag_to_entry_conn(
         conn: &Connection,
         entry_id: i64,
         tag_name: &str,
-    ) -> Result<Tag> {
+    ) -> Result<(Tag, bool)> {
         let name = tag_name.trim();
         if name.is_empty() {
             anyhow::bail!("Tag name must not be blank.");
@@ -187,15 +219,41 @@ impl Database {
             conn.last_insert_rowid()
         };
 
-        conn.execute(
-            "INSERT OR IGNORE INTO diagram_tag_links (entry_id, tag_id) VALUES (?1, ?2)",
-            params![entry_id, tag_id],
-        )
-        .with_context(|| format!("Failed to link a tag to diagram entry {entry_id}"))?;
+        let linked = conn
+            .execute(
+                "INSERT OR IGNORE INTO diagram_tag_links (entry_id, tag_id) VALUES (?1, ?2)",
+                params![entry_id, tag_id],
+            )
+            .with_context(|| format!("Failed to link a tag to diagram entry {entry_id}"))?;
 
         // Re-read the stored name: an existing tag keeps its casing ("Competition" stays
         // "Competition" when "competition" is passed).
-        Self::read_tag(conn, tag_id)
+        Ok((Self::read_tag(conn, tag_id)?, linked == 1))
+    }
+
+    /// Detaches the tag named `tag_name` (trimmed, ignoring case) from `entry_id` on `conn`,
+    /// the connection or transaction of the caller. Returns whether a link was removed; an
+    /// unknown tag is `false`. The tag row stays, and so does `updated_at`, because a tag does
+    /// not change the design.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a statement fails.
+    pub fn remove_tag_from_entry_conn(
+        conn: &Connection,
+        entry_id: i64,
+        tag_name: &str,
+    ) -> Result<bool> {
+        let Some(tag_id) = Self::tag_id_folded(conn, tag_name.trim())? else {
+            return Ok(false);
+        };
+        let removed = conn
+            .execute(
+                "DELETE FROM diagram_tag_links WHERE entry_id = ?1 AND tag_id = ?2",
+                params![entry_id, tag_id],
+            )
+            .context("Failed to unlink tag from diagram entry")?;
+        Ok(removed == 1)
     }
 
     /// Renames `tag_id` to `new_name` (trimmed) on every design that carries it, and
@@ -251,9 +309,8 @@ impl Database {
         Ok(tag)
     }
 
-    /// Deletes `tag_id` and detaches it from every design. Not an error if no such tag
-    /// exists. The only way a tag leaves [`Self::list_tags`]: [`Self::remove_tag_from_entry`]
-    /// keeps the tag row.
+    /// Deletes the stored tag and detaches it from every design. A tag without links already
+    /// stays out of [`Self::tags_in_use`]. An unknown tag id is accepted.
     ///
     /// # Errors
     ///
@@ -278,7 +335,7 @@ impl Database {
         .context("Failed to look up a tag by name")
     }
 
-    /// The tag `tag_id` as stored.
+    /// The tag `tag_id` as stored; a [`TagNotFound`] error if no tag has the id.
     fn read_tag(conn: &Connection, tag_id: i64) -> Result<Tag> {
         conn.query_row(
             "SELECT id, name FROM tags WHERE id = ?1",
@@ -290,11 +347,13 @@ impl Database {
                 })
             },
         )
-        .with_context(|| format!("Failed to read tag {tag_id}"))
+        .optional()
+        .with_context(|| format!("Failed to read tag {tag_id}"))?
+        .ok_or_else(|| anyhow::Error::new(TagNotFound { tag_id }))
     }
 
-    /// Detaches `tag_id` from `entry_id`. The tag row stays even after its last attachment,
-    /// so it still appears in [`Self::list_tags`].
+    /// Detaches `tag_id` from `entry_id`. The tag keeps its id and spelling for future use.
+    /// After its last link is removed, it leaves [`Self::tags_in_use`].
     ///
     /// Not an error if the link does not exist.
     ///
@@ -328,9 +387,16 @@ mod tests {
     use super::*;
     use crate::model::entry::FacetingDiagramEntry;
 
-    fn temp_db_with_one_entry(label: &str) -> (Database, i64, std::path::PathBuf) {
-        let path = crate::db::sqlite::tests::fixtures::temp_db_path(&format!("tags_{label}"));
-        let db = Database::new(Some(path.to_str().unwrap())).unwrap();
+    use crate::db::sqlite::tests::fixtures::{TempDb, temp_db};
+
+    fn stored_tag_count(db: &Database) -> i64 {
+        db.conn
+            .query_row("SELECT COUNT(*) FROM tags", [], |row| row.get(0))
+            .unwrap()
+    }
+
+    fn temp_db_with_one_entry(label: &str) -> (TempDb, i64) {
+        let db = temp_db(&format!("tags_{label}"));
         let entry_id = db
             .save_diagram_entry(
                 &FacetingDiagramEntry {
@@ -341,12 +407,12 @@ mod tests {
                 "local-import",
             )
             .unwrap();
-        (db, entry_id, path)
+        (db, entry_id)
     }
 
     #[test]
     fn tags_for_entries_returns_only_the_requested_entries() {
-        let (db, first, path) = temp_db_with_one_entry("subset");
+        let (db, first) = temp_db_with_one_entry("subset");
         let second = db
             .save_diagram_entry(
                 &FacetingDiagramEntry {
@@ -365,30 +431,26 @@ mod tests {
         assert_eq!(map.len(), 1);
         assert_eq!(map[&first], vec!["alpha".to_string(), "Zebra".to_string()]);
         assert!(db.tags_for_entries(&[]).unwrap().is_empty());
-
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
     fn add_tag_to_entry_creates_the_tag_and_links_it() {
-        let (db, entry_id, path) = temp_db_with_one_entry("create");
+        let (db, entry_id) = temp_db_with_one_entry("create");
         let tag = db.add_tag_to_entry(entry_id, "Competition").unwrap();
         assert_eq!(tag.name, "Competition");
 
-        let all = db.list_tags().unwrap();
+        let all = db.tags_in_use().unwrap();
         assert_eq!(all.len(), 1);
         assert_eq!(all[0].name, "Competition");
 
         let on_entry = db.tags_for_entry(entry_id).unwrap();
         assert_eq!(on_entry.len(), 1);
         assert_eq!(on_entry[0].id, tag.id);
-
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
     fn add_tag_to_entry_is_case_insensitive_and_idempotent() {
-        let (db, entry_id, path) = temp_db_with_one_entry("case");
+        let (db, entry_id) = temp_db_with_one_entry("case");
         let first = db.add_tag_to_entry(entry_id, "Competition").unwrap();
         let second = db.add_tag_to_entry(entry_id, "competition").unwrap();
         assert_eq!(first.id, second.id, "must resolve to the same tag row");
@@ -397,7 +459,7 @@ mod tests {
             "the tag's original casing must survive, not the second call's"
         );
         assert_eq!(
-            db.list_tags().unwrap().len(),
+            stored_tag_count(&db),
             1,
             "must not create a second tag row"
         );
@@ -406,99 +468,127 @@ mod tests {
             1,
             "attaching the same tag twice must not duplicate the link"
         );
-
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
     fn add_tag_to_entry_rejects_a_blank_name() {
-        let (db, entry_id, path) = temp_db_with_one_entry("blank");
+        let (db, entry_id) = temp_db_with_one_entry("blank");
         assert!(db.add_tag_to_entry(entry_id, "   ").is_err());
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
     fn remove_tag_from_entry_unlinks_but_keeps_the_tag_row() {
-        let (db, entry_id, path) = temp_db_with_one_entry("remove");
+        let (db, entry_id) = temp_db_with_one_entry("remove");
         let tag = db.add_tag_to_entry(entry_id, "Draft").unwrap();
         db.remove_tag_from_entry(entry_id, tag.id).unwrap();
 
         assert_eq!(db.tags_for_entry(entry_id).unwrap(), Vec::new());
         assert_eq!(
-            db.list_tags().unwrap().len(),
+            stored_tag_count(&db),
             1,
             "the tag itself must survive its last removal"
         );
-
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
     fn tag_id_by_name_is_case_insensitive_and_none_when_missing() {
-        let (db, entry_id, path) = temp_db_with_one_entry("lookup");
+        let (db, entry_id) = temp_db_with_one_entry("lookup");
         let tag = db.add_tag_to_entry(entry_id, "Heirloom").unwrap();
         assert_eq!(db.tag_id_by_name("heirloom").unwrap(), Some(tag.id));
         assert_eq!(db.tag_id_by_name("nonexistent").unwrap(), None);
-        let _ = std::fs::remove_file(&path);
     }
 
+    /// The tag insert and the link are one transaction.
     #[test]
     fn adding_a_tag_to_a_missing_entry_fails_and_leaves_no_tag_behind() {
-        let (db, entry_id, path) = temp_db_with_one_entry("missing-entry");
+        let (db, entry_id) = temp_db_with_one_entry("missing-entry");
         assert!(db.add_tag_to_entry(entry_id + 1000, "Orphan").is_err());
-        assert!(
-            db.list_tags().unwrap().is_empty(),
+        assert_eq!(
+            stored_tag_count(&db),
+            0,
             "the tag insert must roll back with the failed link"
         );
-        let _ = std::fs::remove_file(&path);
     }
 
+    /// Uniqueness folds Unicode case, not only ASCII.
     #[test]
     fn tag_names_that_differ_only_in_non_ascii_case_are_one_tag() {
-        let (db, entry_id, path) = temp_db_with_one_entry("unicode-case");
+        let (db, entry_id) = temp_db_with_one_entry("unicode-case");
         let first = db.add_tag_to_entry(entry_id, "Élan").unwrap();
         let second = db.add_tag_to_entry(entry_id, "élan").unwrap();
         assert_eq!(first.id, second.id);
         assert_eq!(second.name, "Élan");
-        assert_eq!(db.list_tags().unwrap().len(), 1);
+        assert_eq!(stored_tag_count(&db), 1);
         assert_eq!(db.tag_id_by_name("ÉLAN").unwrap(), Some(first.id));
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
+    fn only_tags_that_a_design_carries_are_offered() {
+        let (db, first) = temp_db_with_one_entry("in-use");
+        let second = db
+            .save_diagram_entry(
+                &FacetingDiagramEntry {
+                    title: "Other".to_owned(),
+                    url: "local://tag-test-in-use-other.asc".to_owned(),
+                    design_id: String::new(),
+                },
+                "local-import",
+            )
+            .unwrap();
+        let tag = db.add_tag_to_entry(first, "keep").unwrap();
+        db.add_tag_to_entry(second, "keep").unwrap();
+        let offered = || db.tags_in_use().unwrap();
+        assert_eq!(offered().as_slice(), std::slice::from_ref(&tag));
+
+        db.remove_tag_from_entry(first, tag.id).unwrap();
+        db.set_diagram_ignored(second, true).unwrap();
+        assert_eq!(offered().as_slice(), std::slice::from_ref(&tag));
+        db.remove_tag_from_entry(second, tag.id).unwrap();
+        assert_eq!(offered(), [] as [Tag; 0]);
+        assert_eq!(stored_tag_count(&db), 1);
+
+        assert_eq!(db.add_tag_to_entry(first, "KEEP").unwrap(), tag);
+        assert_eq!(offered().as_slice(), std::slice::from_ref(&tag));
+        db.delete_diagram_entry(first).unwrap();
+        assert_eq!(offered(), [] as [Tag; 0]);
+        assert_eq!(db.tag_id_by_name("keep").unwrap(), Some(tag.id));
+    }
+
+    /// The sort is not ASCII-only.
+    #[test]
     fn tags_are_listed_ignoring_case_and_accents() {
-        let (db, entry_id, path) = temp_db_with_one_entry("accent-order");
+        let (db, entry_id) = temp_db_with_one_entry("accent-order");
         for name in ["Zircon", "Émeraude", "diamond"] {
             db.add_tag_to_entry(entry_id, name).unwrap();
         }
         let names: Vec<String> = db
-            .list_tags()
+            .tags_in_use()
             .unwrap()
             .into_iter()
             .map(|t| t.name)
             .collect();
         assert_eq!(names, ["diamond", "Émeraude", "Zircon"]);
-        let _ = std::fs::remove_file(&path);
     }
 
+    /// A mistyped tag can be deleted.
     #[test]
     fn delete_tag_removes_the_tag_and_its_links() {
-        let (db, entry_id, path) = temp_db_with_one_entry("delete");
+        let (db, entry_id) = temp_db_with_one_entry("delete");
         let tag = db.add_tag_to_entry(entry_id, "Mistyped").unwrap();
         db.delete_tag(tag.id).unwrap();
-        assert!(db.list_tags().unwrap().is_empty(), "no tag is left");
+        assert_eq!(stored_tag_count(&db), 0, "no tag is left");
         assert!(
             db.tags_for_entry(entry_id).unwrap().is_empty(),
             "the entry has no tag"
         );
         db.delete_tag(tag.id)
             .expect("deleting a tag that is gone is not an error");
-        let _ = std::fs::remove_file(&path);
     }
 
+    /// A mistyped tag can be renamed.
     #[test]
     fn rename_tag_changes_the_name_on_every_design() {
-        let (db, entry_id, path) = temp_db_with_one_entry("rename");
+        let (db, entry_id) = temp_db_with_one_entry("rename");
         let tag = db.add_tag_to_entry(entry_id, "Compeition").unwrap();
         let renamed = db.rename_tag(tag.id, "  Competition ").unwrap();
         assert_eq!(renamed.id, tag.id);
@@ -506,12 +596,12 @@ mod tests {
         assert_eq!(db.tags_for_entry(entry_id).unwrap(), vec![renamed]);
         assert!(db.rename_tag(tag.id, "   ").is_err());
         assert!(db.rename_tag(tag.id + 1000, "Anything").is_err());
-        let _ = std::fs::remove_file(&path);
     }
 
+    /// A rename onto an existing name merges the two tags.
     #[test]
     fn rename_tag_onto_an_existing_name_merges_the_two() {
-        let (db, first, path) = temp_db_with_one_entry("merge");
+        let (db, first) = temp_db_with_one_entry("merge");
         let second = db
             .save_diagram_entry(
                 &FacetingDiagramEntry {
@@ -528,15 +618,54 @@ mod tests {
 
         let merged = db.rename_tag(typo.id, "HEIRLOOM").unwrap();
         assert_eq!(merged, kept, "the existing tag keeps its own spelling");
-        assert_eq!(db.list_tags().unwrap(), vec![kept.clone()]);
+        assert_eq!(db.tags_in_use().unwrap(), vec![kept.clone()]);
+        assert_eq!(stored_tag_count(&db), 1);
         assert_eq!(db.tags_for_entry(first).unwrap(), vec![kept.clone()]);
         assert_eq!(db.tags_for_entry(second).unwrap(), vec![kept]);
-        let _ = std::fs::remove_file(&path);
+    }
+
+    /// The tag writes on a caller's transaction say whether they changed something, and leave
+    /// the revision stamp alone.
+    #[test]
+    fn tag_writes_on_a_transaction_say_whether_they_changed_something() {
+        let (db, entry_id) = temp_db_with_one_entry("conn");
+        let other = db
+            .save_diagram_entry(
+                &FacetingDiagramEntry {
+                    title: "Other".to_string(),
+                    url: "local://tag-test-conn-other.asc".to_string(),
+                    design_id: String::new(),
+                },
+                "local-import",
+            )
+            .unwrap();
+        db.add_tag_to_entry(other, "Elsewhere").unwrap();
+        let stamp = db.entry_updated_at(entry_id).unwrap();
+
+        let add = |conn: &Connection, id: i64, name: &str| {
+            Database::add_tag_to_entry_conn(conn, id, name).map(|(tag, new)| (tag.name, new))
+        };
+        assert_eq!(add(&db.conn, entry_id, "Mine").unwrap(), ("Mine".to_owned(), true));
+        assert_eq!(add(&db.conn, entry_id, "MINE").unwrap(), ("Mine".to_owned(), false));
+        {
+            let tx = db.conn.unchecked_transaction().unwrap();
+            assert!(add(&tx, entry_id, "  ").is_err());
+            assert!(add(&tx, entry_id + 1000, "Orphan").is_err());
+        }
+        assert_eq!(stored_tag_count(&db), 2, "no new tag is left behind");
+
+        let remove = |name: &str| Database::remove_tag_from_entry_conn(&db.conn, entry_id, name);
+        assert!(remove("mine").unwrap());
+        assert!(!remove("mine").unwrap());
+        assert!(!remove("Nowhere").unwrap());
+        assert!(!remove("Elsewhere").unwrap());
+        assert_eq!(db.entry_updated_at(entry_id).unwrap(), stamp);
+        assert_eq!(stored_tag_count(&db), 2, "the tag rows stay");
     }
 
     #[test]
     fn deleting_a_diagram_entry_cascades_its_tag_links() {
-        let (db, entry_id, path) = temp_db_with_one_entry("cascade");
+        let (db, entry_id) = temp_db_with_one_entry("cascade");
         db.add_tag_to_entry(entry_id, "Ephemeral").unwrap();
         db.conn
             .execute(
@@ -549,10 +678,9 @@ mod tests {
             "ON DELETE CASCADE must drop the link row with its entry"
         );
         assert_eq!(
-            db.list_tags().unwrap().len(),
+            stored_tag_count(&db),
             1,
             "the tag row itself is not entry-owned and must survive"
         );
-        let _ = std::fs::remove_file(&path);
     }
 }

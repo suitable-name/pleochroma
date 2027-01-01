@@ -1,0 +1,279 @@
+// The parts of the window (`app.slint`) that stand on their own: the work area with its dock,
+// the full-window screens with the toast and the verdict popover, and the design dialogs. The
+// layers have no `TouchArea` of their own, so clicks outside what they show pass through.
+import { Theme } from "theme.slint";
+import { KitPress } from "@pleochroma-kit/components/kit/press.slint";
+import { Toast } from "toast.slint";
+import { AppModel, GalleryModel } from "../models/app_model.slint";
+import { MainArea } from "../views/main_area.slint";
+import { DesignDock } from "../editor/design_dock.slint";
+import { DockModel } from "../editor/dock_model.slint";
+import { GuidePanel } from "guide_panel.slint";
+import { CuttingModeScreen } from "../editor/cutting_mode.slint";
+import { CuttingModeModel } from "../models/cutting_mode_model.slint";
+import { RoughPlannerScreen } from "../planner/rough_planner_screen.slint";
+import { RoughPlanModel } from "../models/rough_plan_model.slint";
+import { LibraryScreen } from "../library/library_screen.slint";
+import { LibraryModel } from "../models/library_model.slint";
+import { VerdictModel, VerdictPopover } from "verdict_badge.slint";
+import { NewDesignDialog } from "../editor/new_design_dialog.slint";
+import { DesignSettingsDialog, DesignSettingsModel } from "../editor/design_settings.slint";
+import { MaterialEditorDialog, MaterialEditorModel } from "../editor/material_editor.slint";
+import { ColorPatternDialog, ColorPatternModel } from "../editor/color_pattern.slint";
+import { RetargetDialog, RetargetModel } from "../editor/retarget_dialog.slint";
+import { MaterialReferenceModel } from "../editor/material_reference.slint";
+import { MaterialReferenceDialog } from "../editor/material_reference_dialog.slint";
+import { BaselineCompare, BaselineCompareModel } from "../editor/baseline_compare.slint";
+import { CompareDialog } from "../editor/compare_dialog.slint";
+import { CompareModel } from "../models/compare_model.slint";
+import { SweepModel } from "../editor/sweep_model.slint";
+import { SweepDialog } from "../editor/sweep_dialog.slint";
+import { ExportDialog } from "export_dialog.slint";
+import { RenderModel } from "render_model.slint";
+import { TiltModel } from "metrics_model.slint";
+import { TiltDialog } from "tilt_dialog.slint";
+
+// The main view and the design dock. `narrow`, `guide-docked` and `guide-parked` are the
+// window's.
+export component WorkArea inherits Rectangle {
+    in property <bool> narrow;
+    in property <bool> guide-docked;
+    in property <bool> guide-parked;
+
+    // Fixed minimums, and the two `narrow` branches as direct `if` children positioned with
+    // `width/height: 100%`: this wrapper's layout contribution then does not depend on which
+    // branch is mounted. The branches follow the window's width, which would otherwise feed
+    // back into itself (a binding loop).
+    min-width: 200px;
+    min-height: 160px;
+    vertical-stretch: 1;
+
+    if root.narrow: MainArea {
+        width: 100%;
+        height: 100%;
+    }
+    // The narrow window's way to the dock: a toggle over the main view, and
+    // the dock itself as a right-hand overlay with a click-away backdrop. The
+    // toggle sits at the bottom-right corner: the top-right is where the views'
+    // toolbars, timing readout and Render's Denoise / Settings buttons are.
+    if root.narrow && !DockModel.overlay-open: Rectangle {
+        x: parent.width - self.width - 10px;
+        y: parent.height - self.height - 10px;
+        width: dock-toggle-label.preferred-width + 24px;
+        height: 28px;
+        background: dock-toggle-press.has_hover ? Theme.bg-elevated : Theme.bg-card;
+        border-radius: Theme.radius-sm;
+        border-width: dock-toggle-press.held ? 2px : 1px;
+        border-color: dock-toggle-press.held ? Theme.accent-cyan-hover : Theme.border-medium;
+        accessible-role: button;
+        accessible-label: "Design";
+        accessible-description: dock-toggle-press.said;
+        accessible-action-default => { DockModel.overlay-open = true; }
+        dock-toggle-label := Text {
+            text: AppModel.is-dirty ? "Design \u{2022}" : "Design";
+            font-size: 11px;
+            font-weight: 600;
+            color: Theme.accent-cyan;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+        dock-toggle-press := KitPress {
+            hint: "Open the Design panel.";
+            pressed => {
+                // The button goes once the panel is open; the window keeps its keys.
+                if dock-toggle-press.held { AppModel.restore-focus-pulse += 1; }
+                DockModel.overlay-open = true;
+            }
+        }
+    }
+    if root.narrow && DockModel.overlay-open: Rectangle {
+        width: 100%;
+        height: 100%;
+        background: Theme.overlay-backdrop;
+        TouchArea {
+            clicked => { DockModel.overlay-open = false; }
+        }
+        DesignDock {
+            overlay: true;
+            x: parent.width - self.width;
+            y: 0;
+            width: min(DockModel.width, parent.width - 24px);
+            height: 100%;
+        }
+    }
+    if !root.narrow: HorizontalLayout {
+        width: 100%;
+        height: 100%;
+        spacing: 8px;
+        MainArea {
+            horizontal-stretch: 1;
+        }
+        // The guided walkthrough's column, where the window is wide enough to
+        // spare one; everywhere else the floating panel (`GuideOverlayLayer`).
+        // While a dialog that the lessons work in is open (`guide-parked`) the panel is
+        // drawn by `GuideOverlayLayer` above the dialog and this slot keeps the
+        // column's width, so the editor does not shift.
+        if root.guide-docked && !root.guide-parked: GuidePanel {
+            horizontal-stretch: 0;
+        }
+        if root.guide-docked && root.guide-parked: Rectangle {
+            horizontal-stretch: 0;
+            preferred-width: 260px;
+            min-width: 260px;
+            max-width: 260px;
+        }
+        DesignDock {
+            horizontal-stretch: 0;
+            preferred-width: DockModel.width;
+            min-width: DockModel.min-width;
+        }
+    }
+}
+
+// The full-window screens, the toast and the verdict popover, sized to the window.
+export component ScreenLayer inherits Rectangle {
+    // Cutting Mode: over the editor, under the toast and every dialog (a dialog opened from the
+    // menu bar must stay visible).
+    if CuttingModeModel.open: CuttingModeScreen {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+    }
+
+    // The Rough Planner: over the editor and Cutting Mode, under the design library, the toast
+    // and every dialog (a dialog opened from the menu bar must stay visible).
+    if RoughPlanModel.open: RoughPlannerScreen {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+    }
+
+    // The design library: over the editor and Cutting Mode, under the toast (import results)
+    // and every dialog (the delete confirmation).
+    if LibraryModel.open: LibraryScreen {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+    }
+
+    if AppModel.toast-visible: Toast {
+        width: min(380px, root.width - 32px);
+        x: root.width - self.width - 16px;
+        y: root.height - self.height - 44px;
+        text: AppModel.message;
+        kind: AppModel.message-kind;
+        dismiss => { AppModel.dismiss-message(); }
+    }
+
+    // The verdict badge's popover (`components/verdict_badge.slint`): below the header at the
+    // right edge, over a transparent click-away layer. Escape closes it (the window's
+    // shortcuts).
+    if VerdictModel.open && VerdictModel.level >= 0 && AppModel.has-design: Rectangle {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+        TouchArea {
+            clicked => { VerdictModel.open = false; }
+        }
+        VerdictPopover {
+            width: min(360px, root.width - 16px);
+            x: max(8px, root.width - self.width - 8px);
+            // Below the header, which is taller when it is stacked (a narrow window).
+            y: root.width < 640px ? 90px : 54px;
+            height-limit: root.height * 0.6;
+        }
+    }
+}
+
+// The dialogs about the open design and its pictures, sized to the window.
+export component DialogLayer inherits Rectangle {
+    if GalleryModel.open: NewDesignDialog {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+    }
+
+    if DesignSettingsModel.open && AppModel.has-design: DesignSettingsDialog {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+    }
+
+    // The Gem Material Editor, opened from the Stone tab's Material Menu ("New/Edit
+    // Material..."): `editor/material_editor.slint`, driven by `src/editor/material_editor`.
+    if MaterialEditorModel.open && AppModel.has-design: MaterialEditorDialog {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+    }
+
+    // The Color Pattern dialog, over the Material Editor and under the guide panel:
+    // `editor/color_pattern.slint`, driven by `src/editor/color_pattern`.
+    if ColorPatternModel.open: ColorPatternDialog {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+    }
+
+    if RetargetModel.is-open: RetargetDialog {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+    }
+
+    if MaterialReferenceModel.is-open: MaterialReferenceDialog {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+    }
+
+    if BaselineCompareModel.compare-open: BaselineCompare {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+    }
+
+    // The visual compare window (`editor/compare_dialog.slint`, driven by `src/editor/compare`).
+    // The Optimize comparison is inline in the main view area (`optimizer-inline-open`) and
+    // Retarget's compare view is embedded in its dialog (`embedded-open`): neither opens
+    // this dialog.
+    if CompareModel.is-open && !CompareModel.optimizer-inline-open && !CompareModel.embedded-open: CompareDialog {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+    }
+
+    // Edit > Angle Sweep... (`editor/sweep_dialog.slint`, driven by `src/editor/sweep`).
+    if SweepModel.dialog-open: SweepDialog {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+    }
+
+    if RenderModel.export-open: ExportDialog {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+    }
+
+    if TiltModel.open && AppModel.has-design: TiltDialog {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+    }
+}

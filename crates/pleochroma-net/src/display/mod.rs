@@ -340,7 +340,7 @@ mod tests {
         assert!(decode_rgba8(DisplayEncoding::Png, 2, 2, &[0x89, b'P', b'N', b'G']).is_err());
     }
 
-    /// Dimensions whose byte product wraps `u64` are refused, not read as zero bytes.
+    /// dimensions whose byte product wraps `u64` are refused, not read as zero bytes.
     #[test]
     fn dimensions_whose_byte_product_wraps_are_refused() {
         assert_eq!(
@@ -363,7 +363,7 @@ mod tests {
         assert_eq!(&*decoded, rgba.as_slice());
     }
 
-    /// A PNG of the right size that is RGB, 16-bit or interlaced is refused by its header,
+    /// a PNG of the right size that is RGB, 16-bit or interlaced is refused by its header,
     /// before any pixel is decoded.
     #[cfg(feature = "compression")]
     #[test]
@@ -462,7 +462,7 @@ mod tests {
         assert!(message.contains("limits"), "{message}");
     }
 
-    /// A PNG cut off inside its pixel data is a codec error, never a short buffer.
+    /// a PNG cut off inside its pixel data is a codec error, never a short buffer.
     #[cfg(feature = "compression")]
     #[test]
     fn a_png_with_a_truncated_idat_is_refused() {

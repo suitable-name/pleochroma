@@ -1,30 +1,18 @@
 //! Tests of the material resolver and its label suffix rule: the job's new material equals what
 //! the live capture gives the same stone, for every kind of material the job can change to.
 
-use super::material::{
-    MaterialChange, material_edit, material_names, resolve_job_material, with_material_suffix,
+use super::{
+    fixtures::still_of,
+    material::{self, JobMaterials, MaterialChange, material_edit},
 };
-use crate::{
-    bridge::{
-        export_thread::{ExportParams, RemoteSelection, SceneSnapshot},
-        render_thread::RenderContext,
-    },
-    gui::render_jobs::convert::{self, StillJobInputs},
-};
-use pleochroma::{
-    color::ColorSpace,
-    optics::{
-        fluorescence::{EmissionBand, Fluorescence, FluorescentEmitter},
-        materials::{AbsorptionUnit, GemMaterial},
-    },
-    renderer::engine::{EngineSpec, RayOptions, RenderEngine},
+use crate::bridge::{export_thread::SceneSnapshot, render_thread::RenderContext};
+use pleochroma::optics::{
+    fluorescence::{EmissionBand, Fluorescence, FluorescentEmitter},
+    materials::{AbsorptionUnit, GemMaterial},
 };
 use pleochroma_net::scene::material_inclusions::MaterialInclusions;
-use pleochroma_render_jobs::{RenderJobFile, job::DesignInfo};
-use std::{
-    path::Path,
-    sync::{Arc, Mutex},
-};
+use pleochroma_render_jobs::{RenderJobFile, edit::MaterialEdit};
+use std::sync::{Arc, Mutex};
 
 /// A context that shows `name`, with the default stone and no custom materials.
 fn ctx_with(name: &str) -> RenderContext {
@@ -34,52 +22,9 @@ fn ctx_with(name: &str) -> RenderContext {
     }
 }
 
-/// A queued still of the stone `ctx` shows, Ray-Traced or Path-Traced, tiny and valid.
-pub(super) fn job_for(ctx: RenderContext, ray: bool) -> RenderJobFile {
-    let engine = if ray {
-        EngineSpec {
-            engine: RenderEngine::RayTraced,
-            ray: RayOptions {
-                aa_taps: 8,
-                fire: true,
-            },
-        }
-    } else {
-        EngineSpec::default()
-    };
-    let mut scene = SceneSnapshot::capture_finished_for_engine(&Mutex::new(ctx), None, engine)
-        .expect("the material resolves");
-    scene.max_bounces = 4;
-    let remote = RemoteSelection::local_only();
-    let output = Path::new("job-test.png");
-    convert::build_still_job(
-        &StillJobInputs {
-            scene: &scene,
-            params: ExportParams {
-                engine,
-                width: 16,
-                height: 16,
-                samples_per_pixel: if ray { 8 } else { 2 },
-                max_bounces: 4,
-            },
-            color_space: ColorSpace::Srgb,
-            remote: &remote,
-            output,
-            label: "RB 57".to_string(),
-            design: DesignInfo::default(),
-            preset_label: String::new(),
-            adaptive: None,
-            path_cache: None,
-            beam: None,
-        },
-        1_791_302_580,
-    )
-    .expect("the job builds")
-}
-
 /// A queued still of the built-in `material` in the default context.
-pub(super) fn still_job(material: &str, ray: bool) -> RenderJobFile {
-    job_for(ctx_with(material), ray)
+pub(in crate::gui::render_jobs) fn still_job(material: &str, ray: bool) -> RenderJobFile {
+    still_of(ctx_with(material), ray)
 }
 
 /// The material the live capture gives the stone `ctx` shows.
@@ -117,12 +62,77 @@ fn context_with_custom(name: &str, custom: Vec<GemMaterial>) -> RenderContext {
     }
 }
 
+/// [`material::resolve_job_material`] with the materials of `ctx`.
+fn resolve_job_material(
+    ctx: &RenderContext,
+    job: &RenderJobFile,
+    name: &str,
+) -> Result<MaterialChange, String> {
+    material::resolve_job_material(&JobMaterials::of(ctx), job, name)
+}
+
+/// The material names of `ctx`.
+fn material_names(ctx: &RenderContext) -> Vec<String> {
+    JobMaterials::of(ctx).names()
+}
+
+/// The materials are a value: a worker resolves from them after the context is gone.
+#[test]
+fn a_job_material_resolves_from_the_lists_without_the_render_context() {
+    let glassy = GemMaterial::new_custom("Glassy", 1.6, 0.02, 0.0, [0.1, 0.2, 0.3]);
+    let emitters = Fluorescence::new(vec![FluorescentEmitter {
+        excitation: Vec::new(),
+        emission: vec![EmissionBand::new(694.0, 5.0, 1.0)],
+        quantum_yield: 0.5,
+    }]);
+    let ctx = RenderContext {
+        custom_material_physics: Arc::new(vec!["Glow".to_string()]),
+        custom_material_fluorescence: Arc::new(vec![(
+            "Glow".to_string(),
+            Arc::new(emitters.clone()),
+        )]),
+        ..context_with_custom("Glassy", vec![glassy, banded("Glow")])
+    };
+    let job = still_job("Quartz", false);
+    let expected = resolve_job_material(&ctx, &job, "Glassy").expect("resolves");
+    let materials = JobMaterials::of(&ctx);
+    drop(ctx);
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let resolve = |name| material::resolve_job_material(&materials, &job, name);
+                assert_eq!(resolve("Glassy"), Ok(expected));
+                assert_eq!(resolve("Glow").expect("resolves").fluorescence, emitters);
+                assert!(resolve("Sapphire").expect("resolves").fluorescence.is_empty());
+                let refused = resolve("Nowhere").expect_err("no such material");
+                assert!(refused.contains("Nowhere"), "{refused}");
+            })
+            .join()
+            .expect("the thread ends");
+    });
+}
+
 /// Applies `change` to `job` through the edit crate, which validates the result.
 fn applied(job: &RenderJobFile, change: MaterialChange) -> RenderJobFile {
     let Ok(done) = material_edit(change).apply(job) else {
         panic!("the material change must validate");
     };
     done
+}
+
+#[test]
+fn a_copy_names_its_own_material_in_the_design_record() {
+    let mut named = still_job("Quartz", false);
+    named.design.material = "Quartz".into();
+    named.design.title = "Pentalume".into();
+    for job in [named, still_job("Quartz", false)] {
+        let change = resolve_job_material(&RenderContext::default(), &job, "Sapphire")
+            .expect("resolves");
+        let copy = applied(&job, change);
+        assert_eq!(copy.design.material, "Sapphire");
+        assert_eq!(copy.scene.material.name, "Sapphire");
+        assert_eq!(copy.design.title, job.design.title);
+    }
 }
 
 #[test]
@@ -144,7 +154,7 @@ fn edge_rounding_is_kept_and_haze_is_reset() {
         stone_width_mm: 9.0,
         ..ctx_with("Quartz")
     };
-    let job = job_for(old, false);
+    let job = still_of(old, false);
     let change =
         resolve_job_material(&RenderContext::default(), &job, "Sapphire").expect("resolves");
     let expected = live_material(RenderContext {
@@ -214,12 +224,12 @@ fn the_stone_width_survives_a_change_of_absorption_unit() {
         ..ctx_with("Quartz")
     };
     let ctx = banded_at_12();
-    let from_model_unit = job_for(quartz_at_12(), false);
+    let from_model_unit = still_of(quartz_at_12(), false);
     let to_per_mm = resolve_job_material(&ctx, &from_model_unit, "Banded").expect("resolves");
     assert_eq!(to_per_mm.material.absorption_unit, AbsorptionUnit::PerMm);
     same_but_scale(&to_per_mm.material, &live_material(banded_at_12()));
 
-    let from_per_mm = job_for(banded_at_12(), false);
+    let from_per_mm = still_of(banded_at_12(), false);
     let to_model_unit = resolve_job_material(&ctx, &from_per_mm, "Quartz").expect("resolves");
     assert_eq!(
         to_model_unit.material.absorption_unit,
@@ -251,15 +261,19 @@ fn a_zoned_material_moves_its_zones_to_the_job_and_back() {
     assert_eq!(plain.format, 1);
 }
 
+/// A Ray-Traced job takes the zones of its new material (format 10) and keeps its effects as
+/// they are.
 #[test]
-fn a_ray_traced_job_gets_no_zones_and_untouched_effects() {
+fn a_ray_traced_job_takes_the_new_materials_zones() {
     let job = still_job("Quartz", true);
     let change = resolve_job_material(&RenderContext::default(), &job, "Ametrine").expect("zoned");
-    assert!(change.zoning.is_none());
-    assert!(change.material.zoning.is_none());
+    assert!(change.zoning.is_some());
+    assert!(change.material.zoning.is_none(), "the scene holds none");
     assert!(change.material_inclusions.is_none());
+    let expected_zoning = change.zoning.clone();
     let done = applied(&job, change);
-    assert!(done.zoning.is_none());
+    assert_eq!(done.zoning, expected_zoning);
+    assert_eq!(done.format, 10);
     assert_eq!(done.scene.effects, job.scene.effects);
     assert!(done.engine.is_ray());
 }
@@ -295,8 +309,13 @@ fn a_material_change_sets_the_four_material_fields_and_nothing_else() {
     let job = still_job("Quartz", false);
     let change = resolve_job_material(&RenderContext::default(), &job, "Sapphire").expect("ok");
     let edit = material_edit(change.clone());
-    assert_eq!(edit.material, Some(change.material));
-    assert_eq!(edit.zoning, Some(None));
+    assert_eq!(
+        edit.material,
+        Some(MaterialEdit {
+            material: change.material,
+            zoning: None,
+        })
+    );
     assert_eq!(edit.fluorescence, Some(Fluorescence::default()));
     assert_eq!(edit.effects_material_inclusions, None);
     assert!(edit.target.is_none() && edit.output.is_none() && edit.label.is_none());
@@ -310,22 +329,4 @@ fn the_material_list_has_the_built_ins_and_the_custom_ones() {
     let names = material_names(&ctx);
     assert!(names.iter().any(|name| name == "Glassy"));
     assert_eq!(names.len(), plain.len() + 1);
-}
-
-#[test]
-fn the_label_suffix_is_replaced_not_stacked() {
-    let known = vec!["Quartz".to_string(), "Sapphire".to_string()];
-    let suffix = |text: &str| with_material_suffix(text, "Sapphire", &known);
-    assert_eq!(suffix("RB 57"), "RB 57 \u{b7} Sapphire");
-    assert_eq!(suffix("RB 57 \u{b7} Quartz"), "RB 57 \u{b7} Sapphire");
-    assert_eq!(suffix("RB 57 \u{b7} sapphire"), "RB 57 \u{b7} Sapphire");
-    assert_eq!(suffix("RB 57 \u{b7} Sapphire"), "RB 57 \u{b7} Sapphire");
-    assert_eq!(
-        suffix("RB 57 \u{b7} Pink"),
-        "RB 57 \u{b7} Pink \u{b7} Sapphire",
-        "an unknown suffix stays"
-    );
-    assert_eq!(suffix(""), "Sapphire");
-    assert_eq!(suffix(" \u{b7} Quartz"), "Sapphire");
-    assert_eq!(suffix("Rubin \u{e9}"), "Rubin \u{e9} \u{b7} Sapphire");
 }

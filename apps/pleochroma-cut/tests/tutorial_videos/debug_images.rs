@@ -4,10 +4,14 @@
 //! (`C1`, `H1`, `W1`, `S`) that matches the step log.
 
 use image::{
-    Rgba, RgbaImage,
+    ExtendedColorType, ImageEncoder, Rgba, RgbaImage,
+    codecs::png::PngEncoder,
     imageops::{self, FilterType},
 };
-use std::{fs, path::Path};
+use std::{
+    fs::File,
+    io::{BufWriter, Write},
+};
 use uiprobe::screenshot::Shot;
 
 /// The widest picture written, in logical pixels (the video window's width).
@@ -70,13 +74,13 @@ pub struct Mark {
     pub y: f32,
 }
 
-/// Writes `shot` as a PNG at `path`, scaled to at most 1920 logical pixels wide, with `marks`
+/// Writes `shot` as a PNG to an owned file, scaled to at most 1920 logical pixels wide, with `marks`
 /// (already filtered to this window) drawn on it.
 ///
 /// # Errors
 ///
 /// A picture that cannot be built or written. The message carries no path.
-pub fn write(shot: &Shot, marks: &[Mark], path: &Path) -> Result<(), String> {
+pub fn write(shot: &Shot, marks: &[Mark], file: File) -> Result<(), String> {
     let mut bytes = Vec::with_capacity(shot.pixels().len() * 4);
     for pixel in shot.pixels() {
         bytes.extend_from_slice(&[pixel.r, pixel.g, pixel.b, 255]);
@@ -102,31 +106,35 @@ pub fn write(shot: &Shot, marks: &[Mark], path: &Path) -> Result<(), String> {
     for mark in marks {
         draw_mark(&mut image, mark, factor);
     }
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|_| "could not create the debug folder".to_owned())?;
-    }
-    image
-        .save(path)
-        .map_err(|_| "could not write a debug screenshot".to_owned())
+    write_png(
+        file,
+        image.as_raw(),
+        image.dimensions(),
+        ExtendedColorType::Rgba8,
+    )
+    .map_err(|_| "could not write a debug screenshot".to_owned())
+}
+
+pub fn write_png(
+    file: File,
+    pixels: &[u8],
+    (width, height): (u32, u32),
+    color: ExtendedColorType,
+) -> image::ImageResult<()> {
+    let mut writer = BufWriter::new(file);
+    PngEncoder::new(&mut writer).write_image(pixels, width, height, color)?;
+    writer.flush()?;
+    Ok(())
 }
 
 /// A non-negative size as whole pixels.
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "clamped to the picture sizes first"
-)]
-const fn whole(value: f32) -> u32 {
-    value.round().clamp(0.0, 65_535.0) as u32
+fn whole(value: f32) -> u32 {
+    pleochroma::cast::f32_to_u32(value.round().clamp(0.0, 65_535.0))
 }
 
 /// A coordinate as a signed pixel.
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "clamped to a range far inside i32 first"
-)]
-const fn signed(value: f32) -> i32 {
-    value.round().clamp(-100_000.0, 100_000.0) as i32
+fn signed(value: f32) -> i32 {
+    pleochroma::cast::f32_to_i32(value.round().clamp(-100_000.0, 100_000.0))
 }
 
 fn put(image: &mut RgbaImage, x: i32, y: i32, color: Rgba<u8>) {

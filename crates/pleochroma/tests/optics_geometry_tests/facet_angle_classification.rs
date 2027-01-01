@@ -213,6 +213,9 @@ fn from_database_angles_expands_n_girdle_facets_form() {
     );
 }
 
+/// The fallback comes from the unparseable-fraction rule alone (the good rows give 10
+/// planes) and equals `standard_round_brilliant()`; raising `MAX_UNPARSEABLE_FRACTION` to 1.0
+/// fails this test.
 #[test]
 fn from_database_angles_bails_out_to_srb_when_mostly_unparseable() {
     // 3 of 8 angle strings are garbage (37.5% unparseable, over the 10% bail-out
@@ -313,6 +316,8 @@ fn normal_of(plane: &pleochroma::geometry::GpuFacetPlane) -> Vec3 {
     Vec3::from(plane.normal)
 }
 
+/// A negative angle is a pavilion row read by its magnitude, whatever the
+/// facet name or notes say.
 #[test]
 fn from_database_angles_reads_a_negative_angle_as_pavilion_using_its_magnitude() {
     let theta = 41.0f32.to_radians();
@@ -353,6 +358,8 @@ fn from_database_angles_reads_a_negative_angle_as_pavilion_using_its_magnitude()
     assert_eq!(signed[0], named[0]);
 }
 
+/// A girdle row at -90 or +90 degrees lands on the girdle (offset -1,
+/// horizontal normal), eight facets a 45 degree turn apart.
 #[test]
 fn from_database_angles_puts_a_signed_girdle_row_on_the_girdle() {
     // "-90.00" and "90.00" are both girdle rows: offset -1 (the girdle at radius 1) and a
@@ -381,6 +388,25 @@ fn from_database_angles_puts_a_signed_girdle_row_on_the_girdle() {
     }
 }
 
+/// An `"N girdle facets"` text is bounded by a gear's tooth count; a huge count
+/// (scraped text) is skipped instead of allocating N indices and planes, and the largest
+/// real count (96) still expands.
+#[test]
+fn from_database_angles_bounds_the_girdle_facet_count() {
+    for index in ["4000000000 girdle facets", "401 girdle facets"] {
+        let rows = with_filler(vec![spec("G1", "90.00\u{b0}", index, "")]);
+        let planes = StandardGemCuts::from_database_angles(&rows, 96);
+        assert_eq!(planes.len(), 9, "{index}: the row must be skipped");
+    }
+    let rows = with_filler(vec![spec("G1", "90.00\u{b0}", "96 girdle facets", "")]);
+    assert_eq!(
+        StandardGemCuts::from_database_angles(&rows, 96).len(),
+        96 + 9
+    );
+}
+
+/// An angle above 90 degrees is clamped to a vertical facet for crown and
+/// pavilion rows alike.
 #[test]
 fn from_database_angles_handles_an_angle_above_90_degrees() {
     // Above 90 degrees the row is clamped to a vertical facet: the girdle offset (-1) and a
@@ -423,6 +449,8 @@ fn from_database_angles_reads_table_and_culet_from_the_facet_label() {
     assert!((culet.d + 0.88).abs() < 1e-6, "culet offset {}", culet.d);
 }
 
+/// Below 5 degrees a row is a flat at the side's offset (crown -0.32,
+/// pavilion -0.88), the pavilion side coming from the name or from the sign.
 #[test]
 fn from_database_angles_uses_flat_offsets_below_5_degrees_by_side() {
     // Crown table flat -0.32; pavilion culet flat -0.88, whether the pavilion side comes
@@ -491,6 +519,8 @@ fn from_database_angles_reads_the_remaining_markers_and_separators() {
     );
 }
 
+/// 8 good rows stay above the 4-plane floor, so only the unparseable-fraction rule
+/// can produce the round-brilliant fallback in the 2-of-10 case.
 #[test]
 fn from_database_angles_bails_out_above_ten_percent_unparseable_not_at_ten_percent() {
     let good = |i: usize| spec(&format!("{i}"), "30.00\u{b0}", "", "");

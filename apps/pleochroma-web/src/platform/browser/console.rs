@@ -1,0 +1,91 @@
+//! The browser console, the panic hook and a minimal `tracing` subscriber.
+//!
+//! The subscriber exists so the shared crates' `tracing` events (the editor's
+//! cutting-sheet warning, the solver's diagnostics) are visible in devtools rather
+//! than dropped. It records events only (no span tracking), `INFO` and above.
+
+use std::fmt::Write as _;
+
+use tracing::{
+    Event, Level, Metadata, Subscriber,
+    field::{Field, Visit},
+    span::{Attributes, Id, Record},
+};
+use wasm_bindgen::JsValue;
+
+/// `console.info`.
+pub fn info(text: &str) {
+    web_sys::console::info_1(&JsValue::from_str(text));
+}
+
+/// `console.warn`.
+pub fn warn(text: &str) {
+    web_sys::console::warn_1(&JsValue::from_str(text));
+}
+
+/// Installs the panic hook and the console subscriber. Call once, first thing.
+pub fn install() {
+    // A Rust panic otherwise surfaces as an opaque "unreachable executed" trap.
+    console_error_panic_hook::set_once();
+    // Fails only if a subscriber is already set (a second call); harmless.
+    let _ = tracing::subscriber::set_global_default(ConsoleSubscriber { max: Level::INFO });
+}
+
+/// Writes every enabled event to the console method matching its level.
+struct ConsoleSubscriber {
+    /// The most verbose level written.
+    max: Level,
+}
+
+/// Collects an event's `message` and its other fields into one line.
+struct LineVisitor(String);
+
+impl Visit for LineVisitor {
+    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+        if field.name() == "message" {
+            let _ = write!(self.0, "{value:?}");
+        } else {
+            let _ = write!(self.0, " {}={value:?}", field.name());
+        }
+    }
+
+    fn record_str(&mut self, field: &Field, value: &str) {
+        if field.name() == "message" {
+            self.0.push_str(value);
+        } else {
+            let _ = write!(self.0, " {}={value}", field.name());
+        }
+    }
+}
+
+impl Subscriber for ConsoleSubscriber {
+    fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+        *metadata.level() <= self.max
+    }
+
+    fn new_span(&self, _span: &Attributes<'_>) -> Id {
+        // Spans are not tracked; every span shares one id.
+        Id::from_u64(1)
+    }
+
+    fn record(&self, _span: &Id, _values: &Record<'_>) {}
+
+    fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
+
+    fn event(&self, event: &Event<'_>) {
+        let metadata = event.metadata();
+        let mut line = LineVisitor(format!("[{}] {}: ", metadata.level(), metadata.target()));
+        event.record(&mut line);
+        let text = JsValue::from_str(&line.0);
+        match *metadata.level() {
+            Level::ERROR => web_sys::console::error_1(&text),
+            Level::WARN => web_sys::console::warn_1(&text),
+            Level::INFO => web_sys::console::info_1(&text),
+            _ => web_sys::console::debug_1(&text),
+        }
+    }
+
+    fn enter(&self, _span: &Id) {}
+
+    fn exit(&self, _span: &Id) {}
+}

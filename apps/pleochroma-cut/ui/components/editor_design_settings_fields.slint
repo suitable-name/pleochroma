@@ -1,0 +1,205 @@
+import { LineEdit } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+import { TypedDrafts } from "../models/typed_drafts.slint";
+import { TypedField, TypedText } from "typed_field.slint";
+import { TipBox } from "tip_box.slint";
+import { TipButton } from "compact_controls.slint";
+import { KitPress } from "@pleochroma-kit/components/kit/press.slint";
+
+// A section caption of the Design sheet, in small capitals.
+export component SheetCaption inherits Text {
+    font-size: 10px;
+    font-weight: 700;
+    color: Theme.text-muted;
+    accessible-role: AccessibleRole.text;
+}
+
+// One labelled row of the sheet: the name, then the control.
+export component SheetRow inherits HorizontalLayout {
+    in property <string> label;
+    in property <length> label_width: 96px;
+    spacing: 10px;
+    Text {
+        width: root.label_width;
+        text: root.label;
+        font-size: 12px;
+        color: Theme.text-secondary;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+    @children
+}
+
+// A design text of the sheet: the name, the field, and under it why the typed text was refused.
+export component SheetTextRow inherits VerticalLayout {
+    in property <string> label;
+    in property <string> draft_id;
+    in property <string> saved;
+    in property <string> reader_label;
+    in property <string> hint;
+    in property <string> placeholder;
+    in property <bool> enabled: true;
+    in property <int> lines: 1;
+    in property <length> field_width: 0px;   // 0: the field takes the rest of the row
+    in property <string> note;               // muted words behind a field of a fixed width
+    // Asked here, because a field under `if` cannot be read from outside it.
+    property <string> problem: TypedDrafts.problem(root.draft_id, TypedDrafts.revision);
+    spacing: 2px;
+    SheetRow {
+        label: root.label;
+        if root.lines == 1: TypedField {
+            horizontal-stretch: 1;
+            max-width: root.field_width > 0px ? root.field_width : 10000px;
+            draft_id: root.draft_id;
+            saved: root.saved;
+            label: root.reader_label;
+            hint: root.hint;
+            placeholder: root.placeholder;
+            enabled: root.enabled;
+        }
+        if root.lines > 1: TypedText {
+            horizontal-stretch: 1;
+            min-height: 56px;
+            draft_id: root.draft_id;
+            saved: root.saved;
+            label: root.reader_label;
+            hint: root.hint;
+            enabled: root.enabled;
+        }
+        if root.note != "": Text {
+            horizontal-stretch: 1;
+            text: root.note;
+            font-size: 11px;
+            color: Theme.text-muted;
+            vertical-alignment: center;
+        }
+    }
+    if root.problem != "": Text {
+        text: root.problem;
+        font-size: 11px;
+        color: Theme.danger;
+        wrap: word-wrap;
+        accessible-role: AccessibleRole.text;
+    }
+}
+
+// A typed proposal: it starts with Enter or its button and never by leaving the field.
+export component ProposalField inherits HorizontalLayout {
+    in-out property <string> text;
+    in property <string> placeholder;
+    // What a screen reader says for the field.
+    in property <string> reader_label;
+    in property <string> hint;
+    in property <string> button_text;
+    in property <string> button_hint;
+    in property <bool> enabled: true;
+    callback proposed();
+    // A key of the cutter changed the text.
+    callback edited();
+
+    spacing: 6px;
+    TipBox {
+        hint: root.hint;
+        horizontal-stretch: 1;
+        LineEdit {
+            enabled: root.enabled;
+            text <=> root.text;
+            placeholder-text: root.placeholder;
+            accessible-label: root.reader_label;
+            accessible-description: root.hint;
+            accepted => { root.proposed(); }
+            edited => { root.edited(); }
+        }
+    }
+    TipButton {
+        text: root.button_text;
+        hint: root.button_hint;
+        enabled: root.enabled;
+        clicked => { root.proposed(); }
+    }
+}
+
+// A printed proportion as a toggle chip. Off, it is a chip with its name; on (a value is typed, or
+// the chip was pressed), a field for the value follows. Blanking a value and leaving the field turns
+// the chip off again; blank means not typed.
+export component PrintedChip inherits HorizontalLayout {
+    in property <string> label;
+    in property <string> draft_id;
+    in property <string> saved;
+    in property <string> reader_label;
+    in property <bool> enabled: true;
+
+    property <string> shown: TypedDrafts.text(root.draft_id, root.saved, TypedDrafts.revision);
+    property <bool> opened;     // the cutter opened the empty chip
+    property <bool> editing;    // its field has the keyboard, so it stays while its text is blank
+    property <bool> on: root.shown != "" || root.opened || root.editing;
+    property <int> focus_call;
+    function press_chip() {
+        if (root.shown != "" || !root.on) {
+            root.opened = true;
+            root.focus_call += 1;
+        } else {
+            root.opened = false;
+            root.editing = false;
+            // The field goes before it can commit by itself: a blanked figure is applied here.
+            if (root.shown != root.saved) { TypedDrafts.commit(root.draft_id, false); }
+            press.focus();    // a screen reader's press leaves the keyboard in the field that goes
+        }
+    }
+    spacing: 4px;
+    Rectangle {
+        width: chip_txt.preferred-width + 20px;
+        height: 28px;
+        border-radius: 14px;
+        background: root.on ? Theme.accent-cyan-surface : Theme.bg-input;
+        border-width: press.held ? 2px : 1px;
+        border-color: press.held ? Theme.accent-cyan-hover : (root.on ? Theme.accent-cyan : Theme.border-subtle);
+        accessible-role: AccessibleRole.checkbox;
+        accessible-label: "Printed " + root.label;
+        accessible-description: press.said;
+        accessible-checkable: true;
+        accessible-checked: root.on;
+        accessible-enabled: root.enabled;
+        accessible-action-default => {
+            if root.enabled { root.press_chip(); }
+        }
+        chip_txt := Text {
+            x: 10px;
+            height: parent.height;
+            text: root.label;
+            font-size: 11px;
+            font-weight: 600;
+            color: root.on ? Theme.accent-cyan : Theme.text-secondary;
+            vertical-alignment: center;
+        }
+        press := KitPress {
+            takes_click: true;
+            enabled: root.enabled;
+            hint: "Type this proportion as it is printed for the design. The chip is on while it has a value.";
+            pressed => { root.press_chip(); }
+        }
+    }
+    if root.on: TypedField {
+        width: 70px;
+        draft_id: root.draft_id;
+        saved: root.saved;
+        label: root.reader_label;
+        hint: "The figure as it is printed for the design. An empty field means it is not stated.";
+        placeholder: root.label;
+        enabled: root.enabled;
+        // The keyboard taken during creation runs no handler, so the flag is set here.
+        init => {
+            if (root.opened && root.shown == "") {
+                self.focus();
+                root.editing = true;
+            }
+        }
+        // For a chip that already shows its field.
+        property <int> call: root.focus_call;
+        changed call => { self.focus(); }
+        changed has_focus => {
+            root.editing = self.has_focus;
+            if (!self.has_focus && root.shown == "") { root.opened = false; }
+        }
+    }
+}

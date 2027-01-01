@@ -113,6 +113,8 @@ mod tests {
         }
     }
 
+    /// Every header word the WGSL reads is the word the packer writes, and `TS_BANDS` and
+    /// `TS_HEADER_WORDS` equal the pack constants; a one-sided index change fails.
     #[test]
     fn the_shadow_header_words_are_the_indices_the_wgsl_reads() {
         // (word, the literal that reads it, the value packed there).

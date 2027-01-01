@@ -1,14 +1,109 @@
-//! Reading length-prefixed stream-event frames off a connection with a bounded,
-//! timeout-tolerant poll, and translating a decoded [`StreamEvent`] plus its
-//! [`ApplyOutcome`] into the [`RemoteUpdate`] the GUI actually consumes.
+//! Translating a decoded `StreamEvent` and its `ApplyOutcome` into the `RemoteUpdate` the GUI
+//! consumes, and the acceptance rule of a coordinator's one full-range frame.
 
-use super::super::types::{RemoteStream, RemoteUpdate, StreamEventFrame};
+use super::super::types::{Down, FailureCause, RemoteError, RemoteUpdate};
 use pleochroma_net::{
-    client::ApplyOutcome,
-    framing::{self, MAX_CONTROL_FRAME_LEN, MAX_FRAME_LEN},
-    messages::{ErrorMsg, NetError, StreamEvent, error_codes},
+    client::{Accumulator, ApplyOutcome},
+    messages::{
+        Backend, ErrorMsg, FrameHeader, StreamConfig, StreamEvent, TransferMode, error_codes,
+    },
 };
-use std::{cell::RefCell, io::Read};
+
+/// A coordinator's aggregate delta has no per-sample intervals on the wire. Request
+/// the existing `FinalOnly` transfer so one full-range frame proves delivery without
+/// inferring intervals or trying to detect duplicates from pixel values.
+pub(super) struct CoordinatorFrame {
+    first_sample: u32,
+    samples: u32,
+    pending: Option<(FrameHeader, Vec<u8>)>,
+}
+
+impl CoordinatorFrame {
+    pub(super) fn for_render(
+        backend: &Backend,
+        config: &mut StreamConfig,
+        first_sample: u32,
+        samples: u32,
+    ) -> Option<Self> {
+        if !matches!(backend, Backend::Coordinator { .. })
+            || config.transfer_mode == TransferMode::DisplayOnly
+        {
+            return None;
+        }
+        config.transfer_mode = TransferMode::FinalOnly;
+        config.preview = None;
+        Some(Self {
+            first_sample,
+            samples,
+            pending: None,
+        })
+    }
+
+    fn accept(
+        &mut self,
+        accumulator: &mut Accumulator,
+        event: &StreamEvent,
+        payload: Option<Vec<u8>>,
+    ) -> Result<ApplyOutcome, RemoteError> {
+        if event
+            .request_id()
+            .is_some_and(|id| Some(id) != accumulator.current_request_id())
+        {
+            return Ok(ApplyOutcome::StaleDropped);
+        }
+        match event {
+            StreamEvent::Frame(header) => {
+                if self.pending.is_some()
+                    || header.first_sample != self.first_sample
+                    || header.samples != self.samples
+                {
+                    return Err(RemoteError::UnverifiedCoverage(
+                        "Coordinator sent an ambiguous or incomplete sample frame.",
+                    ));
+                }
+                self.pending = Some((*header, payload.unwrap_or_default()));
+                return Ok(ApplyOutcome::StaleDropped);
+            }
+            StreamEvent::Done(done) if !done.cancelled => {
+                let Some((header, bytes)) = self
+                    .pending
+                    .take()
+                    .filter(|_| done.stats.samples_done == self.samples)
+                else {
+                    return Err(RemoteError::UnverifiedCoverage(
+                        "Coordinator did not acknowledge a complete sample frame.",
+                    ));
+                };
+                apply_render_event(
+                    accumulator,
+                    &mut None,
+                    &StreamEvent::Frame(header),
+                    Some(bytes),
+                )?;
+            }
+            StreamEvent::Done(_) | StreamEvent::Error(_) => self.pending = None,
+            StreamEvent::Preview(_) | StreamEvent::DisplayFrame(_) | StreamEvent::FinalImage(_) => {
+                return Ok(ApplyOutcome::StaleDropped);
+            }
+            _ => {}
+        }
+        apply_render_event(accumulator, &mut None, event, payload)
+    }
+}
+
+pub(super) fn apply_render_event(
+    accumulator: &mut Accumulator,
+    coordinator: &mut Option<CoordinatorFrame>,
+    event: &StreamEvent,
+    payload: Option<Vec<u8>>,
+) -> Result<ApplyOutcome, RemoteError> {
+    if let Some(frame) = coordinator {
+        return frame.accept(accumulator, event, payload);
+    }
+    accumulator
+        .apply_owned(event, payload)
+        .map_err(|error| RemoteError::Client(error.into()))
+}
 
 /// Translates one applied [`StreamEvent`]/[`ApplyOutcome`] pair into the
 /// [`RemoteUpdate`] the GUI actually consumes -- shared by `super::one_shot::run`'s
@@ -26,10 +121,16 @@ pub(super) fn to_remote_update(
             samples_done,
         }),
         ApplyOutcome::PreviewReplaced => Some(RemoteUpdate::Preview { request_id }),
-        ApplyOutcome::Progress { samples_done } => Some(RemoteUpdate::Progress {
-            request_id,
-            samples_done,
-        }),
+        ApplyOutcome::Progress { samples_done } => {
+            let StreamEvent::Progress(p) = event else {
+                unreachable!("Progress only comes from applying a Progress event")
+            };
+            Some(RemoteUpdate::Progress {
+                request_id,
+                samples_done,
+                rows_done: p.rows_done,
+            })
+        }
         ApplyOutcome::Preparing { done, total } => Some(RemoteUpdate::Preparing {
             request_id,
             done,
@@ -77,7 +178,7 @@ pub(super) fn to_remote_update(
 const ALL_WORKERS_LOST_NOTE: &str = "All remote workers were lost";
 
 /// Translates a server `ERROR` into the terminal update the GUI acts on:
-/// `UNSUPPORTED_REQUEST` (a plain worker asked for a v14 coordinator feature) becomes
+/// `UNSUPPORTED_REQUEST` (a plain worker asked for a coordinator feature) becomes
 /// [`RemoteUpdate::Unsupported`] so callers fall back instead of failing;
 /// `ALL_WORKERS_LOST` becomes a [`RemoteUpdate::Failed`] with a clear note (the
 /// ordinary remote-failure/fallback paths then apply); anything else is `Failed` with
@@ -90,6 +191,7 @@ pub(super) fn worker_error_update(request_id: u32, error: &ErrorMsg) -> RemoteUp
         },
         error_codes::ALL_WORKERS_LOST => RemoteUpdate::Failed {
             request_id,
+            cause: FailureCause::Down(Down::NoCapacity),
             message: if error.message.is_empty() {
                 ALL_WORKERS_LOST_NOTE.to_string()
             } else {
@@ -98,92 +200,8 @@ pub(super) fn worker_error_update(request_id: u32, error: &ErrorMsg) -> RemoteUp
         },
         _ => RemoteUpdate::Failed {
             request_id,
+            cause: FailureCause::Down(Down::Request),
             message: error.message.clone(),
         },
     }
-}
-
-/// Attempts to read one length-prefixed frame from `stream`. A `WouldBlock` or `TimedOut`
-/// error from the short read timeout set here means "nothing pending yet", not a failure.
-/// The worker's `poll_for_client_message` (`apps/pleochroma-worker/src/stream_emit/emitter/
-/// polling.rs`) works the same way.
-///
-/// Once a byte has arrived, the rest of the frame (the remaining length-prefix bytes and the
-/// payload, capped at `MAX_CONTROL_FRAME_LEN`) is read under [`super::FRAME_REMAINDER_TIMEOUT`].
-/// A timeout there is a protocol error, since a frame already in flight must finish.
-fn try_read_one_frame(
-    stream: &mut RemoteStream,
-    poll_timeout: std::time::Duration,
-) -> Result<Option<Vec<u8>>, NetError> {
-    // Once a byte has arrived, `poll_stream_frame` commits to reading the rest under a
-    // bounded timeout, not `None`: a stall there is a protocol error, not "nothing new yet".
-    poll_stream_frame(
-        stream,
-        MAX_CONTROL_FRAME_LEN,
-        poll_timeout,
-        super::FRAME_REMAINDER_TIMEOUT,
-        |stream, timeout| stream.sock.set_read_timeout(timeout),
-    )
-    .map_err(NetError::Framing)
-}
-
-/// [`framing::poll_frame`] on a stream whose read timeout is set through the stream itself:
-/// `set_timeout` receives the stream and the timeout to arm. `framing::poll_frame` takes the
-/// reader and the timeout setter as two separate borrows, so both go through one
-/// [`RefCell`]; they are never active at the same time.
-///
-/// # Errors
-///
-/// As [`framing::poll_frame`].
-pub fn poll_stream_frame<S: Read>(
-    stream: &mut S,
-    max: u32,
-    poll: std::time::Duration,
-    rest: std::time::Duration,
-    mut set_timeout: impl FnMut(&mut S, Option<std::time::Duration>) -> std::io::Result<()>,
-) -> Result<Option<Vec<u8>>, framing::FramingError> {
-    /// The reader half of the shared stream.
-    struct SharedReader<'a, 'b, S>(&'a RefCell<&'b mut S>);
-
-    impl<S: Read> Read for SharedReader<'_, '_, S> {
-        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-            (**self.0.borrow_mut()).read(buf)
-        }
-    }
-
-    let shared = RefCell::new(stream);
-    framing::poll_frame(&mut SharedReader(&shared), max, poll, rest, |timeout| {
-        set_timeout(&mut **shared.borrow_mut(), timeout)
-    })
-}
-
-/// The timeout-tolerant equivalent of [`pleochroma_net::messages::read_stream_event`]:
-/// `Ok(None)` means "nothing arrived within `poll_timeout`", not an error -- lets
-/// `super::one_shot::run`'s loop interleave checking for a `RemoteCommand` between read
-/// attempts without a second thread ever touching `stream`. See the connection
-/// module's own doc comment.
-pub(super) fn try_read_stream_event(
-    stream: &mut RemoteStream,
-    poll_timeout: std::time::Duration,
-) -> Result<Option<StreamEventFrame>, NetError> {
-    let Some(header_bytes) = try_read_one_frame(stream, poll_timeout)? else {
-        return Ok(None);
-    };
-    let event: StreamEvent = postcard::from_bytes(&header_bytes)?;
-    let payload = match event.payload_len() {
-        Some(expected) => {
-            // The header already declared the payload's length: never accept more.
-            let bytes = framing::read_frame_bounded(stream, expected.min(MAX_FRAME_LEN))
-                .map_err(NetError::Framing)?;
-            if u32::try_from(bytes.len()) != Ok(expected) {
-                return Err(NetError::FramePayloadLenMismatch {
-                    declared: expected,
-                    actual: bytes.len(),
-                });
-            }
-            Some(bytes)
-        }
-        None => None,
-    };
-    Ok(Some((event, payload)))
 }

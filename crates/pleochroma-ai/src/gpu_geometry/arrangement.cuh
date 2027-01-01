@@ -39,12 +39,9 @@ extern "C" __global__ void arrangement_proof(const double *normalized,const doub
               im(component(t1.x,t1.y,t1.z,inv,x,y,z),exact(scale)),
               im(component(t2.x,t2.y,t2.z,inv,x,y,z),exact(scale))};
     if(!bounded3(point)) { atomicExch(flags+nj,1); return; }
-    // Flags only ever go from 0 to 1, so a plain (volatile) read is enough to skip
-    // an already witnessed junction; a stale 0 only repeats work. An atomic read here
-    // put every lane's every junction through the same few L2 atomic units.
-    const volatile unsigned int *witnessed=flags;
+    // Do not skip witnessed junctions. Every triple must reach its own
+    // uncertainty decision independently of the order in which flags change.
     for(int j=0;j<nj;j++) {
-        if(witnessed[j]) continue;
         const int *m=meta+6*j;
         bool possible=true;
         for(int k=m[3];k<m[4];k++) {

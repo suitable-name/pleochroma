@@ -16,6 +16,13 @@ pub(super) fn collect_warnings(
     stops: &[LmStop],
     warnings: &mut Vec<FitWarning>,
 ) {
+    record_warnings(records, warnings);
+    view_warnings(problem, fits, warnings);
+    fit_warnings(fits, stops, warnings);
+}
+
+/// Pixels dropped by the tracer, paths lost at the depth limit and coarse record compression.
+fn record_warnings(records: &ForwardRecords, warnings: &mut Vec<FitWarning>) {
     let total: usize = records
         .views
         .iter()
@@ -61,6 +68,10 @@ pub(super) fn collect_warnings(
             ),
         });
     }
+}
+
+/// Views without a usable pixel and large gains.
+fn view_warnings(problem: &Problem<'_>, fits: &[ModelFit], warnings: &mut Vec<FitWarning>) {
     for (slot, view) in problem.views.iter().enumerate() {
         if view.used_pixels == 0 {
             warnings.push(FitWarning {
@@ -84,6 +95,10 @@ pub(super) fn collect_warnings(
             }
         }
     }
+}
+
+/// Fits that did not converge, noise that was underestimated and parameters at a bound.
+fn fit_warnings(fits: &[ModelFit], stops: &[LmStop], warnings: &mut Vec<FitWarning>) {
     for (fit, stop) in fits.iter().zip(stops) {
         if !fit.converged {
             // The last stage is the one that stopped; the sum over the stages is not a cap.

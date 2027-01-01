@@ -6,14 +6,17 @@
 //! drain the shared pool into the local retry pile within seconds. This is pure bookkeeping
 //! (no sockets, no Slint), so the schedule is unit-tested here and the lane only asks it how
 //! long to wait.
+//!
+//! The tilt and RI range batches have one schedule for all their dispatchers, held by
+//! `gui::batch::remote_peer::RemotePeer`; the preview batch has one per dispatcher.
 
 use std::time::{Duration, Instant};
 
 /// Delay after the FIRST consecutive failure; doubles with each further one.
 pub const REMOTE_BACKOFF_INITIAL: Duration = Duration::from_secs(1);
 
-/// Ceiling of the doubling schedule. Only reached when [`REMOTE_SIT_OUT_AFTER`] is above 5:
-/// at 5 the delays are 1, 2, 4, 8 s, then the sit-out.
+/// Ceiling of the doubling schedule: the sixth failure in a row reaches it. With
+/// [`REMOTE_SIT_OUT_AFTER`] at 5 the lane sits out before that, after 1, 2, 4 and 8 s.
 pub const REMOTE_BACKOFF_MAX: Duration = Duration::from_secs(30);
 
 /// Consecutive failures after which the remote is treated as down rather than flaky.
@@ -34,7 +37,7 @@ pub struct RemoteBackoff {
 }
 
 /// The delay after the `failures`-th consecutive failure (1-based) for a lane that
-/// sits out from `sit_out_after` failures on. Split from [`RemoteBackoff::record_failure`]
+/// sits out from `sit_out_after` failures on. Apart from [`RemoteBackoff::record_failure`]
 /// so the cap can be tested with a threshold high enough to reach it.
 fn delay_for(failures: u32, sit_out_after: u32) -> Duration {
     if failures >= sit_out_after {
@@ -109,6 +112,21 @@ pub fn wait_unless(total: Duration, slice: Duration, should_stop: impl Fn() -> b
 mod tests {
     use super::*;
 
+    /// The manual's numbers for the pause are the constants.
+    #[test]
+    fn the_manual_names_the_numbers_of_the_pause() {
+        use pleochroma_cut_test_support::markdown::Page;
+
+        let text = Page::topic("10-remote-worker-setup#library-batches-on-the-coordinator");
+        let pause = format!(
+            "When it fails {REMOTE_SIT_OUT_AFTER} times in a row, **Local + Remote** leaves it \
+             alone for {} minutes",
+            REMOTE_SIT_OUT.as_secs() / 60
+        );
+        assert!(text.contains(&pause), "{text}");
+        assert!(!text.contains("goes to your own computer without counting"));
+    }
+
     #[test]
     fn delays_double_then_the_fifth_failure_sits_out() {
         let mut backoff = RemoteBackoff::default();
@@ -147,6 +165,22 @@ mod tests {
         );
         assert_eq!(delay_for(u32::MAX, 100), REMOTE_SIT_OUT);
         assert_eq!(delay_for(90, 100), REMOTE_BACKOFF_MAX, "no shift overflow");
+    }
+
+    #[test]
+    fn the_ceiling_is_reached_by_the_sixth_failure_and_only_above_a_threshold_of_six() {
+        assert_eq!(delay_for(5, 7), Duration::from_secs(16));
+        assert_eq!(delay_for(6, 7), REMOTE_BACKOFF_MAX);
+
+        let below: Vec<Duration> = (1..=5).map(|n| delay_for(n, 6)).collect();
+        assert_eq!(below, [1, 2, 4, 8, 16].map(Duration::from_secs));
+        assert!(below.iter().all(|&delay| delay < REMOTE_BACKOFF_MAX));
+        assert_eq!(delay_for(6, 6), REMOTE_SIT_OUT);
+
+        let shipped: Vec<Duration> = (1..REMOTE_SIT_OUT_AFTER)
+            .map(|n| delay_for(n, REMOTE_SIT_OUT_AFTER))
+            .collect();
+        assert_eq!(shipped, [1, 2, 4, 8].map(Duration::from_secs));
     }
 
     #[test]

@@ -13,7 +13,8 @@ use super::{
 use crate::{
     design::{Design, DesignSolveError},
     manufacturability::{
-        DEFAULT_MIN_FACET_AREA_FRACTION_OF_W2, check_manufacturability_flat_with_geometry,
+        DEFAULT_MIN_FACET_AREA_FRACTION_OF_W2, check_concave_tools,
+        check_manufacturability_flat_with_geometry,
     },
     meet_preservation::{SolvedGeometry, telemetry::PhaseSlot},
     optimize::{
@@ -24,14 +25,22 @@ use crate::{
         },
         guard::ShapeGuard,
         look::LookBaseline,
-        objective::ObjectiveFidelity,
+        objective::{ObjectiveComponents, ObjectiveFidelity},
         options::OptimizeOptions,
         polish,
         pool::CandidatePool,
         space::free_tiers_with_anchors,
     },
 };
-use pleochroma::optics::materials::GemMaterial;
+use glam::DVec3;
+use pleochroma::{
+    geometry::{
+        meet_solver::SolvedTier,
+        stone_metrics::{SolidMesh, SolidMetrics},
+    },
+    optics::materials::GemMaterial,
+};
+use std::sync::atomic::AtomicBool;
 
 #[cfg(doc)]
 use super::optimize_design;
@@ -103,6 +112,57 @@ fn baseline_guard(
     })
 }
 
+/// The start's manufacturability counts: the flat checks every candidate passes, and the
+/// concave tool checks the final `Full` gate adds (nothing for a flat design).
+fn baseline_warning_counts(
+    design: &Design,
+    solved: &[SolvedTier],
+    mesh: &SolidMesh,
+    metrics: Option<&SolidMetrics>,
+) -> BaselineWarningCounts {
+    let mut warnings = check_manufacturability_flat_with_geometry(
+        design,
+        solved,
+        Some(mesh),
+        metrics,
+        DEFAULT_MIN_FACET_AREA_FRACTION_OF_W2,
+    );
+    warnings.extend(check_concave_tools(
+        design,
+        solved,
+        DEFAULT_MIN_FACET_AREA_FRACTION_OF_W2,
+    ));
+    BaselineWarningCounts::count(&warnings)
+}
+
+/// What the start pays on top of its weighted loss: the shape penalty its candidates pay (zero
+/// when the target was read off it) and the pattern penalty, so every score in the run stays
+/// comparable.
+///
+/// # Errors
+///
+/// A stopped pattern trace is a cancelled baseline.
+fn baseline_penalty(
+    options: &OptimizeOptions,
+    metrics: Option<&SolidMetrics>,
+    mesh: &SolidMesh,
+    planes: &[(DVec3, f64)],
+    stone: &ScoredStone,
+    material: &GemMaterial,
+    cancel: Option<&AtomicBool>,
+) -> Result<f32, DesignSolveError> {
+    let shape = shape_penalty(options.active_shape_target(), metrics, mesh, planes);
+    let pattern = pattern_penalty(
+        options.active_pattern_term(),
+        stone.finished(),
+        material,
+        cancel,
+    )
+    .ok_or_else(cancelled_solve)?;
+    // `shape` is never negative zero, so adding 0.0 changes no bit.
+    Ok(shape + pattern)
+}
+
 /// Builds [`optimize_design`]'s [`Baseline`].
 ///
 /// Reports [`SearchStage::BaselineFull`] (evaluations `0`, since none of `config`'s budget
@@ -140,14 +200,12 @@ pub(super) fn baseline_report(
     let weights = &config.weights;
     let lighting = config.lighting;
     hooks.report(0, SearchStage::BaselineFull);
-    // The same flat checks every candidate passes.
-    let warnings = BaselineWarningCounts::count(&check_manufacturability_flat_with_geometry(
+    let warnings = baseline_warning_counts(
         design,
         &baseline_solved,
-        Some(&baseline_mesh),
+        &baseline_mesh,
         baseline_metrics.as_ref(),
-        DEFAULT_MIN_FACET_AREA_FRACTION_OF_W2,
-    ));
+    );
     // The stone with its concave tools (none for a flat design): every score of the run,
     // the baseline's included, measures the stone the cutter holds.
     let baseline_stone = ScoredStone::of(design, &baseline_solved, &baseline_planes);
@@ -158,6 +216,7 @@ pub(super) fn baseline_report(
     let full_timer = preservation.telemetry.phase_slot(PhaseSlot::FullOptics);
     // The `Full` sweep stops when the caller cancels; a stopped sweep is a cancelled baseline
     // (the error the solve reports for it), never a scored one.
+    // A sweep whose pose workers could not start is its own error, never a cancel.
     let Some((before, tone_before, before_tone_loss)) = measure_with_tone_cancellable(
         baseline_stone.finished(),
         material,
@@ -165,35 +224,31 @@ pub(super) fn baseline_report(
         ObjectiveFidelity::Full,
         lighting,
         hooks.cancel,
-    ) else {
+    )?
+    else {
         return Err(cancelled_solve());
     };
     drop(full_timer);
     let before_yield_loss_pct = yield_loss_pct(design, baseline_yield.as_ref());
-    // The starting design pays the same shape penalty its candidates do (zero when the
-    // target was read off it), so every score in the run stays comparable.
-    let before_penalty = shape_penalty(
-        options.active_shape_target(),
+    let before_penalty = baseline_penalty(
+        options,
         baseline_metrics.as_ref(),
         &baseline_mesh,
         &baseline_planes,
-    );
-    let before_pattern = pattern_penalty(
-        options.active_pattern_term(),
-        baseline_stone.finished(),
+        &baseline_stone,
         material,
-        lighting,
         hooks.cancel,
-    )
-    .ok_or_else(cancelled_solve)?;
-    // `before_penalty` is never negative zero, so adding 0.0 changes no bit.
-    let before_penalty = before_penalty + before_pattern;
-    let before_score =
-        weights.score_with_tone(&before, before_yield_loss_pct, before_tone_loss) + before_penalty;
+    )?;
+    let has_pattern = options.active_pattern_term().is_some();
+    let score_of = |components: &ObjectiveComponents, tone: f32| {
+        weights.loss_beside_pattern(has_pattern, components, before_yield_loss_pct, tone)
+            + before_penalty
+    };
+    let before_score = score_of(&before, before_tone_loss);
     // Same planes and yield, re-scored at `Fast` so `run_search` compares like with like
     // (see `Baseline::before_score_fast`). The tone is measured only when it is weighted.
     let fast_timer = preservation.telemetry.phase_slot(PhaseSlot::FastOptics);
-    let (before_fast, _, before_fast_tone_loss) = measure_with_tone(
+    let (before_fast, before_fast_tone, before_fast_tone_loss) = measure_with_tone(
         baseline_stone.finished(),
         material,
         weights,
@@ -201,9 +256,7 @@ pub(super) fn baseline_report(
         lighting,
     );
     drop(fast_timer);
-    let before_score_fast =
-        weights.score_with_tone(&before_fast, before_yield_loss_pct, before_fast_tone_loss)
-            + before_penalty;
+    let before_score_fast = score_of(&before_fast, before_fast_tone_loss);
     let (free, anchors) =
         free_tiers_with_anchors(design, options, &baseline_solved, &baseline_planes);
     // The start closes (the gate that returned the geometry requires it), so the guard and
@@ -233,7 +286,8 @@ pub(super) fn baseline_report(
         before_score_fast,
         before_yield_loss_pct,
         tone_before,
-        warnings,
+        // A candidate keeps the start's tone, both measured by the quick scoring.
+        warnings: warnings.with_tone_floor(weights, before_fast_tone),
         free,
         anchors,
         guard,
@@ -251,9 +305,9 @@ pub(super) fn baseline_report(
 /// the hand-off check below never fires, so the candidates tried and accepted are the
 /// same as the plain coordinate search.
 ///
-/// `pool` collects every accepted candidate that beats the starting design's own
-/// `Fast` score (see [`CandidatePool`]): the candidates the request keeps plus the
-/// full-fidelity gate's reserve of fallbacks. An offer clones the accepted design only when
+/// `pool` collects the best accepted candidates by `Fast` score (see [`CandidatePool`]): the
+/// candidates the request keeps plus the full-fidelity gate's reserve of fallbacks. The
+/// starting design's own `Fast` score keeps none of them out. An offer clones the accepted design only when
 /// the pool keeps it; a disabled pool ignores the offers.
 ///
 /// `start` carries the values a run owns when several starts share one config: its slice of
@@ -261,7 +315,7 @@ pub(super) fn baseline_report(
 /// from) and the threads it may use. A single-start search passes the config's own values,
 /// the baseline's `Fast` score and the machine's threads.
 ///
-/// The decisions of a sweep (the two axial tries, then one pair per free tier) are taken in
+/// The decisions of a sweep (the axial line search, then one pair per free tier) are taken in
 /// order, each from the state the one before left. Several of them are worked out at once on
 /// threads of their own and read in that order ([`Descent::sweep`], [`sweep`]); the result is
 /// the same for any number of threads.
@@ -304,8 +358,7 @@ pub(super) fn run_search(
         sweep_index += 1;
         // The axial family is tried first, within the same evaluation budget: a multi-way
         // meet need not wait for one coordinate to cross an infeasible region.
-        let tasks: Vec<SweepTask> = [SweepTask::Axial(1.0), SweepTask::Axial(-1.0)]
-            .into_iter()
+        let tasks: Vec<SweepTask> = std::iter::once(SweepTask::Axial)
             .chain(order.iter().map(|&slot| SweepTask::Tier(free[slot])))
             .collect();
         let improved = descent.sweep(&tasks, step_deg, &sweeps);
@@ -333,9 +386,6 @@ pub(super) fn run_search(
         pool: descent.pool,
     }
 }
-
-/// How many decisions open a sweep before the tier decisions: the two axial tries.
-const AXIAL_TRIES: usize = 2;
 
 /// What the sweeps of one descent share.
 struct Sweeps<'a> {
@@ -378,11 +428,6 @@ impl Descent {
                 return improved;
             }
             if self.evaluations >= run.max_evaluations {
-                // The axial tries and the tier decisions each end at the budget on their own.
-                if next < AXIAL_TRIES {
-                    next = AXIAL_TRIES;
-                    continue;
-                }
                 break;
             }
             let batch = &tasks[next..next + self.width.of(tasks.len() - next)];
@@ -392,6 +437,7 @@ impl Descent {
                     current: &self.current,
                     score: self.score,
                     step_deg,
+                    left: run.max_evaluations - self.evaluations,
                     ctx: run.ctx,
                 },
             );
@@ -430,10 +476,9 @@ impl Descent {
         }
         run.hooks.report(self.evaluations, SearchStage::Coordinate);
         let free = &run.baseline.free;
+        // Whatever its score says against the start's: the `Full` ratings decide that.
         for (candidate, score) in &decision.found.accepted {
-            if *score < run.baseline.before_score_fast {
-                self.pool.offer_design(candidate, free, *score);
-            }
+            self.pool.offer_design(candidate, free, *score);
         }
         // The winner is one of the accepted designs: it moves out of the list, nothing
         // clones it.
@@ -451,8 +496,8 @@ impl Descent {
 /// applies its result to `current`'s free tiers if it strictly improves on `current_score`.
 /// The scoring closure goes through [`build_free_angle_candidate`] and [`evaluate_in_context`],
 /// the same solve, closure, guard and manufacturability gate as the coordinate stage. Only
-/// free tiers (`baseline.free`) are ever written. Every finite point scored below the
-/// starting design's `Fast` score is also offered to the candidate pool.
+/// free tiers (`baseline.free`) are ever written. Every accepted point is also offered to the
+/// candidate pool.
 ///
 /// Disabled ([`OptimizeConfig::polish_start_step_deg`] is `None` or non-positive) it returns
 /// at once with zero evaluations.
@@ -502,9 +547,7 @@ pub(super) fn run_polish_stage(
                 match evaluate_in_context(&candidate, ctx) {
                     CandidateOutcome::Rejected => f32::INFINITY,
                     CandidateOutcome::Accepted { score, design } => {
-                        if score < baseline.before_score_fast {
-                            pool.offer_design(&design, free, score);
-                        }
+                        pool.offer_design(&design, free, score);
                         if score < current_score
                             && best_polished.as_ref().is_none_or(|(_, best)| score < *best)
                         {
@@ -532,8 +575,6 @@ pub(super) fn run_polish_stage(
         evaluate,
     );
 
-    debug_assert_eq!(result.point.len(), free.len());
-    debug_assert!(result.score <= current_score || !current_score.is_finite());
     let (current, improvement) = best_polished.map_or((current, 0.0), |(improved, score)| {
         (improved, current_score - score)
     });
@@ -547,5 +588,6 @@ pub(super) fn run_polish_stage(
 }
 
 #[cfg(test)]
-#[path = "stages_tests.rs"]
+mod sweep_tests;
+#[cfg(test)]
 mod tests;

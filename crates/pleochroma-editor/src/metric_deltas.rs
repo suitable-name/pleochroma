@@ -11,12 +11,10 @@
 //!
 //! # Noise thresholds
 //!
-//! Two stones are never measured to the last digit: the table-up figures come from an
-//! 18 x 18 grid of rays, of which a disc of 180 cells is used, so one grid cell is
-//! worth about 0.56 of a point. A change in the last few cells (a facet edge sliding across
-//! a ray) is not something a cutter can see, so a figure that moved by less than its
+//! Two stones are never measured to the last digit. A small change (a facet edge sliding
+//! across a ray) is not something a cutter can see, so a figure that moved by no more than its
 //! threshold reads "about the same" instead of being reported as a gain or a loss. The
-//! thresholds are named constants below, each with the reason for its size.
+//! thresholds are the noise bands of [`crate::figure_change`].
 //!
 //! A frosted stone is noisier still: its figures are a sampled estimate, repeatable for the same
 //! design but moving a little with every tiny angle change (Fire and Scintillation most). The
@@ -24,383 +22,56 @@
 //! comparison can read a small real change as "about the same" or a small noise as a change.
 //!
 //! The measuring functions ([`measure_table_up`], [`measure_tilt_average`]) are plain
-//! calls into `pleochroma::color::metrics`; they hold no state and no thread, so the
-//! desktop runs them on its own worker threads.
+//! calls into `pleochroma::color::metrics`; they hold no state. The tilt sweep runs on
+//! the core's scoped worker threads (an inline loop on wasm), so a front end calls them
+//! off its UI thread.
 
-use crate::{explore_view::figures::NOISE_PATTERN_POINTS, sweep::TiltAverages};
-use pleochroma::{
-    color::metrics::{
-        AsetAreaShares, AxisProfile, FinishedStone, GemOpticalMetrics, PatternFigures,
-        SweepProgress, TILT_ANGLES_DEG, evaluate_all_axes_profiles_stepped_finished_threaded,
-        evaluate_gem_optical_metrics_finished,
+use crate::{
+    figure_change::{
+        ASET_NOISE_POINTS, BRILLIANCE_NOISE_POINTS, CONTRAST_NOISE_POINTS, EXTINCTION_NOISE_POINTS,
+        FIRE_NOISE_FLOOR, FIRE_NOISE_RELATIVE, PATTERN_NOISE_POINTS, SCINTILLATION_NOISE_POINTS,
+        TILT_NOISE_POINTS, WINDOWING_NOISE_POINTS, signed,
     },
-    geometry::{GpuFacetPlane, StoneGeometry},
-    optics::{materials::GemMaterial, raytracer::EnvironmentSource},
+    figure_limits::REFLECTION_GONE_PCT,
+    live_deltas::DeltaFigure,
+    sweep::TiltAverages,
+    words::lower_first,
 };
-use std::f32::consts::FRAC_PI_2;
+use pleochroma::{
+    cast::f64_to_f32,
+    color::metrics::{AsetAreaShares, PatternFigures},
+};
 
-/// Brilliance changes under this many percentage points read "about the same".
-///
-/// Two points is about five grid cells of the table-up measurement: more than the cells
-/// that flip when a facet edge slides, and less than a change a cutter can see in the
-/// stone.
-pub const BRILLIANCE_NOISE_POINTS: f32 = 2.0;
+mod measure;
 
-/// Windowing changes under this many percentage points read "about the same".
-///
-/// Sized like [`BRILLIANCE_NOISE_POINTS`]: windowing is counted over the same grid.
-pub const WINDOWING_NOISE_POINTS: f32 = 2.0;
-
-/// Extinction changes under this many percentage points read "about the same".
-///
-/// Sized like [`BRILLIANCE_NOISE_POINTS`]: extinction is the share of rays that are
-/// neither returned nor leaked, counted over the same grid.
-pub const EXTINCTION_NOISE_POINTS: f32 = 2.0;
-
-/// Scintillation changes under this many percentage points read "about the same".
-///
-/// Scintillation is a contrast figure (how unevenly the grid cells return light, blended
-/// with how much they flicker when the stone is turned a few degrees). It moves more than
-/// the plain shares above for the same small change in the cut, so its threshold is a
-/// point higher.
-pub const SCINTILLATION_NOISE_POINTS: f32 = 3.0;
-
-/// Contrast changes under this many points (on its 0 to 100 scale) read "about the same".
-///
-/// One grid spot flipping from bright to blue moves at most four of the roughly 328
-/// neighbouring pairs, about 1.2 points of Contrast. Four points allow about three and a
-/// half such spots, the same slack the shares above have in cells.
-pub const CONTRAST_NOISE_POINTS: f32 = 4.0;
-
-/// A zone share (Red, Green, Blue or Dark) that moved by no more than this many percentage
-/// points is left out of [`aset_change_text`].
-///
-/// One grid cell is worth about 0.56 of a point of a share, so two points allow about
-/// three and a half cells, the same slack Brilliance has.
-pub const ASET_NOISE_POINTS: f32 = 2.0;
-
-/// Fire changes under this share of the "before" figure read "about the same".
-///
-/// Fire is an index on a display scale (`pleochroma::color::metrics`), not a percentage, so its
-/// threshold is relative: 5 % of the "before" figure.
-pub const FIRE_NOISE_RELATIVE: f32 = 0.05;
-
-/// Fire changes under this many index points read "about the same", whatever the
-/// relative threshold says.
-///
-/// The fire index never drops below 0.1, and a stone with almost no fire would otherwise
-/// report a jump from 0.1 to 0.3 as "three times the fire". Half an index point is a
-/// small step on the fire scale.
-pub const FIRE_NOISE_FLOOR: f32 = 0.5;
-
-/// Changes of a tilt average under this many percentage points read "about the same".
-///
-/// A tilt average is the mean of at least 124 poses (four axes, 31 tilts each at the narrowest
-/// offered range of 15 degrees; 724 at the default), so the grid jitter of single poses
-/// largely cancels out. One point is already a difference worth naming.
-pub const TILT_NOISE_POINTS: f32 = 1.0;
-
-/// Changes of the yield under this many percentage points read "about the same".
-///
-/// The yield is the carved stone's volume over the rough's: a ratio of two volumes, not a
-/// count over the ray grid, so the cell jitter behind the thresholds above does not touch
-/// it. What does move it between two evaluations of the same design is float noise in the
-/// carved volume, which is far below a tenth of a point; 0.1 points leaves room for that and
-/// still reads as nothing a cutter would weigh against a change in the cut.
-pub const YIELD_NOISE_POINTS: f64 = 0.1;
+pub use measure::{
+    DEFAULT_DISPLAY_TILT_WINDOW_DEG, DISPLAY_TILT_WINDOW_CHOICES_DEG, any_axis_profile_measured,
+    average_axis_profiles, average_axis_profiles_within, display_tilt_window_caption,
+    display_tilt_window_plain, measure_table_up, measure_table_up_finished, measure_table_up_geom,
+    measure_tilt_average, measure_tilt_average_finished, measure_tilt_average_geom,
+    measure_tilt_average_within_finished, measure_tilt_profiles_finished,
+    normalize_display_tilt_window_deg, tilt_angles_within, tilt_sentence_lead,
+};
 
 /// The subject of the sentences in the compare window: the "after" side.
 pub const DEFAULT_SUBJECT: &str = "The after design";
-
-/// The camera pitch of the table-up measurement: looking straight down on the table.
-const TABLE_UP_PITCH_RAD: f32 = FRAC_PI_2;
 
 /// The table-up figures of one stone.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct OpticalFigures {
     /// Share of the light returned to the eye, percent (higher is better).
     pub brilliance_pct: f32,
-    /// Share of the light that leaks out through the pavilion, percent (lower is better).
+    /// Share of the face that is a window, percent (lower is better).
     pub windowing_pct: f32,
-    /// Share of the light that is trapped or lost, percent (lower is better).
+    /// Share of the face that reads dark and is no window, percent (lower is better).
     pub extinction_pct: f32,
-    /// The fire index (higher is more fire).
+    /// Fire, percent of the light that falls on the face (higher is more fire).
     pub fire_index: f32,
     /// Scintillation, percent (higher is more sparkle).
     pub scintillation_pct: f32,
     /// The zone shares (ASET-style) and Contrast; `None` when the stone was not traced for
     /// them.
     pub aset: Option<AsetAreaShares>,
-}
-
-/// A figure that was traced keeps its value; one that was not (the placeholder of a stone
-/// with no geometry, the neutral fire and scintillation of a Fire-less pass) becomes NaN, the
-/// "no value" that [`judge`] and the tables leave out.
-impl From<GemOpticalMetrics> for OpticalFigures {
-    fn from(metrics: GemOpticalMetrics) -> Self {
-        let traced = |value: f32, measured: bool| if measured { value } else { f32::NAN };
-        Self {
-            brilliance_pct: traced(metrics.brilliance_pct, metrics.measured),
-            windowing_pct: traced(metrics.windowing_pct, metrics.measured),
-            extinction_pct: traced(metrics.extinction_pct, metrics.measured),
-            fire_index: traced(
-                metrics.fire_index,
-                metrics.measured && metrics.fire_and_scintillation_measured,
-            ),
-            scintillation_pct: traced(
-                metrics.scintillation_pct,
-                metrics.measured && metrics.fire_and_scintillation_measured,
-            ),
-            aset: metrics.aset,
-        }
-    }
-}
-
-/// Measures `planes` in `material` under `environment`, looking straight down on the table.
-#[must_use]
-pub fn measure_table_up(
-    planes: &[GpuFacetPlane],
-    material: &GemMaterial,
-    environment: EnvironmentSource<'_>,
-) -> OpticalFigures {
-    measure_table_up_geom(StoneGeometry::planes_only(planes), material, environment)
-}
-
-/// [`measure_table_up`] for a stone that may carry concave tools (grooves, dimples).
-///
-/// With no tools this is bit-identical to [`measure_table_up`], which calls it. Every facet
-/// is polished here; [`measure_table_up_finished`] takes the facet finishes too.
-#[must_use]
-pub fn measure_table_up_geom(
-    geom: StoneGeometry<'_>,
-    material: &GemMaterial,
-    environment: EnvironmentSource<'_>,
-) -> OpticalFigures {
-    measure_table_up_finished(FinishedStone::polished(geom), material, environment)
-}
-
-/// [`measure_table_up_geom`] for a stone with facet finishes (frosted facets, a frosted
-/// girdle).
-///
-/// A frosted facet scatters the traced light the way the render does, so a frosted stone's
-/// figures differ from its polished ones. Without a frosted facet in `stone.finishes` this is
-/// [`measure_table_up_geom`], bit for bit.
-#[must_use]
-pub fn measure_table_up_finished(
-    stone: FinishedStone<'_>,
-    material: &GemMaterial,
-    environment: EnvironmentSource<'_>,
-) -> OpticalFigures {
-    evaluate_gem_optical_metrics_finished(stone, material, 0.0, TABLE_UP_PITCH_RAD, environment)
-        .into()
-}
-
-/// The tilt performance of `planes` averaged over the four axes and 181 angles, or `None`
-/// when `step` stopped the sweep.
-///
-/// `step` is called before each of the 724 evaluations and stops the sweep by answering `false`.
-#[must_use]
-pub fn measure_tilt_average(
-    planes: &[GpuFacetPlane],
-    material: &GemMaterial,
-    environment: EnvironmentSource<'_>,
-    step: &mut dyn FnMut(SweepProgress) -> bool,
-) -> Option<TiltAverages> {
-    measure_tilt_average_geom(
-        StoneGeometry::planes_only(planes),
-        material,
-        environment,
-        step,
-    )
-}
-
-/// [`measure_tilt_average`] for a stone that may carry concave tools.
-///
-/// With no tools this is bit-identical to [`measure_tilt_average`], which calls it. Every
-/// facet is polished here; [`measure_tilt_average_finished`] takes the facet finishes too.
-#[must_use]
-pub fn measure_tilt_average_geom(
-    geom: StoneGeometry<'_>,
-    material: &GemMaterial,
-    environment: EnvironmentSource<'_>,
-    step: &mut dyn FnMut(SweepProgress) -> bool,
-) -> Option<TiltAverages> {
-    measure_tilt_average_finished(FinishedStone::polished(geom), material, environment, step)
-}
-
-/// [`measure_tilt_average_geom`] for a stone with facet finishes.
-///
-/// A frosted facet scatters the traced light, so the tilt curves of a frosted stone differ
-/// from its polished ones. Without a frosted facet in `stone.finishes` this is
-/// [`measure_tilt_average_geom`], bit for bit.
-#[must_use]
-pub fn measure_tilt_average_finished(
-    stone: FinishedStone<'_>,
-    material: &GemMaterial,
-    environment: EnvironmentSource<'_>,
-    step: &mut dyn FnMut(SweepProgress) -> bool,
-) -> Option<TiltAverages> {
-    evaluate_all_axes_profiles_stepped_finished_threaded(stone, material, environment, None, step)
-        .map(|axes| average_axis_profiles(&axes))
-}
-
-/// The range of the displayed tilt average when the user chose nothing: every tilt.
-pub const DEFAULT_DISPLAY_TILT_WINDOW_DEG: u8 = 90;
-
-/// The ranges the preference and the command line offer, in degrees from table up.
-pub const DISPLAY_TILT_WINDOW_CHOICES_DEG: [u8; 6] = [15, 20, 30, 45, 60, 90];
-
-/// `raw` when it is one of the choices, else 90.
-///
-/// The one rule a loaded, hand-edited, dialog-chosen or command-line value passes through.
-#[must_use]
-pub fn normalize_display_tilt_window_deg(raw: i64) -> u8 {
-    DISPLAY_TILT_WINDOW_CHOICES_DEG
-        .iter()
-        .copied()
-        .find(|choice| i64::from(*choice) == raw)
-        .unwrap_or(DEFAULT_DISPLAY_TILT_WINDOW_DEG)
-}
-
-/// "to ±90°": the words after "Tilt average " in a caption.
-#[must_use]
-pub fn display_tilt_window_caption(window_deg: u8) -> String {
-    format!("to \u{b1}{window_deg}\u{b0}")
-}
-
-/// "to 90°": the words inside a sentence ("tilted up to 90° each way").
-#[must_use]
-pub fn display_tilt_window_plain(window_deg: u8) -> String {
-    format!("to {window_deg}\u{b0}")
-}
-
-/// The tilts kept on one axis for a window of `window_deg` each way: 181 at 90, 61 at 30.
-#[must_use]
-pub const fn tilt_angles_within(window_deg: u8) -> u16 {
-    2 * window_deg as u16 + 1
-}
-
-/// How the sentence about the tilt averages begins: "Averaged over all tilts" at 90 and
-/// "Averaged over tilts up to 30°" below it.
-#[must_use]
-pub fn tilt_sentence_lead(window_deg: u8) -> String {
-    if window_deg >= DEFAULT_DISPLAY_TILT_WINDOW_DEG {
-        "Averaged over all tilts".to_owned()
-    } else {
-        format!("Averaged over tilts up to {window_deg}\u{b0}")
-    }
-}
-
-/// The four 181-point axis profiles of `stone`, or `None` when `step` stopped the sweep.
-///
-/// The caller keeps them and averages them again with [`average_axis_profiles_within`]
-/// whenever the displayed range changes, so a change never traces a pose again.
-#[must_use]
-pub fn measure_tilt_profiles_finished(
-    stone: FinishedStone<'_>,
-    material: &GemMaterial,
-    environment: EnvironmentSource<'_>,
-    step: &mut dyn FnMut(SweepProgress) -> bool,
-) -> Option<Vec<AxisProfile>> {
-    evaluate_all_axes_profiles_stepped_finished_threaded(stone, material, environment, None, step)
-}
-
-/// [`measure_tilt_average_finished`] over the tilts up to `max_tilt_deg` only.
-///
-/// The same 724 poses are traced; the mean keeps the entries with `|tilt| <= max_tilt_deg`
-/// ([`average_axis_profiles_within`]). `step` can stop the sweep by answering `false`.
-#[must_use]
-pub fn measure_tilt_average_within_finished(
-    stone: FinishedStone<'_>,
-    material: &GemMaterial,
-    environment: EnvironmentSource<'_>,
-    max_tilt_deg: f32,
-    step: &mut dyn FnMut(SweepProgress) -> bool,
-) -> Option<TiltAverages> {
-    evaluate_all_axes_profiles_stepped_finished_threaded(stone, material, environment, None, step)
-        .map(|axes| average_axis_profiles_within(&axes, max_tilt_deg))
-}
-
-/// The mean brilliance, windowing and extinction over the tilts of `axes` up to
-/// `max_tilt_deg` from table up, both ways.
-///
-/// Each axis holds 181 points, one per degree from -90 to +90 (`TILT_ANGLES_DEG`). A window of
-/// 30 degrees keeps 61 points on each of the four axes, 244 in all. No new pose is traced.
-#[must_use]
-pub fn average_axis_profiles_within(axes: &[AxisProfile], max_tilt_deg: f32) -> TiltAverages {
-    let mut brilliance = 0.0_f64;
-    let mut windowing = 0.0_f64;
-    let mut extinction = 0.0_f64;
-    let mut samples = 0_u32;
-    for axis in axes {
-        for (index, tilt) in TILT_ANGLES_DEG.iter().enumerate() {
-            if tilt.abs() <= max_tilt_deg {
-                brilliance += f64::from(axis.brilliance[index]);
-                windowing += f64::from(axis.windowing[index]);
-                extinction += f64::from(axis.extinction[index]);
-                samples += 1;
-            }
-        }
-    }
-    let samples = f64::from(samples.max(1));
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "f32 is the UI/storage precision; the averages are percentages in 0..=100"
-    )]
-    let [brilliance_pct, windowing_pct, extinction_pct] = [
-        brilliance / samples,
-        windowing / samples,
-        extinction / samples,
-    ]
-    .map(|mean| mean as f32);
-    TiltAverages {
-        brilliance_pct,
-        windowing_pct,
-        extinction_pct,
-    }
-}
-
-/// The mean brilliance, windowing and extinction over every point of `axes` (all tilts to
-/// +-90 degrees).
-///
-/// This is the score of Optimize, Angle Sweep, Retarget and Tune. The figure a person reads
-/// for a design is [`average_axis_profiles_within`] with the displayed range, which is this
-/// same mean at the default of [`DEFAULT_DISPLAY_TILT_WINDOW_DEG`].
-#[must_use]
-pub fn average_axis_profiles(axes: &[AxisProfile]) -> TiltAverages {
-    let mut brilliance = 0.0_f64;
-    let mut windowing = 0.0_f64;
-    let mut extinction = 0.0_f64;
-    let mut samples = 0_u32;
-    for axis in axes {
-        for ((b, w), e) in axis
-            .brilliance
-            .iter()
-            .zip(&axis.windowing)
-            .zip(&axis.extinction)
-        {
-            brilliance += f64::from(*b);
-            windowing += f64::from(*w);
-            extinction += f64::from(*e);
-            samples += 1;
-        }
-    }
-    let samples = f64::from(samples.max(1));
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "f32 is the UI/storage precision; the averages are percentages in 0..=100"
-    )]
-    let [brilliance_pct, windowing_pct, extinction_pct] = [
-        brilliance / samples,
-        windowing / samples,
-        extinction / samples,
-    ]
-    .map(|mean| mean as f32);
-    TiltAverages {
-        brilliance_pct,
-        windowing_pct,
-        extinction_pct,
-    }
 }
 
 /// One of the figures the sentences talk about, in the order of importance.
@@ -412,7 +83,7 @@ pub enum DeltaMetric {
     Windowing,
     /// Extinction: dark areas.
     Extinction,
-    /// Fire: the coloured flashes.
+    /// Fire: the colored flashes.
     Fire,
     /// Scintillation: the on-off sparkle.
     Scintillation,
@@ -431,6 +102,18 @@ impl DeltaMetric {
         Self::Scintillation,
         Self::Contrast,
     ];
+
+    /// The Live Deltas figure of the same name; its unit is the one the figure is shown with.
+    pub(crate) const fn figure(self) -> DeltaFigure {
+        match self {
+            Self::Brilliance => DeltaFigure::Brilliance,
+            Self::Windowing => DeltaFigure::Windowing,
+            Self::Extinction => DeltaFigure::Extinction,
+            Self::Fire => DeltaFigure::Fire,
+            Self::Scintillation => DeltaFigure::Scintillation,
+            Self::Contrast => DeltaFigure::Contrast,
+        }
+    }
 
     /// The name of the figure.
     #[must_use]
@@ -490,7 +173,7 @@ impl DeltaMetric {
 
     /// The change in percentage points under which a table-up figure reads "about the
     /// same". Fire is relative and has its own rule, see [`judge`].
-    const fn noise_points(self) -> f32 {
+    const fn noise_points(self) -> f64 {
         match self {
             Self::Brilliance => BRILLIANCE_NOISE_POINTS,
             Self::Windowing => WINDOWING_NOISE_POINTS,
@@ -524,7 +207,7 @@ impl Tone {
         }
     }
 
-    /// The number the Slint side uses for the colour: 0 same, 1 better, 2 worse.
+    /// The number the Slint side uses for the color: 0 same, 1 better, 2 worse.
     #[must_use]
     pub const fn code(self) -> i32 {
         match self {
@@ -540,30 +223,31 @@ impl Tone {
 pub struct MetricChange {
     /// The figure.
     pub metric: DeltaMetric,
-    /// After minus before: percentage points, or for fire the relative change in percent.
+    /// After minus before in the figure's own unit: points for Contrast, percentage points
+    /// for the rest.
     pub change: f32,
     /// Whether the change is better, worse or within the noise.
     pub tone: Tone,
 }
 
 /// How `metric` changed from `before` to `after`; `tilt` selects the tilt average's
-/// threshold. `None` when either figure is not a finite number.
+/// threshold, and `None` means either figure is not a finite number.
+///
+/// Fire is judged by the larger of [`FIRE_NOISE_RELATIVE`] of `before` and
+/// [`FIRE_NOISE_FLOOR`]. The change is `after - before` for every figure, Fire included:
+/// points for Contrast, percentage points for the rest.
 #[must_use]
 pub fn judge(metric: DeltaMetric, before: f32, after: f32, tilt: bool) -> Option<MetricChange> {
     if !before.is_finite() || !after.is_finite() {
         return None;
     }
     let difference = after - before;
-    let (threshold, change) = if metric == DeltaMetric::Fire {
-        let relative = FIRE_NOISE_RELATIVE * before;
-        (
-            relative.max(FIRE_NOISE_FLOOR),
-            difference / before.max(FIRE_NOISE_FLOOR) * 100.0,
-        )
+    let threshold = if metric == DeltaMetric::Fire {
+        (f64_to_f32(FIRE_NOISE_RELATIVE) * before).max(f64_to_f32(FIRE_NOISE_FLOOR))
     } else if tilt {
-        (TILT_NOISE_POINTS, difference)
+        f64_to_f32(TILT_NOISE_POINTS)
     } else {
-        (metric.noise_points(), difference)
+        f64_to_f32(metric.noise_points())
     };
     let tone = if difference.abs() <= threshold {
         Tone::Same
@@ -574,7 +258,7 @@ pub fn judge(metric: DeltaMetric, before: f32, after: f32, tilt: bool) -> Option
     };
     Some(MetricChange {
         metric,
-        change,
+        change: difference,
         tone,
     })
 }
@@ -728,14 +412,16 @@ fn direction_phrase(change: MetricChange, tilt: bool) -> String {
         (DeltaMetric::Contrast, _, true) => "has more contrast",
         (DeltaMetric::Contrast, _, false) => "has less contrast",
     };
-    if change.metric == DeltaMetric::Contrast {
-        format!("{words} ({:+.0})", change.change)
-    } else {
-        format!("{words} ({:+.0} %)", change.change)
-    }
+    // Fire keeps a decimal because its values are small.
+    let decimals = usize::from(change.metric == DeltaMetric::Fire);
+    format!(
+        "{words} ({}{})",
+        signed(f64::from(change.change), decimals),
+        change.metric.figure().unit()
+    )
 }
 
-/// The largest moves of the zone shares from `before` to `after`, as "Blue -17, Dark -15".
+/// The largest moves of the zone shares from `before` to `after`, as "Blue −17, Dark −15".
 ///
 /// Red, Green, Blue and Dark (Leak plus Lost) are compared; the two with the largest
 /// change that exceeds [`ASET_NOISE_POINTS`] are named, the larger first (a tie keeps the
@@ -751,7 +437,7 @@ pub fn aset_change_text(before: &AsetAreaShares, after: &AsetAreaShares) -> Stri
         ("Dark", after.dark_pct() - before.dark_pct()),
     ]
     .into_iter()
-    .filter(|(_, change)| change.is_finite() && change.abs() > ASET_NOISE_POINTS)
+    .filter(|(_, change)| change.is_finite() && change.abs() > f64_to_f32(ASET_NOISE_POINTS))
     .collect();
     if moves.is_empty() {
         return "about the same".to_owned();
@@ -760,7 +446,7 @@ pub fn aset_change_text(before: &AsetAreaShares, after: &AsetAreaShares) -> Stri
     moves.truncate(2);
     moves
         .iter()
-        .map(|(name, change)| format!("{name} {change:+.0}"))
+        .map(|(name, change)| format!("{name} {}", signed(f64::from(*change), 0)))
         .collect::<Vec<_>>()
         .join(", ")
 }
@@ -784,14 +470,6 @@ fn join_list(items: &[String]) -> String {
     }
 }
 
-/// `text` with its first letter in lower case.
-fn lower_first(text: &str) -> String {
-    let mut chars = text.chars();
-    chars.next().map_or_else(String::new, |first| {
-        first.to_lowercase().chain(chars).collect()
-    })
-}
-
 /// One row of the comparison table: a figure before and after, its change and whether
 /// the change is better, worse or within the noise.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -802,8 +480,7 @@ pub struct MetricRow {
     pub before: String,
     /// The figure for the "after" stone.
     pub after: String,
-    /// The signed change, e.g. `+4.0 %`; for fire the relative change, for Contrast the
-    /// change in points without a unit.
+    /// The signed change, e.g. `+4.0 %`; for Contrast the change in points, without a unit.
     pub change: String,
     /// Whether the change is better, worse or about the same.
     pub tone: Tone,
@@ -831,11 +508,6 @@ pub const PATTERN_STATIC_LABEL: &str = "Static area (center)";
 
 /// The label of the center's light mix row.
 pub const PATTERN_LIGHT_MIX_LABEL: &str = "Light mix (center)";
-
-/// A reflection share under this many percent reads "leaves the center" in the sentence.
-///
-/// A start value until the owner's calibration sessions.
-const REFLECTION_GONE_PCT: f32 = 5.0;
 
 /// The three pattern rows of the center, rated table up and rocked under the grading tray:
 /// the viewer's reflection, the static area and the light mix.
@@ -883,7 +555,7 @@ fn pattern_row(
         };
     }
     let difference = after - before;
-    let tone = if f64::from(difference).abs() <= NOISE_PATTERN_POINTS {
+    let tone = if f64::from(difference).abs() <= PATTERN_NOISE_POINTS {
         Tone::Same
     } else if (difference > 0.0) == higher_is_better {
         Tone::Better
@@ -894,7 +566,7 @@ fn pattern_row(
         label,
         before: format!("{before:.0}{unit}"),
         after: format!("{after:.0}{unit}"),
-        change: format!("{}{unit}", signed(difference, 0)),
+        change: format!("{}{unit}", signed(f64::from(difference), 0)),
         tone,
     }
 }
@@ -906,7 +578,7 @@ fn pattern_row(
 #[must_use]
 pub fn pattern_sentence(before: &PatternFigures, after: &PatternFigures) -> String {
     let (was, now) = (&before.center, &after.center);
-    let moved = |was: f32, now: f32| f64::from(now - was).abs() > NOISE_PATTERN_POINTS;
+    let moved = |was: f32, now: f32| f64::from(now - was).abs() > PATTERN_NOISE_POINTS;
     let mut parts: Vec<&str> = Vec::new();
     if moved(was.observer_pct, now.observer_pct) {
         parts.push(if now.observer_pct > was.observer_pct {
@@ -1002,10 +674,12 @@ fn row(label: &'static str, metric: DeltaMetric, before: f32, after: f32, tilt: 
     let judged = judge(metric, before, after, tilt);
     let change = judged.map_or_else(
         || NOT_AVAILABLE.to_owned(),
-        |judged| match metric {
-            DeltaMetric::Fire => format!("{} %", signed(judged.change, 0)),
-            DeltaMetric::Contrast => signed(judged.change, 1),
-            _ => format!("{} %", signed(judged.change, 1)),
+        |judged| {
+            format!(
+                "{}{}",
+                signed(f64::from(judged.change), 1),
+                metric.figure().unit()
+            )
         },
     );
     MetricRow {
@@ -1017,28 +691,18 @@ fn row(label: &'static str, metric: DeltaMetric, before: f32, after: f32, tilt: 
     }
 }
 
-/// A figure as a table cell: one decimal, with the percent sign unless it is the fire
-/// index or Contrast.
+/// A figure as a table cell: one decimal and the figure's unit.
 fn figure_text(metric: DeltaMetric, value: f32) -> String {
-    if !value.is_finite() {
+    if value.is_finite() {
+        format!("{value:.1}{}", metric.figure().unit())
+    } else {
         NOT_AVAILABLE.to_owned()
-    } else if matches!(metric, DeltaMetric::Fire | DeltaMetric::Contrast) {
-        format!("{value:.1}")
-    } else {
-        format!("{value:.1} %")
-    }
-}
-
-/// `value` with an explicit sign and `decimals` decimals; a value that rounds to zero
-/// carries no sign ("0.0", never "-0.0").
-fn signed(value: f32, decimals: usize) -> String {
-    let text = format!("{value:+.decimals$}");
-    if text[1..].chars().all(|c| c == '0' || c == '.') {
-        text[1..].to_owned()
-    } else {
-        text
     }
 }
 
 #[cfg(test)]
+pub(crate) mod test_support;
+#[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_aset;

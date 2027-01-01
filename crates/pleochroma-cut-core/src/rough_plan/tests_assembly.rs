@@ -8,14 +8,6 @@ use super::{
     rank_indices, rank_indices_valued, uniform_pool,
 };
 
-/// The design cap `max_designs` alone: any number of stones is admitted.
-const fn designs_only(max_designs: usize) -> LayoutCaps {
-    LayoutCaps {
-        max_designs,
-        max_stones: usize::MAX,
-    }
-}
-
 fn design(entry_id: i64) -> CandidateDesign {
     CandidateDesign {
         entry_id,
@@ -192,16 +184,21 @@ fn an_unbounded_design_cap_is_exactly_the_plain_ranking() {
     let flat = mixed_counts();
     for limit in [1, 4, 10, 20] {
         assert_eq!(
-            rank_indices_valued(&flat, limit, designs_only(usize::MAX), &[]),
+            rank_indices_valued(&flat, limit, LayoutCaps::designs_only(usize::MAX), &[]),
             rank_indices(&flat, limit)
         );
         assert_eq!(
-            rank_indices_valued(&flat, limit, designs_only(0), &[]),
-            rank_indices_valued(&flat, limit, designs_only(1), &[]),
+            rank_indices_valued(&flat, limit, LayoutCaps::designs_only(0), &[]),
+            rank_indices_valued(&flat, limit, LayoutCaps::designs_only(1), &[]),
             "0 reads as 1"
         );
         assert_eq!(
-            merge_and_rank_valued(flat.clone(), limit, designs_only(usize::MAX), &[]),
+            merge_and_rank_valued(
+                flat.clone(),
+                limit,
+                LayoutCaps::designs_only(usize::MAX),
+                &[]
+            ),
             merge_and_rank(flat.clone(), limit)
         );
     }
@@ -210,23 +207,23 @@ fn an_unbounded_design_cap_is_exactly_the_plain_ranking() {
 #[test]
 fn a_design_cap_drops_the_wide_layouts_before_the_limit_and_refills_from_the_rest() {
     let flat = mixed_counts();
-    let kept = rank_indices_valued(&flat, 20, designs_only(2), &[]);
+    let kept = rank_indices_valued(&flat, 20, LayoutCaps::designs_only(2), &[]);
     assert_ne!(kept, [] as [usize; 0]);
     assert!(kept.iter().all(|&i| flat[i].design_count() <= 2));
     // Six of the twelve use one or two designs, and all of them qualify.
     assert_eq!(kept.len(), 6);
     // A limit smaller than the qualifying count is filled with qualifying layouts only
     // (the three- and four-design layouts that would have ranked in the top 3 are gone).
-    let top = rank_indices_valued(&flat, 3, designs_only(2), &[]);
+    let top = rank_indices_valued(&flat, 3, LayoutCaps::designs_only(2), &[]);
     assert_eq!(top.len(), 3);
     assert!(top.iter().all(|&i| flat[i].design_count() <= 2));
     assert_eq!(top, kept[..3]);
     // One design: only the three single-stone layouts (i = 0, 4, 8).
-    let single = rank_indices_valued(&flat, 20, designs_only(1), &[]);
+    let single = rank_indices_valued(&flat, 20, LayoutCaps::designs_only(1), &[]);
     assert_eq!(single.len(), 3);
     assert!(single.iter().all(|&i| flat[i].design_count() == 1));
     assert_eq!(
-        merge_and_rank_valued(flat, 20, designs_only(1), &[]).len(),
+        merge_and_rank_valued(flat, 20, LayoutCaps::designs_only(1), &[]).len(),
         3,
         "the layout form agrees with the index form"
     );
@@ -235,9 +232,10 @@ fn a_design_cap_drops_the_wide_layouts_before_the_limit_and_refills_from_the_res
 #[test]
 fn the_final_ranking_top_up_refills_from_layouts_that_qualify() {
     let flat = mixed_counts();
-    let ranked = rank_indices_valued(&flat, 3, designs_only(2), &[]);
+    let caps = LayoutCaps::designs_only(2);
+    let ranked = rank_indices_valued(&flat, 3, caps, &[]);
     let refined: Vec<RoughLayout> = ranked.iter().map(|&i| flat[i].clone()).collect();
-    let topped = final_ranking_valued(refined.clone(), &flat, &ranked, designs_only(2), &[]);
+    let topped = final_ranking_valued(refined.clone(), &flat, &ranked, caps, &[]);
     assert_eq!(topped.len(), 6, "every qualifying layout, no more");
     assert!(topped.iter().all(|l| l.design_count() <= 2));
     // With no cap the top-up is the plain one.
@@ -246,7 +244,7 @@ fn the_final_ranking_top_up_refills_from_layouts_that_qualify() {
             refined.clone(),
             &flat,
             &ranked,
-            designs_only(usize::MAX),
+            LayoutCaps::designs_only(usize::MAX),
             &[]
         ),
         final_ranking(refined, &flat, &ranked)
@@ -260,13 +258,18 @@ fn the_partial_ranking_honours_the_design_cap_too() {
         layouts: mixed_counts(),
     }];
     assert_eq!(
-        partial_ranking_valued(&groups, Vec::new(), designs_only(usize::MAX), &[]),
+        partial_ranking_valued(
+            &groups,
+            Vec::new(),
+            LayoutCaps::designs_only(usize::MAX),
+            &[]
+        ),
         partial_ranking(&groups, Vec::new())
     );
     let shown = partial_ranking_valued(
         &groups,
         vec![layout(&[(500, 1000.0)])],
-        designs_only(2),
+        LayoutCaps::designs_only(2),
         &[],
     );
     assert_ne!(shown, [] as [crate::rough_plan::types::RoughLayout; 0]);
@@ -277,12 +280,13 @@ fn the_partial_ranking_honours_the_design_cap_too() {
         "the extra layout leads"
     );
     assert_eq!(
-        partial_ranking_valued(&groups, Vec::new(), designs_only(1), &[]).len(),
+        partial_ranking_valued(&groups, Vec::new(), LayoutCaps::designs_only(1), &[]).len(),
         3,
         "only the three one-design layouts"
     );
 }
 
+/// A layout with an infinite or NaN total is not admitted and never ranks.
 #[test]
 fn a_layout_with_a_non_finite_total_is_not_admitted_and_never_ranks() {
     let mut infinite = layout(&[(1, 50.0)]);
@@ -295,6 +299,23 @@ fn a_layout_with_a_non_finite_total_is_not_admitted_and_never_ranks() {
     assert!(LayoutCaps::NONE.admits(&sound));
     let all = [infinite, not_a_number, sound];
     assert_eq!(rank_indices(&all, 3), vec![2]);
+}
+
+/// The test file takes its design-only caps from `LayoutCaps::designs_only`
+/// (no copy of it here): the design count is capped, the stone count is not.
+#[test]
+fn the_design_only_caps_limit_the_designs_and_never_the_stones() {
+    let caps = LayoutCaps::designs_only(2);
+    assert_eq!(caps.max_designs, 2);
+    assert_eq!(caps.max_stones, usize::MAX);
+    let many_stones_one_design = layout(&[(1, 1.0), (1, 1.0), (1, 1.0), (1, 1.0), (1, 1.0)]);
+    assert!(caps.admits(&many_stones_one_design));
+    let three_designs = layout(&[(1, 1.0), (2, 1.0), (3, 1.0)]);
+    assert!(!caps.admits(&three_designs));
+    assert!(
+        !include_str!("tests_assembly.rs").contains(concat!("const fn ", "designs_only")),
+        "the file defines its own copy again"
+    );
 }
 
 #[test]

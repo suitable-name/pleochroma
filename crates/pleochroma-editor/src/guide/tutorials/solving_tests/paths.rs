@@ -7,15 +7,14 @@ use crate::{
         text::{tried_line, tried_rows},
     },
     guide::{Group, StartingState},
-    material_lookup::{EditorMaterialLookup, resolved_gem_material, sized_material_for_optimize},
-    optimize_view::default_optimize_material_ri,
-    solve_policy::design_to_gpu_planes_from_solved,
+    optimize_view::prepare_optimize_material,
 };
 use pleochroma::optics::materials::GemMaterial;
 use pleochroma_cut_core::{
     Design,
-    explore::{ExploreHooks, ExploreResult, explore_design_with},
+    explore::{ExploreHooks, ExploreResult, Region, explore_design_with},
 };
+use std::sync::OnceLock;
 
 /// The id of the lesson.
 const LESSON: &str = "optimizing-explore-paths";
@@ -28,7 +27,10 @@ fn the_explore_paths_lesson_can_be_played() {
             // Look at the stone face up.
             read(),
             act(|sim| sim.raise(events::PATHS_SENSED)),
-            act(|sim| sim.raise(events::PATHS_FINISHED)),
+            act(|sim| {
+                let _material = lesson_material(&sim.session.design);
+                sim.raise(events::PATHS_FINISHED);
+            }),
             act(|sim| sim.raise(events::PATHS_PREVIEWED)),
             // Read the chips, open More, go back to All Paths.
             read(),
@@ -116,19 +118,12 @@ fn lesson_design() -> Design {
     template_session(RICH).design
 }
 
-/// The material the desktop rates a run in when the design names none.
-///
-/// The same steps as `start_run` and `sized_material` in the app's Design Paths code: the design's
-/// own refractive index fills the selection, the selection resolves with no custom materials, and
-/// the material is sized for the solved planes, as Optimize sizes it.
-fn app_material(design: &Design) -> GemMaterial {
-    let custom: Vec<GemMaterial> = Vec::new();
-    let mut selection = design.material.clone();
-    let _ = default_optimize_material_ri(design, &mut selection, &custom);
-    let gem = resolved_gem_material(&selection, &EditorMaterialLookup::new(&custom));
+/// Use the same starting solve and material policy as Optimize, with the lesson's empty catalog.
+fn lesson_material(design: &Design) -> GemMaterial {
     let solved = design.solve().expect("the lesson design solves");
-    let planes = design_to_gpu_planes_from_solved(design, &solved);
-    sized_material_for_optimize(gem, design, &planes)
+    prepare_optimize_material(design, &solved, &[])
+        .expect("the lesson has a material and a measurable starting stone")
+        .gem
 }
 
 /// One run at `size`, with the form at its defaults (seed, rating range, options), on this thread:
@@ -138,11 +133,22 @@ fn run_at(size: RunSize, design: &Design, material: &GemMaterial) -> ExploreResu
     explore_design_with(
         design,
         material,
+        None,
         &form.config(),
         &form.options(),
         &[],
         &ExploreHooks::none(),
     )
+}
+
+/// One Quick run on the lesson design, shared by the tests that read it.
+fn quick_run() -> &'static ExploreResult {
+    static RUN: OnceLock<ExploreResult> = OnceLock::new();
+    RUN.get_or_init(|| {
+        let design = lesson_design();
+        let material = lesson_material(&design);
+        run_at(RunSize::Quick, &design, &material)
+    })
 }
 
 /// What a run tried: the summary line, then one line per move family.
@@ -199,18 +205,43 @@ fn no_path_message(design: &Design, material: &GemMaterial, quick: &ExploreResul
 /// This is a real search, the same kind as the Quick runs of `explore/tests/golden.rs` (five of
 /// them, one per fixture, each run once and shared) and `explore/tests/search.rs` (a Quick run cut
 /// down to two seeds, two families and one lane). Those keep their runs short by sharing one run per
-/// test file; this test runs once and, unlike `search.rs`, keeps the form's own size and lanes, as
+/// test file; this file shares one run through [`quick_run`], with the form's own size and lanes, as
 /// the golden runs do. The repo records no measured time for them. The search is deterministic
 /// (fixed seed, results by index) and writes no file. Only a failure runs the Standard size too.
 #[test]
 fn the_lesson_design_gives_a_quick_run_a_path() {
-    let design = lesson_design();
-    let material = app_material(&design);
-    let quick = run_at(RunSize::Quick, &design, &material);
+    let quick = quick_run();
     assert_ne!(
         quick.paths.len(),
         0,
         "{}",
-        no_path_message(&design, &material, &quick)
+        no_path_message(&lesson_design(), &lesson_material(&lesson_design()), quick)
+    );
+}
+
+/// The first step's title promises a flat center: the lesson design's own sensing shows a
+/// weakness in the center, and the look-for line names it without a hedge.
+#[test]
+fn the_lesson_design_shows_the_center_weakness_the_first_step_names() {
+    let quick = quick_run();
+    assert!(
+        quick
+            .weaknesses
+            .iter()
+            .any(|weakness| weakness.region == Region::Center),
+        "the lesson design fires no center weakness:\n{}",
+        weaknesses_text(quick)
+    );
+    let guide = guide_named(LESSON);
+    let first = &guide.steps[0];
+    assert_eq!(first.title, "A stone with a flat center");
+    assert_eq!(
+        first.check,
+        "a dark or flat patch in the middle of the stone."
+    );
+    assert!(
+        !first.check.contains(", if "),
+        "the look-for line still hedges: {:?}",
+        first.check
     );
 }

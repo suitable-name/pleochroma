@@ -3,67 +3,73 @@ import { Theme } from "../../theme.slint";
 import { ColorPatternModel } from "../../models/color_pattern.slint";
 import { PatternIcon, PatternIcons } from "icons.slint";
 import { PatternButton, PatternIconButton } from "parts.slint";
+import { ModalScope, Shield } from "@pleochroma-kit/components/kit/modal.slint";
+import { KitPress } from "@pleochroma-kit/components/kit/press.slint";
+import { LiveText } from "../live_text.slint";
+import { TipBox } from "../tip_box.slint";
 
 // One thumbnail of the gallery: the pattern drawn in this stone's own swatches, with its name
 // under it. A preset tile shows a small "x" on hover (or focus) that deletes the preset; with the
 // tile focused the Delete key does the same.
 component PatternTileView inherits Rectangle {
     in property <image> img;
+    // Drawn instead of a picture when it is set.
+    in property <string> icon;
+    // Keeps the frame lit while what the tile opened is open.
+    in property <bool> lit: false;
     in property <string> text;
     in property <string> hint;
     in property <bool> typical: false;
     in property <bool> deletable: false;
     in property <length> size: 72px;
-    // Take the keyboard focus when the gallery opens (the first tile).
-    in property <bool> autofocus: false;
+    // The keyboard belongs here: taken when the tile is made and whenever the gallery gets its
+    // keyboard back (`home_pulse` counts up).
+    in property <bool> is_home: false;
+    in property <int> home_pulse: 0;
     callback picked();
     callback deleted();
 
-    property <bool> over: touch.has-hover || del_touch.has-hover || fs.has-focus;
+    changed home_pulse => {
+        if root.is_home {
+            press.focus();
+        }
+    }
+
+    property <bool> over: press.has_hover || del.has_hover || press.held;
 
     width: root.size + 8px;
     height: root.size + 42px;
     accessible-role: AccessibleRole.button;
     accessible-label: root.text;
-    accessible-description: root.hint;
+    accessible-description: press.said;
     accessible-action-default => { root.picked(); }
 
-    Tooltip { text: @markdown("\{root.hint}"); }
-    fs := FocusScope {
-        init => {
-            if root.autofocus {
-                self.focus();
-            }
-        }
-        key-pressed(event) => {
-            if event.text == Key.Space || event.text == Key.Return {
-                root.picked();
-                return accept;
-            }
-            if event.text == Key.Delete && root.deletable {
-                root.deleted();
-                return accept;
-            }
-            return reject;
-        }
-    }
     Rectangle {
         x: 0px;
         y: 0px;
         width: parent.width;
         height: root.size;
         border-radius: 10px;
-        background: Theme.bg-input;
-        border-width: fs.has-focus || touch.has-hover ? 2px : 1px;
-        border-color: fs.has-focus ? Theme.accent-cyan-hover : (touch.has-hover ? Theme.accent-cyan : (root.typical ? Theme.accent-amber : Theme.border-subtle));
+        background: root.icon != "" ? (press.has_hover ? Theme.bg-card-hover : transparent) : Theme.bg-input;
+        border-width: press.held || press.has_hover || root.lit ? 2px : 1px;
+        border-color: press.held ? Theme.accent-cyan-hover
+            : (press.has_hover || root.lit ? Theme.accent-cyan
+            : (root.typical ? Theme.accent-amber : (root.icon != "" ? Theme.border-medium : Theme.border-subtle)));
         clip: true;
-        Image {
+        if root.icon == "": Image {
             x: 4px;
             y: 4px;
             width: parent.width - 8px;
             height: parent.height - 8px;
             source: root.img;
             image-fit: contain;
+        }
+        if root.icon != "": PatternIcon {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            d: root.icon;
+            size: 22px;
+            ink: Theme.text-secondary;
         }
     }
     if root.typical: Rectangle {
@@ -95,25 +101,40 @@ component PatternTileView inherits Rectangle {
         wrap: word-wrap;
         overflow: elide;
     }
-    touch := TouchArea {
-        x: 0px;
-        y: 0px;
-        width: parent.width;
-        height: root.size;
-        mouse-cursor: MouseCursor.pointer;
-        clicked => { root.picked(); }
+    // The whole tile, picture and name, is one press area.
+    keys := FocusScope {
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+        key-pressed(event) => {
+            if event.text == Key.Delete && root.deletable {
+                root.deleted();
+                return accept;
+            }
+            return reject;
+        }
+        press := KitPress {
+            hint: root.hint;
+            takes_click: true;
+            grab: root.is_home;
+            pressed => { root.picked(); }
+        }
     }
-    // The delete "x" of a preset tile, above the tile's own touch area.
+    // The delete "x" of a preset tile, above the tile's own press area.
     Rectangle {
         x: 5px;
         y: 5px;
         width: 18px;
         height: 18px;
         border-radius: 9px;
+        // A tile without a cross is pressed over its whole picture.
+        visible: root.deletable;
         opacity: root.deletable && root.over ? 1.0 : 0.0;
-        background: del_touch.has-hover ? Theme.danger-surface-hover : Theme.hud-surface;
+        background: del.has_hover ? Theme.danger-surface-hover : Theme.hud-surface;
+        border-width: del.held ? 2px : 0px;
+        border-color: del.held ? Theme.accent-cyan-hover : transparent;
         accessible-role: AccessibleRole.button;
         accessible-label: "Delete preset " + root.text;
+        accessible-description: del.said;
         // Disabled while the "x" is not shown (it only appears on hover or focus of the tile).
         accessible-enabled: root.deletable && root.over;
         accessible-action-default => {
@@ -127,23 +148,23 @@ component PatternTileView inherits Rectangle {
             d: PatternIcons.close;
             size: 10px;
             stroke: 2px;
-            ink: del_touch.has-hover ? Theme.danger : Theme.text-primary;
+            ink: del.has_hover ? Theme.danger : Theme.text-primary;
         }
-        del_touch := TouchArea {
-            enabled: root.deletable && root.over;
-            mouse-cursor: MouseCursor.pointer;
-            clicked => { root.deleted(); }
+        del := KitPress {
+            reachable: false;
+            hint: "Delete this preset. It asks first.";
+            pressed => { root.deleted(); }
         }
-        if root.deletable && root.over: Tooltip { text: @markdown("Delete this preset. It cannot be undone."); }
     }
 }
 
 // The "Start From" gallery: the typical zoning of the species (larger tiles, amber star), the
 // templates, and the saved presets with a "Save Current" tile at the end. Picking a tile replaces
-// the layers (Undo brings them back) and closes the gallery. The window dims what is behind it
-// and places it under the header button; `room_height` is the room it has.
-export component PatternGallery inherits Rectangle {
-    in property <length> room_height: 600px;
+// the layers (Undo brings them back) and closes the gallery. It is a modal layer: it dims the
+// window, takes its keys and puts its card under the header button at `anchor_x`. What it asks
+// (the delete question, the name of a new preset) stands in a bar at the bottom of the card.
+export component PatternGallery inherits ModalScope {
+    in property <length> anchor_x;
 
     property <bool> has_typical: ColorPatternModel.typical_tiles.length > 0;
     property <bool> has_templates: ColorPatternModel.template_tiles.length > 0;
@@ -153,11 +174,44 @@ export component PatternGallery inherits Rectangle {
     property <length> templates_h: root.has_templates ? 26px + Math.ceil(ColorPatternModel.template_tiles.length / 6) * 114px + 8px : 0px;
     property <length> presets_y: root.templates_y + root.templates_h;
     property <length> presets_rows_h: Math.ceil((ColorPatternModel.preset_tiles.length + 1) / 6) * 114px;
-    property <length> presets_h: 26px + root.presets_rows_h + (ColorPatternModel.preset_naming ? 48px : 0px) + 8px;
+    property <bool> has_delete_prompt: ColorPatternModel.preset_delete_prompt != "";
+    property <length> presets_h: 26px + root.presets_rows_h + 8px;
     property <length> content_h: root.presets_y + root.presets_h;
 
+    // The tile the keyboard belongs to (PatternTile.id, "save" for Save Current); the first tile
+    // while empty. `after_delete` is where it goes once the preset asked about is gone. While a
+    // form is open its own control is home, not a tile.
+    property <string> home;
+    property <string> after_delete;
+    property <int> home_pulse: 0;
+    property <string> first_id: ColorPatternModel.typical_tiles.length > 0
+        ? ColorPatternModel.typical_tiles[0].id
+        : (ColorPatternModel.template_tiles.length > 0
+            ? ColorPatternModel.template_tiles[0].id
+            : (ColorPatternModel.preset_tiles.length > 0 ? ColorPatternModel.preset_tiles[0].id : "save"));
+    property <string> home_id: root.home == "" ? root.first_id : root.home;
+    property <bool> asking: ColorPatternModel.preset_naming || root.has_delete_prompt;
+
+    title: "Start From";
+    layer: 100;
+    focus_on_open: false;
+    came_home => { root.home_pulse += 1; }
+    // One thing closes at a time: the question, the name field, then the gallery.
+    dismissed => {
+        if root.has_delete_prompt {
+            ColorPatternModel.preset_delete_cancelled();
+        } else if ColorPatternModel.preset_naming {
+            ColorPatternModel.preset_name_cancelled();
+        } else {
+            ColorPatternModel.close_gallery();
+        }
+    }
+
+    card := Rectangle {
     width: 600px;
-    height: min(root.room_height, root.content_h + 64px);
+    x: Math.clamp(root.anchor_x, 12px, max(12px, root.width - 612px));
+    y: 56px;
+    height: min(root.height - 68px, root.content_h + 64px + foot.height);
     background: Theme.surface-dialog;
     border-radius: 14px;
     border-width: 1px;
@@ -165,8 +219,8 @@ export component PatternGallery inherits Rectangle {
     drop-shadow-blur: 30px;
     drop-shadow-color: Theme.modal-shadow;
     drop-shadow-offset-y: 10px;
-    accessible-role: AccessibleRole.groupbox;
-    accessible-label: "Start From";
+
+    Shield { }
 
     HorizontalLayout {
         x: 0px;
@@ -209,11 +263,11 @@ export component PatternGallery inherits Rectangle {
         }
     }
 
-    ScrollView {
+    scroll := ScrollView {
         x: 0px;
         y: 56px;
         width: parent.width;
-        height: parent.height - 56px - 8px;
+        height: foot.y - 56px;
         Rectangle {
             width: 584px;
             height: root.content_h;
@@ -247,7 +301,8 @@ export component PatternGallery inherits Rectangle {
                     x: 16px + Math.mod(i, 5) * 112px;
                     y: 26px + Math.floor(i / 5) * 140px;
                     size: 96px;
-                    autofocus: i == 0;
+                    is_home: !root.asking && root.home_id == tile.id;
+                    home_pulse: root.home_pulse;
                     img: tile.image;
                     text: tile.label;
                     typical: true;
@@ -276,7 +331,8 @@ export component PatternGallery inherits Rectangle {
                 for tile[i] in ColorPatternModel.template_tiles: PatternTileView {
                     x: 16px + Math.mod(i, 6) * 90px;
                     y: 26px + Math.floor(i / 6) * 114px;
-                    autofocus: !root.has_typical && i == 0;
+                    is_home: !root.asking && root.home_id == tile.id;
+                    home_pulse: root.home_pulse;
                     img: tile.image;
                     text: tile.label;
                     hint: "Replace the layers with the " + tile.label + " template, in this stone's own color. Undo brings them back.";
@@ -306,102 +362,144 @@ export component PatternGallery inherits Rectangle {
                     y: 26px + Math.floor(i / 6) * 114px;
                     img: tile.image;
                     text: tile.label;
-                    deletable: true;
-                    autofocus: !root.has_typical && !root.has_templates && i == 0;
-                    hint: "Replace the layers with your preset " + tile.label + ". Undo brings them back. The x deletes the preset.";
-                    picked => { ColorPatternModel.preset_picked(i); }
-                    deleted => { ColorPatternModel.preset_delete(i); }
+                    deletable: !tile.built_in && !ColorPatternModel.preset_busy;
+                    is_home: !root.asking && root.home_id == tile.id;
+                    home_pulse: root.home_pulse;
+                    hint: tile.unreadable ? "This preset cannot be read by this version. Pick it to see what can be done."
+                        : (tile.built_in ? "Replace the layers with the built-in preset " + tile.label + ". Undo brings them back."
+                        : "Replace the layers with your preset " + tile.label + ". Undo brings them back. The cross or the Delete key deletes the preset.");
+                    picked => {
+                        if tile.unreadable {
+                            root.home = tile.id;
+                            root.after_delete = i + 1 < ColorPatternModel.preset_tiles.length
+                                ? ColorPatternModel.preset_tiles[i + 1].id
+                                : (i > 0 ? ColorPatternModel.preset_tiles[i - 1].id : "save");
+                            ColorPatternModel.preset_delete(tile.key);
+                        } else {
+                            ColorPatternModel.preset_picked(i);
+                        }
+                    }
+                    deleted => {
+                        root.home = tile.id;
+                        root.after_delete = i + 1 < ColorPatternModel.preset_tiles.length
+                            ? ColorPatternModel.preset_tiles[i + 1].id
+                            : (i > 0 ? ColorPatternModel.preset_tiles[i - 1].id : "save");
+                        ColorPatternModel.preset_delete(tile.key);
+                    }
                 }
                 // The last tile: keep the current layers under a name.
-                Rectangle {
+                PatternTileView {
                     x: 16px + Math.mod(ColorPatternModel.preset_tiles.length, 6) * 90px;
                     y: 26px + Math.floor(ColorPatternModel.preset_tiles.length / 6) * 114px;
-                    width: 80px;
-                    height: 114px;
-                    accessible-role: AccessibleRole.button;
-                    accessible-label: "Save Current";
-                    accessible-description: "Keep the current layers as a preset, to use again on other materials.";
-                    accessible-action-default => { ColorPatternModel.save_preset(); }
-                    Tooltip { text: @markdown("Keep the current layers under a name, to use again on other materials."); }
-                    save_fs := FocusScope {
-                        key-pressed(event) => {
-                            if event.text == Key.Space || event.text == Key.Return {
-                                ColorPatternModel.save_preset();
-                                return accept;
-                            }
-                            return reject;
-                        }
-                    }
-                    Rectangle {
-                        x: 0px;
-                        y: 0px;
-                        width: parent.width;
-                        height: 72px;
-                        border-radius: 10px;
-                        background: save_touch.has-hover ? Theme.bg-card-hover : transparent;
-                        border-width: save_fs.has-focus || ColorPatternModel.preset_naming ? 2px : 1px;
-                        border-color: save_fs.has-focus ? Theme.accent-cyan-hover : (ColorPatternModel.preset_naming ? Theme.accent-cyan : Theme.border-medium);
-                        PatternIcon {
-                            x: (parent.width - self.width) / 2;
-                            y: (parent.height - self.height) / 2;
-                            d: PatternIcons.plus;
-                            size: 22px;
-                            ink: Theme.text-secondary;
-                        }
-                    }
-                    Text {
-                        x: 0px;
-                        y: 77px;
-                        width: parent.width;
-                        height: 34px;
-                        text: "Save Current\u{2026}";
-                        font-size: 11px;
-                        color: Theme.text-secondary;
-                        horizontal-alignment: center;
-                        vertical-alignment: top;
-                        wrap: word-wrap;
-                    }
-                    save_touch := TouchArea {
-                        x: 0px;
-                        y: 0px;
-                        width: parent.width;
-                        height: 72px;
-                        mouse-cursor: MouseCursor.pointer;
-                        clicked => { ColorPatternModel.save_preset(); }
-                    }
-                }
-                // The name field of "Save Current", under the tiles.
-                if ColorPatternModel.preset_naming: HorizontalLayout {
-                    x: 16px;
-                    y: 26px + root.presets_rows_h + 4px;
-                    width: 552px;
-                    height: 32px;
-                    spacing: 8px;
-                    LineEdit {
-                        horizontal-stretch: 1;
-                        text <=> ColorPatternModel.preset_name;
-                        placeholder-text: "Preset Name";
-                        accessible-label: "Preset Name";
-                        init => {
-                            self.focus();
-                            self.select-all();
-                        }
-                        accepted(value) => { ColorPatternModel.preset_name_committed(value); }
-                    }
-                    PatternButton {
-                        text: "Save";
-                        primary: true;
-                        hint: "Keep the current layers under this name.";
-                        clicked => { ColorPatternModel.preset_name_committed(ColorPatternModel.preset_name); }
-                    }
-                    PatternButton {
-                        text: "Cancel";
-                        ghost: true;
-                        hint: "Do not save a preset. Escape does the same.";
-                        clicked => { ColorPatternModel.preset_name_cancelled(); }
+                    icon: PatternIcons.plus;
+                    text: "Save Current...";
+                    hint: "Keep the current layers under a name, to use again on other materials.";
+                    lit: ColorPatternModel.preset_naming;
+                    is_home: !root.asking && root.home_id == "save";
+                    home_pulse: root.home_pulse;
+                    picked => {
+                        root.home = "save";
+                        ColorPatternModel.save_preset();
                     }
                 }
             }
         }
+    }
+
+    foot := Rectangle {
+        x: 0px;
+        y: parent.height - self.height;
+        width: parent.width;
+        height: root.has_delete_prompt ? 48px : (ColorPatternModel.preset_naming ? 48px + (ColorPatternModel.preset_name_problem != "" ? problem_text.preferred-height + 6px : 0px) : 0px);
+        clip: true;
+        Rectangle { x: 0px; y: 0px; width: parent.width; height: 1px; background: Theme.border-subtle; }
+        // The delete question of a preset, in the bar at the bottom of the card.
+        if root.has_delete_prompt: HorizontalLayout {
+            x: 16px;
+            y: 8px;
+            width: parent.width - 32px;
+            height: 32px;
+            spacing: 8px;
+            Text {
+                horizontal-stretch: 1;
+                text: ColorPatternModel.preset_delete_prompt;
+                font-size: 11px;
+                color: Theme.text-primary;
+                vertical-alignment: center;
+                wrap: word-wrap;
+                accessible-role: AccessibleRole.text;
+                accessible-label: ColorPatternModel.preset_delete_prompt;
+            }
+            if ColorPatternModel.preset_delete_allowed: PatternButton {
+                text: "Delete";
+                primary: true;
+                enabled: !ColorPatternModel.preset_busy;
+                hint: "Remove this preset for good.";
+                clicked => {
+                    root.home = root.after_delete;
+                    ColorPatternModel.preset_delete_confirmed();
+                }
+            }
+            // The harmless answer has the keyboard, so a stray Space or Enter deletes nothing.
+            question_close := PatternButton {
+                text: ColorPatternModel.preset_delete_allowed ? "Cancel" : "Close";
+                ghost: true;
+                hint: "Keep the preset and close this note.";
+                property <int> home_pulse: root.home_pulse;
+                changed home_pulse => { self.focus(); }
+                init => { self.focus(); }
+                clicked => { ColorPatternModel.preset_delete_cancelled(); }
+            }
+        }
+        // The name field of "Save Current", in the bar at the bottom of the card.
+        if ColorPatternModel.preset_naming: HorizontalLayout {
+            x: 16px;
+            y: 8px;
+            width: parent.width - 32px;
+            height: 32px;
+            spacing: 8px;
+            TipBox {
+                hint: "The name the preset gets in this list.";
+                horizontal-stretch: 1;
+                LineEdit {
+                    text <=> ColorPatternModel.preset_name;
+                    placeholder-text: "Preset Name";
+                    accessible-label: "Preset Name";
+                    property <int> home_pulse: root.home_pulse;
+                    changed home_pulse => { self.focus(); }
+                    init => {
+                        self.focus();
+                        self.select-all();
+                    }
+                    edited => { ColorPatternModel.preset_name_edited(); }
+                    accepted(value) => { ColorPatternModel.preset_name_committed(value); }
+                }
+            }
+            PatternButton {
+                text: ColorPatternModel.preset_replaces ? "Replace" : "Save";
+                primary: true;
+                enabled: !ColorPatternModel.preset_busy;
+                hint: ColorPatternModel.preset_replaces ? "Overwrite the stored preset of this name. It cannot be undone." : "Keep the current layers under this name.";
+                clicked => { ColorPatternModel.preset_name_committed(ColorPatternModel.preset_name); }
+            }
+            PatternButton {
+                text: "Cancel";
+                ghost: true;
+                hint: "Do not save a preset. Escape does the same.";
+                clicked => { ColorPatternModel.preset_name_cancelled(); }
+            }
+        }
+        // Why the name was not saved. Always there, so that it can be measured.
+        problem_text := LiveText {
+            x: 16px;
+            y: 44px;
+            width: 568px;
+            visible: ColorPatternModel.preset_naming && ColorPatternModel.preset_name_problem != "";
+            text: ColorPatternModel.preset_name_problem;
+            font-size: 11px;
+            color: Theme.accent-amber;
+            wrap: word-wrap;
+        }
+    }
     }
 }

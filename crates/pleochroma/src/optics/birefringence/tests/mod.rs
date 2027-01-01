@@ -3,5 +3,7 @@
 
 mod absorption_tensor;
 mod biaxial_reduction;
+mod biaxial_wave_indices;
 mod frame;
+mod projected_modes;
 mod walk_off_symmetry;

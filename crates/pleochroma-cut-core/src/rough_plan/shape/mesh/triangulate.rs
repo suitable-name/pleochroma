@@ -44,13 +44,7 @@ pub(super) fn triangulate(loops: &[Vec<DVec3>], normal: DVec3, min_area: f64) ->
     });
     for (index, hole) in holes.iter().enumerate() {
         let probe = flat(hole[0]);
-        let home = (0..outlines.len())
-            .filter(|&k| {
-                let ring: Vec<(f64, f64)> = outlines[k].iter().map(|&p| flat(p)).collect();
-                point_in_ring(probe, &ring)
-            })
-            .min_by(|&a, &b| areas[a].total_cmp(&areas[b]));
-        if let Some(home) = home {
+        if let Some(home) = home_outline(&outlines, &areas, probe, &flat) {
             // The holes not joined yet must not lie across the bridge either.
             outlines[home] = bridge(&outlines[home], hole, &holes[index + 1..], &flat);
         }
@@ -61,6 +55,23 @@ pub(super) fn triangulate(loops: &[Vec<DVec3>], normal: DVec3, min_area: f64) ->
         ear_clip(outline, &flat, min_area, normal, &mut out);
     }
     out
+}
+
+/// The outline a hole with the point `probe` joins: of the `outlines` whose ring contains it,
+/// the one with the smallest area (`areas[k]` is the area of outline `k`), so an island inside a
+/// cavity takes its own holes; `None` when no outline contains it.
+pub(super) fn home_outline(
+    outlines: &[Vec<DVec3>],
+    areas: &[f64],
+    probe: (f64, f64),
+    flat: &impl Fn(DVec3) -> (f64, f64),
+) -> Option<usize> {
+    (0..outlines.len())
+        .filter(|&k| {
+            let ring: Vec<(f64, f64)> = outlines[k].iter().map(|&p| flat(p)).collect();
+            point_in_ring(probe, &ring)
+        })
+        .min_by(|&a, &b| areas[a].total_cmp(&areas[b]))
 }
 
 /// Whether `p` is inside the ring (even-odd).
@@ -89,7 +100,7 @@ fn segments_cross(a1: (f64, f64), a2: (f64, f64), b1: (f64, f64), b2: (f64, f64)
 /// `outline` with `hole` joined in along the shortest bridge from the hole's rightmost
 /// vertex to an outline vertex that sees it: the bridge crosses neither the outline, nor the
 /// hole, nor any of the `others` (holes not joined yet).
-fn bridge(
+pub(super) fn bridge(
     outline: &[DVec3],
     hole: &[DVec3],
     others: &[Vec<DVec3>],

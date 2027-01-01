@@ -7,8 +7,11 @@
 
 use super::CuttingMode;
 use crate::{AppWindow, CmChip, CmScheduleRow, CmWheelMark, CmWheelScale, CuttingModeModel};
-use pleochroma_editor::cutting_mode::{display::StepPage, progress::StepState};
-use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
+use pleochroma_editor::cutting_mode::{
+    display::{StepPage, angle_text, index_cell},
+    progress::StepState,
+};
+use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
 /// A count as the model's `int`.
 fn int(count: usize) -> i32 {
@@ -32,7 +35,8 @@ pub fn push_page(ui: &AppWindow, mode: &CuttingMode, design_name: &str) {
     push_step(&model, &page, mode);
     model.set_has_marks(mode.has_marks());
     model.set_done_count(int(mode.done_count()));
-    model.set_progress_text(mode.progress_line().into());
+    model.set_progress_text(mode.done_line().into());
+    model.set_changed_text(mode.changed_line().into());
     model.set_progress_fraction(mode.progress_fraction());
     model.set_stone_caption(mode.stone_caption().unwrap_or_default().into());
     model.set_wheel_caption(mode.wheel_caption().unwrap_or_default().into());
@@ -47,26 +51,13 @@ fn push_step(model: &CuttingModeModel<'_>, page: &StepPage, mode: &CuttingMode) 
     model.set_tier_name(page.tier_name.as_str().into());
     model.set_side_label(page.side.as_str().into());
     model.set_angle_text(page.angle.as_str().into());
-    model.set_chips(ModelRc::new(VecModel::from(
-        page.chips
-            .iter()
-            .map(|chip| CmChip {
-                text: chip.text.as_str().into(),
-                ticked: chip.ticked,
-            })
-            .collect::<Vec<_>>(),
-    )));
+    push_chips(model, page);
     model.set_meet_text(page.meet.as_str().into());
     model.set_depth_text(page.depth.as_str().into());
+    model.set_mast_text(page.mast.as_str().into());
     model.set_cheater_text(page.cheater.as_str().into());
-    // The first step starts with how the rough must sit for the crystal axis (the cutting
-    // sheet's Orientation block), ahead of the tier's own note.
-    let notes = match mode.orientation_note() {
-        Some(orientation) if page.notes.is_empty() => orientation,
-        Some(orientation) => format!("{orientation}\n{}", page.notes),
-        None => page.notes.clone(),
-    };
-    model.set_notes_text(notes.into());
+    model.set_orientation_text(mode.orientation_note().unwrap_or_default().into());
+    model.set_notes_text(page.notes.as_str().into());
     model.set_tool_text(page.tool.as_str().into());
     model.set_step_state(page.state.code());
     model.set_state_text(page.state_text.as_str().into());
@@ -74,23 +65,41 @@ fn push_step(model: &CuttingModeModel<'_>, page: &StepPage, mode: &CuttingMode) 
     model.set_has_next(page.has_next);
 }
 
+/// The step's index chips. As many chips as before are changed in place: a new list builds
+/// them anew, and the chip that was just ticked with a key loses the keyboard.
+fn push_chips(model: &CuttingModeModel<'_>, page: &StepPage) {
+    let chips: Vec<CmChip> = page
+        .chips
+        .iter()
+        .map(|chip| CmChip {
+            text: chip.text.as_str().into(),
+            ticked: chip.ticked,
+        })
+        .collect();
+    let shown = model.get_chips();
+    if shown.row_count() != chips.len() {
+        model.set_chips(ModelRc::new(VecModel::from(chips)));
+        return;
+    }
+    for (at, chip) in chips.into_iter().enumerate() {
+        if shown.row_data(at).as_ref() != Some(&chip) {
+            shown.set_row_data(at, chip);
+        }
+    }
+}
+
 /// Every step in cutting order, for the schedule list and the step strip.
 fn push_schedule(model: &CuttingModeModel<'_>, mode: &CuttingMode) {
-    let steps = &mode.plan().steps;
+    let progress = mode.progress();
     model.set_schedule(ModelRc::new(VecModel::from(
-        (0..steps.len())
-            .filter_map(|position| StepPage::new(steps, position, mode.progress()))
-            .map(|row| CmScheduleRow {
-                code: row.tier_name.into(),
-                angle: row.angle.into(),
-                indices: row
-                    .chips
-                    .iter()
-                    .map(|chip| chip.text.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-                    .into(),
-                state: row.state.code(),
+        mode.plan()
+            .steps
+            .iter()
+            .map(|step| CmScheduleRow {
+                code: step.code.as_str().into(),
+                angle: angle_text(step).into(),
+                indices: index_cell(step).into(),
+                state: progress.state(step).code(),
             })
             .collect::<Vec<_>>(),
     )));
@@ -146,6 +155,11 @@ fn push_axis_picture(model: &CuttingModeModel<'_>, mode: &CuttingMode) {
             .as_ref()
             .map_or_else(SharedString::new, |p| p.axis.as_str().into()),
     );
+    model.set_axis_dots_path(
+        picture
+            .as_ref()
+            .map_or_else(SharedString::new, |p| p.axis_dots.as_str().into()),
+    );
     model.set_axis_optic(
         picture
             .as_ref()
@@ -156,6 +170,13 @@ fn push_axis_picture(model: &CuttingModeModel<'_>, mode: &CuttingMode) {
             .as_ref()
             .map_or_else(SharedString::new, |p| p.description.as_str().into()),
     );
+    model.set_axis_index_label(
+        picture
+            .as_ref()
+            .map_or_else(SharedString::new, |p| p.index_label.as_str().into()),
+    );
+    model.set_axis_index_x(picture.as_ref().map_or(0.0, |p| p.index_label_x));
+    model.set_axis_index_y(picture.as_ref().map_or(0.0, |p| p.index_label_y));
 }
 
 /// Empties the page: nothing to show (the screen is closed, or no step could be built).
@@ -170,7 +191,9 @@ pub fn clear_page(ui: &AppWindow) {
     model.set_chips(ModelRc::default());
     model.set_meet_text(SharedString::new());
     model.set_depth_text(SharedString::new());
+    model.set_mast_text(SharedString::new());
     model.set_cheater_text(SharedString::new());
+    model.set_orientation_text(SharedString::new());
     model.set_notes_text(SharedString::new());
     model.set_tool_text(SharedString::new());
     model.set_step_state(StepState::NotDone.code());
@@ -180,6 +203,7 @@ pub fn clear_page(ui: &AppWindow) {
     model.set_has_marks(false);
     model.set_done_count(0);
     model.set_progress_text(SharedString::new());
+    model.set_changed_text(SharedString::new());
     model.set_progress_fraction(0.0);
     model.set_stone_caption(SharedString::new());
     model.set_wheel_caption(SharedString::new());
@@ -192,6 +216,10 @@ pub fn clear_page(ui: &AppWindow) {
     model.set_axis_shown(false);
     model.set_axis_frame(SharedString::new());
     model.set_axis_path(SharedString::new());
+    model.set_axis_dots_path(SharedString::new());
     model.set_axis_optic(SharedString::new());
     model.set_axis_description(SharedString::new());
+    model.set_axis_index_label(SharedString::new());
+    model.set_axis_index_x(0.0);
+    model.set_axis_index_y(0.0);
 }

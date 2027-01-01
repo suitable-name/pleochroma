@@ -56,16 +56,10 @@ pub fn count_walk() {
 
 /// Counts one stone-cut-so-far solid built on this thread for the tier at cutting `position`.
 ///
-/// Called only where a solid is really built: a position the shared store already holds builds
-/// none and counts none.
+/// Called only where a solid is really built: a position the walk already holds builds none and
+/// counts none.
 pub fn count_solid(position: usize) {
     SOLIDS.with(|solids| solids.borrow_mut().push(position));
-}
-
-/// Empties this thread's store of shared stone-cut-so-far solids, so the next call builds every
-/// solid it needs again (a cold call).
-pub fn clear_solid_store() {
-    super::cut_meets::clear_store();
 }
 
 /// What the walk counters of this thread hold.

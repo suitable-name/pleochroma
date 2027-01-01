@@ -1,4 +1,6 @@
 import { Theme } from "../../theme.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
+import { KitPress } from "@pleochroma-kit/components/kit/press.slint";
 
 // A segmented choice that fills its row, with an accessible name per segment that can differ from
 // the short text drawn (the drawn "Vertex" is "Unspecified Vertex" for a screen reader and the
@@ -13,8 +15,16 @@ export component ChoiceSeg inherits Rectangle {
     // The accessible name of the whole group.
     in property <string> group_label;
     in property <string> hint;
+    // Why the choice is greyed out. Shown in place of the hint while it is.
+    in property <string> reason;
+    // One tooltip per segment. While the list is empty the group's `hint` is the only tooltip.
+    in property <[string]> segment_hints;
+    // One sentence per segment that switches it off and says why; empty or missing: the segment
+    // is on.
+    in property <[string]> segment_reasons;
     in property <length> font_size: 12px;
     callback selected(int);
+    property <string> said: !root.enabled && root.reason != "" ? root.reason : root.hint;
 
     height: 32px;
     border-radius: 8px;
@@ -23,53 +33,51 @@ export component ChoiceSeg inherits Rectangle {
     border-color: Theme.border-subtle;
     accessible-role: AccessibleRole.groupbox;
     accessible-label: root.group_label;
-    accessible-description: root.hint;
-    if root.hint != "": Tooltip { text: @markdown("\{root.hint}"); }
+    accessible-description: root.said;
 
     HorizontalLayout {
         padding: 2px;
         spacing: 2px;
         for name[i] in root.labels: Rectangle {
+            property <string> own_reason: i < root.segment_reasons.length ? root.segment_reasons[i] : "";
+            property <string> own_hint: i < root.segment_hints.length ? root.segment_hints[i] : "";
+            property <bool> live: root.enabled && self.own_reason == "";
             horizontal-stretch: 1;
             min-width: 0px;
             border-radius: 7px;
-            background: i == root.picked ? Theme.bg-elevated : ((touch.has-hover && root.enabled) ? Theme.bg-card-hover : transparent);
-            border-width: fs.has-focus ? 2px : 0px;
+            background: i == root.picked ? Theme.bg-elevated : (press.has_hover ? Theme.bg-card-hover : transparent);
+            border-width: press.held ? 2px : 0px;
             border-color: Theme.accent-cyan-hover;
             accessible-role: AccessibleRole.radio-button;
             accessible-label: i < root.reader_labels.length ? root.reader_labels[i] : name;
+            accessible-description: !root.enabled && root.reason != "" ? root.reason
+                : (self.own_reason != "" ? self.own_reason
+                : (root.segment_hints.length > 0 ? self.own_hint : root.hint));
             accessible-checkable: true;
             accessible-checked: i == root.picked;
-            accessible-enabled: root.enabled;
+            accessible-enabled: self.live;
             accessible-action-default => {
-                if root.enabled {
+                if self.live {
                     root.selected(i);
-                }
-            }
-            fs := FocusScope {
-                enabled: root.enabled;
-                key-pressed(event) => {
-                    if event.text == Key.Space || event.text == Key.Return {
-                        root.selected(i);
-                        return accept;
-                    }
-                    return reject;
                 }
             }
             Text {
                 text: name;
                 font-size: root.font_size;
                 font-weight: i == root.picked ? 700 : 500;
-                color: !root.enabled ? Theme.text-disabled : (i == root.picked ? Theme.text-primary : Theme.text-secondary);
+                color: !parent.live ? Theme.text-disabled : (i == root.picked ? Theme.text-primary : Theme.text-secondary);
                 horizontal-alignment: center;
                 vertical-alignment: center;
                 overflow: elide;
             }
-            touch := TouchArea {
-                enabled: root.enabled;
-                mouse-cursor: pointer;
-                clicked => { root.selected(i); }
+            press := KitPress {
+                enabled: parent.live;
+                hint: parent.own_hint;
+                reason: root.segment_hints.length == 0 ? "" : (root.enabled ? parent.own_reason : root.reason);
+                takes_click: true;
+                pressed => { root.selected(i); }
             }
         }
     }
+    if root.said != "" && root.segment_hints.length == 0: Tooltip { TooltipText { text: @markdown("\{root.said}"); } }
 }

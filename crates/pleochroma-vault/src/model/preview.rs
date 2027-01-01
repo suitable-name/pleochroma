@@ -50,27 +50,28 @@ pub enum PreviewMaterialSource {
     RefractiveIndex,
     /// Named by the design's own file (its material, with the file's overrides).
     DesignFile,
+    /// Material resolution found no usable material. The stored name records what was refused.
+    Unresolved,
 }
 
 impl PreviewMaterialSource {
-    /// The text stored in the column: `"design"` for [`Self::DesignFile`], `"ri"` for
-    /// [`Self::RefractiveIndex`].
+    /// The stable source text stored in the column.
     #[must_use]
     pub const fn as_column_text(self) -> &'static str {
         match self {
             Self::RefractiveIndex => "ri",
             Self::DesignFile => "design",
+            Self::Unresolved => "unresolved",
         }
     }
 
-    /// Reads the column back: `"design"` is [`Self::DesignFile`]; anything else,
-    /// including a `NULL`, is [`Self::RefractiveIndex`].
+    /// Reads the stored source. Unknown and absent text use the refractive-index source.
     #[must_use]
     pub fn from_column_text(text: Option<&str>) -> Self {
-        if text.is_some_and(|text| text == "design") {
-            Self::DesignFile
-        } else {
-            Self::RefractiveIndex
+        match text {
+            Some("design") => Self::DesignFile,
+            Some("unresolved") => Self::Unresolved,
+            _ => Self::RefractiveIndex,
         }
     }
 }
@@ -88,11 +89,24 @@ impl PreviewMaterialSource {
 pub struct PreviewMaterialState {
     /// The material's name, or `None` before one has been picked.
     pub name: Option<String>,
-    /// The girdle diameter in millimetres the material was sized with, or `None` for
+    /// The girdle width in millimetres the material was sized with, or `None` for
     /// "not set" (the 7 mm calibration).
     pub girdle_mm: Option<f64>,
     /// How [`Self::name`] was decided.
     pub source: PreviewMaterialSource,
+}
+
+/// A design marked as having no usable preview material.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnresolvedMaterial {
+    /// The library entry.
+    pub entry_id: i64,
+    /// The refused name, if the design named a material.
+    pub name: Option<String>,
+    /// The library's current refractive index text.
+    pub refractive_index: Option<String>,
+    /// The fingerprint of the inputs used to mark the material unresolved.
+    pub fingerprint: Option<String>,
 }
 
 /// The crystal axis a design's own file sets for its stone.
@@ -136,5 +150,23 @@ impl PreviewAxis {
                 .filter(|v| v.is_finite())
                 .map(|v| v.clamp(0.0, 180.0) as f32),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PreviewMaterialSource;
+
+    #[test]
+    fn the_unresolved_source_reads_back() {
+        use PreviewMaterialSource::{DesignFile, RefractiveIndex, Unresolved};
+
+        for (source, text) in [(RefractiveIndex, "ri"), (DesignFile, "design"), (Unresolved, "unresolved")] {
+            assert_eq!(source.as_column_text(), text);
+            assert_eq!(PreviewMaterialSource::from_column_text(Some(source.as_column_text())), source);
+        }
+        for text in [None, Some("other")] {
+            assert_eq!(PreviewMaterialSource::from_column_text(text), RefractiveIndex);
+        }
     }
 }

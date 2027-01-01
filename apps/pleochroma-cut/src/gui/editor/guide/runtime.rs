@@ -3,52 +3,39 @@
 //! current step began, the guide waiting for its starting design, and a handle on the
 //! editor state.
 //!
-//! Slint callbacks all run on the UI thread, so this lives in a `thread_local`. Nothing
-//! here calls into Slint, and nothing hands out the `RefCell` borrow: every function takes
-//! it, does its work on plain data and lets go, so a handler can never re-enter it.
+//! The registry owns this state on the UI thread. Every access works on plain data and ends
+//! before calling into Slint, so a handler cannot re-enter it while borrowed.
 
-use crate::gui::editor::{auto_solve, state::EditorState};
-use pleochroma::geometry::meet_solver::SolvedTier;
+use crate::gui::{
+    editor::{auto_solve, state::EditorState},
+    solid_preview::preview_state::{LastSolved, SolidLastSolved},
+};
 use pleochroma_cut_core::Design;
 use pleochroma_editor::guide::{
-    GoalContext, Guide, GuideCatalog, Perform, goal_met,
+    GoalContext, Guide, GuideCatalog, GuideFacts, Perform, goal_met,
     solving_events::{DEEP_SOLVE_FINISHED, DEEP_SOLVE_STARTED},
 };
 use std::{cell::RefCell, rc::Rc};
 
-/// What a guide waits for before it can open its first step.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum LaunchWant {
-    /// A new design, made through the New Design callback.
-    NewDesign,
-    /// This library catalogue entry, opened through Load Selected.
-    Library { entry_id: i64 },
-}
-
 /// A guide that has asked for its starting design and is waiting for it.
+///
+/// Every launch asks for a new design through the New Design callback; a guide starts on a
+/// design that is already open at once and needs no launch.
 #[derive(Clone, Debug)]
 pub(super) struct Launch {
     /// The guide to open once the design is there.
     pub(super) guide_id: String,
-    /// The design it asked for.
-    pub(super) want: LaunchWant,
-    /// Checks made so far, one per timer tick.
-    pub(super) ticks: u32,
     /// The New Design callback reported success since the launch began.
     pub(super) design_arrived: bool,
-    /// The open design's id when the launch began, to tell a replacement from no change.
-    pub(super) uuid_before: String,
 }
 
 /// The state of the UI a goal may read besides the design.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct UiFacts {
     /// The editor's own verdict: solved, and not a problem.
     pub(super) solved_closed: bool,
-    /// The Solid viewport's view mode.
-    pub(super) view_mode: i32,
-    /// The inspector's tab.
-    pub(super) inspector_tab: i32,
+    /// What the UI can report for the guide's [`UiFact`] goals besides the design.
+    pub(super) facts: GuideFacts,
 }
 
 #[derive(Default)]
@@ -60,12 +47,12 @@ struct Runtime {
     state: Option<Rc<RefCell<EditorState>>>,
 }
 
-thread_local! {
-    static RUNTIME: RefCell<Runtime> = RefCell::new(Runtime::default());
+crate::gui::window_local::window_local! {
+    static RUNTIME: Runtime, holds: |rt| rt.state.is_some() || rt.launch.is_some();
 }
 
 fn with<R>(f: impl FnOnce(&mut Runtime) -> R) -> R {
-    RUNTIME.with_borrow_mut(f)
+    RUNTIME.with_mut(f)
 }
 
 /// Remembers the editor state, so a UI event can re-check the current step without a
@@ -82,6 +69,12 @@ pub(super) fn state() -> Option<Rc<RefCell<EditorState>>> {
 /// A copy of the guide with this id.
 pub(super) fn guide(id: &str) -> Option<Guide> {
     with(|rt| rt.catalog.get(id).cloned())
+}
+
+/// Reads the guide with this id in place, without copying it (its steps carry a reference
+/// design, and the stage check runs on every poll).
+pub(super) fn with_guide<R>(id: &str, read: impl FnOnce(&Guide) -> R) -> Option<R> {
+    with(|rt| rt.catalog.get(id).map(read))
 }
 
 /// What Next does on step `index` of guide `guide_id` while it is unfinished, if anything.
@@ -160,31 +153,45 @@ pub(super) fn clear_events() {
 }
 
 /// The solved depth of every tier, from the shared cache of the last solve that completed,
-/// when that solve covers `tiers` tiers.
+/// when that solve is the one of `design`.
 ///
-/// The cache is tagged with the editor generation it was solved for, but a guide check has
-/// no generation of its own (see `native_io::solve::cached_solve_matching`, which settles
-/// for the same tier-count test), and a check that runs a moment before the cache is written
-/// is repeated by the guide's timer, so a depth list one solve behind is corrected at once.
-fn masts_if_aligned(cache: Option<&(u64, Vec<SolvedTier>)>, tiers: usize) -> Option<Vec<f64>> {
-    let (_, solved) = cache?;
-    (solved.len() == tiers).then(|| solved.iter().map(|tier| tier.mast).collect())
+/// A guide check has no editor generation of its own, so the proof is the design the solve was
+/// made for: it must solve like `design` (`Design::solves_like`: every input of the solve is
+/// equal), and cover its tiers. A solve of the same tier count for other angles, or one whose
+/// design is not known, proves nothing and a depth goal waits for the solve of this design.
+fn masts_if_current(cache: Option<&LastSolved>, design: &Design) -> Option<Vec<f64>> {
+    let cache = cache?;
+    let solved_for = cache.design.as_deref()?;
+    (cache.masts.len() == design.tiers.len() && design.solves_like(solved_for))
+        .then(|| cache.masts.iter().map(|tier| tier.mast).collect())
 }
 
-/// [`masts_if_aligned`] over the live cache.
-fn cached_masts(design: &Design) -> Option<Vec<f64>> {
-    let cache = auto_solve::solid_last_solved()?;
+/// [`masts_if_current`] over the shared cache `cache`.
+fn cached_masts(cache: Option<&SolidLastSolved>, design: &Design) -> Option<Vec<f64>> {
+    let cache = cache?;
     let guard = cache
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    masts_if_aligned(guard.as_ref(), design.tiers.len())
+    masts_if_current(guard.as_ref(), design)
 }
 
 /// Whether step `step` of guide `guide_id` has reached its goal.
 ///
 /// A goal that compares solved depths (a "Build this design" lesson's last step) is given
 /// the cached depths of the last solve, and only once the editor reports a closed solid.
-pub(super) fn goal_is_met(guide_id: &str, step: usize, design: &Design, facts: UiFacts) -> bool {
+pub(super) fn goal_is_met(guide_id: &str, step: usize, design: &Design, facts: &UiFacts) -> bool {
+    let cache = auto_solve::solid_last_solved();
+    goal_is_met_with(guide_id, step, design, facts, cache.as_ref())
+}
+
+/// [`goal_is_met`] reading the solved depths from `cache`.
+fn goal_is_met_with(
+    guide_id: &str,
+    step: usize,
+    design: &Design,
+    facts: &UiFacts,
+    cache: Option<&SolidLastSolved>,
+) -> bool {
     with(|rt| {
         let Some(step) = rt
             .catalog
@@ -194,15 +201,14 @@ pub(super) fn goal_is_met(guide_id: &str, step: usize, design: &Design, facts: U
             return false;
         };
         let masts = if facts.solved_closed && step.goal.wants_solved_masts() {
-            cached_masts(design)
+            cached_masts(cache, design)
         } else {
             None
         };
         let mut ctx = GoalContext::new(design)
             .solved_closed(facts.solved_closed)
             .events(&rt.events)
-            .view_mode(facts.view_mode)
-            .inspector_tab(facts.inspector_tab);
+            .facts(&facts.facts);
         if let Some(masts) = masts.as_deref() {
             ctx = ctx.solved_masts(masts);
         }
@@ -225,26 +231,12 @@ pub(super) fn launch_pending() -> bool {
     with(|rt| rt.launch.is_some())
 }
 
-/// Counts one more check against the launch in progress.
-pub(super) fn count_launch_tick() {
-    with(|rt| {
-        if let Some(launch) = rt.launch.as_mut() {
-            launch.ticks = launch.ticks.saturating_add(1);
-        }
-    });
-}
-
-/// Notes that the New Design callback succeeded, which is what a new-design launch waits
-/// for. Does nothing when no such launch is in progress.
+/// Notes that the New Design callback succeeded, which is what a launch waits for. Does
+/// nothing when no launch is in progress.
 pub(super) fn mark_new_design_arrived() {
     with(|rt| {
-        if let Some(Launch {
-            want: LaunchWant::NewDesign,
-            design_arrived,
-            ..
-        }) = rt.launch.as_mut()
-        {
-            *design_arrived = true;
+        if let Some(launch) = rt.launch.as_mut() {
+            launch.design_arrived = true;
         }
     });
 }
@@ -252,11 +244,21 @@ pub(super) fn mark_new_design_arrived() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pleochroma::geometry::meet_solver::SolveStrategy;
+    use pleochroma::geometry::meet_solver::{SolveStrategy, SolvedTier};
     use pleochroma_cut_core::{ConstraintTier, PreformSpec, ScheduleMeta};
     use pleochroma_editor::guide::{
         COMPARE_STEP_TITLE, Goal, GuideCategory, GuideStep, build_this_design_guide,
     };
+
+    #[test]
+    fn release_restores_the_builtin_guide_catalogue() {
+        let built_in = with_catalog(|catalog| catalog.all().len());
+        let generated = deep_solve_transition_guide();
+        assert!(with_guide(&generated, |_| ()).is_some());
+        crate::gui::window_local::release_all();
+        assert!(with_guide(&generated, |_| ()).is_none());
+        assert_eq!(with_catalog(|catalog| catalog.all().len()), built_in);
+    }
 
     fn deep_solve_transition_guide() -> String {
         let id = "runtime-deep-solve-transition";
@@ -286,7 +288,7 @@ mod tests {
         with(|rt| rt.events.clone())
     }
 
-    fn solved(masts: &[f64]) -> (u64, Vec<SolvedTier>) {
+    fn solved(masts: &[f64]) -> LastSolved {
         let tiers = masts
             .iter()
             .map(|&mast| SolvedTier {
@@ -295,16 +297,40 @@ mod tests {
                 detail: String::new(),
             })
             .collect();
-        (3, tiers)
+        LastSolved::without_design(3, tiers)
     }
 
+    fn solved_for(design: &Design, masts: &[f64]) -> LastSolved {
+        let tiers = masts.iter().map(|&mast| SolvedTier::given(mast)).collect();
+        LastSolved::for_design(3, tiers, std::sync::Arc::new(design.clone()))
+    }
+
+    /// Cached depths count only for the design they were solved for: a solve with the same number
+    /// of tiers for other angles proves nothing.
     #[test]
-    fn cached_depths_are_used_only_when_they_cover_the_design() {
-        let cache = solved(&[1.0, 0.5]);
-        assert_eq!(masts_if_aligned(Some(&cache), 2), Some(vec![1.0, 0.5]));
-        assert_eq!(masts_if_aligned(Some(&cache), 3), None);
-        assert_eq!(masts_if_aligned(Some(&cache), 0), None);
-        assert_eq!(masts_if_aligned(None, 2), None);
+    fn cached_depths_are_used_only_when_they_were_solved_for_the_design() {
+        let design = Design::new(
+            PreformSpec::cylinder(96, 1.5, 1.0, 1.5),
+            ScheduleMeta::standard_round_brilliant(),
+            ConstraintTier::standard_round_brilliant(),
+        );
+        let count = design.tiers.len();
+        let masts = vec![0.5; count];
+        let cache = solved_for(&design, &masts);
+        assert_eq!(masts_if_current(Some(&cache), &design), Some(masts.clone()));
+
+        let mut edited = design.clone();
+        edited.tiers[0].angle_deg += 1.0;
+        assert_eq!(
+            masts_if_current(Some(&cache), &edited),
+            None,
+            "a stale solve with the same number of tiers"
+        );
+        let unknown = solved(&masts);
+        assert_eq!(masts_if_current(Some(&unknown), &design), None);
+        let shorter = solved_for(&design, &masts[1..]);
+        assert_eq!(masts_if_current(Some(&shorter), &design), None);
+        assert_eq!(masts_if_current(None, &design), None);
     }
 
     #[test]
@@ -325,13 +351,70 @@ mod tests {
         register_generated(guide).expect("a fit lesson");
         let facts = |solved_closed| UiFacts {
             solved_closed,
-            view_mode: 0,
-            inspector_tab: 0,
+            facts: GuideFacts::UNKNOWN,
         };
         // The design is the lesson's own original, so every cut matches; what is missing is
         // the solve. Not solved: no. Solved, but no depths cached (no auto-solve ran): no.
-        assert!(!goal_is_met(&id, compare, &design, facts(false)));
-        assert!(!goal_is_met(&id, compare, &design, facts(true)));
+        assert!(!goal_is_met(&id, compare, &design, &facts(false)));
+        assert!(!goal_is_met(&id, compare, &design, &facts(true)));
+    }
+
+    /// Depths that arrive for an earlier design do not complete the depth
+    /// step of the design on screen; only the depths of its own solve do. Fails when
+    /// `goal_is_met` takes cached depths by tier count alone.
+    #[test]
+    fn a_depth_step_waits_for_the_depths_of_the_design_on_screen() {
+        let design = Design::new(
+            PreformSpec::cylinder(96, 1.5, 1.0, 1.5),
+            ScheduleMeta::standard_round_brilliant(),
+            ConstraintTier::standard_round_brilliant(),
+        );
+        let guide = build_this_design_guide(&design, None, "Round brilliant", "stale-depths")
+            .expect("a lesson for the round brilliant");
+        let compare = guide
+            .steps
+            .iter()
+            .position(|step| step.title == COMPARE_STEP_TITLE)
+            .expect("a compare step");
+        let Goal::All(parts) = &guide.steps[compare].goal else {
+            panic!("the compare step waits for the rebuild and the comparison");
+        };
+        let Some(Goal::DesignRebuilt { target_masts, .. }) = parts.first() else {
+            panic!("the first part is the rebuild");
+        };
+        let masts = target_masts.clone();
+        let opened = parts
+            .iter()
+            .flat_map(Goal::events)
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        let id = guide.id.clone();
+        register_generated(guide).expect("a fit lesson");
+        clear_events();
+        for event in &opened {
+            record_event(event);
+        }
+        let facts = UiFacts {
+            solved_closed: true,
+            facts: GuideFacts::UNKNOWN,
+        };
+        let mut earlier = design.clone();
+        earlier.tiers[0].angle_deg += 1.0;
+        let cache: SolidLastSolved =
+            std::sync::Arc::new(std::sync::Mutex::new(Some(solved_for(&earlier, &masts))));
+        assert!(
+            !goal_is_met_with(&id, compare, &design, &facts, Some(&cache)),
+            "the depths of an earlier design arrived"
+        );
+        *cache.lock().expect("cache") = Some(solved_for(&design, &masts));
+        assert!(goal_is_met_with(
+            &id,
+            compare,
+            &design,
+            &facts,
+            Some(&cache)
+        ));
+        clear_events();
     }
 
     #[test]
@@ -343,10 +426,9 @@ mod tests {
         );
         let facts = UiFacts {
             solved_closed: true,
-            view_mode: 0,
-            inspector_tab: 0,
+            facts: GuideFacts::UNKNOWN,
         };
-        assert!(!goal_is_met("no-such-guide", 0, &design, facts));
+        assert!(!goal_is_met("no-such-guide", 0, &design, &facts));
     }
 
     #[test]
@@ -404,5 +486,25 @@ mod tests {
         record_event(DEEP_SOLVE_STARTED);
         enter_step(&id, 1, false);
         assert_eq!(events().len(), 0);
+    }
+
+    /// A released window leaves no editor state, no waiting launch and
+    /// no events of the step behind.
+    #[test]
+    fn a_released_window_leaves_no_state_launch_or_events_in_the_guide() {
+        let id = deep_solve_transition_guide();
+        install_state(&Rc::new(RefCell::new(EditorState::fresh())));
+        set_launch(Some(Launch {
+            guide_id: id.clone(),
+            design_arrived: false,
+        }));
+        enter_step(&id, 0, false);
+        record_event(DEEP_SOLVE_STARTED);
+        assert!(state().is_some() && launch_pending() && !events().is_empty());
+        crate::gui::window_local::release_all();
+        assert!(state().is_none(), "the editor state is let go");
+        assert!(!launch_pending(), "the waiting launch is dropped");
+        assert!(events().is_empty(), "the step's events are dropped");
+        assert!(guide(&id).is_none(), "generated guides are released");
     }
 }

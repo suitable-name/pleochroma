@@ -2,71 +2,42 @@
 //! run (order across worker counts, a 1 x N grid against the one-tier rows, cancel), the
 //! one-step apply, the refinement and the CSV.
 
-use super::*;
-use crate::solve_policy::SolveCostEstimate;
-use pleochroma::optics::raytracer::LightingPreset;
-use pleochroma_cut_core::{ConstraintTier, History, PreformSpec, ScheduleMeta};
+use super::{
+    test_support::{
+        self, CROWN_MAIN, LOWER_GIRDLE, PAVILION_MAIN, figures, near, options, range, rbc,
+        session_of,
+    },
+    *,
+};
+use crate::solve_policy::{SolveCostEstimate, design_to_gpu_planes_from_solved};
+use pleochroma::{
+    color::metrics::{
+        FinishedStone, canonical_environment, evaluate_all_axes_profiles_stepped_finished_threaded,
+        evaluate_gem_optical_metrics,
+    },
+    geometry::StoneGeometry,
+    optics::materials::GemMaterial,
+};
+use std::sync::atomic::Ordering;
 
-/// Positions in the standard round brilliant template.
-const CROWN_MAIN: usize = 2;
-const PAVILION_MAIN: usize = 5;
-const LOWER_GIRDLE: usize = 6;
-
-fn rbc() -> Design {
-    let mut design = Design::new(
-        PreformSpec::block(2.0, 1.0, 2.0),
-        ScheduleMeta::standard_round_brilliant(),
-        ConstraintTier::standard_round_brilliant(),
-    );
-    design.ensure_tier_ids();
-    design
-}
-
-fn session_of(design: Design) -> EditorSession {
-    EditorSession::with_history(design, History::new())
-}
-
-fn range(from_deg: f64, to_deg: f64, step_deg: f64) -> SweepRange {
-    SweepRange {
-        from_deg,
-        to_deg,
-        step_deg,
-    }
-}
-
-fn scene(material: &GemMaterial) -> SweepScene<'_> {
-    SweepScene {
-        material,
-        environment: LightingPreset::RingLights.studio(1.0, 0.85, 0.95),
-    }
-}
-
-fn options(workers: usize) -> SweepOptions {
-    SweepOptions {
-        tilt_average: false,
-        workers,
-    }
-}
+mod cells;
+mod refinements;
 
 /// Crown Main (across) by Pavilion Main (down).
-fn plan_of(design: &Design, across: SweepRange, down: SweepRange) -> Sweep2dPlan {
+pub(super) fn plan_of(design: &Design, across: SweepRange, down: SweepRange) -> Sweep2dPlan {
     plan_sweep_2d(design, CROWN_MAIN, &across, PAVILION_MAIN, &down).expect("a valid grid")
 }
 
 fn run(design: &Design, plan: &Sweep2dPlan, workers: usize) -> Sweep2dOutcome {
-    let material = GemMaterial::diamond();
+    let material = test_support::diamond();
     sweep_two_tier_angles(
         design,
         plan,
-        &options(workers),
-        &scene(&material),
+        &material,
+        &options(workers, false),
         &AtomicBool::new(false),
         &|_, _| {},
     )
-}
-
-fn near(a: f64, b: f64) -> bool {
-    (a - b).abs() < 1e-9
 }
 
 #[test]
@@ -88,6 +59,32 @@ fn the_current_pair_is_always_a_cell() {
     assert!(near(current.angle_a, 34.5) && near(current.angle_b, -41.0));
     assert!(current.is_valid(), "{:?}", current.notes);
     assert_eq!(outcome.cells.iter().filter(|c| c.is_current).count(), 1);
+}
+
+#[test]
+fn a_pair_that_drives_a_follower_to_90_has_no_score_and_cannot_be_applied() {
+    use crate::session::tests::saved::session_state;
+    let mut session = session_of(rbc());
+    session
+        .set_tier_relation(LOWER_GIRDLE, "[Pavilion Main] + [Crown Main] - 33")
+        .unwrap();
+    let before = session_state(&session);
+    let plan = plan_of(
+        &session.design,
+        range(34.5, 35.0, 0.5),
+        range(41.0, 88.0, 47.0),
+    );
+    let outcome = run(&session.design, &plan, 1);
+    let refused = outcome.cell_at(1, 1).unwrap();
+    assert!(refused.metrics.is_none());
+    let pair = [(CROWN_MAIN, 35.0), (PAVILION_MAIN, -88.0)];
+    let error = apply_sweep_angles(&mut session, pair[0], pair[1]).unwrap_err();
+    assert!(error.to_string().contains("90.00°"));
+    assert_eq!(refused.notes, [error.to_string()]);
+    let mut trial = session.design.clone();
+    assert_eq!(rows::set_angles(&mut trial, &pair), Err(error.to_string()));
+    assert_eq!(trial, session.design);
+    assert_eq!(session_state(&session), before);
 }
 
 #[test]
@@ -270,16 +267,35 @@ fn using_the_pair_a_design_already_has_changes_nothing() {
     assert_eq!(session.current_generation(), generation);
     assert!(matches!(
         apply_sweep_angles(&mut session, (CROWN_MAIN, 34.5), (99, -41.0)),
-        Err(SessionEditError::Edit(_))
+        Err(SweepApplyError::Edit(_))
     ));
-    assert!(matches!(
+    assert_eq!(
         apply_sweep_angles(&mut session, (CROWN_MAIN, 35.0), (CROWN_MAIN, 36.0)),
-        Err(SessionEditError::Edit(_))
-    ));
+        Err(SweepApplyError::RepeatedTier { tier: CROWN_MAIN })
+    );
 }
 
 #[test]
-fn a_one_by_n_grid_equals_the_one_tier_rows() {
+fn the_same_tier_twice_is_refused_as_repeated() {
+    let mut session = session_of(rbc());
+    let before = session.design.clone();
+    let error = apply_sweep_angles(&mut session, (PAVILION_MAIN, -40.0), (PAVILION_MAIN, -42.0))
+        .expect_err("the same tier twice is refused");
+    assert_eq!(
+        error,
+        SweepApplyError::RepeatedTier {
+            tier: PAVILION_MAIN
+        }
+    );
+    assert_eq!(
+        error.to_string(),
+        "Tier 6 is named twice. Pick two different tiers to sweep together."
+    );
+    assert_eq!(session.design, before, "the design is unchanged");
+}
+
+#[test]
+fn a_one_by_n_grid_gives_the_one_tier_rows_and_notes() {
     let design = rbc();
     // The across axis is just the current angle; the down axis is the one-tier sweep's.
     let plan = plan_of(&design, range(34.5, 34.5, 1.0), range(43.0, 39.0, 1.0));
@@ -288,12 +304,12 @@ fn a_one_by_n_grid_equals_the_one_tier_rows() {
 
     let one_tier_plan =
         plan_sweep(&design, PAVILION_MAIN, range(43.0, 39.0, 1.0)).expect("a valid plan");
-    let material = GemMaterial::diamond();
+    let material = test_support::diamond();
     let rows = sweep_tier_angle(
         &design,
         &one_tier_plan,
-        &scene(&material),
-        &options(2),
+        &material,
+        &options(2, false),
         &AtomicBool::new(false),
         &|_, _| {},
     );
@@ -305,6 +321,68 @@ fn a_one_by_n_grid_equals_the_one_tier_rows() {
         assert_eq!(cell.metrics, row.metrics);
         assert_eq!(cell.notes, row.notes);
     }
+
+    // A row and a cell that lose the girdle band the current one has carry the same
+    // remark, worded for an angle and for a pair of angles.
+    let girdle = |has_girdle: bool| RowMetrics {
+        has_girdle,
+        ..figures(50.0, 5.0)
+    };
+    let mut rows = [
+        SweepRow {
+            angle_deg: -40.0,
+            is_current: false,
+            metrics: Some(girdle(false)),
+            notes: Vec::new(),
+        },
+        SweepRow {
+            angle_deg: -41.0,
+            is_current: true,
+            metrics: Some(girdle(true)),
+            notes: Vec::new(),
+        },
+    ];
+    rows::note_lost_girdles(&mut rows);
+    assert_eq!(
+        rows[0].notes_text(),
+        "The girdle band is gone at this angle."
+    );
+    assert_eq!(rows[1].notes, [] as [String; 0]);
+    let mut cells = [
+        Sweep2dCell {
+            col: 0,
+            row: 0,
+            angle_a: 34.5,
+            angle_b: -40.0,
+            metrics: Some(girdle(false)),
+            notes: Vec::new(),
+            is_current: false,
+        },
+        Sweep2dCell {
+            col: 0,
+            row: 1,
+            angle_a: 34.5,
+            angle_b: -41.0,
+            metrics: Some(girdle(true)),
+            notes: Vec::new(),
+            is_current: true,
+        },
+    ];
+    rows::note_lost_girdles(&mut cells);
+    assert_eq!(
+        cells[0].notes_text(),
+        "The girdle band is gone at this pair of angles."
+    );
+    assert_eq!(cells[1].notes, [] as [String; 0]);
+}
+
+/// The scored design of an outcome that scored.
+fn scored(outcome: Result<ScoreOutcome, Cancelled>) -> ScoredDesign {
+    match outcome {
+        Ok(ScoreOutcome::Scored(scored)) => *scored,
+        Ok(ScoreOutcome::NoStone(reason)) => panic!("the design scores: {reason}"),
+        Err(Cancelled) => panic!("not cancelled"),
+    }
 }
 
 #[test]
@@ -314,25 +392,131 @@ fn score_design_matches_the_current_cell_with_and_without_the_solved_masts() {
     let outcome = run(&design, &plan, 1);
     let cell = outcome.current_cell().expect("finished").metrics;
 
-    let material = GemMaterial::diamond();
+    let material = test_support::diamond();
     let cancel = AtomicBool::new(false);
-    let alone = score_design(&design, None, &scene(&material), &options(1), &cancel);
-    assert_eq!(alone, Ok(cell));
+    let alone = score_design(&design, None, &material, &options(1, false), &cancel);
+    let current = cell.expect("a measured current cell");
+    assert_eq!(
+        alone,
+        Ok(ScoreOutcome::Scored(Box::new(ScoredDesign {
+            metrics: current,
+            profiles: None,
+        })))
+    );
     let solved = design.solve().expect("the template solves");
+    let planes = design_to_gpu_planes_from_solved(&design, &solved);
+    let direct = evaluate_gem_optical_metrics(
+        &planes,
+        &GemMaterial::diamond(),
+        0.0,
+        std::f32::consts::FRAC_PI_2,
+        canonical_environment(),
+    );
+    assert!(direct.measured && direct.fire_and_scintillation_measured);
+    assert_eq!(
+        current.brilliance_pct.to_bits(),
+        direct.brilliance_pct.to_bits()
+    );
+    assert_eq!(
+        current.windowing_pct.to_bits(),
+        direct.windowing_pct.to_bits()
+    );
+    assert_eq!(
+        current.extinction_pct.to_bits(),
+        direct.extinction_pct.to_bits()
+    );
+    assert_eq!(current.fire_index.to_bits(), direct.fire_index.to_bits());
+    assert_eq!(
+        current.scintillation_pct.to_bits(),
+        direct.scintillation_pct.to_bits()
+    );
+    assert_eq!(current.aset, direct.aset);
     let given = score_design(
         &design,
         Some(&solved),
-        &scene(&material),
-        &options(1),
+        &material,
+        &options(1, false),
         &cancel,
     );
-    assert_eq!(given, Ok(cell));
+    assert_eq!(given, alone);
     assert_eq!(
         score_design(
             &design,
             None,
-            &scene(&material),
-            &options(1),
+            &material,
+            &options(1, false),
+            &AtomicBool::new(true)
+        ),
+        Err(Cancelled)
+    );
+}
+
+/// One scoring call gives the quick figures and the tilt profiles of one
+/// stone. Without a tilt average it is `score_design` and keeps no profiles; with one, the
+/// kept profiles are the four axes and their all-tilts mean is the row's tilt average.
+#[test]
+fn score_design_with_profiles_keeps_the_profiles_its_tilt_average_is_the_mean_of() {
+    let design = rbc();
+    let solved = design.solve().expect("the template solves");
+    let material = test_support::diamond();
+    let cancel = AtomicBool::new(false);
+    let plain = scored(score_design(
+        &design,
+        Some(&solved),
+        &material,
+        &options(1, false),
+        &cancel,
+    ));
+    let quick = scored(score_design_with_profiles(
+        &design,
+        Some(&solved),
+        &material,
+        &options(1, false),
+        &cancel,
+    ));
+    assert_eq!(quick.metrics, plain.metrics);
+    assert_eq!(quick.profiles, None);
+    assert_eq!(plain.profiles, None);
+
+    let with_tilt = SweepOptions {
+        tilt_average: true,
+        workers: 1,
+    };
+    let scored_with = scored(score_design_with_profiles(
+        &design,
+        Some(&solved),
+        &material,
+        &with_tilt,
+        &cancel,
+    ));
+    let profiles = scored_with.profiles.expect("the profiles are kept");
+    assert_eq!(profiles.len(), 4);
+    let gpu = design_to_gpu_planes_from_solved(&design, &solved);
+    let direct = evaluate_all_axes_profiles_stepped_finished_threaded(
+        FinishedStone::polished(StoneGeometry::planes_only(&gpu)),
+        &GemMaterial::diamond(),
+        None,
+        &mut |_| true,
+    )
+    .expect("the workers start")
+    .expect("uninterrupted trace");
+    assert!(direct.iter().all(|axis| axis.measured));
+    assert_eq!(profiles, direct);
+    assert_eq!(
+        scored_with.metrics.tilt,
+        crate::metric_deltas::average_axis_profiles(&profiles)
+    );
+    assert!(scored_with.metrics.tilt.is_some());
+    assert_eq!(
+        scored_with.metrics.brilliance_pct.to_bits(),
+        plain.metrics.brilliance_pct.to_bits()
+    );
+    assert_eq!(
+        score_design_with_profiles(
+            &design,
+            Some(&solved),
+            &material,
+            &with_tilt,
             &AtomicBool::new(true)
         ),
         Err(Cancelled)
@@ -342,8 +526,9 @@ fn score_design_matches_the_current_cell_with_and_without_the_solved_masts() {
 #[test]
 fn cancelling_keeps_the_finished_cells_in_order() {
     let design = rbc();
+    // The current pair is Crown Main 34.5 (column 1) and Pavilion Main -41 (row 1).
     let plan = plan_of(&design, range(34.0, 35.0, 0.5), range(40.0, 42.0, 1.0));
-    let material = GemMaterial::diamond();
+    let material = test_support::diamond();
     let cancel = AtomicBool::new(false);
     let progress = |done: usize, _total: usize| {
         if done >= 2 {
@@ -353,8 +538,8 @@ fn cancelling_keeps_the_finished_cells_in_order() {
     let outcome = sweep_two_tier_angles(
         &design,
         &plan,
-        &options(1),
-        &scene(&material),
+        &material,
+        &options(1, false),
         &cancel,
         &progress,
     );
@@ -364,16 +549,17 @@ fn cancelling_keeps_the_finished_cells_in_order() {
     let places: Vec<(usize, usize)> = outcome.cells.iter().map(|c| (c.col, c.row)).collect();
     assert_eq!(
         places,
-        vec![(0, 0), (1, 0)],
-        "the first row, flattest first"
+        vec![(0, 0), (1, 1)],
+        "the current cell is scored first, then the first cell in row-major order"
     );
+    assert!(outcome.current_cell().is_some());
     assert!(outcome.cell_at(2, 2).is_none());
 
     let stopped = sweep_two_tier_angles(
         &design,
         &plan,
-        &options(2),
-        &scene(&material),
+        &material,
+        &options(2, false),
         &AtomicBool::new(true),
         &|_, _| {},
     );
@@ -382,6 +568,33 @@ fn cancelling_keeps_the_finished_cells_in_order() {
         stopped.cells,
         [] as [crate::sweep::two_tier::Sweep2dCell; 0]
     );
+}
+
+#[test]
+fn a_stopped_grid_keeps_the_current_cell() {
+    let design = rbc();
+    let plan = plan_of(&design, range(34.0, 35.0, 0.5), range(40.0, 42.0, 1.0));
+    let material = test_support::diamond();
+    let cancel = AtomicBool::new(false);
+    let progress = |done: usize, _total: usize| {
+        if done >= 1 {
+            cancel.store(true, Ordering::Relaxed);
+        }
+    };
+    let outcome = sweep_two_tier_angles(
+        &design,
+        &plan,
+        &material,
+        &options(1, false),
+        &cancel,
+        &progress,
+    );
+    assert!(outcome.cancelled);
+    assert_eq!(outcome.cells.len(), 1);
+    let kept = outcome
+        .current_cell()
+        .expect("the current cell was scored first");
+    assert_eq!((kept.col, kept.row), (plan.current_col, plan.current_row));
 }
 
 #[test]
@@ -402,8 +615,15 @@ fn refining_makes_a_finer_grid_around_the_cell_that_keeps_the_current_pair() {
     assert!(near(a[1] - a[0], 0.1) || near(a[2] - a[1], 0.1), "{a:?}");
     assert!(finer.len() >= plan.len() && finer.len() <= plan.len() + 11);
     assert!(near(finer.angles_b[finer.current_row], -41.0));
-    // A factor that is not positive is refused.
-    assert!(refine_around(&plan, &design, (0, 0), 0.0).is_err());
+    // A factor that is not more than 1 is refused: a refinement never coarsens.
+    assert_eq!(
+        refine_around(&plan, &design, (0, 0), 0.0),
+        Err(Sweep2dError::NotFiner { factor: 0.0 })
+    );
+    assert!(matches!(
+        refine_around(&plan, &design, (0, 0), 1.0),
+        Err(Sweep2dError::NotFiner { .. })
+    ));
     // Near the flat end the range slides rather than leaving the allowed angles.
     let flat = plan_sweep_2d(
         &design,
@@ -413,13 +633,72 @@ fn refining_makes_a_finer_grid_around_the_cell_that_keeps_the_current_pair() {
         &range(40.0, 42.0, 1.0),
     )
     .expect("a valid grid");
-    let refined = refine_around(&flat, &design, (0, 0), 0.5).expect("a refined grid");
+    let refined = refine_around(&flat, &design, (0, 0), 2.0).expect("a refined grid");
     assert!(
         refined
             .angles_a
             .iter()
             .all(|angle| angle.abs() >= MIN_SWEEP_ANGLE_DEG)
     );
+}
+
+#[test]
+fn refining_halves_the_step_and_never_coarsens() {
+    let design = rbc();
+    let plan = plan_of(&design, range(33.5, 35.5, 0.5), range(39.0, 43.0, 1.0));
+    assert_eq!(plan.angles_a, vec![33.5, 34.0, 34.5, 35.0, 35.5]);
+    assert_eq!(plan.angles_b, vec![-39.0, -40.0, -41.0, -42.0, -43.0]);
+    // Around (column 3 = 35.0, row 3 = 42.0), twice as fine.
+    let finer = refine_around(&plan, &design, (3, 3), 2.0).expect("a refined grid");
+    assert_eq!(finer.angles_a.len(), plan.angles_a.len());
+    assert!(
+        finer
+            .angles_a
+            .windows(2)
+            .all(|pair| near(pair[1] - pair[0], 0.25)),
+        "{:?}",
+        finer.angles_a
+    );
+    assert!(
+        finer
+            .angles_b
+            .windows(2)
+            .all(|pair| near(pair[0] - pair[1], 0.5)),
+        "{:?}",
+        finer.angles_b
+    );
+    // A factor of 1 or less, or one that is not a number, would not make it finer.
+    for factor in [1.0, 0.5, f64::NAN, f64::INFINITY] {
+        let refusal = refine_around(&plan, &design, (3, 3), factor).expect_err("not finer");
+        assert!(
+            matches!(&refusal, Sweep2dError::NotFiner { .. }),
+            "{refusal:?}"
+        );
+    }
+    let refusal = refine_around(&plan, &design, (3, 3), 0.5).expect_err("not finer");
+    assert_eq!(
+        refusal.to_string(),
+        "Refine Around This needs a grid at least a little finer: the factor must be more than 1."
+    );
+}
+
+#[test]
+fn refining_never_goes_below_the_smallest_step() {
+    let design = rbc();
+    let plan = plan_of(&design, range(34.0, 35.0, 0.01), range(40.0, 42.0, 1.0));
+    assert_eq!((plan.columns(), plan.rows()), (101, 3));
+    // Twice as fine as the smallest step a sweep takes stays at that step.
+    let finer = refine_around(&plan, &design, (50, 1), 2.0).expect("a refined grid");
+    assert!(
+        finer
+            .angles_a
+            .windows(2)
+            .all(|pair| near(pair[1] - pair[0], MIN_SWEEP_STEP_DEG)),
+        "{:?}",
+        finer.angles_a
+    );
+    assert!(near(finer.current_a_deg, 34.5));
+    assert!(near(finer.current_b_deg, -41.0));
 }
 
 #[test]
@@ -433,7 +712,9 @@ fn the_csv_has_one_line_per_cell_in_row_major_order() {
     assert_eq!(lines.len(), 1 + outcome.cells.len() + 1);
     assert!(lines[0].starts_with("tier_a,tier_b,angle_a_deg,angle_b_deg,current,valid,"));
     assert!(lines[0].contains(",problem_facets,notes,contrast,aset_red_pct,"));
-    assert!(lines[0].ends_with(",aset_dark_pct,aset_leak_pct,aset_lost_pct"));
+    assert!(lines[0].ends_with(",aset_dark_pct,aset_leak_pct,aset_lost_pct,figure_model"));
+    let cells = &lines[1..=outcome.cells.len()];
+    assert!(cells.iter().all(|line| line.ends_with(",2")), "{csv}");
     assert_eq!(lines[0].matches("contrast").count(), 1);
     assert!(!lines[0].contains("tilt_"));
     assert!(lines[1].starts_with("Crown Main,Pavilion Main,34.0000,40.0000,"));

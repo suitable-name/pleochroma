@@ -8,12 +8,12 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, VecDeque};
 
 use pleochroma_ai::{
-    env::{GlobalFeature, StepRejection, TeacherLabel},
+    env::{GlobalFeature, StepInfo, StepRejection, TeacherLabel},
     training::{ImitationMetrics, TrainingMetrics},
 };
 
 use super::imitation::label_is_informative;
-use crate::stats::{RolloutSchedulingDiagnostics, TrainingDiagnostics};
+use crate::stats::{RolloutSchedulingDiagnostics, TrainingDiagnostics, observations::RunTelemetry};
 
 /// Optical readings of one stone state.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -41,6 +41,7 @@ impl Optics {
 }
 
 /// A material as shown to the user.
+#[cfg(feature = "gui")]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MaterialLabel {
     /// Species name, or `Design (I-line)` for a design's own refractive index.
@@ -99,6 +100,7 @@ pub(super) const fn bucket(rejection: Option<StepRejection>) -> Bucket {
             | StepRejection::NoUsableMast
             | StepRejection::NonFiniteDelta
             | StepRejection::PreservationViolation
+            | StepRejection::EpisodeEnded
             | StepRejection::WrongActionLength { .. },
         ) => Bucket::Unsafe,
         Some(StepRejection::Unsolvable | StepRejection::RelationsUnsolvable) => Bucket::Unsolvable,
@@ -113,7 +115,7 @@ pub(super) const fn bucket(rejection: Option<StepRejection>) -> Bucket {
 #[derive(Clone, Copy)]
 pub(super) struct LabelSummary {
     pub(super) informative: bool,
-    evaluations: usize,
+    pub(super) evaluations: usize,
     gain: Option<f32>,
 }
 
@@ -127,12 +129,41 @@ impl From<&TeacherLabel> for LabelSummary {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct CandidateWork {
+    evaluations: usize,
+    scales: usize,
+    speculative: usize,
+    exact: bool,
+}
+
+impl From<&StepInfo> for CandidateWork {
+    fn from(info: &StepInfo) -> Self {
+        Self {
+            evaluations: info.evaluations,
+            scales: info.attempted_scales.unwrap_or_default(),
+            speculative: info.speculative_evaluations.unwrap_or_default(),
+            exact: info.evaluations_exact(),
+        }
+    }
+}
+
+fn add_work(previous: usize, count: usize) -> Result<usize, super::RunnerError> {
+    previous.checked_add(count).ok_or_else(|| {
+        super::RunnerError::Data("rollout candidate evaluation count overflow".into())
+    })
+}
+
 /// Result of a rollout.
 #[derive(Debug, Default)]
 pub struct RolloutStats {
     stepped_entries: BTreeSet<usize>,
     stepped_families: BTreeSet<i64>,
     fresh_label_entries: BTreeSet<usize>,
+    #[cfg(test)]
+    pub(super) teacher_attempts: Vec<(usize, usize)>,
+    #[cfg(test)]
+    pub(super) teacher_eligible: Vec<(usize, usize)>,
     /// Collection diagnostics for this rollout.
     pub diagnostics: TrainingDiagnostics,
     /// Environment steps collected.
@@ -177,10 +208,57 @@ impl RolloutStats {
     /// Count the active entry before the slot starts a new episode.
     pub(super) fn record_step_entry(&mut self, entry: usize, split: &super::DatasetSplit) {
         if self.stepped_entries.insert(entry) {
-            self.stepped_families.insert(split.family_by_entry[entry]);
+            self.stepped_families.insert(split.family_by_entry()[entry]);
             self.diagnostics.stepped_entries = self.stepped_entries.len();
             self.diagnostics.stepped_families = self.stepped_families.len();
         }
+    }
+
+    pub(super) fn record_teacher(
+        &mut self,
+        identity: (usize, usize),
+        eligible: bool,
+        attempted: bool,
+        summary: Option<LabelSummary>,
+    ) {
+        self.diagnostics.labels_eligible += usize::from(eligible);
+        self.diagnostics.label_attempts += usize::from(attempted);
+        self.diagnostics.fresh_labels_usable +=
+            usize::from(attempted && summary.is_some_and(|label| label.informative));
+        self.diagnostics.labels_reused += usize::from(eligible && !attempted && summary.is_some());
+        #[cfg(test)]
+        {
+            if attempted {
+                self.teacher_attempts.push(identity);
+            }
+            if eligible {
+                self.teacher_eligible.push(identity);
+            }
+        }
+        let _ = identity;
+        if let Some(summary) = summary {
+            self.record_label_summary(summary);
+        }
+    }
+
+    pub(super) fn record_candidate_work(
+        &mut self,
+        work: CandidateWork,
+        teacher: Option<LabelSummary>,
+    ) -> Result<(), super::RunnerError> {
+        let previous = add_work(self.evaluations, self.label_evaluations)?;
+        add_work(
+            add_work(previous, work.evaluations)?,
+            teacher.map_or(0, |label| label.evaluations),
+        )?;
+        let scales = add_work(self.diagnostics.candidate_scales_attempted, work.scales)?;
+        let speculative = add_work(self.diagnostics.speculative_evaluations, work.speculative)?;
+        self.evaluations += work.evaluations;
+        self.diagnostics.candidate_scales_attempted = scales;
+        self.diagnostics.speculative_evaluations = speculative;
+        self.diagnostics.evaluation_counts_exact =
+            Some(self.diagnostics.evaluation_counts_exact.unwrap_or(true) && work.exact);
+        Ok(())
     }
 
     pub(super) fn record_retained_label(&mut self, entry: usize) {
@@ -208,13 +286,14 @@ impl RolloutStats {
 
     /// Folds one finished label into the totals: the candidates it cost always, the sample and
     /// its oracle gain when it carries anything to learn. Returns whether it does.
+    #[cfg(test)]
     pub(super) fn record_label(&mut self, label: &TeacherLabel) -> bool {
         let summary = LabelSummary::from(label);
         self.record_label_summary(summary);
         summary.informative
     }
 
-    pub(super) fn record_label_summary(&mut self, summary: LabelSummary) {
+    fn record_label_summary(&mut self, summary: LabelSummary) {
         self.label_evaluations += summary.evaluations;
         if let Some(gain) = summary.gain {
             self.oracle_gain_sum += gain;
@@ -226,7 +305,7 @@ impl RolloutStats {
     /// Mean oracle gain (points) of the rollout's labels; `None` when no label had one.
     #[must_use]
     pub fn mean_oracle_gain(&self) -> Option<f32> {
-        (self.oracle_gain_n > 0).then(|| self.oracle_gain_sum / self.oracle_gain_n as f32)
+        (self.oracle_gain_n > 0).then_some(self.oracle_gain_sum / self.oracle_gain_n as f32)
     }
 
     /// Candidates the rollout scored: those of the steps plus those of the labels.
@@ -243,19 +322,14 @@ pub struct IterationReport {
     pub diagnostics: TrainingDiagnostics,
     /// PPO update metrics (all zero in imitation mode and when no update was installed during
     /// this iteration).
+    #[cfg(test)]
     pub train: TrainingMetrics,
     /// Mean reward per step of the rollout.
     pub mean_step_reward: f32,
     /// Environment steps of the rollout.
     pub steps: usize,
-    /// A new lowest final score, with the episode that reached it. It depends on which design had
-    /// the lowest base score, so the logs report [`Self::new_best_improvement`] instead.
-    pub new_best: Option<EpisodeSummary>,
     /// A new largest score drop (base minus final), with the episode that reached it.
     pub new_best_improvement: Option<EpisodeSummary>,
-    /// Critic explained variance over this rollout (1 = perfect, 0 = the mean); `None` when
-    /// undefined or in imitation mode.
-    pub explained_variance: Option<f32>,
     /// Fraction of this rollout's steps that changed the design (0-1).
     pub accepted_frac: f32,
     /// Imitation update metrics of the update installed during this iteration (see
@@ -295,6 +369,9 @@ pub struct IterationReport {
 /// Cumulative run statistics.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RunnerStats {
+    /// Versioned observations retained across a recoverable boundary.
+    #[serde(default)]
+    pub telemetry: RunTelemetry,
     /// Collection diagnostics for the last rollout.
     pub diagnostics: TrainingDiagnostics,
     /// Updates done (continues from a resumed checkpoint).
@@ -385,6 +462,7 @@ impl RunnerStats {
     pub(super) fn new() -> Self {
         Self {
             diagnostics: TrainingDiagnostics::default(),
+            telemetry: RunTelemetry::new(),
             iteration: 0,
             episodes: 0,
             total_steps: 0,
@@ -464,6 +542,15 @@ pub struct EvalPasses {
 /// set of designs.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct EvalReport {
+    /// Frozen model and configuration underlying a runner validation.
+    #[serde(default)]
+    pub observation: Option<crate::stats::observations::EvaluationIdentity>,
+    /// Independent matched diagnostic cohorts measured alongside this validation.
+    #[serde(default)]
+    pub matched_diagnostic: Option<crate::stats::matched::MatchedDiagnostic>,
+    /// Number of finite measured score pairs underlying each mean. Absent in older reports.
+    #[serde(default)]
+    pub mean_counts: Option<EvaluationMeanCounts>,
     /// Designs evaluated.
     pub designs: usize,
     /// Distinct corpus entries requested, before expanding objective presets.
@@ -490,8 +577,7 @@ pub struct EvalReport {
     pub mean_improvement: f32,
     /// Mean score drop of one stochastic episode per design (actions drawn and projected as in
     /// the rollout), same stones, targets, weights and fidelity; `None` when the sampled pass
-    /// was not requested. Training episodes draw their actions too, so this is the figure the
-    /// training drop is compared with.
+    /// had no finite score pair.
     pub mean_improvement_sampled: Option<f32>,
     /// Mean score drop of the finite-difference oracle episode per design, same stones,
     /// targets, weights and fidelity; `None` when the oracle pass was neither played nor taken
@@ -517,9 +603,59 @@ pub struct EvalReport {
     pub cases: Vec<EvalCase>,
 }
 
+/// Denominators of the paired score-drop estimates.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvaluationMeanCounts {
+    pub model: usize,
+    pub sampled: usize,
+    pub oracle: usize,
+    pub noise: usize,
+}
+
 impl EvalReport {
     /// Identifies the scoring, rollout stopping and reference policy used by current reports.
-    pub const REVISION: u32 = 4;
+    pub const REVISION: u32 = 5;
+}
+
+/// Whether a case's physical width was authored in its record or supplied by the loader as
+/// training context. Serializes as the boolean field of the report format.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SizeAugmentation {
+    /// The width comes from the design's record.
+    #[default]
+    Authored,
+    /// The loader supplied an absent width as training context.
+    Augmented,
+}
+
+impl SizeAugmentation {
+    /// Whether the loader supplied the width rather than the record.
+    #[must_use]
+    pub const fn is_augmented(self) -> bool {
+        matches!(self, Self::Augmented)
+    }
+}
+
+impl From<bool> for SizeAugmentation {
+    fn from(augmented: bool) -> Self {
+        if augmented {
+            Self::Augmented
+        } else {
+            Self::Authored
+        }
+    }
+}
+
+impl Serialize for SizeAugmentation {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bool(self.is_augmented())
+    }
+}
+
+impl<'de> Deserialize<'de> for SizeAugmentation {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        bool::deserialize(deserializer).map(Self::from)
+    }
 }
 
 /// One held-out design outcome and the exact sampled task context.
@@ -537,7 +673,7 @@ pub struct EvalCase {
     pub physical_size_mm: Option<f64>,
     /// The loader supplied an absent width as training context, not as recovered source data.
     #[serde(default)]
-    pub physical_size_augmented: bool,
+    pub physical_size_augmented: SizeAugmentation,
     pub target_augmentation: String,
     pub lighting: String,
     pub shape_target: String,
@@ -554,18 +690,52 @@ pub struct EvalCase {
     pub deployment_steps: Option<usize>,
     #[serde(default)]
     pub deployment_evaluations: Option<usize>,
+    /// Whether the deployed count is known to be complete.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deployment_evaluations_exact: Option<bool>,
+    /// Scales visited and speculative scorer calls in the deployment pass.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deployment_attempted_scales: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deployment_speculative_evaluations: Option<usize>,
     pub score_drop: Option<f32>,
     pub accepted: Option<bool>,
     pub evaluations: usize,
+    /// Whether the model pass count is known to be complete.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evaluations_exact: Option<bool>,
+    /// Scales visited and speculative scorer calls in the model pass.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempted_scales: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speculative_evaluations: Option<usize>,
     pub steps: usize,
     pub elapsed_seconds: Option<f32>,
     pub model_seconds: Option<f32>,
     /// The sampled learned policy, evaluated from the identical initial state.
     #[serde(default)]
     pub sampled_final_score: Option<f32>,
+    /// Scorer calls, known exactness, attempts and speculation for the sampled model pass.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sampled_evaluations: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sampled_evaluations_exact: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sampled_attempted_scales: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sampled_speculative_evaluations: Option<usize>,
     /// Zero-mean Gaussian exploration from the identical initial state.
     #[serde(default)]
     pub noise_final_score: Option<f32>,
+    /// Scorer calls, known exactness, attempts and speculation for the noise reference.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub noise_evaluations: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub noise_evaluations_exact: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub noise_attempted_scales: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub noise_speculative_evaluations: Option<usize>,
     /// Model steps that changed the retained design.
     #[serde(default)]
     pub accepted_steps: usize,
@@ -588,6 +758,15 @@ pub struct EvalCase {
     pub oracle_final_score: Option<f32>,
     /// Scored candidates in probes/search/steps, excluding reset and endpoint rescoring.
     pub oracle_evaluations: Option<usize>,
+    /// Whether the oracle count is known to be complete.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oracle_evaluations_exact: Option<bool>,
+    /// Policy step scales and speculative scorer calls in the oracle pass.
+    /// These exclude teacher probes and rescues, which contribute to `oracle_evaluations`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oracle_attempted_scales: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oracle_speculative_evaluations: Option<usize>,
     pub oracle_steps: Option<usize>,
     /// Whole reference pass including reset and any endpoint rescoring.
     pub oracle_seconds: Option<f32>,

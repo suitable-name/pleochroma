@@ -7,25 +7,23 @@
 
 use super::meet_name_is_asc_safe;
 use crate::{
-    design::{ConcaveTier, ConcaveTool, ConstraintTier, Design, ScheduleMeta, ToolMotion},
+    design::{
+        ConcaveTier, ConcaveTool, ConstraintTier, Design, ToolMotion,
+        tests::fixtures::{brilliant_with_a_picked_lower_girdle, round_brilliant_design},
+    },
     material::MaterialSelection,
     preform::PreformSpec,
 };
 use glam::DVec3;
 use pleochroma::{
     geometry::{
-        GpuFacetPlane, cuts::StandardGemCuts, meet_solver::SolvedTier, stone_metrics::measure_solid,
+        GpuFacetPlane,
+        cuts::StandardGemCuts,
+        meet_solver::{MeetConstraint, SolvedTier},
+        stone_metrics::measure_solid,
     },
     optics::materials::GemMaterial,
 };
-
-fn round_brilliant_design() -> Design {
-    Design::new(
-        PreformSpec::block(2.0, 1.0, 2.0),
-        ScheduleMeta::standard_round_brilliant(),
-        ConstraintTier::standard_round_brilliant(),
-    )
-}
 
 /// `planes_through_tier` at the last tier index must match
 /// `planes_from_solved` exactly, and at tier 0 must include only the
@@ -121,7 +119,7 @@ fn cheater_offset_rotates_only_its_own_tiers_planes() {
     assert_eq!(unrotated_through.len(), rotated_through.len());
 
     let schedule = design.to_asc_schedule_from_solved(&solved);
-    let boundaries = crate::manufacturability::facet_plane_boundaries(&schedule);
+    let boundaries = crate::manufacturability::facet_plane_boundaries(&design, &schedule);
     let preform_len = design.preform.planes().len();
     let tier2_start = preform_len + boundaries[1];
     let tier2_end = preform_len + boundaries[2];
@@ -154,6 +152,45 @@ fn cheater_offset_rotates_only_its_own_tiers_planes() {
             assert_eq!(unrotated_through[i].0, rotated_through[i].0);
         }
     }
+}
+
+/// `facet_plane_boundaries` deduplicates with the schedule's own gear index offset, as
+/// the production plane builder does.
+///
+/// Tier A (45 degrees, no index) has the one plane `(0, cos, sin)`, which is azimuth 90 degrees.
+/// Tier B (the same angle and mast, index 24 on a 96-tooth wheel) lies at azimuth 90 degrees
+/// only at offset 0, where it duplicates A and is dropped (boundaries `[1, 1]`). At the
+/// schedule's offset of 2.5 teeth it lies at 99.4 degrees and is a plane of its own
+/// (boundaries `[1, 2]`). Deduplicating at reference angle 0 would count `[1, 1]`,
+/// one plane fewer than the production builder keeps.
+#[test]
+fn facet_plane_boundaries_use_the_schedules_own_gear_index_offset() {
+    let tier = |name: &str, indices: Vec<f64>| ConstraintTier {
+        angle_deg: 45.0,
+        name: name.to_string(),
+        indices,
+        constraint: MeetConstraint::ScaleReference(0.5),
+        imported_meet: None,
+        original_notes: None,
+        detached: Vec::new(),
+    };
+    let mut design = Design::fresh(PreformSpec::block(2.0, 1.0, 2.0), 96, 4, 1.62);
+    design.tiers.push(tier("A", Vec::new()));
+    design.tiers.push(tier("B", vec![24.0]));
+    design.meta.gear_index_offset = 2.5;
+    let solved = design
+        .solve()
+        .expect("every tier is pinned via ScaleReference");
+    let schedule = design.to_asc_schedule_from_solved(&solved);
+    assert_eq!(schedule.gear_index_offset.to_bits(), 2.5_f64.to_bits());
+    let boundaries = crate::manufacturability::facet_plane_boundaries(&design, &schedule);
+    assert_eq!(StandardGemCuts::from_asc_schedule(&schedule).len(), 2);
+    assert_eq!(boundaries, vec![1, 2]);
+    assert_eq!(
+        StandardGemCuts::asc_tier_plane_boundaries(&schedule, 0.0),
+        vec![1, 1],
+        "at reference angle 0 the second tier would be dropped as a duplicate"
+    );
 }
 
 /// The rotated plane normals (what the solid, tracer and diagram read) and the
@@ -200,6 +237,39 @@ fn cheater_offset_rotation_matches_the_exported_index_shift() {
     );
 }
 
+/// The one export schedule (`to_asc_schedule_for_export_with`, used by the desktop, the
+/// command line and the browser) bakes the cheater offsets into the indices like the save path
+/// and the older `to_asc_schedule_for_export` do, and refuses a misaligned mast list.
+#[test]
+fn the_export_schedule_bakes_the_cheater_offsets_for_every_caller() {
+    let mut design = round_brilliant_design();
+    let solved = design
+        .solve()
+        .expect("every tier is pinned via ScaleReference");
+    let plain = design.to_asc_schedule_from_solved(&solved);
+    design.cheater_offsets_deg.insert(2, 1.875);
+    let indices = |schedule: &pleochroma_formats::asc::AscSchedule| -> Vec<Vec<f64>> {
+        schedule.tiers.iter().map(|t| t.indices.clone()).collect()
+    };
+    let baked = design.to_asc_schedule_from_solved_with_cheater_offsets(&solved, &[]);
+    let exported = design.to_asc_schedule_for_export_with(&solved, &[]);
+    assert_ne!(
+        indices(&exported),
+        indices(&plain),
+        "the offset must move the exported indices"
+    );
+    assert_eq!(indices(&exported), indices(&baked));
+    assert_eq!(
+        indices(&exported),
+        indices(&design.to_asc_schedule_for_export(&solved))
+    );
+    assert!(
+        design
+            .try_to_asc_schedule_for_export_with(&solved[1..], &[])
+            .is_err()
+    );
+}
+
 /// The baked index shift stays on the wheel: a facet at index 0 moved backwards is written at
 /// the end of the wheel, not as a negative index, and one moved past the last tooth starts again.
 #[test]
@@ -239,8 +309,8 @@ fn the_exported_index_shift_wraps_onto_the_wheel() {
 /// geometry rotates the one plane that is kept: the file holds the facet the model has.
 #[test]
 fn an_aliased_facet_is_exported_with_the_shift_of_the_plane_it_repeats() {
-    // The second tier has the first one's angle, depth and indices, so every one of its planes
-    // is an alias of the first tier's.
+    // The tiers start with identical angle, depth and indices. They are aliases only
+    // when the normals still coincide after their independent cheater turns.
     let text = "\
 GemCad 5.0
 g 96 0
@@ -263,6 +333,14 @@ a 0 0.5 n Table
     design.cheater_offsets_deg.insert(0, 1.875);
     design.cheater_offsets_deg.insert(1, 3.75);
 
+    let distinct = design.to_asc_schedule_from_solved_with_cheater_offsets(&solved, &[]);
+    assert!((distinct.tiers[0].indices[1] - 12.5).abs() < 1e-9);
+    assert!((distinct.tiers[1].indices[1] - 13.0).abs() < 1e-9);
+    // A thousandth of a tooth is visible at export precision but its angular
+    // separation (0.00375 degrees) lies inside the plane deduplication threshold.
+    design.cheater_offsets_deg.insert(1, 1.875 + 0.00375);
+    let built = design.turned_asc_planes(&schedule);
+    assert_eq!(built.provenance[0], built.provenance[1]);
     let exported = design.to_asc_schedule_from_solved_with_cheater_offsets(&solved, &[]);
     assert_eq!(
         exported.tiers[1].indices, exported.tiers[0].indices,
@@ -289,31 +367,31 @@ fn zero_cheater_offset_changes_nothing() {
     assert_eq!(before, after);
 }
 
-/// `gear_reference_angle` is NOT geometry-inert for a block
-/// preform (see [`crate::edit::Edit::SetMeta`]'s doc comment)
+/// `gear_index_offset` is NOT geometry-inert for a block
+/// preform (see [`crate::edit::Edit::SetGearIndexOffset`]'s doc comment)
 /// -- it rotates every solved facet plane's azimuth (see
 /// `pleochroma::geometry::cuts::StandardGemCuts::index_to_azimuth`) while the
 /// block's own fixed walls do not rotate with it, so the combined plane
 /// arrangement genuinely changes, not just a relabeling of the same solid.
 #[test]
-fn gear_reference_angle_changes_planes_from_solved_on_a_block_preform() {
+fn gear_index_offset_changes_planes_from_solved_on_a_block_preform() {
     let mut design = round_brilliant_design();
     let solved = design
         .solve()
         .expect("every tier is pinned via ScaleReference");
     let unrotated = design.planes_from_solved(&solved);
 
-    design.meta.gear_reference_angle = 6.0;
+    design.meta.gear_index_offset = 6.0;
     let rotated = design.planes_from_solved(&solved);
 
     assert_eq!(
         unrotated.len(),
         rotated.len(),
-        "a reference-angle change must not add or drop planes"
+        "an index-offset change must not add or drop planes"
     );
     assert_ne!(
         unrotated, rotated,
-        "gear_reference_angle must rotate the facet planes on a block preform, \
+        "gear_index_offset must rotate the facet planes on a block preform, \
          contrary to the old 'affects no geometry' doc"
     );
 }
@@ -417,8 +495,8 @@ fn concave_pair(design: &mut Design) {
     ];
 }
 
-/// The carved measure reads the flat stone's metrics from the one measure that sizes the tools;
-/// every figure equals measuring the flat stone on its own and carving it with the same tools.
+/// The carved measure reads the flat stone's metrics from the one measure that sizes the
+/// tools; every figure equals measuring the flat stone on its own and carving it with the same tools.
 #[test]
 fn the_carved_measure_equals_the_flat_measure_carved_by_the_tools() {
     let mut design = round_brilliant_design();
@@ -436,6 +514,36 @@ fn the_carved_measure_equals_the_flat_measure_carved_by_the_tools() {
     assert_eq!(
         measured.map(|m| (m.volume.to_bits(), m.width_axis.to_bits())),
         expected.map(|m| (m.volume.to_bits(), m.width_axis.to_bits()))
+    );
+}
+
+/// The carved measure walks the plane arrangement of the flat stone once for its metrics
+/// and the tools' `W`, not twice: it makes fewer arrangement walks than the two-step path (the
+/// tools from `geometry_from_solved`, then a second measure of the flat stone).
+#[test]
+fn the_carved_measure_walks_the_flat_stone_once() {
+    let mut design = round_brilliant_design();
+    concave_pair(&mut design);
+    let solved = design.solve().expect("solves");
+
+    let before = pleochroma::geometry::stone_metrics::arrangement_walk_count();
+    let measured = design
+        .measure_from_solved_geom(&solved)
+        .expect("the tiers resolve");
+    let one_measure = pleochroma::geometry::stone_metrics::arrangement_walk_count() - before;
+    assert!(measured.is_some(), "the carved stone closes");
+
+    let before = pleochroma::geometry::stone_metrics::arrangement_walk_count();
+    let (planes, tools, _) = design
+        .geometry_from_solved(&solved)
+        .expect("the tiers resolve");
+    let _ = Design::carved_metrics(measure_solid(&planes), &planes, &tools);
+    let two_measures = pleochroma::geometry::stone_metrics::arrangement_walk_count() - before;
+
+    assert!(one_measure > 0, "the counter sees the walks");
+    assert!(
+        one_measure < two_measures,
+        "{one_measure} walks against {two_measures} for the two-measure path"
     );
 }
 
@@ -573,33 +681,8 @@ fn asc_export_then_import_then_export_does_not_duplicate_concave_footnotes() {
     assert_eq!(reimported.meta.footnotes, first.footnotes);
 }
 
-#[path = "tests/concave_footnotes.rs"]
 mod concave_footnotes;
-#[path = "tests/refractive.rs"]
 mod refractive;
-
-/// The round brilliant with its lower girdle (tier 6) cut to a corner of the girdle (tier 4) and
-/// the pavilion mains (tier 5), solved.
-fn brilliant_with_a_picked_lower_girdle() -> (Design, Vec<SolvedTier>) {
-    let mut design = Design::new(
-        PreformSpec::block(2.0, 1.0, 4.0),
-        ScheduleMeta::standard_round_brilliant(),
-        ConstraintTier::standard_round_brilliant(),
-    );
-    let solved = design.solve().expect("every tier is pinned");
-    let corner = design
-        .pick_corners(&solved, 6)
-        .expect("the stone closes")
-        .into_iter()
-        .find(|corner| corner.tiers == [4, 5])
-        .expect("the girdle and the pavilion mains form a corner");
-    let edit = design
-        .meet_pick_edit(6, &corner)
-        .expect("every tier at the corner is named");
-    design.apply_edit(edit).expect("the batch applies");
-    let solved = design.solve().expect("the picked design solves");
-    (design, solved)
-}
 
 /// The `.asc` export of a picked tier says what a named meet says and nothing more: the `G`
 /// text names the corner's tiers, and every mast and note equals the export of the same design

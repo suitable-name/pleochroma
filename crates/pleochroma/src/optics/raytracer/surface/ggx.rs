@@ -113,11 +113,6 @@ impl GgxLobe {
     ///
     /// The returned normal is a unit vector in the upper hemisphere with `wi·m >= 0`.
     #[must_use]
-    #[expect(
-        clippy::suboptimal_flops,
-        clippy::manual_midpoint,
-        reason = "the WGSL twin and the pinned goldens use this exact arithmetic"
-    )]
     pub fn sample_visible(&self, wi: Vec3, u1: f32, u2: f32) -> Vec3 {
         // Stretch the view direction into the hemisphere configuration.
         let vh = Vec3::new(self.alpha_x * wi.x, self.alpha_y * wi.y, wi.z).normalize();
@@ -134,10 +129,13 @@ impl GgxLobe {
         let (sin_phi, cos_phi) = phi.sin_cos();
         let p1 = r * cos_phi;
         let p2_disk = r * sin_phi;
-        let s = 0.5 * (1.0 + vh.z);
-        let p2 = (1.0 - s).mul_add((1.0 - p1 * p1).max(0.0).sqrt(), s * p2_disk);
+        let one_plus_z = 1.0 + vh.z;
+        let s = 0.5 * one_plus_z;
+        let p1_sq = p1 * p1;
+        let p2 = (1.0 - s).mul_add((1.0 - p1_sq).max(0.0).sqrt(), s * p2_disk);
         // Reproject onto the hemisphere and unstretch.
-        let nh = t1 * p1 + t2 * p2 + vh * (1.0 - p1 * p1 - p2 * p2).max(0.0).sqrt();
+        let p2_sq = p2 * p2;
+        let nh = t1 * p1 + t2 * p2 + vh * (1.0 - p1_sq - p2_sq).max(0.0).sqrt();
         Vec3::new(self.alpha_x * nh.x, self.alpha_y * nh.y, nh.z.max(0.0)).normalize()
     }
 }

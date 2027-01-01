@@ -1,0 +1,663 @@
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+import { EditorModel } from "../models/editor.slint";
+import { GuideModel } from "../models/guide.slint";
+import { DesignSettingsModel } from "../models/design_settings.slint";
+import { DesignSheetModel } from "../models/design_sheet.slint";
+import { RiFieldModel } from "../models/ri_field.slint";
+import { ParametersModel } from "../models/parameters.slint";
+import { ViewportModel } from "../models/viewport.slint";
+import { TypedDrafts } from "../models/typed_drafts.slint";
+import { MaterialChip, PreviewBadge } from "material_chip.slint";
+import { TipButton } from "compact_controls.slint";
+import { AdvancedNote } from "advanced_note.slint";
+import { TypedField } from "typed_field.slint";
+import { KitIcon, KitIcons } from "kit/icons.slint";
+import { KitSwitchRow } from "kit/panel.slint";
+import { ChoiceSeg } from "editor_inspector/choice_seg.slint";
+import { SheetCaption, SheetRow, ProposalField, SheetTextRow, PrintedChip } from "editor_design_settings_fields.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
+import { ModalScope, Shield } from "@pleochroma-kit/components/kit/modal.slint";
+
+// The Design sheet: the gear, symmetry, material, title, header, footnote and printed
+// proportions of the design, in a dialog under the Design row. The sheet has no Apply buttons:
+//
+// - the gear and the symmetry are segments. A change keeps a confirm step that states what it does:
+//   a gear change opens `GearRemapDialog`, which shows every index before and after and marks
+//   the tiers that are rounded, and the sheet steps aside; a symmetry change shows the effect in the sheet (how many tiers would
+//   become incomplete orbits) with Apply Symmetry and Cancel;
+// - a typed gear tooth count or symmetry order is a proposal: it starts with Enter or the button
+//   beside the field, never by leaving it, and a message names one that is dropped;
+// - every other field applies on Enter or when it is left, as one undo step;
+// - the printed proportions are toggle chips.
+//
+// Every way out of the sheet goes through `leave()`, which applies all typed texts first. A
+// refused text keeps the sheet open with the reason at its field, and Escape in that field puts
+// the design's text back.
+//
+// The Simple interface (`GuideModel.shows_advanced()` false) keeps the gear, the material and the
+// title. It hides the symmetry order and Mirror, the extra header lines, the footnotes, the gear
+// index offset and the printed proportions. A hidden field keeps its value and still applies. The
+// note at the bottom says so when one is off its default (`DesignSettingsModel.advanced_in_use`).
+export component DesignSheet inherits ModalScope {
+    title: "Design Sheet";
+    layer: 392;
+    dim: false;
+    accessible-description: "Index gear, symmetry, material, title, header and the printed proportions. Fields apply on Enter or when left. Escape in a field puts the design's text back.";
+    dismissed => { root.leave(); }
+
+    // `false` while the worked-example guide locks the design settings.
+    property <bool> unlocked: GuideModel.allows_design_settings();
+
+    // Whether the Advanced controls show: the Advanced interface, or a guide step that needs them.
+    property <bool> advanced: GuideModel.shows_advanced();
+    // The Simple interface hides some fields that are off their default: say so.
+    property <bool> advanced_note_visible: !root.advanced && DesignSettingsModel.advanced_in_use({
+        extra_headers: EditorModel.design_extra_headers,
+        footnotes: EditorModel.design_footnotes,
+        index_offset: EditorModel.design_gear_index_offset,
+        printed: EditorModel.printed_vol_w3_text + EditorModel.printed_lw_text + EditorModel.printed_cw_text
+            + EditorModel.printed_pw_text + EditorModel.printed_hw_text,
+        mirror: EditorModel.mirror,
+    });
+
+    // Gear and symmetry are edited in a private draft, never in `EditorModel`: the model keeps what
+    // the design has (the summary, the Facets row's gear wrap and the saved file read it) until
+    // Apply or the gear confirm applies a change. Leaving, Cancel, reopening the sheet and a
+    // replaced design all drop the draft.
+    // A symmetry change waiting for its confirm.
+    property <bool> symmetry_pending: false;
+    // The draft stands in for the model's order and mirror once a change is started.
+    property <bool> symmetry_edited: false;
+    property <string> draft_order: EditorModel.symmetry_order_text;
+    property <bool> draft_mirror: EditorModel.mirror;
+    // The draft follows the design when that changes under the open sheet (Undo).
+    property <string> own_order: EditorModel.symmetry_order_text;
+    changed own_order => {
+        if (!root.symmetry_edited) { root.draft_order = root.own_order; }
+    }
+    property <string> shown_order: root.symmetry_edited ? root.draft_order : EditorModel.symmetry_order_text;
+    property <bool> shown_mirror: root.symmetry_edited ? root.draft_mirror : EditorModel.mirror;
+    // The "Other" gear and symmetry entries open their own field, holding the typed text.
+    property <bool> gear_other_open: false;
+    property <string> draft_gear_text: EditorModel.gear_custom_text;
+    property <int> gear_last: EditorModel.gear_segments.length - 1;
+    property <bool> gear_other: root.gear_other_open || EditorModel.gear_segment == root.gear_last;
+    property <bool> order_other: false;
+
+    // The first refusal of the five printed figures, shown under their chips.
+    pure function chip_problem(id: string) -> string { return TypedDrafts.problem(id, TypedDrafts.revision); }
+    property <string> printed_problem: root.chip_problem("printed-vol-w3") != "" ? root.chip_problem("printed-vol-w3")
+        : root.chip_problem("printed-lw") != "" ? root.chip_problem("printed-lw")
+        : root.chip_problem("printed-cw") != "" ? root.chip_problem("printed-cw")
+        : root.chip_problem("printed-pw") != "" ? root.chip_problem("printed-pw") : root.chip_problem("printed-hw");
+
+    // Gear and symmetry drafts go back to what the design has; a started change is cancelled.
+    function drop_drafts() {
+        root.cancel_symmetry();
+        root.draft_gear_text = EditorModel.gear_custom_text;
+        root.gear_other_open = false;
+    }
+    // Every typed text of the sheet reaches the design. `false`: one was refused; it is marked and told.
+    function settle() -> bool {
+        return TypedDrafts.commit("design-title", true) && TypedDrafts.commit("design-headers", true)
+            && TypedDrafts.commit("design-footnotes", true) && TypedDrafts.commit("index-offset", true)
+            && TypedDrafts.commit("printed-vol-w3", true) && TypedDrafts.commit("printed-lw", true)
+            && TypedDrafts.commit("printed-cw", true) && TypedDrafts.commit("printed-pw", true)
+            && TypedDrafts.commit("printed-hw", true)
+            && TypedDrafts.commit("ri-low", true) && TypedDrafts.commit("ri-high", true);
+    }
+    // The one way out. What was not confirmed (a started symmetry change, a typed gear) goes
+    // with the sheet, and a message names it.
+    function leave() -> bool {
+        if (!root.settle()) { return false; }
+        root.close_sheet();
+        return true;
+    }
+    function close_sheet() {
+        DesignSheetModel.proposals_dropped(
+            root.gear_other && !EditorModel.gear_remap_open && root.draft_gear_text != EditorModel.gear_custom_text
+                ? root.draft_gear_text : "",
+            (root.order_picked == 6 || root.symmetry_pending)
+                    && EditorModel.request_symmetry_preview(root.draft_order, root.shown_mirror)
+                ? root.draft_order : "");
+        root.drop_drafts();
+        DesignSheetModel.open = false;
+    }
+    function opened() {
+        root.drop_drafts();
+        root.order_other = false;
+        RiFieldModel.refresh_requested();
+    }
+    init => { root.opened(); }
+
+    // The dialog shows how every index is renumbered, so the sheet steps aside for it.
+    function propose_gear(teeth: string) {
+        if (root.settle() && EditorModel.gear_apply(teeth)) { root.close_sheet(); }
+    }
+
+    // --- Symmetry: a change waits for its confirm ----------------------------------------------
+    function start_symmetry(order_text: string, mirror: bool) {
+        root.draft_order = order_text;
+        root.draft_mirror = mirror;
+        root.symmetry_pending = EditorModel.request_symmetry_preview(order_text, mirror);
+        root.symmetry_edited = root.symmetry_pending;
+    }
+    function confirm_symmetry() {
+        if EditorModel.apply_symmetry(root.draft_order, root.draft_mirror) {
+            root.sync_symmetry_draft();
+        } else {
+            // The typed order and the strip stay, and the strip says why.
+            EditorModel.request_symmetry_preview(root.draft_order, root.draft_mirror);
+        }
+    }
+    // The draft follows the design again; the model was never changed by the proposal.
+    function sync_symmetry_draft() {
+        root.draft_order = EditorModel.symmetry_order_text;
+        root.draft_mirror = EditorModel.mirror;
+        root.symmetry_edited = false;
+        root.symmetry_pending = false;
+        root.order_other = false;
+    }
+    function cancel_symmetry() {
+        let was_pending = root.symmetry_pending;
+        root.sync_symmetry_draft();
+        if was_pending {
+            EditorModel.request_symmetry_preview(EditorModel.symmetry_order_text, EditorModel.mirror);
+        }
+    }
+    // The segment of the symmetry order shown as picked: 0..5 for 1, 2, 3, 4, 6, 8; 6 for any other.
+    property <float> order_value: root.shown_order.to-float();
+    property <int> order_picked: root.order_other ? 6
+        : (root.order_value == 1 ? 0 : (root.order_value == 2 ? 1 : (root.order_value == 3 ? 2
+        : (root.order_value == 4 ? 3 : (root.order_value == 6 ? 4 : (root.order_value == 8 ? 5 : 6))))));
+
+    // `design_opened_pulse` (`ui/models/editor.slint`) rises when another design is open: a
+    // different design underneath these fields, where a leftover pending change would mislead.
+    property <int> tracked_design_opened_pulse: EditorModel.design_opened_pulse;
+    changed tracked_design_opened_pulse => {
+        root.drop_drafts();
+        RiFieldModel.refresh_requested();
+    }
+
+    card := Rectangle {
+        width: 500px;
+        height: max(160px, min(640px, root.height - DesignSheetModel.row_bottom - 20px));
+        x: clamp(DesignSheetModel.row_x + min(0px, DesignSheetModel.row_width - 500px), 8px, max(8px, root.width - 508px));
+        y: min(DesignSheetModel.row_bottom + 4px, root.height - self.height - 16px);
+        background: Theme.surface-dialog;
+        border-radius: 12px;
+        border-width: 1px;
+        border-color: Theme.border-dialog;
+        Shield { }
+        ScrollView {
+            width: parent.width;
+            height: parent.height;
+            horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+            sheet_body := VerticalLayout {
+                padding: 16px;
+                padding-right: 22px;
+                spacing: 10px;
+                HorizontalLayout {
+                    spacing: 8px;
+                    Text {
+                        horizontal-stretch: 1;
+                        text: "Design Sheet";
+                        font-size: 16px;
+                        font-weight: 700;
+                        color: Theme.text-primary;
+                        vertical-alignment: center;
+                        accessible-role: AccessibleRole.text;
+                    }
+                    Rectangle {
+                        width: 28px;
+                        height: 28px;
+                        border-radius: 8px;
+                        background: x_touch.has-hover ? Theme.bg-card-hover : transparent;
+                        border-width: x_focus.has-focus ? 2px : 0px;
+                        border-color: Theme.accent-cyan-hover;
+                        accessible-role: AccessibleRole.button;
+                        accessible-label: "Close Design Settings";
+                        accessible-description: "Apply what you typed and close the sheet.";
+                        accessible-action-default => { root.leave(); }
+                        x_focus := FocusScope {
+                            key-pressed(event) => {
+                                if event.text == Key.Space || event.text == Key.Return {
+                                    root.leave();
+                                    return accept;
+                                }
+                                return reject;
+                            }
+                        }
+                        KitIcon {
+                            x: (parent.width - self.width) / 2;
+                            y: (parent.height - self.height) / 2;
+                            d: KitIcons.close;
+                            ink: Theme.text-secondary;
+                        }
+                        x_touch := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.leave(); }
+                        }
+                        Tooltip { TooltipText { text: @markdown("Apply what you typed and close the sheet."); } }
+                    }
+                }
+
+                SheetCaption { text: "SYMMETRY"; }
+                // The index gear. A pick asks for confirmation in `GearRemapDialog`, which
+                // shows how every index is renumbered, so the sheet steps aside for it.
+                SheetRow {
+                    label: "Index gear";
+                    ChoiceSeg {
+                        horizontal-stretch: 1;
+                        enabled: root.unlocked;
+                        group_label: "Index Gear";
+                        hint: "The number of teeth on the faceting machine's index wheel (96 is the usual).\nChanging it asks you to confirm first, because every index position is renumbered.\nA position that falls between two teeth of the new gear is rounded, and its row says so. See the glossary.";
+                        labels: EditorModel.gear_segments;
+                        picked: root.gear_other_open ? root.gear_last : EditorModel.gear_segment;
+                        selected(i) => {
+                            if i < root.gear_last {
+                                root.propose_gear(EditorModel.gear_segments[i]);
+                            } else {
+                                root.draft_gear_text = EditorModel.gear_custom_text;
+                                root.gear_other_open = true;
+                            }
+                        }
+                    }
+                }
+                if root.gear_other: SheetRow {
+                    label: "Teeth";
+                    ProposalField {
+                        horizontal-stretch: 1;
+                        enabled: root.unlocked;
+                        text <=> root.draft_gear_text;
+                        placeholder: "teeth of your gear";
+                        reader_label: "Custom Gear Teeth";
+                        hint: "The tooth count of a gear that is not in the list.";
+                        button_text: "Change Gear...";
+                        button_hint: "Show how every index is renumbered for this gear, then ask you to confirm.";
+                        proposed => { root.propose_gear(root.draft_gear_text); }
+                    }
+                }
+                // Symmetry and Mirror are advanced; the Simple interface leaves them out.
+                if root.advanced: SheetRow {
+                    label: "Symmetry";
+                    ChoiceSeg {
+                        horizontal-stretch: 1;
+                        enabled: root.unlocked;
+                        group_label: "Symmetry Order";
+                        hint: "How many times the facet pattern repeats around the stone (8 for a standard\nround brilliant). A change shows what it would do before you apply it.";
+                        labels: ["1", "2", "3", "4", "6", "8", "Other"];
+                        picked: root.order_picked;
+                        selected(i) => {
+                            if i == 6 {
+                                root.draft_order = root.shown_order;
+                                root.order_other = true;
+                            } else {
+                                root.order_other = false;
+                                root.start_symmetry(["1", "2", "3", "4", "6", "8"][i], root.shown_mirror);
+                            }
+                        }
+                    }
+                    Text {
+                        text: "-fold";
+                        font-size: 11px;
+                        color: Theme.text-muted;
+                        vertical-alignment: center;
+                    }
+                }
+                if root.advanced && root.order_picked == 6: SheetRow {
+                    label: "Order";
+                    ProposalField {
+                        horizontal-stretch: 1;
+                        enabled: root.unlocked;
+                        text <=> root.draft_order;
+                        placeholder: "whole number";
+                        reader_label: "Symmetry Order";
+                        hint: "How many times the pattern repeats around the stone.";
+                        button_text: "Review Change";
+                        button_hint: "Show what this order would do to the tiers before you apply it.";
+                        proposed => { root.start_symmetry(root.draft_order, root.shown_mirror); }
+                        // A card on screen describes what would be applied, so it follows the text.
+                        edited => {
+                            if (root.symmetry_pending) {
+                                // "6" on the way to "60" is a listed order: the field must stay.
+                                root.order_other = true;
+                                root.start_symmetry(root.draft_order, root.shown_mirror);
+                            }
+                        }
+                    }
+                }
+                if root.advanced: KitSwitchRow {
+                    label: "Mirror";
+                    on: root.shown_mirror;
+                    enabled: root.unlocked;
+                    toggled => {
+                        // A typed order that was not reviewed is kept.
+                        root.start_symmetry(root.order_picked == 6 ? root.draft_order : root.shown_order, !root.shown_mirror);
+                    }
+                }
+                // The confirm step of a symmetry change: what it does, then Apply or Cancel.
+                if root.advanced && root.symmetry_pending: Rectangle {
+                    background: Theme.surface-warning;
+                    border-radius: 8px;
+                    border-width: 1px;
+                    border-color: Theme.accent-amber;
+                    VerticalLayout {
+                        padding: 10px;
+                        spacing: 8px;
+                        Text {
+                            text: EditorModel.symmetry_preview_refused ? EditorModel.symmetry_preview_text
+                                : root.draft_order + "-fold" + (root.draft_mirror ? " with a mirror" : "")
+                                    + ": " + EditorModel.symmetry_preview_text;
+                            font-size: 12px;
+                            color: Theme.text-primary;
+                            wrap: word-wrap;
+                            accessible-role: AccessibleRole.text;
+                        }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            TipButton {
+                                enabled: root.unlocked && !EditorModel.symmetry_preview_refused;
+                                reason: EditorModel.symmetry_preview_refused ? EditorModel.symmetry_preview_text : "";
+                                text: "Apply Symmetry";
+                                reader_label: "Apply Symmetry";
+                                primary: true;
+                                hint: "Use the symmetry order and Mirror setting shown. It is one step you can undo.\nTiers whose pattern would be left incomplete are counted above.";
+                                clicked => { root.confirm_symmetry(); }
+                            }
+                            TipButton {
+                                text: "Cancel";
+                                reader_label: "Cancel Symmetry Change";
+                                hint: "Keep the design's symmetry and change nothing.";
+                                clicked => { root.cancel_symmetry(); }
+                            }
+                            Rectangle { horizontal-stretch: 1; }
+                        }
+                    }
+                }
+                if root.advanced: SheetTextRow {
+                    label: "Index offset (teeth)";
+                    draft_id: "index-offset";
+                    saved: EditorModel.design_gear_index_offset;
+                    reader_label: "Index offset (teeth)";
+                    hint: "Shifts every index by this many teeth";
+                    placeholder: "0";
+                    field_width: 90px;
+                    note: "where index 0 points";
+                    enabled: root.unlocked;
+                }
+
+                Rectangle { height: 1px; background: Theme.border-subtle; }
+                SheetCaption { text: "MATERIAL"; }
+                HorizontalLayout {
+                    spacing: 10px;
+                    material-chip-l136 := MaterialChip {
+                        show_ri: true;
+                        row_height: 28px;
+                        hint: "The design's material. Press to edit it in the Stone tab.";
+                        clicked => {
+                            if (root.leave()) { ParametersModel.show_tab(0); }
+                        }
+                    }
+                    if ViewportModel.previewing: PreviewBadge {
+                        compact: true;
+                        row_height: 28px;
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        TipButton {
+                            text: "Edit in Stone Tab";
+                            hint: "Open the Stone tab to change the material, refractive\nindex, body color, size and render effects.";
+                            clicked => {
+                                if (root.leave()) { ParametersModel.show_tab(0); }
+                            }
+                        }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+                // The RI range the cutting sheet prints: off, the one the file states, the
+                // Pleochroma estimate (traced when the sheet is written), or your own.
+                VerticalLayout {
+                    spacing: 6px;
+                    SheetRow {
+                        label: "RI range";
+                        ChoiceSeg {
+                            horizontal-stretch: 1;
+                            enabled: root.unlocked;
+                            labels: ["Off", "From File", "Estimate", "Type"];
+                            reader_labels: ["RI Range Off", "RI Range From File", "RI Range Pleochroma Estimate", "RI Range Typed by Hand"];
+                            segment_hints: [
+                                "The cutting sheet prints the design's own index, with no range.",
+                                "The range the designer stated in the file.",
+                                "Pleochroma traces the range at this design's angles when the sheet is written.",
+                                "Type the range yourself."
+                            ];
+                            segment_reasons: ["", RiFieldModel.file_states_range ? "" : "This design's file states no RI range.", "", ""];
+                            picked: RiFieldModel.source_index;
+                            group_label: "RI Range Source";
+                            selected(index) => {
+                                // Another source is about the same value: the later choice wins.
+                                if (index != RiFieldModel.source_index) {
+                                    TypedDrafts.discard("ri-low");
+                                    TypedDrafts.discard("ri-high");
+                                }
+                                RiFieldModel.source_chosen(index);
+                            }
+                        }
+                    }
+                    if RiFieldModel.source_index == 3: SheetRow {
+                        label: "";
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 2px;
+                            Text {
+                                text: "Lowest RI";
+                                font-size: 10px;
+                                color: Theme.text-muted;
+                                accessible-role: AccessibleRole.text;
+                            }
+                            low_field := TypedField {
+                                draft_id: "ri-low";
+                                saved: RiFieldModel.typed_low;
+                                label: "Lowest RI";
+                                hint: "The lowest refractive index the design works in, as you state it. It is printed plain on the cutting sheet.";
+                                placeholder: "1.63";
+                                enabled: root.unlocked;
+                            }
+                            if low_field.problem != "": Text {
+                                text: low_field.problem;
+                                font-size: 11px;
+                                color: Theme.danger;
+                                wrap: word-wrap;
+                                accessible-role: AccessibleRole.text;
+                            }
+                        }
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 2px;
+                            Text {
+                                text: "Highest RI (optional)";
+                                font-size: 10px;
+                                color: Theme.text-muted;
+                                accessible-role: AccessibleRole.text;
+                            }
+                            high_field := TypedField {
+                                draft_id: "ri-high";
+                                saved: RiFieldModel.typed_high;
+                                label: "Highest RI, optional";
+                                hint: "The highest refractive index the design works in. Leave it empty for a range that reads \"and up\".";
+                                placeholder: "and up";
+                                enabled: root.unlocked;
+                            }
+                            if high_field.problem != "": Text {
+                                text: high_field.problem;
+                                font-size: 11px;
+                                color: Theme.danger;
+                                wrap: word-wrap;
+                                accessible-role: AccessibleRole.text;
+                            }
+                        }
+                    }
+                    Text {
+                        text: RiFieldModel.source_index == 0 ? "Off: the cutting sheet prints the design's own index, with no range."
+                            : (RiFieldModel.source_index == 1 ? "The range the designer stated in the file (.gcs ri_min / ri_max, or the design file). Printed as stated."
+                            : (RiFieldModel.source_index == 2 ? "Pleochroma estimate: traced at this design's angles, table up and tilted by 10\u{b0}. Not test-cut. The sheet says so on the row."
+                            : "Your own statement: printed plain, without a label."));
+                        font-size: 10px;
+                        color: Theme.text-muted;
+                        wrap: word-wrap;
+                        accessible-role: AccessibleRole.text;
+                    }
+                    if RiFieldModel.error != "": Text {
+                        text: RiFieldModel.error;
+                        font-size: 11px;
+                        color: Theme.danger;
+                        wrap: word-wrap;
+                        accessible-role: AccessibleRole.text;
+                    }
+                    // What the cutting sheet's "RI range" row prints now.
+                    Rectangle {
+                        border-radius: 6px;
+                        background: Theme.bg-input;
+                        border-width: 1px;
+                        border-color: Theme.border-subtle;
+                        accessible-role: AccessibleRole.text;
+                        accessible-label: "RI range on the cutting sheet: " + RiFieldModel.preview;
+                        HorizontalLayout {
+                            padding: 8px;
+                            spacing: 10px;
+                            Text {
+                                text: "RI range";
+                                font-size: 11px;
+                                color: Theme.text-muted;
+                                vertical-alignment: center;
+                            }
+                            Text {
+                                horizontal-stretch: 1;
+                                min-width: 0px;
+                                text: RiFieldModel.preview;
+                                font-size: 12px;
+                                font-weight: 700;
+                                color: Theme.text-primary;
+                                wrap: word-wrap;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                    Text {
+                        text: "Saved in the design. The next cutting sheet prints this choice.";
+                        font-size: 10px;
+                        color: Theme.text-muted;
+                        wrap: word-wrap;
+                        accessible-role: AccessibleRole.text;
+                    }
+                }
+
+                Rectangle { height: 1px; background: Theme.border-subtle; }
+                SheetCaption { text: "PRINTED ON THE DIAGRAM"; }
+                SheetTextRow {
+                    label: "Title";
+                    draft_id: "design-title";
+                    saved: EditorModel.design_title;
+                    reader_label: "Design Title";
+                    hint: "The design's name: the first header line of the .asc file. It is the window\ntitle and the default name of a saved or exported file.";
+                    enabled: root.unlocked;
+                }
+                if root.advanced: SheetTextRow {
+                    label: "Header";
+                    draft_id: "design-headers";
+                    saved: EditorModel.design_extra_headers;
+                    reader_label: "Extra Header Lines";
+                    hint: "Further header lines of the design file, one per line.";
+                    lines: 3;
+                    enabled: root.unlocked;
+                }
+                if root.advanced: SheetTextRow {
+                    label: "Footnote";
+                    draft_id: "design-footnotes";
+                    saved: EditorModel.design_footnotes;
+                    reader_label: "Footnotes";
+                    hint: "Footnote lines of the design file, one per line.";
+                    lines: 3;
+                    enabled: root.unlocked;
+                }
+                // Printed proportions (Vol/W^3, L/W, C/W, P/W, H/W, as on a GemCad sheet): Deep
+                // Solve checks against them for designs with no measured values. Advanced only.
+                if root.advanced: VerticalLayout {
+                    spacing: 6px;
+                    SheetRow {
+                        label: "Proportions";
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 6px;
+                            // Two chips to a row: three with their fields are wider than the sheet.
+                            HorizontalLayout {
+                                spacing: 6px;
+                                PrintedChip {
+                                    label: "Vol/W\u{b3}";
+                                    reader_label: "Printed Volume over Width Cubed";
+                                    enabled: root.unlocked;
+                                    draft_id: "printed-vol-w3";
+                                    saved: EditorModel.printed_vol_w3_text;
+                                }
+                                PrintedChip {
+                                    label: "L/W";
+                                    reader_label: "Printed Length over Width";
+                                    enabled: root.unlocked;
+                                    draft_id: "printed-lw";
+                                    saved: EditorModel.printed_lw_text;
+                                }
+                                Rectangle { horizontal-stretch: 1; }
+                            }
+                            HorizontalLayout {
+                                spacing: 6px;
+                                PrintedChip {
+                                    label: "C/W";
+                                    reader_label: "Printed Crown Height over Width";
+                                    enabled: root.unlocked;
+                                    draft_id: "printed-cw";
+                                    saved: EditorModel.printed_cw_text;
+                                }
+                                PrintedChip {
+                                    label: "P/W";
+                                    reader_label: "Printed Pavilion Height over Width";
+                                    enabled: root.unlocked;
+                                    draft_id: "printed-pw";
+                                    saved: EditorModel.printed_pw_text;
+                                }
+                                Rectangle { horizontal-stretch: 1; }
+                            }
+                            HorizontalLayout {
+                                spacing: 6px;
+                                PrintedChip {
+                                    label: "H/W";
+                                    reader_label: "Printed Total Height over Width";
+                                    enabled: root.unlocked;
+                                    draft_id: "printed-hw";
+                                    saved: EditorModel.printed_hw_text;
+                                }
+                                Rectangle { horizontal-stretch: 1; }
+                            }
+                        }
+                    }
+                    if root.printed_problem != "": Text {
+                        text: root.printed_problem;
+                        font-size: 11px;
+                        color: Theme.danger;
+                        wrap: word-wrap;
+                        accessible-role: AccessibleRole.text;
+                    }
+                }
+                if root.advanced_note_visible: AdvancedNote { }
+                Text {
+                    text: "Each field applies when you press Enter or leave it, as one step you can undo; a typed gear or symmetry order starts with Enter or its button. Esc in a field puts the design's text back.";
+                    font-size: 10px;
+                    color: Theme.text-muted;
+                    wrap: word-wrap;
+                    accessible-role: AccessibleRole.text;
+                }
+            }
+        }
+    }
+}

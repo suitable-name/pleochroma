@@ -24,7 +24,7 @@ use crate::{
             refraction::{R_UNPOL_PDF_MAX, R_UNPOL_PDF_MIN},
             scattering::{
                 NeeContext,
-                hg_nee::{ShadowAlphas, nee_contribution_hg_scatter},
+                hg_nee::{NeeScatterPoint, ShadowAlphas, nee_contribution_hg_scatter},
             },
         },
     },
@@ -32,6 +32,11 @@ use crate::{
 };
 
 const LAMBDAS: [f32; NUM_CHANNELS] = [450.0, 480.0, 510.0, 540.0, 570.0, 600.0, 630.0, 660.0];
+
+/// The ordinary index of every channel, as the bounce loop's wavelength cache holds it.
+fn ordinary(material: &GemMaterial) -> [f32; NUM_CHANNELS] {
+    LAMBDAS.map(|lambda| material.dispersion.evaluate(lambda))
+}
 
 fn cube(half: f32) -> Vec<GpuFacetPlane> {
     [
@@ -162,22 +167,23 @@ fn a_roughness_floor_raises_a_polish_and_keeps_the_rest() {
 fn query<'a>(
     scene: &'a SurfaceScene<'a>,
     planes: &'a [GpuFacetPlane],
-    material: &'a GemMaterial,
+    n_ordinary: &'a [f32; NUM_CHANNELS],
     seed: u32,
     hit_point: Vec3,
 ) -> SurfaceQuery<'a> {
     SurfaceQuery {
         scene,
         planes,
-        tools: &[],
-        material,
+        tools: crate::geometry::tool::PreparedTools::none(),
         finish: FacetFinish::Polished,
         facet_idx: 2,
         hit_point,
         normal_out: Vec3::Y,
         k: Vec3::new(0.3, -1.0, 0.1).normalize(),
+        travel: Vec3::new(0.3, -1.0, 0.1).normalize(),
         inside_gem: false,
         lambdas: &LAMBDAS,
+        n_ordinary,
         hero_idx: 0,
         split_radiance: &[0.0; 8],
         rng_seed: seed,
@@ -206,10 +212,11 @@ fn the_tis_boost_dulls_the_polish_next_to_the_band() {
     let k = Vec3::new(0.3, -1.0, 0.1).normalize();
     let cos_i = (-k).dot(Vec3::Y);
     let seeds = 40_000u32;
+    let n_ord = ordinary(&material);
     let fraction_at = |hit_point: Vec3| {
         let halo = (0..seeds)
             .filter(|&seed| {
-                let q = query(&scene, &planes, &material, hash_u32(seed), hit_point);
+                let q = query(&scene, &planes, &n_ord, hash_u32(seed), hit_point);
                 let event = begin_facet_surface(&q);
                 assert_eq!(event.finish, FacetFinish::Polished);
                 event.normal_out != Vec3::Y
@@ -243,7 +250,7 @@ fn the_tis_boost_dulls_the_polish_next_to_the_band() {
     );
     assert!(outer < rim);
     // The middle of the facet takes no halo draw at all.
-    let q = query(&scene, &planes, &material, 7, Vec3::new(0.0, 0.5, 0.0));
+    let q = query(&scene, &planes, &n_ord, 7, Vec3::new(0.0, 0.5, 0.0));
     let event = begin_facet_surface(&q);
     assert_eq!(event.finish, FacetFinish::Polished);
     assert_eq!(event.normal_out, Vec3::Y);
@@ -264,10 +271,11 @@ fn the_ground_band_still_wins_inside_the_band() {
             halo_rq_nm: 25.0,
         },
     };
-    let q = query(&scene, &planes, &material, 3, Vec3::new(0.495, 0.5, 0.0));
+    let n_ord = ordinary(&material);
+    let q = query(&scene, &planes, &n_ord, 3, Vec3::new(0.495, 0.5, 0.0));
     assert_eq!(begin_facet_surface(&q).finish, FacetFinish::Frosted);
     // Just outside the band the boost applies: still the polished dispatch.
-    let q = query(&scene, &planes, &material, 3, Vec3::new(0.485, 0.5, 0.0));
+    let q = query(&scene, &planes, &n_ord, 3, Vec3::new(0.485, 0.5, 0.0));
     assert_eq!(begin_facet_surface(&q).finish, FacetFinish::Polished);
 }
 
@@ -310,11 +318,12 @@ fn finish_facet_surface_weights_a_transmission_by_its_scatter_fraction() {
 
     let mut halo: Option<FacetSurfaceEvent> = None;
     let mut specular: Option<FacetSurfaceEvent> = None;
+    let n_ord = ordinary(&material);
     for seed in 0..400u32 {
         let q = query(
             &scene,
             &planes,
-            &material,
+            &n_ord,
             hash_u32(seed),
             Vec3::new(0.0, 0.5, 0.0),
         );
@@ -408,26 +417,30 @@ fn the_hg_shadow_probe_drops_exits_through_the_ground_band() {
         let nee = NeeContext {
             environment: EnvironmentSource::hdr(&env_map),
             plane_soa: &soa,
-            tools: &[],
+            tools: crate::geometry::tool::PreparedTools::none(),
             enabled: true,
             edge_band,
+            sun_key_dir: None,
+            spectral_bases: LAMBDAS.map(crate::renderer::env_map::SpectralBasis::at),
         };
         let mut out = [0.0f32; NUM_CHANNELS];
         nee_contribution_hg_scatter(
-            nee,
+            &NeeScatterPoint {
+                nee,
+                n_inside_hero: 1.5,
+                scatter_point: Vec3::ZERO,
+                scatter_dir_in: k_in,
+                rng_seed: seed,
+                bounce: 1,
+                shadow_alphas: ShadowAlphas::Fixed(&alphas),
+                facet_finishes: &[],
+            },
             &LAMBDAS,
-            1.5,
-            Vec3::ZERO,
-            k_in,
             material.scattering_g,
-            seed,
-            1,
             &stokes,
             &mut out,
-            ShadowAlphas::Fixed(&alphas),
             material.scattering_sigma_s,
             material.absorption_path_scale,
-            &[],
         );
         out
     };
@@ -484,4 +497,74 @@ fn the_hg_shadow_probe_drops_exits_through_the_ground_band() {
         );
     }
     assert!(deposited >= 8, "premise: {deposited} of 32 draws deposit");
+}
+
+#[test]
+fn prepared_effective_frost_blocks_the_same_hg_shadow_exits() {
+    use super::PreparedSurface;
+
+    let planes = cube(0.25);
+    let soa = build_plane_soa(&planes);
+    let sky = EnvironmentMap::uniform(4, 2, [2.0; 3]);
+    let alphas = [0.0; NUM_CHANNELS];
+    let stokes = [StokesVector::unpolarized(1.0); NUM_CHANNELS];
+    let legacy = [FacetFinish::Frosted; 6];
+    let words = [FacetSurface::frosted(); 6];
+    let surface = SurfaceScene {
+        facet_surfaces: &words,
+        ..SurfaceScene::IDEAL
+    };
+    let ideal = PreparedSurface::new(&[], SurfaceScene::IDEAL, planes.len());
+    let policies = [
+        PreparedSurface::new(&legacy, SurfaceScene::IDEAL, planes.len()),
+        PreparedSurface::new(&[], surface, planes.len()),
+        PreparedSurface::new(&legacy[..3], surface, planes.len()),
+    ];
+
+    let shadow_deposit = |policy: &PreparedSurface<'_, '_>, seed| {
+        let nee = NeeContext {
+            environment: EnvironmentSource::hdr(&sky),
+            plane_soa: &soa,
+            tools: crate::geometry::tool::PreparedTools::none(),
+            enabled: true,
+            edge_band: None,
+            sun_key_dir: None,
+            spectral_bases: LAMBDAS.map(crate::renderer::env_map::SpectralBasis::at),
+        };
+        let mut out = [0.0; NUM_CHANNELS];
+        nee_contribution_hg_scatter(
+            &NeeScatterPoint {
+                nee,
+                n_inside_hero: 1.5,
+                scatter_point: Vec3::ZERO,
+                scatter_dir_in: Vec3::new(0.05, -1.0, 0.02).normalize(),
+                rng_seed: seed,
+                bounce: 1,
+                shadow_alphas: ShadowAlphas::Fixed(&alphas),
+                facet_finishes: policy.finishes(),
+            },
+            &LAMBDAS,
+            0.2,
+            &stokes,
+            &mut out,
+            1.0,
+            1.0,
+        );
+        out
+    };
+    let mut unblocked = 0;
+    for seed in 91_000..91_032 {
+        unblocked += usize::from(
+            shadow_deposit(&ideal, seed)
+                .iter()
+                .any(|value| *value > 0.0),
+        );
+        for policy in &policies {
+            assert_eq!(shadow_deposit(policy, seed), [0.0; NUM_CHANNELS]);
+        }
+    }
+    assert!(
+        unblocked >= 8,
+        "premise: {unblocked} ideal exits contribute"
+    );
 }

@@ -1,0 +1,178 @@
+// The Stone tab's body color tiles: one tile per row of `StoneModel.color-options`, five to a
+// row, mirroring the desktop Stone tab
+// (`apps/pleochroma-cut/ui/components/parameters_panel/stone_tab.slint`) and its
+// `StoneColorTile` (`apps/pleochroma-cut/ui/components/kit/stone.slint`). A pleochroic row's
+// tile splits into its face-up color and the color across the crystal axis; the last tile
+// ("Custom") opens the color editor under the tiles instead of applying a color. A pick
+// applies at once as one undo step (the click calls `StoneModel.color-picked`).
+import { Theme } from "../components/theme.slint";
+import { GuideModel } from "../models/guide_model.slint";
+import { StoneModel } from "stone_model.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
+
+// One body color tile: a swatch with its name under it. `split` draws the second color
+// (`swatch2`, the color across the crystal axis) over the lower right half. `custom` draws a
+// plus in place of the swatch (the entry that opens the color editor).
+component ColorTile inherits Rectangle {
+    in property <color> swatch;
+    in property <color> swatch2;
+    in property <bool> split: false;
+    in property <string> text;
+    in property <string> label;
+    in property <string> hint;
+    in property <bool> on: false;
+    in property <bool> custom: false;
+    in property <bool> enabled: true;
+    callback picked();
+
+    horizontal-stretch: 1;
+    // Tiles in a row share its width whatever their names are.
+    preferred-width: 0px;
+    min-width: 0px;
+    height: 76px;
+    opacity: root.enabled ? 1.0 : 0.5;
+    accessible-role: AccessibleRole.button;
+    accessible-enabled: root.enabled;
+    accessible-label: root.label != "" ? root.label : root.text;
+    accessible-description: root.hint;
+    accessible-checkable: true;
+    accessible-checked: root.on;
+    accessible-action-default => {
+        if root.enabled {
+            root.picked();
+        }
+    }
+    tile_fs := FocusScope {
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if !self.enabled { return reject; }
+            if event.text == Key.Space || event.text == Key.Return {
+                root.picked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    VerticalLayout {
+        spacing: 4px;
+
+        Rectangle {
+            height: 42px;
+            border-radius: 10px;
+            background: root.custom || !root.enabled || tile_touch.has-hover ? Theme.bg-input : transparent;
+            border-width: root.on || tile_fs.has-focus ? 2px : 1px;
+            border-color: tile_fs.has-focus ? Theme.accent-cyan-hover : (root.on ? Theme.accent-cyan : Theme.border-medium);
+            if !root.custom: Rectangle {
+                x: 4px;
+                y: 4px;
+                width: parent.width - 8px;
+                height: parent.height - 8px;
+                border-radius: 7px;
+                background: Theme.bg-input;
+                clip: true;
+
+                Rectangle {
+                    border-radius: 7px;
+                    background: root.swatch;
+                }
+                // A pleochroic entry: the color across the axis fills the lower right half.
+                if root.split: Path {
+                    width: 100%;
+                    height: 100%;
+                    viewbox-width: 10;
+                    viewbox-height: 10;
+                    commands: "M10 0 L10 10 L0 10 Z";
+                    fill: root.swatch2;
+                    stroke-width: 0px;
+                }
+                Rectangle {
+                    border-radius: 7px;
+                    border-width: 1px;
+                    border-color: Theme.border-medium;
+                }
+            }
+            if root.custom: Text {
+                width: parent.width;
+                height: parent.height;
+                text: "+";
+                font-size: 18px;
+                color: Theme.text-secondary;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+        // Two lines: five tiles share the dock, so "Golden Yellow" and "Medium Blue" wrap under
+        // the swatch instead of eliding; a single long word still elides.
+        Text {
+            text: root.text;
+            font-size: 10px;
+            font-weight: root.on ? 600 : 500;
+            color: !root.enabled ? Theme.text-disabled : (root.on ? Theme.text-primary : Theme.text-muted);
+            horizontal-alignment: center;
+            vertical-alignment: top;
+            wrap: word-wrap;
+            overflow: elide;
+        }
+    }
+
+    tile_touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.picked(); }
+    }
+    if root.hint != "": Tooltip { TooltipText { text: @markdown("\{root.hint}"); } }
+}
+
+// The body color of the design as tiles, five to a row. A pick applies at once (one undo
+// step); the last tile, Custom, opens the color editor under the tiles. The tiles are grayed
+// out for a zoned material (`StoneModel.color-enabled` is false) or while a lesson locks the
+// design settings. The desktop's COLOR tile list
+// (`apps/pleochroma-cut/ui/components/parameters_panel/stone_tab.slint`).
+export component StoneColorTiles inherits Rectangle {
+    height: tiles.preferred-height;
+    accessible-role: AccessibleRole.list;
+    accessible-label: "Body Color";
+    accessible-description: "The color this design is shown in: the material's own color, one of its color variants or a generic color. The last entry, Custom, opens an editor for tone, saturation and hue.";
+
+    tiles := VerticalLayout {
+        spacing: 8px;
+        for r in Math.ceil(StoneModel.color-options.length / 5): HorizontalLayout {
+            spacing: 7px;
+            for c in 5: VerticalLayout {
+                horizontal-stretch: 1;
+                preferred-width: 0px;
+                min-width: 0px;
+                if r * 5 + c < StoneModel.color-options.length: ColorTile {
+                    swatch: StoneModel.color-swatches[r * 5 + c];
+                    swatch2: StoneModel.color-split[r * 5 + c] ? StoneModel.color-across[r * 5 + c] : StoneModel.color-swatches[r * 5 + c];
+                    split: StoneModel.color-split[r * 5 + c];
+                    text: r * 5 + c == 0
+                        ? "Default"
+                        : (r * 5 + c == StoneModel.color-options.length - 1
+                        ? "Custom"
+                        : StoneModel.color-options[r * 5 + c]);
+                    label: StoneModel.color-options[r * 5 + c];
+                    hint: StoneModel.color-tips[r * 5 + c];
+                    custom: r * 5 + c == StoneModel.color-options.length - 1;
+                    // While the editor is open the Custom tile is lit because of the open
+                    // editor; otherwise the design's own row is.
+                    on: StoneModel.color-picker-open
+                        ? r * 5 + c == StoneModel.color-options.length - 1
+                        : StoneModel.color-index == r * 5 + c;
+                    enabled: StoneModel.color-enabled && GuideModel.allows-design-settings();
+                    picked => {
+                        if r * 5 + c == StoneModel.color-options.length - 1 {
+                            StoneModel.color-picker-open = true;
+                            StoneModel.lch-open();
+                        } else {
+                            StoneModel.color-picker-open = false;
+                            StoneModel.color-picked(r * 5 + c);
+                        }
+                    }
+                }
+                if r * 5 + c >= StoneModel.color-options.length: Rectangle { }
+            }
+        }
+    }
+}

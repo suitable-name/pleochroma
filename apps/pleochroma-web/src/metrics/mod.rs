@@ -16,19 +16,22 @@
 //! - The HUD is scored under the HDR map that lights the viewport, which the analysis
 //!   Worker holds a copy of (`WorkerPool::set_hdr`); the map's id is one of the request's
 //!   inputs. The tilt sweep is scored under the lighting preset only, as on the desktop.
-//! - The tilt sweep shares the analysis Worker. It is the only job that must not be
-//!   superseded by a HUD update, so while it runs the HUD's requests wait ([`hud::resume`]
-//!   sends the newest one when the sweep ends) and the HUD keeps showing its last numbers,
-//!   dimmed.
+//! - The HUD and the tilt sweep run on the analysis lane (`pleochroma_web_core::jobs`): the
+//!   sweep holds it, and the HUD waits and runs after it.
 
 pub mod hud;
 pub mod tilt;
 
-use crate::{AppWindow, app::Ctx};
+use crate::{AppWindow, MetricsModel, app::Ctx};
+use pleochroma_editor::figure_limits::{EXTINCTION_FLAG_PCT, WINDOWING_FLAG_PCT};
+use slint::ComponentHandle;
 
 pub use hud::{scene_blocked, scene_changed, scene_gone};
 
-/// Wires the Tilt dialog's callbacks. Call once at start-up.
+/// Gives the HUD its flag limits and wires the Tilt dialog's callbacks. Call once at start-up.
 pub fn wire(ui: &AppWindow, ctx: &Ctx) {
+    let metrics = ui.global::<MetricsModel>();
+    metrics.set_windowing_flag_pct(WINDOWING_FLAG_PCT);
+    metrics.set_extinction_flag_pct(EXTINCTION_FLAG_PCT);
     tilt::wire(ui, ctx);
 }

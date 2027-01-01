@@ -6,7 +6,7 @@
 # source: Caltech Mineral Spectroscopy Server (G. R. Rossman), http://minerals.gps.caltech.edu/FILES/Visible/zircon/zi1844.a; downloaded 2026-10-27; wavelengths sorted ascending, duplicate wavelengths dropped, values unchanged
 # caltech_header: Zircon, GRR 1844, Chanthaburi, Thailand, ruby fields | 1.519 mm, E||a
 # license: Caltech Mineral Spectroscopy Server, CC BY-NC 4.0 (home page https://minerals.gps.caltech.edu/, DOI 10.7907/jywr-qq57); attribution: G. R. Rossman, Caltech
-# note: Used in docs/color_variants/R3_garnet_peridot_zircon_benitoite_tanzanite.md. Data 300-1099 nm. Proposed baseline A = 0.215 (780 nm; the curve is still falling). The two polarizations are identical above 440 nm (red-brown is not pleochroic in the visible).
+# note: Used in docs/color_variants/R3_garnet_peridot_zircon_benitoite_tanzanite.md. Data 300-1099 nm. Proposed baseline A = 0.215 (780 nm; the curve is still falling). Exact wavelength alignment finds 12 visible differences (>1e-7 A, 440 < wavelength <= 780 nm), plus 415 beyond 780 nm; three perpendicular wavelengths above 440 nm are unmatched. Measurement uncertainty was not supplied.
 lambda_nm,A
 300.0969,.4457267
 300.6955,.4578817

@@ -2,71 +2,69 @@
 //! caliper frame and how wide it is, read from the library.
 //!
 //! The numbers a stone's piece of rough (`pleochroma_cut_core::rough_plan::stone_preform_planes`)
-//! and its colour (`rough_colour::preview::adopt`) need to move into the design's own frame and to
-//! be shown at the stone's real size. The planner's actions ("Open in Editor", "Use Color") run
-//! on the UI thread and reach the design meshes of the view through the registration here.
+//! and its color (`rough_colour::preview::stage_adopt`) need to move into the design's own frame and to
+//! be shown at the stone's real size. The design meshes are read on the scene thread, the
+//! thumbnail thread and the thread of a hand-off to the editor, never by the window; an action
+//! of the window takes a `DesignSource` from the registration here and hands it to its thread.
 
-use super::design_mesh::{MeshLibrary, MeshSource};
-use pleochroma_cut_core::rough_plan::DesignPlacement;
-use std::{cell::RefCell, sync::Arc};
+use super::mesh_library::{MeshLibrary, Solved};
+use pleochroma_editor::rough_planner::view::design_info::design_info_of;
+use std::sync::Arc;
 
-thread_local! {
-    /// The planner's design meshes (for the actions, which run on the UI thread).
-    static MESHES: RefCell<Option<Arc<MeshLibrary>>> = const { RefCell::new(None) };
-}
+pub(in crate::gui) use pleochroma_editor::rough_planner::hand_off::DesignInfo;
 
-/// A design's placement in the planner's caliper frame and its widths in model units.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(in crate::gui) struct DesignInfo {
-    /// The caliper turn and centring.
-    pub(in crate::gui) placement: DesignPlacement,
-    /// The design's width along the caliper, model units.
-    pub(in crate::gui) width_units: f64,
-    /// The design's axis-aligned width in its own model frame, model units
-    /// (`measure_solid(facet planes).width_axis`): what the editor's girdle diameter is a
-    /// measurement of, so the stone's real width in the editor is this times the pose's
-    /// millimetres per unit.
-    pub(in crate::gui) width_axis_units: f64,
+crate::gui::window_local::window_local! {
+    /// The planner's design meshes, for the thread of a hand-off to the editor.
+    static MESHES: Option<Arc<MeshLibrary>>, holds: Option::is_some;
 }
 
 /// Remembers the design meshes of the view (called when the view is set up).
 pub(super) fn register_meshes(meshes: &Arc<MeshLibrary>) {
-    MESHES.with(|cell| *cell.borrow_mut() = Some(Arc::clone(meshes)));
+    MESHES.set(Some(Arc::clone(meshes)));
 }
 
 /// Forgets the registered design meshes. They read through the library database handle, so a
 /// registration that outlived the planner window kept the library file open for the process.
 pub(in crate::gui::rough_plan) fn release_meshes() {
-    MESHES.with(|cell| cell.borrow_mut().take());
+    drop(MESHES.take());
 }
 
-/// Names the design meshes registration in `out` while it is still set. See
-/// `gui::window_release::live_holders`.
-#[cfg(feature = "ui-harness")]
-pub(in crate::gui) fn note_holders(out: &mut Vec<&'static str>) {
-    if MESHES.with(|cell| cell.borrow().is_some()) {
-        out.push("rough_plan::view::design_info MESHES (vault through the mesh library)");
+/// The info of one solved slot, `None` for a design whose caliper width is not finite and
+/// positive.
+pub(super) fn info_of(solved: &Solved) -> Option<DesignInfo> {
+    design_info_of(&solved.mesh, solved.placement)
+}
+
+/// The design meshes of the view, as a worker thread reads them.
+pub(in crate::gui::rough_plan) struct DesignSource(Arc<MeshLibrary>);
+
+impl DesignSource {
+    /// The placement and width of the design's current library revision, and that revision,
+    /// all from one read.
+    ///
+    /// Reads the library (and solves on a miss): never call it on the event loop.
+    pub(in crate::gui::rough_plan) fn info(
+        &self,
+        entry_id: i64,
+    ) -> Option<(DesignInfo, Option<i64>)> {
+        self.0.drop_if_changed(entry_id);
+        let solved = self.0.solved(entry_id).ok()?;
+        Some((info_of(&solved)?, solved.stamp))
+    }
+
+    /// A source whose designs are solved from the planes and stamp `planes_of` names.
+    #[cfg(test)]
+    pub(in crate::gui::rough_plan) fn from_planes(
+        db: Arc<std::sync::Mutex<pleochroma_vault::db::sqlite::Database>>,
+        planes_of: impl Fn(i64) -> Result<(Vec<(glam::DVec3, f64)>, i64), ()> + Send + Sync + 'static,
+    ) -> Self {
+        Self(Arc::new(MeshLibrary::from_planes(db, planes_of)))
     }
 }
 
-/// Whether `width` can be a design's width: finite and positive.
-const fn is_width(width: f64) -> bool {
-    width.is_finite() && width > 0.0
-}
-
-/// The placement and the widths of design `entry_id`, read from the library. `None` for a design
-/// that is gone, unreadable or has no solid, and for one whose caliper width or axis-aligned
-/// width is not finite and positive.
-pub(in crate::gui::rough_plan) fn design_info(entry_id: i64) -> Option<DesignInfo> {
-    let meshes = MESHES.with(|cell| cell.borrow().clone())?;
-    let placement = meshes.placement(entry_id)?;
-    let mesh = meshes.mesh(entry_id).ok()?;
-    let (width_units, width_axis_units) = (mesh.caliper_width(), mesh.width_axis_units);
-    (is_width(width_units) && is_width(width_axis_units)).then_some(DesignInfo {
-        placement,
-        width_units,
-        width_axis_units,
-    })
+/// The registered design meshes for a worker, `None` before the view is set up.
+pub(in crate::gui::rough_plan) fn design_source() -> Option<DesignSource> {
+    MESHES.with(Clone::clone).map(DesignSource)
 }
 
 #[cfg(test)]
@@ -74,16 +72,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_a_finite_positive_number_is_a_width() {
-        assert!(is_width(2.5));
-        assert!(!is_width(0.0));
-        assert!(!is_width(-1.0));
-        assert!(!is_width(f64::NAN));
-        assert!(!is_width(f64::INFINITY));
-    }
-
-    #[test]
     fn a_design_is_unknown_before_the_view_registers_its_meshes() {
-        assert_eq!(design_info(1), None);
+        assert!(design_source().is_none());
     }
 }
+

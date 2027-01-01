@@ -51,16 +51,24 @@ pub struct DisplayFilters<'a> {
     pub id_filter: Option<&'a [i64]>,
 }
 
-/// Maps a shape or gear choice as a front end holds it to the filter the search takes.
-///
-/// The empty text and the literal `"All"` mean "no filter" in a front end and give `None`; any
-/// other text restricts and gives `Some(text)`. Inside the vault `None` is the only way to say
-/// "no filter", so a shape that is itself named "All" is reachable only through a caller that does
-/// not use this function.
-#[must_use]
-pub fn filter_text(text: &str) -> Option<&str> {
-    (!text.is_empty() && text != "All").then_some(text)
+/// One page of a keyset walk ([`crate::db::sqlite::Database::search_diagrams_keyset`]).
+#[derive(Debug, Clone, Copy)]
+pub struct KeysetPage {
+    /// The last id of the previous page; `None` for the first page.
+    pub after_id: Option<i64>,
+    /// The page size.
+    pub limit: i64,
+    /// Restricts the walk to the designs carrying this tag id, `None` for no restriction.
+    pub tag_filter: Option<i64>,
 }
+
+/// Maps a shape or gear choice as a front end holds it to the filter the search takes: the
+/// the text is trimmed, then blank text and the literal `"All"` give `None`, any other text
+/// `Some(trimmed)`.
+///
+/// The definition is [`crate::local::search::filter_text`], which is not gated by the `sqlite`
+/// feature, so the in-memory search resolves its filter text with the very same function.
+pub use crate::local::search::filter_text;
 
 /// Bundles [`crate::db::sqlite::Database::search_diagrams_page_raw_ordered`]'s order,
 /// restriction and size parameters, to keep that function under clippy's
@@ -92,8 +100,12 @@ pub(super) struct DisplayPage<'a> {
 ///
 /// [`crate::local::search::SEARCH_RESULT_CAP`] as the `i64` SQL's `LIMIT` takes: one value for
 /// both searches.
-#[expect(
-    clippy::cast_possible_wrap,
-    reason = "the cap is 1000, far inside the i64 range, and a const cannot use try_from"
-)]
-pub const SEARCH_RESULT_CAP: i64 = crate::local::search::SEARCH_RESULT_CAP as i64;
+///
+/// Converted through the value's own bytes, so no `as` cast is needed in a `const`: the build
+/// fails if the cap ever leaves the `i64` range (the two caps are pinned equal by
+/// `the_result_cap_matches_the_sql_search` in `local::search::parity_tests`).
+pub const SEARCH_RESULT_CAP: i64 = {
+    let bytes = (crate::local::search::SEARCH_RESULT_CAP as u64).to_le_bytes();
+    assert!(bytes[7] < 0x80, "the search result cap fits an i64");
+    i64::from_le_bytes(bytes)
+};

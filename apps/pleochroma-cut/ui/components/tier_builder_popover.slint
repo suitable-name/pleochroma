@@ -1,77 +1,30 @@
-import { LineEdit, ComboBox } from "std-widgets.slint";
+import { LineEdit, ComboBox, ScrollView } from "std-widgets.slint";
+import { TipBox } from "tip_box.slint";
 import { Theme } from "../theme.slint";
-import { EditorModel } from "../models/editor.slint";
+import { ControlRules } from "../models/control_rules.slint";
+import { PathBuilderModel } from "../models/path_builder.slint";
 import { SliderModel } from "../models/sliders.slint";
 import { TipButton } from "compact_controls.slint";
+import { SegmentPill } from "pill_button.slint";
 import { WrapWarning } from "editor_inspector/wrap_note.slint";
 import { TierMenuItem } from "editor_tier_table/tier_menu_parts.slint";
 
 // The window of the four manual Design Paths commands: Add Culet Facets and Add Break Facets (the
 // Add Tier menu, under "TO A MEET POINT"), Split Tier and Merge with (a tier row's menu). Each is one
 // builder of the Paths search plus its whole gate, so only choices the builder can cut are listed.
-// While the window is open the stone shows the result as a ghost; "Add", "Split" or "Merge" applies it
-// as one Undo step.
+// While the window is open the stone shows the result as a preview; "Add", "Split" or "Merge" applies
+// it as one Undo step.
 //
 // `TierBuilderPopover` is the view: every value comes in through a property, so a picture of any
-// state is a few lines. `TierBuilderPanel` is the view bound to `EditorModel.builder_*`, which is
-// what the menus mount inside a `PopupWindow`. The angle is the app's own angle field, not a SpinBox:
-// a plain number in degrees, Up and Down step it by 0.1 (Shift 1, Ctrl 0.01).
-
-// One choice of a small row of exclusive choices (the side, the tooth offset).
-component BuilderChoice inherits Rectangle {
-    in property <string> text;
-    // The accessible name.
-    in property <string> label;
-    in property <bool> on: false;
-    in property <bool> enabled: true;
-    callback picked();
-
-    height: 28px;
-    border-radius: 6px;
-    opacity: root.enabled ? 1.0 : 0.45;
-    background: root.on ? Theme.bg-card-hover : ((choice_touch.has-hover && root.enabled) ? Theme.overlay-hover : transparent);
-    border-width: choice_focus.has-focus ? 2px : 0px;
-    border-color: Theme.accent-cyan-hover;
-    accessible-role: AccessibleRole.button;
-    accessible-label: root.label;
-    accessible-checkable: true;
-    accessible-checked: root.on;
-    accessible-enabled: root.enabled;
-    accessible-action-default => {
-        if root.enabled {
-            root.picked();
-        }
-    }
-
-    choice_focus := FocusScope {
-        enabled: root.enabled;
-        key-pressed(event) => {
-            if event.text == Key.Space || event.text == Key.Return {
-                root.picked();
-                return accept;
-            }
-            return reject;
-        }
-    }
-    Text {
-        text: root.text;
-        font-size: 12px;
-        font-weight: root.on ? 700 : 400;
-        color: root.on ? Theme.text-primary : Theme.text-secondary;
-        horizontal-alignment: center;
-        vertical-alignment: center;
-    }
-    choice_touch := TouchArea {
-        enabled: root.enabled;
-        mouse-cursor: pointer;
-        clicked => { root.picked(); }
-    }
-}
+// state is a few lines. `TierBuilderPanel` is the view bound to `PathBuilderModel.builder_*`, which the
+// main window mounts inside a floating panel. The angle is the app's own angle field, not a SpinBox:
+// a number or a calculation in degrees; no relation, because a builder needs one number. Up and
+// Down step a plain number by 0.1 (Shift 1, Ctrl 0.01).
 
 // The angle field of the window: the app's own angle field (a `LineEdit` with a "°" after it), not a
-// SpinBox, which holds whole numbers. A plain number only: no arithmetic and no relation, a builder
-// needs one number. Up and Down step it by 0.1 (Shift 1, Ctrl 0.01) through
-// `SliderModel.stepped_angle_text`, as the Tier form and the tier table's cell do.
+// SpinBox, which holds whole numbers. It takes a number or a calculation in degrees; no relation,
+// because a builder needs one number. Up and Down step a plain number by 0.1 (Shift 1, Ctrl 0.01)
+// through `SliderModel.stepped_angle_text`, as the Tier form and the tier table's cell do.
 //
 // `committed()` says the number is to be built: Enter, a step, leaving the field, or a short pause
 // after the last key. The red border marks a number the builder refuses.
@@ -80,9 +33,6 @@ component AngleField inherits Rectangle {
     in property <bool> enabled: true;
     in property <bool> invalid: false;
     callback committed();
-    callback cancel();
-    // The field took or lost the keyboard focus.
-    callback focus_changed(bool);
 
     // Typed in since the last `committed()`.
     property <bool> dirty: false;
@@ -98,17 +48,23 @@ component AngleField inherits Rectangle {
     }
 
     // The typing pause: the stone is built once the number has rested for a moment, not per key.
-    Timer {
-        interval: 600ms;
+    // The pause is counted in ticks of `ControlRules.pause_tick_ms`: every key sets the idle time
+    // back to zero (`ControlRules.pause_idle`), and the number is built once `pause_fires` says so.
+    property <int> idle_ms: 0;
+    typing_pause := Timer {
+        interval: ControlRules.pause_tick_ms() * 1ms;
         running: root.dirty;
         triggered => {
-            root.dirty = false;
-            root.committed();
+            root.idle_ms = ControlRules.pause_idle(root.idle_ms, false);
+            if ControlRules.pause_fires(root.idle_ms, root.dirty) {
+                root.dirty = false;
+                root.idle_ms = 0;
+                root.committed();
+            }
         }
     }
 
     changed focused => {
-        root.focus_changed(root.focused);
         if !root.focused && root.dirty {
             root.dirty = false;
             root.committed();
@@ -117,31 +73,35 @@ component AngleField inherits Rectangle {
 
     HorizontalLayout {
         padding: 1px;
-        angle_edit := LineEdit {
-            enabled: root.enabled;
-            text <=> root.text;
-            font-size: 14px;
-            accessible-label: "Angle in Degrees";
-            accessible-description: "A plain number of degrees from the horizontal. Up and Down change it by 0.1, Shift by 1, Ctrl by 0.01.";
-            accepted => {
-                root.dirty = false;
-                root.committed();
-            }
-            edited => { root.dirty = true; }
-            key-pressed(event) => {
-                if event.text == Key.Escape {
-                    root.cancel();
-                    return accept;
+        builder_angle_field_hint := TipBox {
+            hint: "Degrees from the horizontal, as a number or a calculation. Up and Down change it by 0.1, Shift by 1, Ctrl by 0.01.";
+            angle_edit := LineEdit {
+                enabled: root.enabled;
+                text <=> root.text;
+                font-size: 14px;
+                accessible-label: "Angle in Degrees";
+                accessible-description: builder_angle_field_hint.said;
+                accessible-action-default => { self.focus(); }
+                accepted => {
+                    root.dirty = false;
+                    root.committed();
                 }
-                if event.text == Key.UpArrow || event.text == Key.DownArrow {
-                    if SliderModel.stepped_angle_text(root.text, (event.text == Key.UpArrow ? 1.0 : -1.0) * root.step_size(event.modifiers.shift, event.modifiers.control)) != "" {
-                        root.text = SliderModel.stepped_angle_text(root.text, (event.text == Key.UpArrow ? 1.0 : -1.0) * root.step_size(event.modifiers.shift, event.modifiers.control));
-                        root.dirty = false;
-                        root.committed();
+                // Every key restarts the pause: the stone is built once the number has rested.
+                edited => {
+                    root.dirty = true;
+                    root.idle_ms = ControlRules.pause_idle(root.idle_ms, true);
+                }
+                key-pressed(event) => {
+                    if event.text == Key.UpArrow || event.text == Key.DownArrow {
+                        if SliderModel.stepped_angle_text(root.text, (event.text == Key.UpArrow ? 1.0 : -1.0) * root.step_size(event.modifiers.shift, event.modifiers.control)) != "" {
+                            root.text = SliderModel.stepped_angle_text(root.text, (event.text == Key.UpArrow ? 1.0 : -1.0) * root.step_size(event.modifiers.shift, event.modifiers.control));
+                            root.dirty = false;
+                            root.committed();
+                        }
+                        return accept;
                     }
-                    return accept;
+                    return reject;
                 }
-                return reject;
             }
         }
     }
@@ -163,6 +123,8 @@ export component TierBuilderPopover inherits Rectangle {
     // What "Meet At" reads while it cannot be used.
     in property <string> meets_placeholder;
     in property <[string]> partners;
+    // How far apart in angle two tiers may be to merge, as text.
+    in property <string> merge_reach;
     in property <string> angle_hint;
     in property <string> note;
     in property <string> refusal;
@@ -180,21 +142,11 @@ export component TierBuilderPopover inherits Rectangle {
     callback edited();
     callback apply();
     callback cancel();
-    // The angle field took or lost the keyboard focus.
-    callback focus_changed(bool);
 
     property <bool> shows_angle: root.kind != 4;
     property <bool> busy: root.status == 1;
 
     height: lay.preferred-height;
-    // A form over the busy tier table: the opaque dialog card, not a small popup's glass, so the
-    // rows under it do not show through its fields.
-    background: Theme.surface-dialog;
-    border-radius: Theme.radius-md;
-    border-width: 1px;
-    border-color: Theme.border-dialog;
-    accessible-role: AccessibleRole.groupbox;
-    accessible-label: root.title;
 
     lay := VerticalLayout {
         padding: 14px;
@@ -234,12 +186,17 @@ export component TierBuilderPopover inherits Rectangle {
             vertical-stretch: 0;
             spacing: 4px;
             Text { text: "Index Set"; font-size: 10px; color: Theme.text-muted; }
-            ComboBox {
-                enabled: !root.busy;
-                model: root.index_sets;
-                current-index <=> root.index_set;
-                accessible-label: "Index Set of the New Facets";
-                selected(value) => { root.edited(); }
+            builder_index_set_field_hint := TipBox {
+                hint: "Choose the index positions for the new facets.";
+                reason: root.busy ? "Wait until the stone is read." : "";
+                ComboBox {
+                    enabled: !root.busy;
+                    model: root.index_sets;
+                    current-index <=> root.index_set;
+                    accessible-label: "Index Set of the New Facets";
+                    accessible-description: builder_index_set_field_hint.said;
+                    selected(value) => { root.edited(); }
+                }
             }
         }
 
@@ -249,35 +206,24 @@ export component TierBuilderPopover inherits Rectangle {
             spacing: 4px;
             Text { text: "Side"; font-size: 10px; color: Theme.text-muted; }
             HorizontalLayout {
-                alignment: start;
-                Rectangle {
-                    width: 202px;
-                    height: 34px;
-                    background: Theme.bg-input;
-                    border-radius: 8px;
-                    border-width: 1px;
-                    border-color: Theme.border-subtle;
-                    HorizontalLayout {
-                        padding: 3px;
-                        spacing: 2px;
-                        alignment: start;
-                        BuilderChoice {
-                            width: 96px;
-                            text: "Pavilion";
-                            label: "Pavilion Side";
-                            on: root.side == 0;
-                            enabled: !root.busy;
-                            picked => { root.side = 0; root.edited(); }
-                        }
-                        BuilderChoice {
-                            width: 96px;
-                            text: "Crown";
-                            label: "Crown Side";
-                            on: root.side == 1;
-                            enabled: !root.busy;
-                            picked => { root.side = 1; root.edited(); }
-                        }
-                    }
+                spacing: 4px;
+                SegmentPill {
+                    text: "Pavilion";
+                    reader_label: "Pavilion Side";
+                    hint: "Cut the new facets below the girdle.";
+                    reason: "Wait until the stone is read.";
+                    selected: root.side == 0;
+                    enabled: !root.busy;
+                    picked => { root.side = 0; root.edited(); }
+                }
+                SegmentPill {
+                    text: "Crown";
+                    reader_label: "Crown Side";
+                    hint: "Cut the new facets above the girdle.";
+                    reason: "Wait until the stone is read.";
+                    selected: root.side == 1;
+                    enabled: !root.busy;
+                    picked => { root.side = 1; root.edited(); }
                 }
             }
         }
@@ -288,32 +234,20 @@ export component TierBuilderPopover inherits Rectangle {
             spacing: 4px;
             Text { text: "Tooth Offset"; font-size: 10px; color: Theme.text-muted; }
             HorizontalLayout {
-                alignment: start;
-                Rectangle {
-                    width: 182px;
-                    height: 34px;
-                    background: Theme.bg-input;
-                    border-radius: 8px;
-                    border-width: 1px;
-                    border-color: Theme.border-subtle;
-                    HorizontalLayout {
-                        padding: 3px;
-                        spacing: 2px;
-                        alignment: start;
-                        for step in 3: BuilderChoice {
-                            width: 56px;
-                            text: "\u{b1}" + (step + 1);
-                            label: "Tooth Offset of " + (step + 1);
-                            on: root.teeth == step + 1;
-                            enabled: !root.busy;
-                            picked => { root.teeth = step + 1; root.edited(); }
-                        }
-                    }
+                spacing: 4px;
+                for step in 3: SegmentPill {
+                    text: "\u{b1}" + (step + 1);
+                    reader_label: "\u{b1}" + (step + 1) + ", Tooth Offset";
+                    hint: "Turn the two new facets apart by " + (step == 0 ? "one tooth" : (step == 1 ? "two teeth" : "three teeth")) + " of the index wheel to each side.";
+                    reason: "Wait until the stone is read.";
+                    selected: root.teeth == step + 1;
+                    enabled: !root.busy;
+                    picked => { root.teeth = step + 1; root.edited(); }
                 }
             }
         }
 
-        // The angle, a plain number of degrees from the horizontal.
+        // The angle in degrees from the horizontal.
         if root.shows_angle: VerticalLayout {
             vertical-stretch: 0;
             spacing: 4px;
@@ -330,8 +264,6 @@ export component TierBuilderPopover inherits Rectangle {
                     invalid: root.refusal_on_angle && root.status == 3;
                     text <=> root.angle;
                     committed => { root.edited(); }
-                    cancel => { root.cancel(); }
-                    focus_changed(focused) => { root.focus_changed(focused); }
                 }
                 Text {
                     text: "\u{b0}";
@@ -373,12 +305,17 @@ export component TierBuilderPopover inherits Rectangle {
             vertical-stretch: 0;
             spacing: 4px;
             Text { text: "Meet At"; font-size: 10px; color: Theme.text-muted; }
-            ComboBox {
-                enabled: root.meets_enabled && !root.busy;
-                model: root.meets_enabled ? root.meets : [root.meets_placeholder];
-                current-index <=> root.meet;
-                accessible-label: "Meet At";
-                selected(value) => { root.edited(); }
+            builder_meet_field_hint := TipBox {
+                hint: "Choose the corner of the stone that the new facets meet.";
+                reason: root.busy ? "Wait until the stone is read." : (root.meets_enabled ? "" : root.meets_placeholder);
+                ComboBox {
+                    enabled: root.meets_enabled && !root.busy;
+                    model: root.meets_enabled ? root.meets : [root.meets_placeholder];
+                    current-index <=> root.meet;
+                    accessible-label: "Meet At";
+                    accessible-description: builder_meet_field_hint.said;
+                    selected(value) => { root.edited(); }
+                }
             }
         }
 
@@ -386,13 +323,27 @@ export component TierBuilderPopover inherits Rectangle {
         if root.kind == 4: VerticalLayout {
             vertical-stretch: 0;
             spacing: 2px;
-            Text { text: "WITHIN 2.5\u{b0}"; font-size: 10px; font-weight: 700; color: Theme.text-muted; }
-            for name[at] in root.partners: TierMenuItem {
-                text: name;
-                label: "Merge with " + name;
-                hint: "Merge this tier into the one you opened the menu on.";
-                checked: root.partner == at;
-                activated => { root.partner = at; root.edited(); }
+            Text { text: "Within " + root.merge_reach; font-size: 10px; font-weight: 700; color: Theme.text-muted; }
+            // At most five rows show; the rest scrolls, and the picked row is kept in view, so
+            // Merge and Cancel stay in reach in a window 480 px high.
+            partner_scroll := ScrollView {
+                height: ControlRules.partner_list_height(root.partners.length);
+                horizontal-scrollbar-policy: always-off;
+                VerticalLayout {
+                    spacing: 0px;
+                    for name[at] in root.partners: TierMenuItem {
+                        height: 26px;
+                        text: name;
+                        label: "Merge with " + name;
+                        hint: "Merge this tier into the one you opened the menu on.";
+                        checked: root.partner == at;
+                        activated => { root.partner = at; root.edited(); }
+                    }
+                }
+            }
+            property <int> picked: root.partner;
+            changed picked => {
+                partner_scroll.content-y = ControlRules.partner_scroll_y(root.partner, partner_scroll.content-y, root.partners.length);
             }
         }
 
@@ -447,7 +398,7 @@ export component TierBuilderPopover inherits Rectangle {
             TipButton {
                 text: "Cancel";
                 reader_label: "Cancel the Command";
-                hint: "Close this window and take the ghost off the stone. The design is not changed.";
+                hint: "Close this window and take the preview off the stone. The design is not changed.";
                 clicked => { root.cancel(); }
             }
             TipButton {
@@ -456,56 +407,45 @@ export component TierBuilderPopover inherits Rectangle {
                 hint: "Make this change to the design as one Undo step.";
                 primary: true;
                 enabled: root.status == 2 || root.status == 4;
+                // `builder_apply` compares the stone it holds with the inputs read now and waits for
+                // the stone of a number typed last, so Add never applies an earlier number's stone.
                 clicked => { root.apply(); }
             }
         }
     }
 }
 
-// The window bound to `EditorModel.builder_*`: what a menu mounts inside its `PopupWindow`. `kind` is
-// the command this panel is for; the panel says `closed()` when the model stops showing that command
-// (a click on Cancel or "Add", a design that changed, another command that opened), and the menu then
-// closes its popup. The popup must not close itself on a click elsewhere: the ghost stays on the stone
-// while the window is open, and the stone is clicked and turned meanwhile.
+// The window bound to `PathBuilderModel.builder_*`. It floats over the main window, so the stone behind it
+// is clicked and turned while the preview is shown; Escape inside it or Cancel ends the command.
 export component TierBuilderPanel inherits Rectangle {
-    in property <int> kind: 1;
-    callback closed();
-
-    property <int> open_kind: EditorModel.builder_kind;
-    changed open_kind => {
-        if root.open_kind != root.kind {
-            root.closed();
-        }
-    }
-
     height: pop.height;
 
     pop := TierBuilderPopover {
         x: 0px;
         y: 0px;
         width: root.width;
-        kind: root.kind;
-        status: EditorModel.builder_status;
-        title: EditorModel.builder_title;
-        intro: EditorModel.builder_intro;
-        index_sets: EditorModel.builder_index_sets;
-        meets: EditorModel.builder_meets;
-        meets_enabled: EditorModel.builder_meets_enabled;
-        meets_placeholder: EditorModel.builder_meets_placeholder;
-        partners: EditorModel.builder_partners;
-        angle_hint: EditorModel.builder_angle_hint;
-        note: EditorModel.builder_note;
-        refusal: EditorModel.builder_refusal;
-        refusal_on_angle: EditorModel.builder_refusal_on_angle;
-        index_set <=> EditorModel.builder_index_set;
-        meet <=> EditorModel.builder_meet;
-        partner <=> EditorModel.builder_partner;
-        side <=> EditorModel.builder_side;
-        teeth <=> EditorModel.builder_teeth;
-        angle <=> EditorModel.builder_angle;
-        edited => { EditorModel.builder_update(); }
-        apply => { EditorModel.builder_apply(); }
-        cancel => { EditorModel.builder_cancel(); }
-        focus_changed(focused) => { EditorModel.text_focus = focused; }
+        kind: PathBuilderModel.builder_kind;
+        status: PathBuilderModel.builder_status;
+        title: PathBuilderModel.builder_title;
+        intro: PathBuilderModel.builder_intro;
+        index_sets: PathBuilderModel.builder_index_sets;
+        meets: PathBuilderModel.builder_meets;
+        meets_enabled: PathBuilderModel.builder_meets_enabled;
+        meets_placeholder: PathBuilderModel.builder_meets_placeholder;
+        partners: PathBuilderModel.builder_partners;
+        merge_reach: PathBuilderModel.builder_merge_reach;
+        angle_hint: PathBuilderModel.builder_angle_hint;
+        note: PathBuilderModel.builder_note;
+        refusal: PathBuilderModel.builder_refusal;
+        refusal_on_angle: PathBuilderModel.builder_refusal_on_angle;
+        index_set <=> PathBuilderModel.builder_index_set;
+        meet <=> PathBuilderModel.builder_meet;
+        partner <=> PathBuilderModel.builder_partner;
+        side <=> PathBuilderModel.builder_side;
+        teeth <=> PathBuilderModel.builder_teeth;
+        angle <=> PathBuilderModel.builder_angle;
+        edited => { PathBuilderModel.builder_updates += 1; PathBuilderModel.builder_update(); }
+        apply => { PathBuilderModel.builder_apply(); }
+        cancel => { PathBuilderModel.builder_cancel(); }
     }
 }

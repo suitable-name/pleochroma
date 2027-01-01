@@ -5,8 +5,9 @@ import { TouchButton } from "../touch_button.slint";
 
 // The header's Jobs chip: "Jobs: 3 waiting" while jobs wait, "Rendering 2 of 5 · 42%" with a
 // thin progress bar underneath while one runs. Clicking it opens the Jobs window. The header
-// shows it only while `RenderJobsModel.chip_visible`, and sizes its cell from
-// `preferred-width`, so the chip never competes with the search box for room.
+// shows it only while `RenderJobsModel.chip_visible`. Its cell is as wide as `preferred-width`
+// when the row has that much room; else the header gives it less, down to 64 px, and the text
+// elides.
 export component JobsChip inherits Rectangle {
     // A 176 px floor: the text changes as the queue runs, and a width that followed it made the
     // header row jump.
@@ -20,8 +21,8 @@ export component JobsChip inherits Rectangle {
 
     chip_text := Text {
         x: 12px;
-        // The header may give the chip less than its preferred width in a small window: the
-        // text elides instead of running out of the chip.
+        // The header may give the chip less than its preferred width: the text elides instead
+        // of running out of the chip.
         width: parent.width - 24px;
         height: 100%;
         text: RenderJobsModel.chip_text;

@@ -11,6 +11,7 @@
 //! callbacks in [`super::tier_crud`] call the `*_now` functions below for a position
 //! that names a concave tier and carry on as before for any other.
 
+use crate::gui::messages::MessageKind;
 use std::{
     cell::RefCell,
     collections::BTreeSet,
@@ -19,7 +20,8 @@ use std::{
 };
 
 use pleochroma_editor::loading::{
-    ConcaveTierFormFields, concave_tier_form_fields, parse_concave_tier_form, tier_form_error_field,
+    ConcaveTierFormFields, concave_form_gap, concave_tier_form_fields, concave_tool_picture,
+    parse_concave_tier_form, tier_form_error_field,
 };
 use slint::ComponentHandle;
 
@@ -28,7 +30,7 @@ use super::{
     tier_form::{clear_tier_form_error, report_tier_form_error},
 };
 use crate::{
-    ConcaveFormData, EditorModel, MainWindow,
+    ConcaveFormData, ConcaveFormGap, ConcaveToolPicture, EditorModel, MainWindow, TierDraft,
     bridge::render_thread::RenderContext,
     gui::{
         editor::{
@@ -90,7 +92,7 @@ fn data_from_fields(fields: ConcaveTierFormFields) -> ConcaveFormData {
 
 /// Wires the three concave callbacks. They are registered from
 /// [`super::tier_form::setup_save_tier_callback`], the one call site that already has every
-/// argument they need (see [`super::tier_crud::setup_toggle_detach_callback`]).
+/// argument they need.
 pub(super) fn setup_concave_tier_callbacks(
     ui: &MainWindow,
     state: &Rc<RefCell<EditorState>>,
@@ -98,21 +100,42 @@ pub(super) fn setup_concave_tier_callbacks(
     preview_state: &Arc<SolidPreviewState>,
     solid_last_solved: &SolidLastSolved,
 ) {
-    // "+ Add Concave Tier": opens the Tier tab on a blank concave form. The mode flag is
-    // set before the selection is cleared so the form that appears is the concave one
-    // even when the selection was already -1 (a same-value write raises no `changed`).
-    // `show_tier_form` is the reveal every "+ Add Tier" entry uses: the Tier tab, the
-    // inspector and the tier table unfolded, and the tier editor pane of the short
-    // one-pane layout.
+    // 'Concave Tier': one start for every way in, see `EditorModel.begin_new_tier`.
     let ui_weak = ui.as_weak();
     ui.global::<EditorModel>().on_add_concave_tier(move || {
         let Some(ui) = ui_weak.upgrade() else {
             return;
         };
-        let model = ui.global::<EditorModel>();
-        model.set_inspector_concave_mode(true);
-        model.invoke_show_tier_form();
-        model.set_selected_tier_index(-1);
+        ui.global::<EditorModel>().invoke_begin_new_tier(true);
+    });
+
+    // The picture of the concave form: a pure function of the draft and the gear, so a binding
+    // that calls it follows its arguments alone.
+    ui.global::<TierDraft>().on_concave_tool_picture(|data, teeth| {
+        let picture = concave_tool_picture(
+            &fields_from_data(&data),
+            pleochroma::cast::f32_to_i32(teeth.round()),
+        );
+        ConcaveToolPicture {
+            side_stone: picture.side_stone.into(),
+            side_tool: picture.side_tool.into(),
+            face_tool: picture.face_tool.into(),
+            note: picture.note.into(),
+        }
+    });
+
+    // What the parser would refuse first, asked the same way: a pure function of the draft and
+    // the gear.
+    ui.global::<TierDraft>().on_concave_form_gap(|data, teeth| {
+        concave_form_gap(
+            &fields_from_data(&data),
+            pleochroma::cast::f32_to_i32(teeth.round()),
+        )
+        .map_or_default(|gap| ConcaveFormGap {
+            field: gap.field.as_str().into(),
+            blank: gap.blank,
+            text: gap.message.into(),
+        })
     });
 
     // A concave tier read back at full precision, for the inspector's draft. `try_borrow`
@@ -141,6 +164,9 @@ pub(super) fn setup_concave_tier_callbacks(
             let Some(ui) = ui_weak.upgrade() else {
                 return;
             };
+            if !super::tier_form::allow_tier_form_commit(&ui, &state_save, position) {
+                return;
+            }
             save_concave_tier(
                 &ui,
                 &Services {
@@ -182,7 +208,7 @@ fn refresh_after_concave_edit(ui: &MainWindow, services: &Services<'_>, st: &Edi
 }
 
 /// The concave form's Save/Add: parses the draft with [`parse_concave_tier_form`] (every
-/// error is prefixed with its field, which [`tier_form_error_field`] turns into the red
+/// error names its field as the form shows it, and carries the key that gets the red
 /// border), then applies one `Edit::AddConcaveTier` (`position` -1) or
 /// `Edit::ModifyConcaveTier` through the editor's own `concave_tier_save_edit`, so the
 /// desktop and the web app save a concave tier identically.
@@ -208,20 +234,27 @@ fn save_concave_tier(
     };
     let tier = match parse_concave_tier_form(&fields_from_data(data), st.design.meta.gear_teeth) {
         Ok(tier) => tier,
-        Err(message) => {
+        Err(error) => {
             drop(st);
-            report_tier_form_error(ui, &message, tier_form_error_field(&message));
+            report_tier_form_error(ui, &error.message, error.field.as_str());
             return;
         }
     };
-    if let Some(message) =
-        pleochroma_editor::tier_save::concave_name_clash_message(&st.design, existing, &tier.name)
+    if let Some(clash) =
+        pleochroma_editor::tier_save::concave_name_clash(&st.design, existing, &tier.name)
     {
         drop(st);
-        report_tier_form_error(ui, &message, tier_form_error_field(&message));
+        report_tier_form_error(ui, &clash.message, clash.field.as_str());
         return;
     }
-    let edit = pleochroma_editor::tier_save::concave_tier_save_edit(&st.design, existing, tier);
+    let Some(edit) =
+        pleochroma_editor::tier_save::concave_tier_save_edit(&st.design, existing, tier)
+    else {
+        // The form describes the tier as it is: no edit, no undo step.
+        drop(st);
+        clear_tier_form_error(ui);
+        return;
+    };
     match st.apply(edit) {
         Ok(()) => {
             clear_tier_form_error(ui);
@@ -242,7 +275,7 @@ fn save_concave_tier(
                 } else {
                     format!("concave tier {name}")
                 };
-                show_toast(ui, &format!("Added {label}"), "info");
+                show_toast(ui, &format!("Added {label}"), MessageKind::Info);
             }
         }
         Err(error) => {
@@ -271,12 +304,12 @@ pub(super) fn duplicate_concave_now(ui: &MainWindow, services: &Services<'_>, in
                     "Duplicated {} as {}",
                     duplicated.source_label, duplicated.duplicate_label
                 ),
-                "info",
+                MessageKind::Info,
             );
         }
         Err(error) => {
             drop(st);
-            show_toast(ui, &error.to_string(), "error");
+            show_toast(ui, &error.to_string(), MessageKind::Error);
         }
     }
 }
@@ -297,19 +330,11 @@ pub(super) fn remove_concave_now(
             refresh_after_concave_edit(ui, services, &st);
             adjust_selection_after_remove(ui, position);
             drop(st);
-            let plural = if removed.facet_count == 1 { "" } else { "s" };
-            show_toast(
-                ui,
-                &format!(
-                    "Removed {} ({} facet{plural}), Undo",
-                    removed.name, removed.facet_count
-                ),
-                "info",
-            );
+            show_toast(ui, &removed.toast_text(), MessageKind::Info);
         }
         Err(error) => {
             drop(st);
-            show_toast(ui, &error.to_string(), "error");
+            show_toast(ui, &error.to_string(), MessageKind::Error);
         }
     }
 }
@@ -335,7 +360,134 @@ pub(super) fn move_concave_now(
         }
         Err(error) => {
             drop(st);
-            show_toast(ui, &error.to_string(), "error");
+            show_toast(ui, &error.to_string(), MessageKind::Error);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        cell::RefCell,
+        rc::Rc,
+        sync::{Arc, Mutex},
+    };
+
+    use pleochroma_editor::loading::{ConcaveTierFormFields, concave_tool_picture};
+    use slint::ComponentHandle;
+
+    use super::{data_from_fields, setup_concave_tier_callbacks};
+    use crate::{
+        EditorModel, MainWindow, TierDraft,
+        bridge::render_thread::RenderContext,
+        gui::{
+            editor::state::EditorState,
+            solid_preview::preview_state::{PreviewFrame, PreviewSink, SolidPreviewState},
+        },
+    };
+
+    struct NullSink;
+
+    impl PreviewSink for NullSink {
+        fn apply(&self, _frame: PreviewFrame) {}
+    }
+
+    /// The window with the concave callbacks wired, and the editor state behind them.
+    fn wired() -> (MainWindow, Rc<RefCell<EditorState>>) {
+        let ui = MainWindow::new().expect("the window is built");
+        let state = Rc::new(RefCell::new(EditorState::fresh()));
+        setup_concave_tier_callbacks(
+            &ui,
+            &state,
+            &Arc::new(Mutex::new(RenderContext::default())),
+            &SolidPreviewState::new(Arc::new(NullSink)),
+            &Arc::new(Mutex::new(None)),
+        );
+        crate::gui::commands::install_navigation(&ui);
+        (ui, state)
+    }
+
+    #[test]
+    fn each_start_command_raises_the_one_start() {
+        pleochroma_cut_ui_units::on_ui_thread(|| {
+            let (ui, _state) = wired();
+            let model = ui.global::<EditorModel>();
+            model.set_selected_tier_index(2);
+            model.set_inspector_tab(2);
+            model.set_inspector_collapsed(true);
+
+            model.invoke_add_concave_tier();
+
+            assert_eq!(model.get_new_tier_pulse(), 1);
+            assert!(model.get_new_tier_concave());
+            assert_eq!(model.get_selected_tier_index(), -1);
+            assert_eq!(model.get_inspector_tab(), 0);
+            assert!(!model.get_inspector_collapsed());
+            assert!(
+                !model.get_inspector_concave_mode(),
+                "the mode is written by the inspector, where the start happens"
+            );
+        });
+    }
+
+    #[test]
+    fn the_gap_callback_is_the_shared_question() {
+        pleochroma_cut_ui_units::on_ui_thread(|| {
+            let (ui, state) = wired();
+            let draft = ui.global::<TierDraft>();
+            // Held for the whole test: a callback that reads the editor would panic.
+            let _held = state.borrow_mut();
+            let blank = ConcaveTierFormFields {
+                tool: "CYL".into(),
+                ..ConcaveTierFormFields::default()
+            };
+            let flat_edge = ConcaveTierFormFields {
+                angle_deg: "90".into(),
+                indices: "0".into(),
+                diameter_ratio: "0.25".into(),
+                ..blank.clone()
+            };
+            let complete = ConcaveTierFormFields {
+                angle_deg: "-42".into(),
+                ..flat_edge.clone()
+            };
+
+            let gap = draft.invoke_concave_form_gap(data_from_fields(blank), 96.0);
+            assert_eq!(
+                (gap.field.as_str(), gap.blank, gap.text.as_str()),
+                ("angle", true, "Angle is required.")
+            );
+            let gap = draft.invoke_concave_form_gap(data_from_fields(flat_edge), 96.0);
+            assert_eq!((gap.field.as_str(), gap.blank), ("angle", false));
+            let gap = draft.invoke_concave_form_gap(data_from_fields(complete), 96.0);
+            assert_eq!(
+                (gap.field.as_str(), gap.blank, gap.text.as_str()),
+                ("", false, "")
+            );
+        });
+    }
+
+    #[test]
+    fn the_picture_callback_answers_from_its_arguments_alone() {
+        pleochroma_cut_ui_units::on_ui_thread(|| {
+            let (ui, state) = wired();
+            let draft = ui.global::<TierDraft>();
+            // Held for the whole test: a callback that reads the editor would panic.
+            let _held = state.borrow_mut();
+            for diameter in ["0.3", ""] {
+                let fields = ConcaveTierFormFields {
+                    tool: "SPH".into(),
+                    angle_deg: "-42".into(),
+                    diameter_ratio: diameter.into(),
+                    ..ConcaveTierFormFields::default()
+                };
+                let expected = concave_tool_picture(&fields, 96);
+                let got = draft.invoke_concave_tool_picture(data_from_fields(fields), 96.0);
+                assert_eq!(got.side_stone.as_str(), expected.side_stone);
+                assert_eq!(got.side_tool.as_str(), expected.side_tool);
+                assert_eq!(got.face_tool.as_str(), expected.face_tool);
+                assert_eq!(got.note.as_str(), expected.note);
+            }
+        });
     }
 }

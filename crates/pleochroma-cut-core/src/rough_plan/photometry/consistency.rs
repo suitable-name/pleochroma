@@ -3,7 +3,7 @@
 //! Everything here is a warning for the import checklist, never an error: the pipeline still
 //! runs on frames that disagree, the report just says so.
 
-use super::{calibrate::CalibrationFrames, linear::LinearImage};
+use super::linear::{FrameFacts, LinearImage};
 
 /// Which calibration frame a warning is about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,7 +75,7 @@ pub enum ConsistencyWarning {
         fraction: f32,
     },
     /// The stone photo was not measured as linear (8-bit, or a 16-bit one without a linear
-    /// profile), so colours will be less certain.
+    /// profile), so colors will be less certain.
     NonLinearSource,
     /// The stone photo is not linear and its white-balance mode is automatic: the camera chose
     /// the channel gains for this scene, and chose others for the empty rig, which biases the
@@ -147,16 +147,16 @@ const fn has_no_shooting_data(meta: &super::linear::CaptureMeta) -> bool {
 
 fn compare(
     stone: &LinearImage,
-    other: &LinearImage,
+    other: &FrameFacts,
     role: FrameRole,
     options: &ConsistencyOptions,
     out: &mut Vec<ConsistencyWarning>,
 ) {
-    if stone.dims() != other.dims() {
+    if stone.dims() != other.size {
         out.push(ConsistencyWarning::SizeMismatch {
             frame: role,
             stone: stone.dims(),
-            other: other.dims(),
+            other: other.size,
         });
     }
     let (a, b) = (&stone.meta, &other.meta);
@@ -232,20 +232,21 @@ fn compare(
 #[must_use]
 pub fn check_view(
     stone: &LinearImage,
-    frames: &CalibrationFrames,
+    white: &[FrameFacts],
+    dark: &[FrameFacts],
     options: &ConsistencyOptions,
 ) -> ConsistencyReport {
     let mut warnings = Vec::new();
-    if frames.white.is_empty() {
+    if white.is_empty() {
         warnings.push(ConsistencyWarning::NoWhiteFrame);
     }
     if has_no_shooting_data(&stone.meta) {
         warnings.push(ConsistencyWarning::MissingExif { frame: None });
     }
-    for (i, frame) in frames.white.iter().enumerate() {
+    for (i, frame) in white.iter().enumerate() {
         compare(stone, frame, FrameRole::White(i), options, &mut warnings);
     }
-    for (i, frame) in frames.dark.iter().enumerate() {
+    for (i, frame) in dark.iter().enumerate() {
         compare(stone, frame, FrameRole::Dark(i), options, &mut warnings);
     }
     let limit = stone.full_scale * options.saturation_fraction;

@@ -20,9 +20,11 @@
 
 use crate::framing::{self, FramingError};
 use serde::{Serialize, de::DeserializeOwned};
+use zeroize::{Zeroize, Zeroizing};
 
 /// Errors from sending or receiving any message on the wire.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum NetError {
     Framing(FramingError),
     Postcard(postcard::Error),
@@ -39,6 +41,22 @@ pub enum NetError {
     /// that message (see the module docs).
     TrailingBytes {
         extra: usize,
+    },
+    /// A message decoded, but a text, list or file in it is over the limit its family sets
+    /// (for a library reply, see [`crate::library::LibraryResponse::validate`]). Carries the
+    /// sentence naming the limit.
+    LimitExceeded(String),
+    /// A single reply carried the tag of another reply family than the one the caller waits for
+    /// (see [`super::single_reply`]): the connection is out of sync.
+    WrongReplyFamily {
+        expected: super::single_reply::ReplyTag,
+        got: super::single_reply::ReplyTag,
+    },
+    /// A stream event other than a capability change or a pong arrived where a single reply was
+    /// expected (see [`super::single_reply`]): the connection is out of sync. `variant` names
+    /// the event.
+    StrayStreamEvent {
+        variant: &'static str,
     },
 }
 
@@ -61,6 +79,15 @@ impl std::fmt::Display for NetError {
                 f,
                 "the frame holds {extra} more bytes than the expected message: it is another kind of message"
             ),
+            Self::LimitExceeded(message) => write!(f, "{message}"),
+            Self::WrongReplyFamily { expected, got } => write!(
+                f,
+                "expected a {expected:?} reply but the frame is a {got:?} reply: the connection is out of sync"
+            ),
+            Self::StrayStreamEvent { variant } => write!(
+                f,
+                "a {variant} stream event arrived where a single reply was expected: the connection is out of sync"
+            ),
         }
     }
 }
@@ -72,7 +99,10 @@ impl std::error::Error for NetError {
             Self::Postcard(e) => Some(e),
             Self::FramePayloadLenMismatch { .. }
             | Self::PayloadPresenceMismatch
-            | Self::TrailingBytes { .. } => None,
+            | Self::TrailingBytes { .. }
+            | Self::WrongReplyFamily { .. }
+            | Self::StrayStreamEvent { .. }
+            | Self::LimitExceeded(_) => None,
         }
     }
 }
@@ -105,6 +135,131 @@ pub fn write_message<W: std::io::Write, T: Serialize>(
     let bytes = postcard::to_allocvec(msg)?;
     framing::write_frame(writer, &bytes)?;
     Ok(())
+}
+
+/// [`write_message`] for a message that carries a secret.
+///
+/// The encoding is made in one buffer of
+/// `capacity` bytes that is wiped as soon as the frame is written (and also when the write
+/// fails). The bytes on the wire are those of [`write_message`]; the framing layer wipes its own
+/// copy.
+///
+/// `capacity` bounds the encoded size, so no growing buffer leaves an unwiped copy behind.
+///
+/// # Errors
+///
+/// [`NetError::Postcard`] if `msg` does not fit in `capacity` bytes or fails to serialize, and
+/// [`NetError::Framing`] if writing the frame fails.
+pub fn write_message_zeroizing<W: std::io::Write, T: Serialize + ?Sized>(
+    writer: &mut W,
+    msg: &T,
+    capacity: usize,
+) -> Result<(), NetError> {
+    let mut buffer = Zeroizing::new(vec![0u8; capacity]);
+    let used = postcard::to_slice(msg, &mut buffer[..])?.len();
+    let written = framing::write_frame(writer, &buffer[..used]);
+    wipe_encode_buffer(&mut buffer, used);
+    written?;
+    Ok(())
+}
+
+/// Overwrites the whole encode buffer now, rather than at the end of the caller's scope.
+fn wipe_encode_buffer(buffer: &mut Zeroizing<Vec<u8>>, used: usize) {
+    buffer.as_mut_slice().zeroize();
+    #[cfg(test)]
+    wipe_seam::record(used, buffer.iter().all(|byte| *byte == 0));
+    #[cfg(not(test))]
+    let _ = used;
+}
+
+/// What the last [`write_message_zeroizing`] on this thread wiped, for the tests.
+///
+/// That is how many bytes
+/// the encoding used, and whether the whole buffer read zero afterwards.
+#[cfg(test)]
+pub mod wipe_seam {
+    use std::cell::Cell;
+
+    thread_local! {
+        static LAST: Cell<Option<(usize, bool)>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn record(used: usize, all_zero: bool) {
+        LAST.with(|last| last.set(Some((used, all_zero))));
+    }
+
+    /// Takes the last record (`None` when no wipe ran since the previous call).
+    pub fn take() -> Option<(usize, bool)> {
+        LAST.with(Cell::take)
+    }
+}
+
+/// How much encoded output [`write_message_streamed`] gathers before it writes it out: the
+/// largest single write of a streamed reply.
+pub const STREAM_CHUNK: usize = 32 * 1024;
+
+/// A `postcard` output that goes straight to a writer in [`STREAM_CHUNK`]-sized writes. The
+/// first I/O error is kept in `error` (the encoder can only be told "stop").
+struct WriterSink<'a, W: std::io::Write> {
+    out: std::io::BufWriter<&'a mut W>,
+    error: &'a mut Option<std::io::Error>,
+}
+
+impl<W: std::io::Write> WriterSink<'_, W> {
+    fn keep(&mut self, result: std::io::Result<()>) -> postcard::Result<()> {
+        result.map_err(|error| {
+            *self.error = Some(error);
+            postcard::Error::SerializeBufferFull
+        })
+    }
+}
+
+impl<W: std::io::Write> postcard::ser_flavors::Flavor for WriterSink<'_, W> {
+    type Output = ();
+
+    fn try_push(&mut self, data: u8) -> postcard::Result<()> {
+        let result = std::io::Write::write_all(&mut self.out, &[data]);
+        self.keep(result)
+    }
+
+    fn try_extend(&mut self, data: &[u8]) -> postcard::Result<()> {
+        let result = std::io::Write::write_all(&mut self.out, data);
+        self.keep(result)
+    }
+
+    fn finalize(mut self) -> postcard::Result<()> {
+        let result = std::io::Write::flush(&mut self.out);
+        self.keep(result)
+    }
+}
+
+/// [`write_message`] without the whole encoding held in memory: the frame's length is measured
+/// first, then the message is encoded straight into `writer` in [`STREAM_CHUNK`]-sized writes.
+///
+/// For a message that carries a large file (a library reply): `write_message` holds the file in
+/// the message AND its encoding, this one only the message. The bytes on the wire are the same
+/// as `write_message`'s, so this is no protocol change.
+///
+/// # Errors
+///
+/// As [`write_message`]; a failed write part-way leaves a partial frame on the wire, as a failed
+/// `write_message` does.
+pub fn write_message_streamed<W: std::io::Write, T: Serialize>(
+    writer: &mut W,
+    msg: &T,
+) -> Result<(), NetError> {
+    let len = postcard::experimental::serialized_size(msg)?;
+    let len = framing::checked_frame_len(len, framing::MAX_FRAME_LEN)?;
+    writer
+        .write_all(&len.to_le_bytes())
+        .map_err(FramingError::from)?;
+    let mut error = None;
+    let sink = WriterSink {
+        out: std::io::BufWriter::with_capacity(STREAM_CHUNK, writer),
+        error: &mut error,
+    };
+    postcard::serialize_with_flavor(msg, sink)
+        .map_err(|encode| error.map_or_else(|| encode.into(), |io| FramingError::Io(io).into()))
 }
 
 /// Encodes `msg` with `postcard` and writes it as one length-prefixed frame, refusing a
@@ -140,16 +295,32 @@ pub fn write_control_frame<W: std::io::Write>(
     writer: &mut W,
     bytes: &[u8],
 ) -> Result<(), NetError> {
-    let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
-    if len > framing::MAX_CONTROL_FRAME_LEN {
-        return Err(FramingError::FrameTooLarge {
-            len,
-            max: framing::MAX_CONTROL_FRAME_LEN,
-        }
-        .into());
-    }
+    framing::checked_frame_len(bytes.len(), framing::MAX_CONTROL_FRAME_LEN)?;
+    #[cfg(test)]
+    control_seam::record();
     framing::write_frame(writer, bytes)?;
     Ok(())
+}
+
+/// How many frames the control writer has been asked to write on this thread, for the tests: the
+/// control writer's frames carry the same bytes as the plain writer's for a small message, so
+/// the count is what shows a caller went through the bounded path.
+#[cfg(test)]
+pub mod control_seam {
+    use std::cell::Cell;
+
+    thread_local! {
+        static FRAMES: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn record() {
+        FRAMES.with(|frames| frames.set(frames.get() + 1));
+    }
+
+    /// The number of control frames written on this thread so far.
+    pub fn count() -> usize {
+        FRAMES.with(Cell::get)
+    }
 }
 
 /// Decodes `bytes` as exactly one `T`: every byte must belong to the value (see the module
@@ -197,6 +368,23 @@ pub fn read_message_bounded<R: std::io::Read, T: DeserializeOwned>(
     decode_exact(&bytes)
 }
 
+/// [`read_message_bounded`] for a frame that carries a secret.
+///
+/// The frame's buffer is wiped when
+/// decoding is done, and also when the read or the decode fails. Read into one allocation (see
+/// [`framing::read_frame_bounded_zeroizing`]).
+///
+/// # Errors
+///
+/// As [`read_message_bounded`].
+pub fn read_message_bounded_zeroizing<R: std::io::Read, T: DeserializeOwned>(
+    reader: &mut R,
+    max: u32,
+) -> Result<T, NetError> {
+    let frame = framing::read_frame_bounded_zeroizing(reader, max)?;
+    decode_exact(&frame)
+}
+
 /// Reads one control message bounded by [`framing::MAX_CONTROL_FRAME_LEN`].
 ///
 /// A control message is a `ClientMessage`, `StreamEvent` header, handshake or enrollment
@@ -223,6 +411,26 @@ pub fn decode_control_frame<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, NetE
     decode_exact(bytes)
 }
 
+/// The error a server writes to a peer whose control frame was refused for its length, before it
+/// closes the connection: `VALIDATION_FAILED` naming the size the frame claimed and the limit.
+///
+/// `None` for every other framing error (those have nothing to tell the peer). The frame's bytes
+/// were never read, so the connection cannot go on after this reply.
+#[must_use]
+pub fn control_frame_refusal(error: &FramingError) -> Option<super::stream::ErrorMsg> {
+    let FramingError::FrameTooLarge { len, max } = error else {
+        return None;
+    };
+    Some(super::stream::ErrorMsg {
+        code: super::error_codes::VALIDATION_FAILED,
+        message: format!(
+            "the request is {len} bytes, over the {max}-byte limit of one control message; \
+             split it, for example send fewer batch items per request"
+        ),
+        request_id: None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -231,7 +439,7 @@ mod tests {
     };
     use crate::library::{LibraryRequest, LibraryResponse};
 
-    /// A coordinator writes `CAPABILITY_CHANGED` between requests on the connection that also
+    /// a coordinator writes `CAPABILITY_CHANGED` between requests on the connection that also
     /// answers library requests. Both it and `LibraryResponse::DesignSourceNotAvailable` are
     /// variant 8 of their family, so a lenient decode read the notice as that reply and left
     /// the true reply queued for the next request.
@@ -249,6 +457,80 @@ mod tests {
         );
     }
 
+    /// A writer that keeps the bytes and the size of its largest single write.
+    #[derive(Default)]
+    struct CountingWriter {
+        bytes: Vec<u8>,
+        largest_write: usize,
+    }
+
+    impl std::io::Write for CountingWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.largest_write = self.largest_write.max(buf.len());
+            self.bytes.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A file reply is written without its whole encoding held beside it, and the wire
+    /// bytes are those of `write_message` (no protocol change). Fails if the streamed writer
+    /// goes back to encoding the whole message first (its one big write is the whole file).
+    #[test]
+    fn a_file_reply_is_streamed_in_chunks_with_the_bytes_write_message_gives() {
+        let reply = LibraryResponse::Attachment {
+            name: "stone.psdd".to_owned(),
+            content: (0..200_000_u32)
+                .map(|n| u8::try_from(n % 251).unwrap())
+                .collect(),
+        };
+        let mut whole = Vec::new();
+        write_message(&mut whole, &reply).unwrap();
+        let mut streamed = CountingWriter::default();
+        write_message_streamed(&mut streamed, &reply).unwrap();
+
+        assert_eq!(streamed.bytes, whole, "the same bytes on the wire");
+        assert!(
+            streamed.largest_write <= STREAM_CHUNK,
+            "no write carried more than a chunk, got {}",
+            streamed.largest_write
+        );
+        assert!(whole.len() > 4 * STREAM_CHUNK);
+        let back: LibraryResponse =
+            read_message(&mut std::io::Cursor::new(streamed.bytes)).unwrap();
+        assert!(
+            matches!(back, LibraryResponse::Attachment { content, .. } if content.len() == 200_000)
+        );
+    }
+
+    /// A failing writer ends the streamed write with the I/O error, not an encoder error.
+    #[test]
+    fn a_failed_write_of_a_streamed_reply_is_reported_as_the_io_error() {
+        struct Broken;
+        impl std::io::Write for Broken {
+            fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("the peer is gone"))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let reply = LibraryResponse::Attachment {
+            name: "x".to_owned(),
+            content: vec![1; 100_000],
+        };
+        let error = write_message_streamed(&mut Broken, &reply).unwrap_err();
+        assert!(
+            matches!(error, NetError::Framing(FramingError::Io(_))),
+            "{error:?}"
+        );
+    }
+
+    /// no reader drops bytes after the decoded value (a field appended without a
+    /// version bump must fail, not be ignored).
     #[test]
     fn every_reader_refuses_bytes_after_the_message() {
         let mut body = postcard::to_allocvec(&LibraryRequest::FilterOptions).unwrap();
@@ -265,6 +547,7 @@ mod tests {
         assert!(trailing(decode_control_frame(&body)));
     }
 
+    /// the write side refuses what every control reader would refuse (above 1 MiB).
     #[test]
     fn write_control_message_refuses_a_message_a_control_reader_would_refuse() {
         // A `String` encodes as a varint length and the bytes: one byte over the bound.
@@ -285,6 +568,39 @@ mod tests {
         write_control_message(&mut wire, &fits).unwrap();
         let back: String = read_control_message(&mut wire.as_slice()).unwrap();
         assert_eq!(back, fits);
+    }
+
+    /// a frame over the control bound is answered with an error that names the claimed size
+    /// and the limit; at the limit there is nothing to answer, and other framing errors carry no
+    /// reply.
+    #[test]
+    fn a_control_frame_one_over_the_limit_is_answered_with_an_error_naming_the_limit() {
+        let max = framing::MAX_CONTROL_FRAME_LEN;
+        let mut wire = Vec::new();
+        wire.extend_from_slice(&(max + 1).to_le_bytes());
+        let error = read_control_message::<_, Hello>(&mut wire.as_slice()).unwrap_err();
+        let framing_error = match error {
+            NetError::Framing(inner) => inner,
+            other => panic!("a framing error, got {other:?}"),
+        };
+        let refusal = control_frame_refusal(&framing_error).expect("a reply to the peer");
+        assert_eq!(
+            refusal.code,
+            crate::messages::error_codes::VALIDATION_FAILED
+        );
+        assert_eq!(refusal.request_id, None);
+        assert!(
+            refusal.message.contains(&(max + 1).to_string()),
+            "{}",
+            refusal.message
+        );
+        assert!(
+            refusal.message.contains(&max.to_string()),
+            "{}",
+            refusal.message
+        );
+
+        assert!(control_frame_refusal(&FramingError::TruncatedFrame).is_none());
     }
 
     #[test]
@@ -358,5 +674,74 @@ mod tests {
             err,
             NetError::Framing(crate::framing::FramingError::FrameTooLarge { max: 2, .. })
         ));
+    }
+
+    // Would fail if the zeroizing reader changed what is decoded, its bound, or the refusal of
+    // bytes after the value.
+    #[test]
+    fn the_zeroizing_reader_decodes_bounds_and_refuses_trailing_bytes_like_the_plain_one() {
+        let hello = Hello::viewer(PROTOCOL_VERSION, [1; 8], [2; 8]);
+        let mut buf = Vec::new();
+        write_message(&mut buf, &hello).unwrap();
+
+        let decoded: Hello =
+            read_message_bounded_zeroizing(&mut std::io::Cursor::new(buf.clone()), 4096).unwrap();
+        assert_eq!(decoded, hello);
+
+        let err = read_message_bounded_zeroizing::<_, Hello>(&mut std::io::Cursor::new(buf), 2)
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            NetError::Framing(FramingError::FrameTooLarge { max: 2, .. })
+        ));
+
+        let mut wire = Vec::new();
+        write_message(&mut wire, &StreamEvent::CapabilityChanged { render: None }).unwrap();
+        let err = read_message_bounded_zeroizing::<_, LibraryResponse>(
+            &mut std::io::Cursor::new(wire),
+            4096,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, NetError::TrailingBytes { extra: 1 }),
+            "{err:?}"
+        );
+    }
+
+    // Would fail if the zeroizing writer changed the bytes on the wire, grew past its capacity
+    // instead of refusing, or left its buffer unwiped when the write failed.
+    #[test]
+    fn the_zeroizing_writer_gives_the_plain_bytes_refuses_overflow_and_wipes_after_a_failed_write()
+    {
+        struct Broken;
+        impl std::io::Write for Broken {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("broken"))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let hello = Hello::viewer(PROTOCOL_VERSION, [1; 8], [2; 8]);
+        let mut plain = Vec::new();
+        write_message(&mut plain, &hello).unwrap();
+
+        wipe_seam::take();
+        let mut wiped = Vec::new();
+        write_message_zeroizing(&mut wiped, &hello, 4096).unwrap();
+        assert_eq!(wiped, plain);
+        assert_eq!(wipe_seam::take(), Some((plain.len() - 4, true)));
+
+        let err = write_message_zeroizing(&mut Vec::new(), &hello, 2).unwrap_err();
+        assert!(matches!(err, NetError::Postcard(_)), "{err:?}");
+        assert_eq!(
+            wipe_seam::take(),
+            None,
+            "nothing was encoded, nothing to wipe"
+        );
+
+        let err = write_message_zeroizing(&mut Broken, &hello, 4096).unwrap_err();
+        assert!(matches!(err, NetError::Framing(_)), "{err:?}");
+        assert_eq!(wipe_seam::take(), Some((plain.len() - 4, true)));
     }
 }

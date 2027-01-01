@@ -21,6 +21,12 @@
 //! stopped at the floor): an experiment on how the verdicts and the brilliance move with the
 //! size of the Shift. The product's plan is not changed by it.
 
+#[cfg(test)]
+mod look_tests;
+mod report;
+#[cfg(test)]
+mod validation;
+
 use super::{
     load::{Subject, design_text},
     rows::{Cell, Row},
@@ -30,45 +36,39 @@ use crate::{
     materials::{Catalogue, Scoring, current_gem, resolve_scoring},
     stone::analyze as analyze_stone,
 };
-use pleochroma::{
-    geometry::meet_solver::{Block, MeetConstraint, SolveControl},
-    optics::materials::GemMaterial,
-};
+use pleochroma::geometry::meet_solver::{Block, MeetConstraint, SolveControl};
 use pleochroma_cut_core::{
-    CANONICAL_LIGHTING_PRESET, Design, Edit, History, LookBaseline, LookGuard, LookReport,
-    MaterialSelection, ObjectivePreset, OptimizeOptions, ResolvedMaterial, ShapeLimitKind,
+    Design, Edit, History, LookBaseline, LookReport, MaterialSelection, ObjectivePreset,
+    OptimizeOptions,
     meet_preservation::{
-        BranchDiagnosis, GateObjection, MeetMisses, MeetPreservationBaseline, PreservationFacts,
-        PreservationPolicy, SearchDiagnostics,
+        BranchDiagnosis, GateObjection, MeetMisses, MeetPreservationBaseline, PreservationPolicy,
     },
     optimize::project_preserved_design_report,
 };
 use pleochroma_editor::{
     EditorSession,
+    material_lookup::StoneMaterial,
     retarget::{
-        PlanRow, RetargetPlan,
+        PlanRow, RetargetError, RetargetPlan,
         anchors::anchored_candidate_for,
         apply_with_anchors, build_shift_plan,
-        check::{AnalysisResult, CheckInputs, run_check},
-        metrics::{MetricColumn, RetargetMetrics},
-        plan::{build_plan_at, tier_display_names},
+        check::{AnalysisResult, CheckInputs, MetricsRequest, run_check},
+        plan::build_plan_at,
         search::{SearchInputs, SearchSettings, run_search},
-        validity::{
-            InvalidReason, RetargetStrategy, RetargetValidity, StoneAnalysis, ValidityStatus,
-            analyze,
-        },
+        validity::{StoneAnalysis, ValidityStatus, analyze},
     },
+};
+use report::{
+    look_report, reason_texts, set_branch, set_deltas, set_facts, set_look, set_timings,
+    set_verdict,
 };
 use std::{
     sync::{Arc, atomic::AtomicBool},
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 /// A target whose index is this close to the design's own gets no row.
 const RI_EPS: f64 = 0.005;
-
-/// The guard the look of a result is read by: the one of Optimize's "Keep the Design's Look".
-const LOOK_GUARD: LookGuard = LookGuard::DEFAULT;
 
 /// What the census was asked for.
 pub(super) struct Context<'a> {
@@ -96,7 +96,7 @@ struct Job<'a> {
     look: Option<&'a LookBaseline>,
     plan: &'a RetargetPlan,
     scoring: &'a Scoring,
-    current: Option<&'a GemMaterial>,
+    current: Option<&'a StoneMaterial>,
     capture_ms: f64,
 }
 
@@ -223,20 +223,24 @@ fn crown_label(args: &CensusArgs) -> String {
 /// safety asks, `build_shift_plan`), or with `--shift-part` the plan that moves the pavilion by
 /// that part of the whole change of the critical angle, whatever the Shift's rule asks for
 /// (`build_plan_at`; a part of 1 is the whole change).
-fn shift_plan(design: &Design, target: &ResolvedMaterial, ctx: &Context<'_>) -> RetargetPlan {
+///
+/// # Errors
+///
+/// Returns [`RetargetError`] if the design cannot supply a source index or the experimental
+/// shift part is unusable.
+fn shift_plan(
+    design: &Design,
+    target: &StoneMaterial,
+    ctx: &Context<'_>,
+) -> Result<RetargetPlan, RetargetError> {
     let custom = ctx.catalogue.custom();
-    ctx.args.shift_part.map_or_else(
-        || build_shift_plan(design, target, ctx.args.crown, custom),
-        |part| {
-            build_plan_at(
-                design,
-                design.effective_refractive_index_with(custom),
-                target,
-                ctx.args.crown,
-                part,
-            )
-        },
-    )
+    // The Shift's own plan validates the "from" index; `--shift-part` reuses that index.
+    let shift = build_shift_plan(design, target, ctx.args.crown, custom)
+        .map_err(RetargetError::Material)?;
+    match ctx.args.shift_part {
+        None => Ok(shift),
+        Some(part) => build_plan_at(design, shift.n_from(), target, ctx.args.crown, part),
+    }
 }
 
 /// The shallowest of the pavilion angles `plan` moves, as a magnitude in degrees, each read by
@@ -258,9 +262,9 @@ fn shallowest_pavilion(
 /// and in the plan.
 fn target_row(base: &Row, job: &Job<'_>) -> Row {
     let mut row = base.clone();
-    row.set("ri_from", Cell::num(job.plan.n_from));
+    row.set("ri_from", Cell::num(job.plan.n_from()));
     row.set("target", Cell::text(job.scoring.label.as_str()));
-    row.set("ri_to", Cell::num(job.plan.n_to));
+    row.set("ri_to", Cell::num(job.plan.n_to()));
     row.set("crown_mode", Cell::text(crown_label(job.ctx.args)));
     row.set("shift_part", Cell::num(job.plan.part));
     row.set(
@@ -356,8 +360,14 @@ fn process_at(subject: &Subject, ctx: &Context<'_>) -> Output {
             continue;
         };
         let current = current_gem(design, ctx.catalogue);
-        let plan = shift_plan(design, &scoring.resolved, ctx);
-        if (plan.n_to - plan.n_from).abs() <= RI_EPS {
+        let plan = match shift_plan(design, &scoring.resolved, ctx) {
+            Ok(plan) => plan,
+            Err(error) => {
+                out.rows.push(unchecked(base.clone(), error.to_string()));
+                return out;
+            }
+        };
+        if (plan.n_to() - plan.n_from()).abs() <= RI_EPS {
             continue;
         }
         let job = Job {
@@ -394,226 +404,6 @@ fn process_at(subject: &Subject, ctx: &Context<'_>) -> Output {
         out.rows.push(base);
     }
     out
-}
-
-const fn status_word(status: ValidityStatus) -> &'static str {
-    match status {
-        ValidityStatus::Valid => "valid",
-        ValidityStatus::Invalid => "invalid",
-        ValidityStatus::Unchecked => "unchecked",
-    }
-}
-
-const fn strategy_word(strategy: RetargetStrategy) -> &'static str {
-    match strategy {
-        RetargetStrategy::AnglesOnly => "angles_only",
-        RetargetStrategy::Anchored => "anchored",
-        RetargetStrategy::AnchoredRefit => "anchored_refit",
-        RetargetStrategy::Optimized => "optimized",
-    }
-}
-
-const fn reason_kind(reason: &InvalidReason) -> &'static str {
-    match reason {
-        InvalidReason::Preservation(_) => "preservation",
-        InvalidReason::DoesNotSolve(_) => "does_not_solve",
-        InvalidReason::NotClosed => "not_closed",
-        InvalidReason::GirdleGone => "girdle_gone",
-        InvalidReason::GirdleTooThin { .. } => "girdle_too_thin",
-        InvalidReason::GirdleThinAtCorners { .. } => "girdle_thin_at_corners",
-        InvalidReason::FlatOffGirdle { .. } => "flat_off_girdle",
-        InvalidReason::TierLost { .. } => "tier_lost",
-        InvalidReason::TierPartlyLost { .. } => "tier_partly_lost",
-        InvalidReason::FacetsTooSmall { .. } => "facets_too_small",
-        InvalidReason::RelationFails(_) => "relation_fails",
-    }
-}
-
-fn reason_texts(validity: &RetargetValidity) -> Vec<String> {
-    validity
-        .reasons
-        .iter()
-        .map(|reason| {
-            format!(
-                "{}:{}",
-                reason_kind(reason),
-                reason.message().replace('\n', " ")
-            )
-        })
-        .collect()
-}
-
-fn brilliance(column: Option<MetricColumn>) -> Cell {
-    Cell::opt(column.map(|column| f64::from(column.brilliance_pct)))
-}
-
-fn set_verdict(row: &mut Row, validity: &RetargetValidity, metrics: &RetargetMetrics) {
-    row.set("status", Cell::text(status_word(validity.status)));
-    row.set("strategy", Cell::text(strategy_word(validity.strategy)));
-    row.set(
-        "girdle_step",
-        Cell::opt(validity.figures.girdle_thickened_percent),
-    );
-    row.set("score_before", brilliance(metrics.current_in_current));
-    row.set(
-        "score_unchanged_in_target",
-        brilliance(metrics.current_in_target),
-    );
-    row.set("score_after", brilliance(metrics.retargeted_in_target));
-}
-
-fn set_facts(row: &mut Row, facts: &PreservationFacts) {
-    row.set("preserved_meets", Cell::int(facts.original_meets));
-    row.set("added_meets", Cell::int(facts.added_meets));
-    row.set(
-        "max_residual_norm",
-        Cell::num(facts.max_normalized_residual),
-    );
-}
-
-fn set_deltas(row: &mut Row, baseline: &MeetPreservationBaseline, candidate: Option<&Design>) {
-    let Some(candidate) = candidate else {
-        row.set("census_status", Cell::text("no_candidate"));
-        return;
-    };
-    match baseline.measure_deltas(candidate) {
-        Err(violation) => row.set("census_status", Cell::text(violation.kind())),
-        Ok(deltas) => {
-            row.set("census_status", Cell::text("valid"));
-            row.set("d_aspect", Cell::num(deltas.d_aspect));
-            row.set("d_table_pts", Cell::opt(deltas.d_table_pts));
-            row.set("d_crown", Cell::opt(deltas.d_crown));
-            row.set("d_pavilion", Cell::opt(deltas.d_pavilion));
-            row.set("d_girdle", Cell::opt(deltas.d_girdle));
-            row.set("junction_disp", Cell::num(deltas.junction_disp));
-            row.set("travel_width", Cell::num(deltas.travel_width));
-            row.set("travel_scale", Cell::num(deltas.travel_scale));
-            row.set("excess_depth", Cell::opt(deltas.excess_depth()));
-            row.set("excess_girdle", Cell::opt(deltas.excess_girdle()));
-            row.set("excess_junction", Cell::num(deltas.excess_junction()));
-        }
-    }
-}
-
-const fn shape_word(kind: ShapeLimitKind) -> &'static str {
-    match kind {
-        ShapeLimitKind::MeetMovement => "meets",
-        ShapeLimitKind::Aspect => "aspect",
-        ShapeLimitKind::Table => "table",
-        ShapeLimitKind::Crown => "crown",
-        ShapeLimitKind::Pavilion => "pavilion",
-        ShapeLimitKind::Girdle => "girdle",
-    }
-}
-
-/// How `result` compares with the look of the design the row started from. `None` when that
-/// design has no measurable look, or `result` has another number of tiers or does not close.
-fn look_report(job: &Job<'_>, result: &Design) -> Option<LookReport> {
-    let baseline = job.look?;
-    if result.tiers.len() != job.design.tiers.len() {
-        return None;
-    }
-    baseline.report_for(&LOOK_GUARD, result)
-}
-
-/// Fills the look columns from `result`, the design the row's Valid verdict is about.
-fn set_look(row: &mut Row, job: &Job<'_>, result: Option<&Design>) {
-    let Some(report) = result.and_then(|design| look_report(job, design)) else {
-        row.set("look_status", Cell::text("not_measured"));
-        return;
-    };
-    let status = if report.shares_and_order_kept() {
-        "kept"
-    } else {
-        "changed"
-    };
-    row.set("look_status", Cell::text(status));
-    if let Some(change) = report.largest_share_change {
-        row.set("look_share_ratio", Cell::num(change.ratio));
-        row.set("look_share_change", Cell::num(change.relative()));
-        let name = tier_display_names(job.design)
-            .get(change.tier)
-            .cloned()
-            .unwrap_or_else(|| change.tier.to_string());
-        row.set("look_share_tier", Cell::text(name));
-    }
-    row.set("look_order_swaps", Cell::int(report.order_swaps.len()));
-    if let Some(swap) = report.order_swaps.first() {
-        row.set("look_order_inversion_deg", Cell::num(swap.inversion_deg));
-    }
-    if let Some(hit) = report.shape_limit {
-        row.set("look_shape", Cell::text(shape_word(hit.kind)));
-        row.set("look_shape_ratio", Cell::num(hit.change.abs() / hit.limit));
-    }
-}
-
-fn set_branch(
-    row: &mut Row,
-    design: &Design,
-    diagnosis: Option<&BranchDiagnosis>,
-    reasons: &mut Vec<String>,
-) {
-    match diagnosis {
-        None => row.set("branch", Cell::text("none")),
-        Some(BranchDiagnosis::BranchMismatch {
-            tiers,
-            ideal_spread,
-        }) => {
-            let display_names = tier_display_names(design);
-            let named: Vec<String> = tiers
-                .iter()
-                .map(|&index| {
-                    display_names
-                        .get(index)
-                        .cloned()
-                        .unwrap_or_else(|| index.to_string())
-                })
-                .collect();
-            row.set("branch", Cell::text("branch_mismatch"));
-            row.set("branch_tiers", Cell::text(named.join(";")));
-            row.set("ideal_spread", Cell::num(*ideal_spread));
-        }
-        Some(BranchDiagnosis::Infeasible { reason }) => {
-            row.set("branch", Cell::text("infeasible"));
-            reasons.push(format!("last_probe:{}", reason.kind()));
-        }
-        Some(BranchDiagnosis::Unresolved { reason }) => {
-            row.set("branch", Cell::text("unresolved"));
-            reasons.push(format!("unresolved:{reason}"));
-        }
-    }
-}
-
-const fn ms(ns: u64) -> f64 {
-    Duration::from_nanos(ns).as_secs_f64() * 1000.0
-}
-
-/// `now` minus `before`, phase by phase.
-fn since(now: &SearchDiagnostics, before: &SearchDiagnostics) -> SearchDiagnostics {
-    let mut spent = now.clone();
-    for (slot, was) in spent.phase_ns.iter_mut().zip(&before.phase_ns) {
-        *slot = slot.saturating_sub(*was);
-    }
-    spent.iterations = now.iterations.saturating_sub(before.iterations);
-    spent.rejected = now.rejected.saturating_sub(before.rejected);
-    spent
-}
-
-fn set_timings(row: &mut Row, capture_ms: f64, spent: &SearchDiagnostics) {
-    row.set("t_capture_ms", Cell::num(capture_ms));
-    row.set("t_projection_ms", Cell::num(ms(spent.phase_ns[1])));
-    row.set("t_solve_ms", Cell::num(ms(spent.phase_ns[2])));
-    row.set("t_validate_ms", Cell::num(ms(spent.phase_ns[3])));
-    row.set("t_fast_ms", Cell::num(ms(spent.phase_ns[4])));
-    row.set("t_full_ms", Cell::num(ms(spent.phase_ns[5])));
-    row.set(
-        "iterations",
-        Cell::int(usize::try_from(spent.iterations).unwrap_or(usize::MAX)),
-    );
-    row.set(
-        "rejected",
-        Cell::int(usize::try_from(spent.rejected).unwrap_or(usize::MAX)),
-    );
 }
 
 /// The options the dialog's attempt projects its anchored seed with: the editor's own
@@ -739,14 +529,14 @@ fn shift_row(job: &Job<'_>, row: &mut Row) -> Option<Edit> {
         design: job.design,
         plan: job.plan,
         current_gem: job.current,
-        lighting: CANONICAL_LIGHTING_PRESET,
+        metrics: MetricsRequest::Measure,
     };
     let Some((_, check)) = run_check(&inputs, Some(job.analysis.clone()), &|| false) else {
         row.set("status", Cell::text("unchecked"));
         return None;
     };
     // The dialog's own cost; the measurement below solves and validates on the same baseline.
-    let spent = since(&job.baseline.diagnostics(), &before);
+    let spent = job.baseline.diagnostics().since(&before);
     let validity = &check.validity;
     let valid = validity.status == ValidityStatus::Valid;
     set_verdict(row, validity, &check.metrics);
@@ -794,6 +584,7 @@ fn optimize_row(job: &Job<'_>, row: &mut Row) -> Option<Edit> {
     let defaults = SearchSettings::default();
     let settings = SearchSettings {
         preset: ObjectivePreset::Balanced,
+        weights: None,
         range_deg: defaults.range_deg,
         evaluations: job.ctx.args.budget,
         seed: 0,
@@ -805,8 +596,8 @@ fn optimize_row(job: &Job<'_>, row: &mut Row) -> Option<Edit> {
         design: job.design,
         plan: job.plan,
         current_gem: job.current,
-        lighting: CANONICAL_LIGHTING_PRESET,
         settings: &settings,
+        checked: None,
     };
     let report = match run_search(&inputs, &AtomicBool::new(false), &|_, _| {}) {
         Ok(report) => report,
@@ -826,7 +617,7 @@ fn optimize_row(job: &Job<'_>, row: &mut Row) -> Option<Edit> {
             design: job.design,
             plan: job.plan,
             current_gem: job.current,
-            lighting: CANONICAL_LIGHTING_PRESET,
+            metrics: MetricsRequest::Measure,
         };
         run_check(&check_inputs, Some(job.analysis.clone()), &|| false)
             .map(|(_, check)| check.metrics)
@@ -862,6 +653,7 @@ fn optimize_row(job: &Job<'_>, row: &mut Row) -> Option<Edit> {
             Cell::int(usize::from(report.look_fallback)),
         );
         row.set("look_start", Cell::int(usize::from(report.look_start)));
+        row.set("whole_start", Cell::int(usize::from(report.whole_start())));
     }
     row.set("branch", Cell::text("none"));
     let mut reasons = reason_texts(validity);
@@ -876,10 +668,7 @@ fn optimize_row(job: &Job<'_>, row: &mut Row) -> Option<Edit> {
         );
     }
     row.set("reasons", Cell::text(reasons.join(";")));
-    let spent = report
-        .baseline
-        .as_ref()
-        .map_or_default(|baseline| baseline.diagnostics());
+    let spent = report.baseline.diagnostics();
     set_timings(row, job.capture_ms, &spent);
     let option = best?;
     if validity.status == ValidityStatus::Valid && job.ctx.args.out_dir.is_some() {
@@ -897,19 +686,10 @@ fn apply_edit(
     edit: Edit,
     selection: &MaterialSelection,
 ) -> Result<Design, String> {
-    let edit = pleochroma_editor::optimize_view::edits_for_relation_session(design, edit);
-    let mut edits = match edit {
-        Edit::Batch(edits) => edits,
-        single => vec![single],
-    };
-    if *selection != design.material {
-        edits.push(Edit::SetMaterial {
-            material: Box::new(selection.clone()),
-        });
-    }
+    let edit = pleochroma_editor::retarget::retarget_edit(design, edit, Some(selection));
     let mut session = EditorSession::with_history(design.clone(), History::new());
     session
-        .try_apply(Edit::Batch(edits))
+        .try_apply(edit)
         .map_err(|error| format!("the change could not be applied: {error}"))?;
     if let Some(problem) = analyze_stone(&session.design).problem(&session.design) {
         return Err(format!(

@@ -7,20 +7,20 @@ Birefringence (Δn) is the difference between a material's fast and slow
 rays at that same wavelength; isotropic materials have none. For a two-axis
 material n_D is the middle index (nβ), which is the base curve.
 
-**Dispersion is given as B–G**, the difference between the index at 430.8 nm
+Dispersion is given as B–G, the difference between the index at 430.8 nm
 (the Fraunhofer G line) and at 686.7 nm (the B line), to four places. That is the figure
 gemological references print, and the one the app shows wherever a dispersion is
-read-only (the Stone tab, the Material Reference, the command line). The **Abbe
-number** V_d beside it is built on the F–C interval (486.1 to 656.3 nm), which the
+read-only (the Stone tab, the Material Reference, the command line). The Abbe
+number V_d beside it is built on the F–C interval (486.1 to 656.3 nm), which the
 Material Editor takes as its input: V_d = (n_D − 1) / (n_F − n_C). A lower V_d means
-more dispersive, i.e. more "fire". Every figure comes from the material's own index
+more dispersive, i.e. more *fire*. Every figure comes from the material's own index
 curve, so it is the program's model value, not a literature value; the published
-figures are listed under "Model Values and Published Figures" below. A dash in the
-Abbe column means the figure is not printed here; `pleochroma-cli materials --markdown
-optics` prints this table with every Abbe number.
+figures are listed under "Model Values and Published Figures" below.
+`pleochroma-cli materials --markdown optics` prints this table from the program's own data,
+without the Color column.
 
-All 40 are reachable from the Stone tab's **Material** and **Preview As...** combos
-(Chapter 2), listed alphabetically, and in the **Material Reference** window (Chapter 6),
+All 40 are reachable from the Stone tab's **Material** combo and, in the Advanced
+interface, its **Preview As...** combo (Chapter 33), listed alphabetically, and in the **Material Reference** window (Chapter 6),
 which also shows each one's hardness, toughness, cleavage, specific gravity and curves.
 The entries marked with `*` are also the Material Editor's base templates.
 
@@ -37,39 +37,39 @@ The entries marked with `*` are also the Material Editor's base templates.
 | Topaz* | Biaxial (+) | 1.627 | +0.0080 | 0.0140 | 76.8 | Blue (the Swiss and sky blue of electron-irradiated, heated topaz; measured spectrum, one ray estimated) |
 | Spinel* | Isotropic | 1.716 | — | 0.0202 | 60.6 | Red (Cr³⁺) |
 | Quartz* | Uniaxial (+) | 1.544 | +0.0091 | 0.0133 | 69.7 | colorless (rock crystal) |
-| Tourmaline | Uniaxial (−) | 1.639 | −0.0210 | 0.0169 | 64.6 | Light bluish green (the measured green elbaite crystal of Caltech GRR 1935 at about a third of its strength), strongly dichroic in the ultraviolet and blue edge — the "dark ray" runs along the c-axis |
-| Tanzanite* | Biaxial (+) | 1.694 (nβ, model value) | +0.0090 (model value) | 0.0298 | 39.9 | Models the heat-treated commercial stone: violet-blue, trichroic: deepest and most purplish along the alpha axis, blue along beta, lighter blue along gamma (fitted to the Caltech spectra of zoisite GRR 2292, a naturally blue crystal without the band that heating removes) |
+| Tourmaline | Uniaxial (−) | 1.639 | −0.0210 | 0.0169 | 64.6 | Light bluish green (the measured green elbaite crystal of Caltech GRR 1935 at about a third of its strength), strongly dichroic in the ultraviolet and blue edge — the *dark ray* runs along the c-axis |
+| Tanzanite* | Biaxial (+) | 1.694 (nβ, model value) | +0.0090 (model value) | 0.0298 | 39.8 | Models the heat-treated commercial stone: violet-blue, trichroic: deepest and most purplish along the alpha axis, blue along beta, lighter blue along gamma (fitted to the Caltech spectra of zoisite GRR 2292, a naturally blue crystal without the band that heating removes) |
 | Synthetic Moissanite* | Uniaxial (+) | 2.647 | +0.0415 | 0.1117 | 25.9 | colorless |
 | Cubic Zirconia* | Isotropic | 2.158 | — | 0.0604 | 33.5 | colorless |
 | Aquamarine | Uniaxial (−) | 1.577 | −0.0060 | 0.0140 | 70.7 | Pale blue, as most cut aquamarines are (Fe²⁺–Fe³⁺ intervalence band at about 600–680 nm along the c axis, Fe²⁺ at about 830 nm): the e-ray (along c) is a deep violet-blue, the o-ray nearly colorless; fitted to the Caltech spectra of aquamarine GRR 1488, with some Fe³⁺ for the slightly greenish blue of most stones. The stone is oriented with the c axis in the table plane (as for Tourmaline), so the face-up view shows the blue ray |
 | Morganite | Uniaxial (−) | 1.577 | −0.0060 | 0.0140 | 70.7 | Pale salmon pink (Mn³⁺ with some Fe³⁺) |
-| Chrysoberyl (Yellow) | Biaxial (+) | 1.746 | +0.0076 | 0.0171 | 74.2 | Greenish yellow (Fe³⁺ with a trace of Cr³⁺) |
+| Chrysoberyl (Yellow) | Biaxial (+) | 1.746 | +0.0076 | 0.0171 | 74.4 | Greenish yellow (Fe³⁺ with a trace of Cr³⁺) |
 | Amethyst | Uniaxial (+) | 1.544 | +0.0091 | 0.0133 | 69.7 | Purple/violet (irradiation-induced iron color center) |
 | Citrine | Uniaxial (+) | 1.544 | +0.0091 | 0.0133 | 69.7 | Pale yellow (Fe³⁺ absorption edge rising through the blue) |
-| Ametrine | Uniaxial (+) | 1.544 | +0.0091 | 0.0133 | 69.7 | Bicolor quartz: amethyst purple on one side of a plane through the stone's center, citrine yellow-orange on the other (Chapter 24) |
+| Ametrine | Uniaxial (+) | 1.544 | +0.0091 | 0.0133 | 69.7 | Bicolor quartz: amethyst purple on one side of a plane through the stone's center, citrine yellow-orange on the other (Chapter 29) |
 | Pyrope Garnet | Isotropic | 1.714 | — | 0.0218 | 56.1 | Medium red (Cr³⁺/Fe²⁺ with some Mn²⁺, measured spectra) |
 | Almandine Garnet | Isotropic | 1.790 | — | 0.0238 | 56.9 | Deep red, slightly orange (Fe²⁺ triplet over a blue edge with some Mn²⁺, measured spectra) |
 | Spessartine Garnet | Isotropic | 1.800 | — | 0.0267 | 51.2 | Light vivid orange (Mn²⁺ lines at 411, 421 and 429 nm plus a charge-transfer edge; fitted to the Caltech spectrum of spessartine GRR 43) |
 | Color-Change Garnet (Pyrope-Spessartine) | Isotropic | 1.760 | — | 0.0248 | 52.5 | Tanzanian color-change garnet, the common type: khaki yellow in daylight, turning orange to salmon pink under incandescent light (the measured Tunduru spectrum with a weaker V³⁺/Cr³⁺ band at 581 nm: the Mn²⁺ edge closes the violet and blue). The rare blue-to-purple stones are the Tunduru and Stronger Change variants |
-| Grossular Garnet (Tsavorite) | Isotropic | 1.734 | — | 0.0277 | 45.7 | Vivid green (V³⁺ at 436 and 606 nm), transmission windows at 520 nm and beyond 700 nm; fitted to the Caltech spectrum of tsavorite GRR 229 |
+| Grossular Garnet (Tsavorite) | Isotropic | 1.734 | — | 0.0277 | 45.3 | Vivid green (V³⁺ at 436 and 606 nm), transmission windows at 520 nm and beyond 700 nm; fitted to the Caltech spectrum of tsavorite GRR 229 |
 | Andradite Garnet (Demantoid) | Isotropic | 1.887 | — | 0.0565 | 26.9 | Yellow-green, midway between the deep green of the Russian slab and the light green of today's dealer stones (Fe³⁺ edge and Cr³⁺ at 615–650 nm, with one tuned band that sets the saturation); built from the Caltech spectra of demantoid GIA 2952 and andradite GRR 48 — the most dispersive of the garnets here |
-| Peridot | Biaxial (+) | 1.669 (nβ, model value) | +0.0360 (model value) | 0.0198 | 56.5 | Yellow-green, trichroic (Fe²⁺, fitted to the Caltech olivine spectra) |
-| YAG | Isotropic | 1.833 | — | 0.0272 | 52.0 | colorless synthetic |
-| GGG | Isotropic | 1.970 | — | 0.0445 | — | colorless synthetic (historic diamond simulant) |
-| Benitoite | Uniaxial (+) | 1.757 | +0.0470 | 0.0390 | 29.1 | Strongly dichroic: sapphire-blue one way, near-colorless the other (Ti/Fe) |
-| Andalusite | Biaxial (−) | 1.634 | −0.0100 | 0.0158 | 68.5 | Trichroic: red-brown along one direction, pale yellow-green along the other two; face-up a brownish olive |
-| Opal | Isotropic | 1.450 | — | 0.0017 | — | colorless body opal with no play-of-color; for the flashes of a precious opal use Precious Opal (White) or (Black) below |
-| Glass (N-BK7) | Isotropic | 1.517 | — | 0.0138 | 64.0 | colorless reference crown glass |
-| Glass (F2) | Isotropic | 1.620 | — | 0.0300 | 36.4 | colorless reference dense flint glass |
-| Rutile | Uniaxial (+) | 2.613 | +0.2957 | 0.3123 | 8.5 | Pale straw yellow, as lab-grown rutile is (absorption edge at the violet end of the spectrum); this renderer's most extreme birefringence built-in |
-| Precious Opal (White) | Isotropic | 1.450 | — | 0.0017 | — | milky, translucent cream-white body (its haze is switched on with the material); the play-of-color of its patches is a choice of the design (Chapter 28) |
-| Precious Opal (Black) | Isotropic | 1.450 | — | 0.0017 | — | dark neutral body, which makes the play-of-color stand out (Chapter 28) |
-| Labradorite | Biaxial (+) | 1.5625 (indices 1.559, 1.5625, 1.567) | +0.0080 | 0.012 (by construction) | — | translucent olive-gray body (its light haze is switched on with the material), lamellae parallel to the table by default; the schiller, blue with some green, is a choice of the design, fixed in the crystal (Chapter 28) |
-| Moonstone | Biaxial (−) | 1.523 (indices 1.518, 1.523, 1.526) | −0.0080 | 0.012 (by construction) | — | colorless body; the adularescence is the Adularescence inclusion preset (Chapter 27) |
-| Titanite (Sphene) | Biaxial (+), 2V 27° | 1.894 (indices 1.888, 1.894, 2.011) | +0.1226 | 0.0577 (nβ) | — | yellow-green; trichroic: X nearly colorless, Y yellow-green, Z golden; Z lies in the table |
+| Peridot | Biaxial (+) | 1.669 (nβ, model value) | +0.0360 (model value) | 0.0198 | 57.8 | Yellow-green, trichroic (Fe²⁺, fitted to the Caltech olivine spectra) |
+| YAG | Isotropic | 1.833 | — | 0.0272 | 52.5 | colorless synthetic |
+| GGG | Isotropic | 1.970 | — | 0.0445 | 38.1 | colorless synthetic (historic diamond simulant) |
+| Benitoite | Uniaxial (+) | 1.757 | +0.0470 | 0.0390 | 33.2 | Strongly dichroic: sapphire-blue one way, near-colorless the other (Ti/Fe) |
+| Andalusite | Biaxial (−) | 1.634 | −0.0100 | 0.0158 | 68.4 | Trichroic: red-brown along one direction, pale yellow-green along the other two; face-up a brownish olive |
+| Opal | Isotropic | 1.450 | — | 0.0017 | 450.4 (not measured) | colorless body opal with no play-of-color; for the flashes of a precious opal use Precious Opal (White) or (Black) below |
+| Glass (N-BK7) | Isotropic | 1.517 | — | 0.0138 | 64.1 | colorless reference crown glass |
+| Glass (F2) | Isotropic | 1.620 | — | 0.0300 | 36.3 | colorless reference dense flint glass |
+| Rutile | Uniaxial (+) | 2.613 | +0.2957 | 0.3123 | 9.9 | Pale straw yellow, as lab-grown rutile is (absorption edge at the violet end of the spectrum); this renderer's most extreme birefringence built-in |
+| Precious Opal (White) | Isotropic | 1.450 | — | 0.0017 | 450.4 (not measured) | milky, translucent cream-white body (its haze is switched on with the material); the play-of-color of its patches is a choice of the design (Chapter 28) |
+| Precious Opal (Black) | Isotropic | 1.450 | — | 0.0017 | 450.4 (not measured) | dark neutral body, which makes the play-of-color stand out (Chapter 28) |
+| Labradorite | Biaxial (+) | 1.562 (indices 1.559, 1.5625, 1.567) | +0.0080 | 0.0119 (built from 0.012) | 81.0 | translucent olive-gray body (its light haze is switched on with the material), lamellae parallel to the table by default; the schiller, blue with some green, is a choice of the design, fixed in the crystal (Chapter 28) |
+| Moonstone | Biaxial (−) | 1.523 (indices 1.518, 1.523, 1.526) | −0.0080 | 0.0119 (built from 0.012) | 75.3 | colorless body; the adularescence is the Adularescence inclusion preset (Chapter 27) |
+| Titanite (Sphene) | Biaxial (+), 2V 27° | 1.894 (indices 1.888, 1.894, 2.011) | +0.1226 | 0.0577 (nβ) | 27.1 | yellow-green; trichroic: X nearly colorless, Y yellow-green, Z golden; Z lies in the table |
 | Nanosital | Isotropic | 1.620 | — | 0.0149 | 71.4 | Cobalt blue (Co²⁺ bands at 545, 585 and 625 nm, the positions GIA measured in blue glass-ceramics; widths and strength estimated), a sapphire imitation. A manufactured glass-ceramic, not a mineral. Color Variants: Ni Green, Mn Yellow, Mn Orange, Au Red, Nd-Er Pink, Pr Yellow-Green, Colorless |
 
-**Notes**
+**Notes.**
 
 - Sapphire and Ruby share the same host-mineral optics (dispersion and
   birefringence), differing only in color. The same is true for
@@ -81,7 +81,8 @@ The entries marked with `*` are also the Material Editor's base templates.
   Ametrine) and Rutile have a wavelength-dependent curve for the
   extraordinary ray, and so do Sapphire, Ruby (Malitson and Dodge), Synthetic
   Moissanite (Wang) and Benitoite (a Cauchy curve for each ray). Alexandrite and
-  Chrysoberyl (Yellow) have curves for the alpha and gamma rays (Walling).
+  Chrysoberyl (Yellow) (Walling) and Titanite (Sphene) (fitted to indices measured at
+  three wavelengths) have curves for the alpha and gamma rays.
   Every other birefringent built-in uses a constant offset. Both the CPU tracer
   and the GPU kernels evaluate the curves (Chapter 29, "Curves for the
   Extraordinary Ray").
@@ -89,12 +90,11 @@ The entries marked with `*` are also the Material Editor's base templates.
   it a total birefringence of 0.0076.
 - Labradorite's B–G of 0.012 is a placeholder borrowed from moonstone; no measured value was found.
   Both entries are built from that figure. Titanite's
-  0.0577 is its nβ curve (0.064 for nγ). The three opals' F–C figure is 0.0010, deliberately
-  minimal.
+  0.0577 is its nβ curve (0.064 for nγ). The three opals' F–C figure is 0.0010, a stand-in for
+  almost none, so their Abbe number is no measured value.
 - Titanite (Sphene) and Rutile carry birefringence and dispersion far beyond
-  the other built-ins: Titanite uses measured indices and Rutile a Fresnel
-  solve (see the `built_in_material_rutile` doc comment in
-  `crates/pleochroma/src/optics/materials/rutile.rs`).
+  the other built-ins. Titanite uses measured indices, Rutile the published index curves of DeVore
+  (Journal of the Optical Society of America, 1951).
 - Nanosital is a glass-ceramic: spinel-to-gahnite nanocrystals in an aluminosilicate glass. Its
   n_D of 1.620 is the middle of the 1.60–1.63 GIA measured on 60 stones (Gems & Gemology,
   Summer 2026). Its B–G of 0.015 is the maker's figure, the only one published; it gives an Abbe
@@ -104,10 +104,11 @@ The entries marked with `*` are also the Material Editor's base templates.
 - The body-color strengths follow photographs of cut stones of the kind sold
   today. Aquamarine, Morganite, Topaz, Tanzanite, Peridot, Tsavorite, Demantoid,
   Pyrope and Spinel are lighter and less saturated than the measured crystals
-  they were fitted to; Tourmaline and Citrine keep the measured crystal's color
-  at the strength of the 2026-10-27 defaults. Several richer colors remain
-  available as Color Variants, for example Aquamarine's Santa Maria, Topaz's
-  Swiss and London and Peridot's Deep Green.
+  they were fitted to. Tourmaline has the color of the measured green crystal at
+  about a third of its strength, and Citrine follows a published absorption curve
+  at about half its strength. Several richer colors are available as Color
+  Variants, for example Aquamarine's Santa Maria, Topaz's Swiss and London and
+  Peridot's Deep Green.
 
 ## Gem Data
 
@@ -115,15 +116,15 @@ Typical values for each species, as the Stone tab's identity card (SG, Mohs and 
 the cleavage line) and the **Material Reference** window (Chapter 6) show them. Mohs is the hardness range; Toughness is GIA's word for resistance to
 breaking; Cleavage, Parting and Fracture are given with Miller indices where the Handbook of
 Mineralogy gives them; SG is the representative specific gravity with the range in brackets (a single
-published figure has no range). "not recorded" means no gemological source gives the value, and
-"not graded" means no published toughness grade exists for the material; the program leaves both
-empty rather than guess. The three SG figures marked "derived" are computed from cited figures; see
+published figure has no range). *not recorded* means no gemological source gives the value, and
+*not graded* means no published toughness grade exists for the material; the program leaves both
+empty rather than guess. The Mohs figure of the two glasses is the general one for glass. The three SG figures marked *derived* are computed from cited figures; see
 "The Derived Basis" below. `pleochroma-cli materials --markdown gem-data` prints this table
 from the program's own data.
 
 | Material | Mohs | Toughness | Cleavage | Parting | Fracture | SG (range) |
 |---|---|---|---|---|---|---|
-| Diamond | 10 | Good to exceptional (by direction) | Perfect octahedral {111}, 4 dir. | — | Conchoidal | 3.52 (3.50–3.53) |
+| Diamond | 10 | Good to exceptional (by direction) | Perfect octahedral {111} (4 directions) | — | Conchoidal | 3.52 (3.50–3.53) |
 | Sapphire | 9 | Excellent | None | Basal {0001}, rhombohedral {10-11} | Uneven to conchoidal | 4.00 (3.99–4.10) |
 | Ruby | 9 | Excellent | None | Basal {0001}, rhombohedral {10-11} | Uneven to conchoidal | 4.00 (3.99–4.10) |
 | Emerald | 7.5–8 | Fair to good | Imperfect basal {0001} | — | Conchoidal to uneven | 2.76 (2.67–2.78) |
@@ -143,7 +144,7 @@ from the program's own data.
 | Citrine | 7 | Good | Poor rhombohedral {10-11} | Rhombohedral | Conchoidal | 2.65 (2.65–2.66) |
 | Ametrine | 7 | Good | Poor rhombohedral {10-11} | Rhombohedral | Conchoidal | 2.65 (2.65–2.66) |
 | Pyrope Garnet | 7–7.5 | Fair to good | None | — | Conchoidal | 3.74 (3.65–3.87) |
-| Almandine Garnet | 7–7.5 | Fair to good | None | {110} | Subconchoidal | 4.19 (3.95–4.30) |
+| Almandine Garnet | 7–7.5 | Fair to good | None | {110} | Subconchoidal | 4.19 (3.95–4.31) |
 | Spessartine Garnet | 7–7.5 | Fair to good | None | — | Uneven to conchoidal | 4.18 (4.12–4.20) |
 | Color-Change Garnet (Pyrope-Spessartine) | 7–7.5 | Fair to good | None | — | Conchoidal to uneven | 3.92 (3.83–4.00), derived |
 | Grossular Garnet (Tsavorite) | 6.5–7.5 | Fair to good | None | {110}, rarely seen | Uneven to conchoidal | 3.61 (3.55–3.73) |
@@ -154,13 +155,13 @@ from the program's own data.
 | Benitoite | 6–6.5 | not graded | Poor {10-11} | — | Conchoidal | 3.65 (3.65–3.68) |
 | Andalusite | 6.5–7.5 | Fair to good | Good {110}, poor {100} | — | Uneven to subconchoidal | 3.15 (3.13–3.16) |
 | Opal | 5–6.5 | Very poor to fair | None (amorphous) | — | Conchoidal | 2.09 (1.90–2.30) |
-| Glass (N-BK7) | about 5.5; HK 610 (Knoop) | not graded | None (amorphous) | — | Conchoidal | 2.51 |
-| Glass (F2) | about 5.5; HK 420 (Knoop) | not graded | None (amorphous) | — | Conchoidal | 3.60 |
+| Glass (N-BK7) | 5.5; HK 610 (Knoop) | not graded | None (amorphous) | — | Conchoidal | 2.51 |
+| Glass (F2) | 5.5; HK 420 (Knoop) | not graded | None (amorphous) | — | Conchoidal | 3.60 |
 | Rutile | 6–6.5 | Poor to fair | Good {110}, moderate {100} | — | Conchoidal to uneven | 4.25 |
 | Precious Opal (White) | 5–6.5 | Very poor to fair | None | — | Conchoidal | 2.09 (1.90–2.30) |
 | Precious Opal (Black) | 5–6.5 | Very poor to fair | None | — | Conchoidal | 2.09 (1.90–2.30) |
-| Labradorite | 6–6.5 | Poor | Perfect {001}, good {010} (about 90°), distinct {110} | — | Uneven to conchoidal | 2.69 (2.68–2.71) |
-| Moonstone | 6–6.5 | Poor | Perfect {001} and {010} | {100}, {110}, {1-10}, {-201} | Conchoidal to uneven | 2.58 (2.56–2.59) |
+| Labradorite | 6–6.5 | Poor | Perfect {001}, good {010}, distinct {110} (the first two about 90° apart) | — | Uneven to conchoidal | 2.69 (2.68–2.71) |
+| Moonstone | 6–6.5 | Poor | Perfect {001}, {010} | {100}, {110}, {1-10}, {-201} | Conchoidal to uneven | 2.58 (2.56–2.59) |
 | Titanite (Sphene) | 5–5.5 | not graded | Good {110} | {221} (twinning) | Subconchoidal | 3.53 (3.48–3.60) |
 | Nanosital | 7 | not graded | not recorded | — | Conchoidal | 3.00 (2.85–3.42), derived |
 
@@ -173,42 +174,46 @@ The optics table above prints the program's model values: n_D and the dispersion
 material's own index curve. Three entries are marked so, because the figure shown is the model's and a
 published range or figure differs from it.
 
-- **Tanzanite.** The model's middle index is **nβ 1.694** (model value). A value of 1.701
+- **Tanzanite.** The model's middle index is nβ 1.694 (model value). A value of 1.701
   would lie above GIA's measured range and is not used. GIA gives a refractive index of
-  **1.691–1.700** and a birefringence of **0.008–0.013** for gem tanzanite. One measured stone, in
-  GIA's Gübelin collection (no. 34129), reads **1.690 / 1.702**, biaxial positive, birefringence
-  **0.012**. The three principal indices of gem tanzanite are not given by any source this appendix can
+  1.691–1.700 and a birefringence of 0.008–0.013 for gem tanzanite. One measured stone, in
+  GIA's Gübelin collection (no. 34129), reads 1.690 / 1.702, biaxial positive, birefringence
+  0.012. The three principal indices of gem tanzanite are not given by any source this appendix can
   cite, so none is printed as a literature value. The model's birefringence (γ − α) is 0.0090, inside
   GIA's range. The model's dispersion is B–G 0.0298 and F–C 0.0174; no F–C figure for tanzanite is citable.
-- **Peridot.** The model's middle index is **nβ 1.669** (model value). The model's α index is
+- **Peridot.** The model's middle index is nβ 1.669 (model value). The model's α index is
   1.654; no source gives the three indices of gem peridot, so it is not used as n_D. GIA gives a
-  refractive index of **1.65–1.69** and a birefringence of **0.035–0.038** for gem peridot; the model's
+  refractive index of 1.65–1.69 and a birefringence of 0.035–0.038 for gem peridot; the model's
   0.0360 lies inside it. The Handbook of Mineralogy's indices for forsterite (1.635 / 1.651 / 1.670) are
   those of the magnesium end-member, and are not cited for gem peridot. The model's dispersion is B–G
   0.0198 and F–C 0.0116; no F–C figure for peridot is citable.
-- **GGG.** n_D **1.970** (Gems & Gemology 1997, Table 1; the model gives 1.9701). That table's dispersion
-  for GGG, **0.045**, is not an F–C figure: the model's curve gives **B–G 0.0445** and F–C 0.0255.
+- **GGG.** n_D 1.970 (Gems & Gemology 1997, Table 1; the model gives 1.9701). That table's dispersion
+  for GGG, 0.045, is not an F–C figure: the model's curve gives B–G 0.0445 and F–C 0.0255.
 
 **Published dispersion values.** Gems & Gemology 1997, Table 1 (see Sources) prints a dispersion for
-three of the synthetics, beside the model's B–G value:
+these materials. The last two columns are the program's entry and its B–G value:
 
-| Material | Table 1 | Model B–G |
-|---|---|---|
-| Diamond | 0.044 | 0.0444 |
-| Synthetic Moissanite | 0.104 | 0.1117 |
-| Synthetic Rutile | 0.330 | 0.3123 |
+| Material in Table 1 | Table 1 | Entry | Model B–G |
+|---|---|---|---|
+| Diamond | 0.044 | Diamond | 0.0444 |
+| Synthetic moissanite | 0.104 | Synthetic Moissanite | 0.1117 |
+| Synthetic rutile | 0.330 | Rutile | 0.3123 |
+| Synthetic corundum | 0.018 | Sapphire | 0.0181 |
+| Synthetic spinel | 0.020 | Spinel | 0.0202 |
+| YAG | 0.028 | YAG | 0.0272 |
+| GGG | 0.045 | GGG | 0.0445 |
+| Cubic zirconia | 0.058–0.066 | Cubic Zirconia | 0.0604 |
 
-Table 1 does not name the line pair for its "Dispersion" column. This appendix **assumes it is B–G**,
+Table 1 does not name the line pair for its "Dispersion" column. This appendix *assumes it is B–G*,
 which is how every other gemological reference prints 0.044 for diamond; it is an assumption, not a
-statement of the source. The same table's figures for synthetic corundum (0.018, the model's Sapphire
-0.0181), synthetic spinel (0.020, the model's Spinel 0.0202), YAG (0.028, 0.0272) and GGG (0.045, 0.0445)
-agree with the model within 0.001, and cubic zirconia's 0.058–0.066 brackets the model's 0.0604.
-Synthetic moissanite and rutile are the two entries whose curve is farther from the printed figure.
+statement of the source.
+Six of the entries agree with it within 0.001 or lie inside its range.
+Synthetic Moissanite and Rutile are the two whose curve is farther from the printed figure.
 
 ## The Derived Basis
 
-A figure is **cited** when a source prints it. It is **derived** when the program computed it from
-cited figures, and then it is shown with the word "Derived" and its working, never as a source's own
+A figure is *cited* when a source prints it. It is *derived* when the program computed it from
+cited figures, and then it is shown with the word *Derived* and its working, never as a source's own
 number. Three specific gravities are derived, and every input of each is cited:
 
 - **Morganite 2.86.** GIA prints only a range, 2.80 to 2.91. The representative is the midpoint of
@@ -224,7 +229,7 @@ number. Three specific gravities are derived, and every input of each is cited:
 
 A value taken over from the species or from the end-members of a mixed stone carries a basis note
 instead: "Taken from the end-members pyrope and spessartine." (Color-Change Garnet), "Values of the
-opal species." (the two Precious Opals) and "Values of the chrysoberyl species (from alexandrite)."
+opal species." (the two Precious Opals) and "Values of the chrysoberyl species; only the care note is taken from alexandrite."
 (Chrysoberyl, Yellow).
 
 ## Sources
@@ -237,16 +242,16 @@ snippet gives is not stored. The sources are:
 | GIA gem encyclopedia care page of each gem (sapphire, ruby, emerald, zircon, alexandrite, topaz, spinel, tourmaline, tanzanite, aquamarine, morganite, amethyst, citrine, ametrine, garnet, peridot, opal, moonstone) | `https://www.gia.edu/<gem>-care-cleaning` |
 | GIA gem encyclopedia page of a gem (specific gravity, refractive index and Mohs of aquamarine, morganite, peridot, moonstone, tanzanite, garnet) | `https://www.gia.edu/<gem>` |
 | GIA, Gem Cleaning and Display Chart, revised October 2018 (GCC1018) | `https://store.gia.edu/products/gem-cleaning-and-display-chart` |
-| Nassau, McClure, Elen and Shigley, "Synthetic Moissanite: A New Diamond Substitute", Gems & Gemology, Winter 1997, pp. 260–275, Table 1 (GG97). The table cites the GIA Gem Reference Guide (1988), which was not available and is cited only through this paper. | Gems & Gemology, Winter 1997 |
+| Nassau, McClure, Elen and Shigley, *Synthetic Moissanite: A New Diamond Substitute*, Gems & Gemology, Winter 1997, pp. 260–275, Table 1 (GG97). The table cites the GIA Gem Reference Guide (1988), which was not available and is cited only through this paper. | Gems & Gemology, Winter 1997 |
 | Anthony, Bideaux, Bladh and Nichols, Handbook of Mineralogy, one page for each mineral (HoM) | `https://www.handbookofmineralogy.org/pdfs/<mineral>.pdf` |
 | webmineral.com, one page for each mineral (WM) | `http://webmineral.com/data/<Mineral>.shtml` |
 | International Gem Society, gem articles (IGS), for care where GIA has no page and for specific gravity | `https://www.gemsociety.org/article/<gem>-jewelry-and-gemstone-information/` and the pages for moonstone, pyrope, almandine, spessartine, tsavorite, grossular and color-change garnet |
-| International Gem Society, "Specific Gravity Values of Selected Gems" (IGS-T) | `https://www.gemsociety.org/article/select-gems-ordered-density/` |
+| International Gem Society, *Specific Gravity Values of Selected Gems* (IGS-T) | `https://www.gemsociety.org/article/select-gems-ordered-density/` |
 | Schott, optical glass datasheets (2023); the F2 values come from the F2HT sheet, which has the same n_d and V_d | `https://media.schott.com/api/public/content/38cbbe876d324e03b1881d33f3d26635` |
 | Wikipedia, as a last resort and for synthetics only | `https://en.wikipedia.org/wiki/<page>` |
-| Soonthorntantikul, Vertriest and Avakyan, "Glass-ceramics as imitation gemstones: a study on a silicon-aluminum-magnesium-zinc system", Gems & Gemology, Summer 2026, pp. 164–176 (GG26), for Nanosital's refractive index, specific gravity, fracture and care | `https://doi.org/10.5741/GEMS.62.2.164` |
+| Soonthorntantikul, Vertriest and Avakyan, *Glass-ceramics as imitation gemstones: a study on a silicon-aluminum-magnesium-zinc system*, Gems & Gemology, Summer 2026, pp. 164–176 (GG26), for Nanosital's refractive index, specific gravity, fracture and care | `https://doi.org/10.5741/GEMS.62.2.164` |
 | The maker's text on Nanosital, Russian Jeweller, 13 July 2016, for its Mohs hardness and dispersion | `https://russianjeweller.ru/2/8/8822` |
-| GIA, gem encyclopedia pages "Tanzanite" and "Peridot", and the GIA Gübelin collection record for the tanzanite no. 34129 (refractive index and birefringence ranges above) | `https://www.gia.edu/tanzanite`, `https://www.gia.edu/peridot`, `https://gia.edu/doc/zoisite-tanzanite-34129.pdf` |
+| GIA, gem encyclopedia pages *Tanzanite* and *Peridot*, and the GIA Gübelin collection record for the tanzanite no. 34129 (refractive index and birefringence ranges above) | `https://www.gia.edu/tanzanite`, `https://www.gia.edu/peridot`, `https://gia.edu/doc/zoisite-tanzanite-34129.pdf` |
 
 `pleochroma-cli materials --markdown sources` prints the list of the sources each of the 40 entries cites,
 with its address, and the notes below.
@@ -254,7 +259,7 @@ with its address, and the notes below.
 **Which source wins when they differ.** Mohs: the GIA care page, widened by the Handbook of Mineralogy
 where it differs (spinel: GIA 8, Handbook 7.5–8, shown 7.5–8); for a synthetic, GG97; a lone outlier
 is not used. Toughness: the GIA care page, otherwise the GIA chart, otherwise GG97 for a synthetic,
-otherwise "not graded". Cleavage, parting and fracture: the Handbook of Mineralogy, with webmineral or
+otherwise *not graded*. Cleavage, parting and fracture: the Handbook of Mineralogy, with webmineral or
 Wikipedia only where the Handbook has no page (opal, labradorite, the synthetics). Care: GIA.
 
 **Notes where sources differ.**

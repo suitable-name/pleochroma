@@ -209,9 +209,9 @@ fn two_element_chromophores_bound_the_sum() {
 
     // The recipe clamp does the same and counts the two changed entries.
     let mut r = recipe("andalusite", &[("V", 0.4), ("Cr", 0.4)], &[]);
-    assert_eq!(r.clamp_amounts(cat()), 2);
+    assert_eq!(r.clamp_amounts(cat()), Ok(2));
     assert!((r.amount("V") - 0.25).abs() < 1e-9 && (r.amount("Cr") - 0.25).abs() < 1e-9);
-    assert_eq!(r.clamp_amounts(cat()), 0, "already within the bound");
+    assert_eq!(r.clamp_amounts(cat()), Ok(0), "already within the bound");
 
     // The room an editor offers: 0.5 minus the partner's 0.4.
     let room = andalusite
@@ -328,7 +328,8 @@ fn treated_split_matches_the_resolver_and_skips_unmet_requirements() {
 fn solver_recipes_respect_summed_caps() {
     // A dark olive green asks for as much V + Cr as the host allows; whatever the search picks,
     // the recipe it returns carries amounts the resolver does not have to scale down.
-    let res = solve_physics(cat(), "andalusite", [25.0, -15.0, 20.0], None, 5.0, &[]);
+    let res = solve_physics(cat(), "andalusite", [25.0, -15.0, 20.0], None, 5.0, &[])
+        .expect("valid recipe");
     let total = res.recipe.amount("V") + res.recipe.amount("Cr");
     assert!(total <= 0.5 + 1e-9, "V + Cr = {total} wt% V2O3");
     let (_, w) = resolve(&res.recipe, cat()).expect("resolves");
@@ -338,11 +339,16 @@ fn solver_recipes_respect_summed_caps() {
     );
 }
 
+/// `solve_physics_with` refuses a reference path that is not finite and positive, like
+/// `solve_body_color`.
 #[test]
 fn a_reference_path_that_is_not_finite_and_positive_solves_nothing() {
     for path in [f32::NAN, f32::INFINITY, 0.0, -5.0] {
-        let res = solve_physics(cat(), "andalusite", [25.0, -15.0, 20.0], None, path, &[]);
-        assert!(!res.reachable && res.evals == 0, "{path}");
-        assert!(res.recipe.entries.is_empty(), "{path}");
+        let result = solve_physics(cat(), "andalusite", [25.0, -15.0, 20.0], None, path, &[]);
+        assert_eq!(
+            result,
+            Err(super::PhysicsSolveError::InvalidReferencePath),
+            "{path}"
+        );
     }
 }

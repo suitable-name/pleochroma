@@ -20,11 +20,15 @@ use crate::{
     args::{budget_word, family_word, lighting_name},
     format::{csv_line, fixed, json_number, json_number32, json_optional, json_text},
 };
-use pleochroma::{color::metrics::PATTERN_MODEL_VERSION, geometry::meet_solver::Block};
+use pleochroma::{
+    color::metrics::{FIGURE_MODEL_VERSION, PATTERN_MODEL_VERSION},
+    geometry::meet_solver::Block,
+};
 use pleochroma_cut_core::explore::{
     ExploreBudget, ExploreOptions, FamilyTried, MoveParams, Path, PathStep, RefineScope, ScoredOn,
-    Weakness,
+    Switch, Weakness,
 };
+use pleochroma_editor::explore_view::observations::has_measured_base;
 use serde_json::{Map, Value, json};
 
 /// The decimals of a severity, a utility or a parameter in JSON.
@@ -201,7 +205,9 @@ fn family_json(family: &FamilyTried) -> Value {
         "seeds": family.seeds,
         "gate_failures": failures,
         "too_sensitive": family.too_sensitive,
+        // Legacy alias for every remaining seed without a path, including unscored seeds.
         "worse": family.worse,
+        "other_without_path": family.worse,
         "same_as_earlier": family.same_as_earlier,
         "shown": family.shown,
     })
@@ -218,7 +224,9 @@ fn tried_json(run: &Run<'_>) -> Value {
         "designs_tried": totals.designs,
         "could_not_be_cut": totals.gate,
         "too_sensitive": totals.sensitive,
+        // Legacy alias for the residual count, which does not imply a worse score.
         "worse": totals.worse,
+        "other_without_path": totals.worse,
         "shown": totals.shown,
         "line": tried_line(&totals),
     })
@@ -236,11 +244,11 @@ fn options_json(options: &ExploreOptions) -> Value {
         .as_ref()
         .map(|families| families.iter().map(|family| family_word(*family)).collect());
     json!({
-        "add_facets": options.add_facets,
-        "remove_or_merge": options.remove_or_merge,
-        "change_table_and_crown": options.change_table_and_crown,
-        "keep_outline": options.keep_outline,
-        "keep_meet_points": options.keep_meet_points,
+        "add_facets": options.switches.is_on(Switch::AddFacets),
+        "remove_or_merge": options.switches.is_on(Switch::RemoveOrMerge),
+        "change_table_and_crown": options.switches.is_on(Switch::ChangeTableAndCrown),
+        "keep_outline": options.switches.is_on(Switch::KeepOutline),
+        "keep_meet_points": options.switches.is_on(Switch::KeepMeetPoints),
         "block": block,
         "moves": moves,
     })
@@ -289,12 +297,40 @@ fn scored_on_word(scored_on: &ScoredOn) -> String {
     }
 }
 
+/// The outcome of each attempt in execution and job order.
+fn finalist_batches(result: &pleochroma_cut_core::explore::ExploreResult) -> Vec<Value> {
+    result
+        .observations
+        .finalist_batches
+        .iter()
+        .map(|batch| {
+            let measured = batch
+                .statuses
+                .iter()
+                .filter(|&&status| status == pleochroma::observation::ObservationStatus::Measured)
+                .count();
+            json!({
+                "step": batch.step,
+                "scored_on": scored_on_word(&batch.scored_on),
+                "measured": measured,
+                "expected": batch.statuses.len(),
+                "statuses": batch.statuses,
+            })
+        })
+        .collect()
+}
+
 /// The JSON report.
 pub(super) fn report(run: &Run<'_>) -> String {
     let result = run.result;
+    let measured = has_measured_base(result);
     let base_rows = rows(&result.base.figures);
-    let paths: Vec<Value> = result
-        .paths
+    let eligible_paths = if measured {
+        result.paths.as_slice()
+    } else {
+        &[]
+    };
+    let paths: Vec<Value> = eligible_paths
         .iter()
         .enumerate()
         .map(|(position, path)| path_json(run, position + 1, path, &base_rows))
@@ -308,9 +344,9 @@ pub(super) fn report(run: &Run<'_>) -> String {
     let units = config.budget.total_units_for(config.tilt_rating_range_deg);
     let (seed, max_paths) = (config.seed, config.max_paths);
     let options = options_json(&run.args.options);
-    let scored_on = scored_on_word(&result.scored_on);
+    let scored_on = measured.then(|| scored_on_word(&result.scored_on));
     let status = result_sentence(result);
-    let base = base_json(run, &base_rows);
+    let base = measured.then(|| base_json(run, &base_rows));
     let tried = tried_json(run);
     let mut document = json!({
         "design": design,
@@ -318,6 +354,7 @@ pub(super) fn report(run: &Run<'_>) -> String {
         "material": material,
         "lighting": lighting,
         "model_version": model_version,
+        "figure_model": FIGURE_MODEL_VERSION,
         "pattern_model_version": PATTERN_MODEL_VERSION,
         "tilt_rating_range_deg": rated,
         "budget": budget,
@@ -329,7 +366,11 @@ pub(super) fn report(run: &Run<'_>) -> String {
         "stopped_early": result.stopped_early,
         "status": status,
         "base": base,
-        "weaknesses": weaknesses,
+        "observations": {
+            "base": result.observations.base,
+            "finalist_batches": finalist_batches(result),
+        },
+        "weaknesses": measured.then_some(weaknesses),
         "paths": paths,
         "tried": tried,
         "written": run.written,
@@ -379,12 +420,22 @@ const LEADING_COLUMNS: [&str; 8] = [
 /// figure has a column and a column of its change against the design.
 pub(super) fn csv(run: &Run<'_>) -> String {
     let result = run.result;
+    let measured = has_measured_base(result);
     let base_rows = rows(&result.base.figures);
     let mut header: Vec<String> = LEADING_COLUMNS.into_iter().map(String::from).collect();
     for row in &base_rows {
         header.push(row.key.to_string());
         header.push(format!("{}_change", row.key));
     }
+    header.extend(
+        [
+            "observation_status",
+            "observation_reason",
+            "finalist_batches",
+            "figure_model",
+        ]
+        .map(String::from),
+    );
     let versions = [
         result.model_version.to_string(),
         PATTERN_MODEL_VERSION.to_string(),
@@ -395,11 +446,34 @@ pub(super) fn csv(run: &Run<'_>) -> String {
     line.extend(std::iter::repeat_n(String::new(), 4));
     line.extend_from_slice(&versions);
     for row in &base_rows {
-        line.push(cell(row.value, row.decimals));
+        line.push(cell(row.value.filter(|_| measured), row.decimals));
         line.push(String::new());
     }
+    let base_status = json!(result.observations.base);
+    let batches = finalist_batches(result);
+    line.extend([
+        base_status["status"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned(),
+        base_status["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned(),
+        if batches.is_empty() {
+            String::new()
+        } else {
+            json!(batches).to_string()
+        },
+        FIGURE_MODEL_VERSION.to_string(),
+    ]);
     text.push_str(&csv_line(&line));
-    for (position, path) in result.paths.iter().enumerate() {
+    let eligible_paths = if measured {
+        result.paths.as_slice()
+    } else {
+        &[]
+    };
+    for (position, path) in eligible_paths.iter().enumerate() {
         let now = rows(&path.figures);
         let mut line = vec![
             (position + 1).to_string(),
@@ -413,6 +487,8 @@ pub(super) fn csv(run: &Run<'_>) -> String {
             line.push(cell(row.value, row.decimals));
             line.push(cell(change(before.value, row.value), row.decimals));
         }
+        line.extend(["measured".to_owned(), String::new(), String::new()]);
+        line.push(FIGURE_MODEL_VERSION.to_string());
         text.push_str(&csv_line(&line));
     }
     text

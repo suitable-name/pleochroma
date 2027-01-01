@@ -1,4 +1,6 @@
 import { Theme } from "theme.slint";
+import { AppModel } from "../models/app_model.slint";
+import { KitPress } from "@pleochroma-kit/components/kit/press.slint";
 import { GuideModel } from "../models/guide_model.slint";
 
 // Amber "Stale: Design Changed" chip for an analysis panel whose result was computed for an
@@ -16,7 +18,7 @@ export component StaleBadge inherits Rectangle {
     width: layout.preferred-width;
     height: layout.preferred-height;
     border-radius: Theme.radius-sm;
-    background: #f59e0b26;
+    background: Theme.accent-amber.with-alpha(0.15);
     border-width: 1px;
     border-color: Theme.accent-amber;
 
@@ -38,18 +40,33 @@ export component StaleBadge inherits Rectangle {
         if root.show-recompute: Rectangle {
             width: recompute-label.preferred-width;
             opacity: root.enabled ? 1.0 : 0.4;
-            recompute-touch := TouchArea {
-                enabled: root.enabled;
-                mouse-cursor: root.enabled ? pointer : default;
-                clicked => { root.recompute(); }
+            border-width: press.held ? 2px : 0px;
+            border-color: Theme.accent-cyan-hover;
+            accessible-role: button;
+            accessible-label: "Recompute";
+            accessible-enabled: root.enabled;
+            accessible-description: press.said;
+            accessible-action-default => {
+                if root.enabled {
+                    root.recompute();
+                }
             }
-            if !root.enabled: Tooltip { text: @markdown("\{GuideModel.locked-hint}"); }
             recompute-label := Text {
                 text: "Recompute";
                 font-size: 10px;
                 font-weight: 700;
-                color: recompute-touch.has-hover ? #7dd3fc : Theme.accent-cyan;
+                color: press.has_hover ? Theme.accent-cyan-hover : Theme.accent-cyan;
                 vertical-alignment: center;
+            }
+            press := KitPress {
+                enabled: root.enabled;
+                hint: "Compute the figures of the design as it is now.";
+                reason: GuideModel.locked-hint;
+                pressed => {
+                    // The badge goes with the new result; the window keeps its keys.
+                    if press.held { AppModel.restore-focus-pulse += 1; }
+                    root.recompute();
+                }
             }
         }
     }

@@ -1,0 +1,94 @@
+import { LineEdit } from "std-widgets.slint";
+import { TooltipText } from "../../shared/tooltip.slint";
+import { KeyboardModel } from "keyboard.slint";
+
+// The one field of an inline prompt (rename, new tag). It takes the keyboard when it appears,
+// Enter and leaving the field commit once, Escape cancels, and neither key reaches the dialog.
+// The host removes it in `committed` and `cancelled`.
+export component InlineEdit inherits Rectangle {
+    // The old text: an unchanged or empty text is reported as `cancelled`.
+    in property <string> initial;
+    // What the field shows when it appears: the old text, or what was typed before the field was
+    // built again.
+    in property <string> draft: root.initial;
+    in property <string> label;
+    in property <string> placeholder;
+    in property <string> hint;
+    in property <bool> allow_empty: false;
+    callback committed(string);
+    callback cancelled();
+    callback edited(string);
+    // True in `committed` and `cancelled` when Enter or Escape ended the prompt, false when the
+    // keyboard went elsewhere.
+    out property <bool> has_focus: field.has-focus;
+
+    property <bool> done: false;
+
+    // For a host that refused the name and shows why: the field may be ended again.
+    public function reopen() {
+        root.done = false;
+        field.focus();
+    }
+
+    // For a host that hides the field: it gives up the keyboard at once, and so ends.
+    public function release() {
+        field.clear-focus();
+    }
+
+    function finish() {
+        if root.done {
+            return;
+        }
+        root.done = true;
+        if field.text == root.initial || (field.text == "" && !root.allow_empty) {
+            root.cancelled();
+        } else {
+            root.committed(field.text);
+        }
+    }
+
+    min-width: field.min-width;
+    min-height: field.min-height;
+    preferred-width: field.preferred-width;
+    preferred-height: field.preferred-height;
+
+    field := LineEdit {
+        width: 100%;
+        height: 100%;
+        text: root.draft;
+        placeholder-text: root.placeholder;
+        accessible-label: root.label;
+        accessible-description: root.hint;
+        init => {
+            self.focus();
+            if root.draft == root.initial {
+                self.select-all();
+            } else {
+                // A position past the end of the text is the end.
+                self.set-selection-offsets(1000000, 1000000);
+            }
+        }
+        edited(text) => {
+            root.edited(text);
+        }
+        accepted => {
+            KeyboardModel.take_enter();
+            root.finish();
+        }
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                root.done = true;
+                root.cancelled();
+                return accept;
+            }
+            return reject;
+        }
+        changed has-focus => {
+            // The field's own Paste menu gives the keyboard back: the prompt goes on.
+            if !self.has-focus && !root.done && !KeyboardModel.context_menu() {
+                root.finish();
+            }
+        }
+    }
+    if root.hint != "": Tooltip { TooltipText { text: @markdown("\{root.hint}"); } }
+}

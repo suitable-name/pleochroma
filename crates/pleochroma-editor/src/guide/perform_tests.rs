@@ -1,39 +1,37 @@
 //! Plays the recipes Next performs in a real [`EditorSession`].
 //!
 //! A recipe is data, so the only way to know Next really finishes a step is to carry it out.
-//! The `Sim` does what the desktop does for each [`Perform`]: the Tier form's parse and save
-//! (with the side rule of a new pavilion tier), the concave form, the Steps panel, the mirror,
-//! the relation and cheater edits, the palette commands that change the design, and, for what
-//! leaves no trace in the design (the Solve press, a panel opening), the UI event the desktop
-//! reports. After a recipe, the step's goal must hold.
+//! [`Sim`] does what the desktop does for each [`Perform`] (see `sim.rs`), and the walk here is
+//! strict: a step's goal must not already hold before anything is done, a recipe must play and
+//! its step's goal must hold afterwards, and a step with no recipe either has a hand move here
+//! or is listed in [`skip_only::SKIP_ONLY`], where the walk stops. A step in neither place fails
+//! the walk, as does a recipe part the simulation cannot play.
 //!
 //! The walks cover the worked example, a "Build this design" lesson (plain and with a concave
-//! tier) and every static tutorial. A walk stops where a step has no recipe, or where a recipe is
-//! a pure UI action this simulation cannot play; the steps that only skip are printed by
-//! `the_steps_that_only_skip_are_listed` (run it with `--nocapture`).
+//! tier) and every static tutorial. `the_skip_only_steps_are_exactly_these` holds the list of
+//! steps that only skip against the guides themselves.
+
+mod sim;
+mod skip_only;
+mod tiers;
+mod validation;
 
 use super::{
-    CMD_ADOPT_ALL, CMD_COMPARE, CMD_DELETE, CMD_DUPLICATE, CMD_MOVE_DOWN, CMD_MOVE_UP, CMD_SOLVE,
-    CMD_UNDO, COMPARE_STEP_TITLE, Goal, GoalContext, Guide, MeetKind, NEW_DESIGN_CREATED,
-    PERFORM_COMMANDS, Perform, StartingState, TierEntry, WORKED_EXAMPLE_ID, build_this_design_plan,
-    concave_position, default_perform, goal_met,
+    CMD_ADOPT_ALL, CMD_COMPARE, CMD_DELETE, CMD_DUPLICATE, CMD_MOVE_DOWN, CMD_MOVE_UP,
+    CMD_SNAPSHOT, CMD_SOLVE, CMD_UNDO, COMPARE_STEP_TITLE, Goal, GoalContext, Guide, HistoryView,
+    InspectorTab, MeetKind, OptimizeView, PERFORM_COMMANDS, Perform, StartingState, TierEntry,
+    UiFact, WORKED_EXAMPLE_ID, build_this_design_plan, concave_position, default_perform,
+    goal::tier_has_meet_pick,
+    goal_met,
     perform_table::{self, Action},
-    resolve_tier,
-    solving_events::{SNAPSHOT_TAKEN, SOLVE_REQUESTED},
-    start, static_guides, tier_position,
-    viewing_events::{HELP_OPENED, SHORTCUTS_OPENED, SLICE_STARTED, SNAP_TOGGLED},
+    resolve_tier, static_guides, tier_position,
 };
-use crate::{
-    EditorSession,
-    loading::{TierFormFields, eval_number, parse_tier_form, parse_tier_target},
-    retarget::validity::analyze,
-    tier_save::{concave_tier_save_edit, other_tier_names_excluding, tier_save_edit_with_target},
-};
+use crate::EditorSession;
 use pleochroma_cut_core::{
-    ConstraintTier, Design, Edit, MaterialSelection, PreformSpec, ScheduleMeta,
+    ConstraintTier, Design, Edit, PreformSpec, ScheduleMeta, TierTarget,
     design::{ConcaveTier, ConcaveTool, ToolMotion},
-    name_indicates_pavilion,
 };
+use sim::Sim;
 use std::collections::BTreeSet;
 
 /// The library key (a UUID) the fixture lessons are made for.
@@ -42,17 +40,17 @@ const KEY: &str = "5f0e7a52-1c3d-4c1e-9a55-0d6f3c2b7e11";
 /// The title the fixture lessons are made for.
 const TITLE: &str = "Standard Round Brilliant";
 
-/// The editor as a learner has it: the session, the UI events reported during the current step,
-/// whether the last solve closed the stone, the row picked in the tier table, the view mode and
-/// the inspector tab.
-struct Sim {
-    session: EditorSession,
-    events: Vec<String>,
-    solved: bool,
-    selected: Option<String>,
-    view_mode: Option<i32>,
-    tab: Option<i32>,
-}
+/// A hand move: the guide id, the step title and what the learner does outside the editor.
+type HandMove = (&'static str, &'static str, fn(&mut EditorSession));
+
+/// A step the simulation cannot perform, set up by hand as the learner sets it up outside the
+/// editor: the guide id, the step title and the hand move. The step's goal must hold after the
+/// hand move.
+const HAND_MOVES: &[HandMove] = &[(
+    "tiers-adopt-imported-meets",
+    "Open an imported design",
+    crate::guide::tutorials::lesson_fixtures::make_imported,
+)];
 
 /// Where a walk of a guide ended.
 struct Walked {
@@ -62,293 +60,30 @@ struct Walked {
     stopped: Option<String>,
 }
 
-fn debug(error: impl std::fmt::Debug) -> String {
-    format!("{error:?}")
-}
-
-impl Sim {
-    /// The editor a guide starts from, `None` for a guide that needs a library design.
-    fn start(state: &StartingState) -> Option<Self> {
-        let session = match state {
-            StartingState::NewEmpty | StartingState::Template(_) => start::started_session(state)?,
-            // A guide about the open design is played over the Rich Teaching Design.
-            StartingState::CurrentDesign | StartingState::RequiresOpenDesign => {
-                start::started_session(&StartingState::Template(5))?
-            }
-            StartingState::LibraryDesign(_) => return None,
-        };
-        Some(Self {
-            session,
-            events: Vec::new(),
-            solved: false,
-            selected: None,
-            view_mode: None,
-            tab: None,
-        })
-    }
-
-    /// Whether `goal` holds in the editor as it is now.
-    fn met(&self, goal: &Goal) -> bool {
-        let mut context = GoalContext::new(&self.session.design)
-            .solved_closed(self.solved)
-            .events(&self.events);
-        if let Some(mode) = self.view_mode {
-            context = context.view_mode(mode);
-        }
-        if let Some(tab) = self.tab {
-            context = context.inspector_tab(tab);
-        }
-        goal_met(goal, &context)
-    }
-
-    /// The row of the tier called `name`.
-    fn row(&self, name: &str) -> Result<usize, String> {
-        tier_position(&self.session.design, name)
-            .ok_or_else(|| format!("there is no tier called {name:?}"))
-    }
-
-    /// The row picked in the tier table.
-    fn picked(&self) -> Result<usize, String> {
-        let name = self
-            .selected
-            .as_deref()
-            .ok_or_else(|| "no row is picked".to_owned())?;
-        self.row(name)
-    }
-
-    /// Applies an edit the way the editor does. An edit marks the design not solved.
-    fn apply(&mut self, edit: Edit) -> Result<(), String> {
-        self.session.apply(edit).map_err(debug)?;
-        self.solved = false;
-        Ok(())
-    }
-
-    /// The Tier form's Add This Tier, or an edit of a picked row, with the side rule the desktop's
-    /// apply uses.
-    fn tier(&mut self, entry: &TierEntry) -> Result<(), String> {
-        let save = resolve_tier(&self.session.design, entry)?;
-        if save.angle.trim_start().starts_with('=') {
-            let row = usize::try_from(save.index)
-                .map_err(|_| "a relation needs an existing tier".to_owned())?;
-            self.session
-                .set_tier_relation(row, &save.angle)
-                .map_err(debug)?;
-            self.solved = false;
-            return Ok(());
-        }
-        let design = &self.session.design;
-        let current = usize::try_from(save.index)
-            .ok()
-            .and_then(|at| design.tiers.get(at));
-        let mut tier = parse_tier_form(TierFormFields {
-            angle: &save.angle,
-            constraint_kind: save.constraint_kind,
-            constraint_text: &save.constraint_text,
-            name: &save.name,
-            indices: &save.indices,
-            gear_teeth_abs: design.meta.gear_teeth_abs(),
-            imported_meet: current.and_then(|found| found.imported_meet.clone()),
-            original_notes: current.and_then(|found| found.original_notes.clone()),
-            other_tier_names: other_tier_names_excluding(design, save.index),
-        })?;
-        if let Some(found) = current {
-            tier.detached.clone_from(&found.detached);
-            if found.angle_deg.is_sign_negative() {
-                tier.angle_deg = -tier.angle_deg.abs();
-            }
-        } else if name_indicates_pavilion(&tier.name) {
-            tier.angle_deg = -tier.angle_deg.abs();
-        }
-        let target = parse_tier_target(save.constraint_kind, &save.constraint_text)?;
-        let (_, edit) = tier_save_edit_with_target(design, save.index, tier, target, None);
-        self.apply(edit)
-    }
-
-    /// A palette command. `Ok(false)` for one this simulation cannot play.
-    fn command(&mut self, id: &str) -> Result<bool, String> {
-        match id {
-            CMD_SOLVE => {
-                self.solved = analyze(&self.session.design, false).is_ok();
-                self.events.push(SOLVE_REQUESTED.to_owned());
-            }
-            CMD_UNDO => {
-                self.session
-                    .undo()
-                    .map_err(debug)?
-                    .ok_or("there is nothing to undo")?;
-                self.solved = false;
-            }
-            CMD_DUPLICATE => {
-                let row = self.picked()?;
-                self.session
-                    .duplicate_tier(row)
-                    .map_err(debug)?
-                    .ok_or("the tier does not exist")?;
-                self.solved = false;
-            }
-            CMD_DELETE => {
-                let row = self.picked()?;
-                self.session.remove_tier(row).map_err(debug)?;
-                self.selected = None;
-                self.solved = false;
-            }
-            CMD_MOVE_UP | CMD_MOVE_DOWN => {
-                let row = self.picked()?;
-                let direction = if id == CMD_MOVE_UP { -1 } else { 1 };
-                // A tier at the end of the table stays where it is.
-                self.session.move_tier(row, direction).map_err(debug)?;
-                self.solved = false;
-            }
-            other => {
-                let Some(event) = event_of(other) else {
-                    return Ok(false);
-                };
-                self.events.push(event.to_owned());
-            }
-        }
-        Ok(true)
-    }
-
-    /// Carries out `perform`. `Ok(false)` when part of it is a UI action this simulation cannot
-    /// play.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one arm per Perform variant, matched exhaustively"
-    )]
-    fn play(&mut self, perform: &Perform) -> Result<bool, String> {
-        match perform {
-            Perform::NewDesign {
-                template_index,
-                spec,
-            } => {
-                self.session = EditorSession::from_template((**spec).clone(), *template_index);
-                self.solved = false;
-                self.selected = None;
-                self.events.push(NEW_DESIGN_CREATED.to_owned());
-            }
-            Perform::Tier(entry) => self.tier(entry)?,
-            Perform::ConcaveTier { edit, tier } => {
-                let at = match edit {
-                    Some(name) => Some(
-                        concave_position(&self.session.design, name)
-                            .ok_or_else(|| format!("there is no concave tier {name:?}"))?,
-                    ),
-                    None => None,
-                };
-                let edit = concave_tier_save_edit(&self.session.design, at, (**tier).clone());
-                self.apply(edit)?;
-            }
-            Perform::SelectTier(name) => {
-                self.row(name)?;
-                self.selected = Some(name.clone());
-            }
-            Perform::Steps(series) => {
-                let made = if series.linked {
-                    self.session.generate_step_series_linked(
-                        &series.name,
-                        &series.start,
-                        &series.step,
-                        series.count,
-                        &series.indices,
-                        &series.anchor,
-                    )
-                } else {
-                    self.session.generate_step_series(
-                        &series.name,
-                        &series.start,
-                        &series.step,
-                        series.count,
-                        &series.indices,
-                        &series.anchor,
-                    )
-                };
-                made.map(|_| ())?;
-                self.solved = false;
-            }
-            Perform::MirrorTier { tier, suffix } => {
-                let row = self.row(tier)?;
-                self.session
-                    .mirror_tier_to_other_block(row, suffix)
-                    .map_err(debug)?
-                    .ok_or("the tier does not exist")?;
-                self.solved = false;
-            }
-            // A click in the Solid view: the simulation has no view to click in.
-            Perform::PickMeetCorner(_) => return Ok(false),
-            Perform::ClearRelation(tier) => {
-                let row = self.row(tier)?;
-                self.session.clear_tier_relation(row).map_err(debug)?;
-                self.solved = false;
-            }
-            Perform::TierNote { tier, text } => {
-                let index = self.row(tier)?;
-                let note = (!text.trim().is_empty()).then(|| text.clone());
-                self.apply(Edit::SetTierNote { index, note })?;
-            }
-            Perform::CheaterOffset { tier, text } => {
-                let index = self.row(tier)?;
-                let offset_deg = if text.trim().is_empty() {
-                    None
-                } else {
-                    Some(eval_number(text, None).map_err(|error| error.to_string())?)
-                };
-                self.apply(Edit::SetCheaterOffset { index, offset_deg })?;
-            }
-            Perform::Material(name) => {
-                let mut material = MaterialSelection::none();
-                material.name = Some(name.clone());
-                self.apply(Edit::SetMaterial {
-                    material: Box::new(material),
-                })?;
-            }
-            Perform::Yield { girdle_diameter_mm } => {
-                self.apply(Edit::SetGirdleDiameterMm {
-                    girdle_diameter_mm: Some(*girdle_diameter_mm),
-                })?;
-            }
-            Perform::ViewMode(mode) => self.view_mode = Some(*mode),
-            Perform::InspectorTab(tab) => self.tab = Some(*tab),
-            Perform::Command(id) => return self.command(id),
-            Perform::Sequence(parts) => {
-                let mut played = true;
-                for part in parts {
-                    played &= self.play(part)?;
-                }
-                return Ok(played);
-            }
-        }
-        Ok(true)
-    }
-}
-
-/// The UI event the desktop reports when palette command `id` has run, for a command that
-/// changes nothing in the design.
-fn event_of(id: &str) -> Option<&'static str> {
-    match id {
-        "solve.snapshot" => Some(SNAPSHOT_TAKEN),
-        "view.snap" => Some(SNAP_TOGGLED),
-        "view.slice" => Some(SLICE_STARTED),
-        "help.shortcuts" => Some(SHORTCUTS_OPENED),
-        "help.manual" => Some(HELP_OPENED),
-        _ => None,
-    }
-}
-
-/// Plays the guide's steps in order: each unfinished action step gets its recipe, and its goal
-/// must hold afterwards.
+/// Plays the guide's steps in order: each action step must not be done yet, gets its recipe (or
+/// its hand move), and its goal must hold afterwards. A step listed in [`skip_only::SKIP_ONLY`]
+/// stops the walk.
 ///
 /// # Errors
 ///
-/// A sentence naming the step whose recipe was refused or left its goal unmet.
+/// A sentence naming the step whose goal already held, whose recipe was refused or could not
+/// be played, or whose recipe or hand move left its goal unmet.
 fn walk(guide: &Guide) -> Result<Walked, String> {
+    let Some(mut sim) = Sim::start(&guide.starting_state) else {
+        return Ok(Walked {
+            verified: 0,
+            stopped: Some("it cannot create its starting design".to_owned()),
+        });
+    };
+    walk_from(guide, &mut sim)
+}
+
+fn walk_from(guide: &Guide, sim: &mut Sim) -> Result<Walked, String> {
     let stopped = |verified: usize, why: String| {
         Ok(Walked {
             verified,
             stopped: Some(why),
         })
-    };
-    let Some(mut sim) = Sim::start(&guide.starting_state) else {
-        return stopped(0, "it starts from a library design".to_owned());
     };
     let mut verified = 0;
     for step in &guide.steps {
@@ -357,7 +92,10 @@ fn walk(guide: &Guide) -> Result<Walked, String> {
         }
         sim.events.clear();
         if sim.met(&step.goal) {
-            continue;
+            return Err(format!(
+                "{}, {:?}: the goal holds before the recipe runs",
+                guide.id, step.title
+            ));
         }
         if step.goal.wants_solved_masts() {
             return stopped(
@@ -366,12 +104,37 @@ fn walk(guide: &Guide) -> Result<Walked, String> {
             );
         }
         let Some(perform) = &step.perform else {
-            return stopped(verified, format!("{:?} has no recipe", step.title));
+            if let Some((_, _, hand_move)) = HAND_MOVES
+                .iter()
+                .find(|(id, title, _)| *id == guide.id.as_str() && *title == step.title.as_str())
+            {
+                hand_move(&mut sim.session);
+                sim.solved = false;
+                if !sim.met(&step.goal) {
+                    return Err(format!(
+                        "{}, {:?}: the goal ({}) does not hold after the hand move",
+                        guide.id, step.title, step.waiting
+                    ));
+                }
+                continue;
+            }
+            if !guide.id.starts_with("tiers-")
+                && skip_only::SKIP_ONLY.contains(&(guide.id.as_str(), step.title.as_str()))
+            {
+                return stopped(verified, format!("{:?} only skips", step.title));
+            }
+            return Err(format!(
+                "{}, {:?}: the step has no recipe and is not listed as skip only",
+                guide.id, step.title
+            ));
         };
         match sim.play(perform) {
             Ok(true) => {}
             Ok(false) => {
-                return stopped(verified, format!("{:?} is a UI action", step.title));
+                return Err(format!(
+                    "{}, {:?}: the recipe has a part this simulation cannot play",
+                    guide.id, step.title
+                ));
             }
             Err(message) => {
                 return Err(format!(
@@ -402,6 +165,17 @@ fn guide_named(id: &str) -> Guide {
         .unwrap_or_else(|| panic!("there is no guide called {id:?}"))
 }
 
+/// The recipe of the step with this title in the built-in guide with this id.
+fn perform_of(id: &str, title: &str) -> Option<Perform> {
+    guide_named(id)
+        .steps
+        .iter()
+        .find(|step| step.title == title)
+        .unwrap_or_else(|| panic!("{id} has no step {title:?}"))
+        .perform
+        .clone()
+}
+
 /// The standard round brilliant, every tier pinned.
 fn rbc() -> Design {
     Design::new(
@@ -413,18 +187,17 @@ fn rbc() -> Design {
 
 /// A concave tier on the pavilion side.
 fn groove() -> ConcaveTier {
-    ConcaveTier {
-        name: "Groove".to_owned(),
-        angle_deg: -42.0,
-        indices: vec![0.0, 12.0],
-        instructions: String::new(),
-        tool: ConcaveTool::Cylinder,
-        tool_azimuth_deg: 0.0,
-        displacement: [0.0, 0.15, 0.03],
-        diameter_ratio: 0.25,
-        tool_angle_deg: None,
-        motion: ToolMotion::Reciprocating,
-    }
+    let mut tier = perform_table::groove(
+        "Groove",
+        -42.0,
+        &[0.0, 12.0],
+        ConcaveTool::Cylinder,
+        None,
+        0.25,
+        ToolMotion::Reciprocating,
+    );
+    tier.displacement = [0.0, 0.15, 0.03];
+    tier
 }
 
 fn build_guide(design: &Design) -> Guide {
@@ -501,6 +274,23 @@ fn the_recipe_table_names_real_steps_once() {
     }
 }
 
+/// No recipe can pick a trial, so the step that wants one as the Baseline only skips, while the
+/// steps that want the design on screen keep the recipe their event implies.
+#[test]
+fn a_baseline_from_a_trial_is_not_set_from_the_design_on_screen() {
+    assert_eq!(
+        perform_of("solving-trials", "Make a trial the Baseline"),
+        None
+    );
+    for id in ["solving-snapshot-compare", "solving-raw-text"] {
+        assert_eq!(
+            perform_of(id, "Set a Baseline"),
+            Some(Perform::command(CMD_SNAPSHOT)),
+            "{id}"
+        );
+    }
+}
+
 #[test]
 fn the_command_list_has_every_named_command() {
     for id in [
@@ -534,8 +324,26 @@ fn a_goal_that_says_everything_implies_its_recipe() {
         Some(Perform::ViewMode(1))
     );
     assert_eq!(
-        default_perform(&Goal::InspectorTab(2)),
-        Some(Perform::InspectorTab(2))
+        default_perform(&Goal::InspectorTab(InspectorTab::Optimize)),
+        Some(Perform::InspectorTab(InspectorTab::Optimize))
+    );
+    assert_eq!(
+        default_perform(&Goal::Ui(UiFact::HistoryView(HistoryView::Trials))),
+        Some(Perform::HistoryView(HistoryView::Trials))
+    );
+    assert_eq!(
+        default_perform(&Goal::Ui(UiFact::OptimizeView(OptimizeView::Tune))),
+        Some(Perform::OptimizeView(OptimizeView::Tune))
+    );
+    assert_eq!(
+        default_perform(&Goal::All(vec![
+            Goal::InspectorTab(InspectorTab::Optimize),
+            Goal::Ui(UiFact::OptimizeView(OptimizeView::Tune)),
+        ])),
+        Some(
+            Perform::InspectorTab(InspectorTab::Optimize)
+                .then(Perform::OptimizeView(OptimizeView::Tune))
+        )
     );
     assert_eq!(default_perform(&Goal::SolvedClosed), Some(Perform::solve()));
     assert_eq!(
@@ -554,6 +362,28 @@ fn a_goal_that_says_everything_implies_its_recipe() {
         }),
         Some(Perform::NewDesign { .. })
     ));
+    assert_eq!(
+        default_perform(&Goal::GearIndexOffset(2.5)),
+        Some(Perform::GearIndexOffset("2.5".to_owned()))
+    );
+    assert_eq!(
+        default_perform(&Goal::CheaterOffset {
+            tier: "P1".to_owned(),
+            offset_deg: 1.5,
+        }),
+        Some(Perform::CheaterOffset {
+            tier: "P1".to_owned(),
+            text: "1.5".to_owned(),
+        })
+    );
+    let groove = groove();
+    assert_eq!(
+        default_perform(&Goal::ConcaveTierMatches {
+            tier: Box::new(groove.clone()),
+            tol_deg: 0.02,
+        }),
+        Some(Perform::AddConcaveTier(Box::new(groove)))
+    );
 }
 
 #[test]
@@ -561,7 +391,10 @@ fn a_goal_that_leaves_values_open_implies_no_recipe() {
     assert_eq!(default_perform(&Goal::Manual), None);
     assert_eq!(default_perform(&Goal::YieldApplied), None);
     assert_eq!(default_perform(&Goal::TierExists("Table".to_owned())), None);
-    assert_eq!(default_perform(&Goal::ConcaveTiersAtLeast(1)), None);
+    assert_eq!(
+        default_perform(&Goal::tier("P1", -41.0).with_meet(MeetKind::Unspecified)),
+        Some(Perform::Tier(TierEntry::of("P1").angle("41").meets(0, "")))
+    );
     assert_eq!(
         default_perform(&Goal::tier("G1", 90.0).with_meet(MeetKind::ExactScale)),
         None
@@ -574,6 +407,16 @@ fn a_goal_that_leaves_values_open_implies_no_recipe() {
         default_perform(&Goal::Event("tier_selected".to_owned())),
         None
     );
+}
+
+/// F1 and Help for This Screen open the manual at the context page through a recipe of its own;
+/// opening the contents page is a different command.
+#[test]
+fn context_help_has_its_own_recipe() {
+    let goal = Goal::Event(super::viewing_events::CONTEXT_HELP_OPENED.to_owned());
+    let recipe = default_perform(&goal);
+    assert_eq!(recipe, Some(Perform::command("help.context")));
+    assert_eq!(recipe.as_ref().and_then(Perform::problem), None);
 }
 
 #[test]
@@ -610,7 +453,7 @@ fn the_worked_example_is_performed_up_to_its_optional_yield_step() {
     // The new design, four tiers, the material and the solve.
     assert_eq!(walked.verified, 7);
     let stopped = walked.stopped.expect("the optional yield step only skips");
-    assert!(stopped.contains("Yield and rendering"), "{stopped}");
+    assert!(stopped.contains("Yield and carat weight"), "{stopped}");
 }
 
 #[test]
@@ -640,7 +483,7 @@ fn a_build_lesson_with_a_concave_tier_is_performed_too() {
         guide
             .steps
             .iter()
-            .any(|step| matches!(step.perform, Some(Perform::ConcaveTier { .. }))),
+            .any(|step| matches!(step.perform, Some(Perform::AddConcaveTier(_)))),
         "the concave step has a recipe"
     );
     let walked = walk(&guide).unwrap_or_else(|message| panic!("{message}"));
@@ -648,46 +491,190 @@ fn a_build_lesson_with_a_concave_tier_is_performed_too() {
 }
 
 #[test]
-fn every_tutorial_is_performed_as_far_as_its_recipes_go() {
+fn every_tutorial_is_performed_to_its_end() {
     let mut failures = Vec::new();
     for guide in static_guides() {
-        if let Err(message) = walk(&guide) {
-            failures.push(message);
+        let hand_moves: Vec<&str> = HAND_MOVES
+            .iter()
+            .filter(|(id, _, _)| *id == guide.id.as_str())
+            .map(|(_, title, _)| *title)
+            .collect();
+        let mut expected_verified = 0;
+        let mut expected_stop = None;
+        for step in &guide.steps {
+            if step.is_manual() {
+                continue;
+            }
+            if hand_moves.contains(&step.title.as_str()) {
+                continue;
+            }
+            if skip_only::SKIP_ONLY.contains(&(guide.id.as_str(), step.title.as_str())) {
+                expected_stop = Some(format!("{:?} only skips", step.title));
+                break;
+            }
+            expected_verified += 1;
+        }
+        match walk(&guide) {
+            Ok(walked) => {
+                if walked.verified != expected_verified || walked.stopped != expected_stop {
+                    failures.push(format!(
+                        "{}: walked {} steps, stopped at {:?}; expected {} steps, stopped at {:?}",
+                        guide.id, walked.verified, walked.stopped, expected_verified, expected_stop
+                    ));
+                }
+            }
+            Err(message) => failures.push(message),
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-/// Prints every step that only skips, by guide id and step title. Run with `--nocapture`.
+/// The steps that only skip, exactly: every action step of the static guides without a recipe is
+/// listed in [`skip_only::SKIP_ONLY`] with a reason, once, in sorted order, and nothing else is
+/// listed.
 #[test]
-fn the_steps_that_only_skip_are_listed() {
-    let mut skipped = 0;
-    let mut total = 0;
+fn the_skip_only_steps_are_exactly_these() {
+    assert!(
+        skip_only::SKIP_ONLY
+            .windows(2)
+            .all(|pair| pair[0] < pair[1]),
+        "SKIP_ONLY is sorted and names no step twice"
+    );
+    let mut found: Vec<(String, String)> = Vec::new();
     for guide in static_guides() {
         for step in &guide.steps {
-            if step.is_manual() {
-                continue;
-            }
-            total += 1;
-            if step.perform.is_none() {
-                skipped += 1;
-                println!("skip only: {} / {}", guide.id, step.title);
+            if !step.is_manual() && step.perform.is_none() {
+                found.push((guide.id.clone(), step.title.clone()));
             }
         }
     }
-    println!("{skipped} of {total} action steps only skip");
-    assert!(
-        skipped < total,
-        "most action steps have a recipe: {skipped} of {total} only skip"
+    found.sort();
+    let listed: Vec<(String, String)> = skip_only::SKIP_ONLY
+        .iter()
+        .map(|(id, title)| ((*id).to_owned(), (*title).to_owned()))
+        .collect();
+    assert_eq!(
+        found, listed,
+        "the action steps without a recipe and SKIP_ONLY disagree"
     );
 }
 
 #[test]
+fn a_goal_met_before_its_recipe_fails_the_walk() {
+    let mut guide = guide_named("tiers-add-a-tier");
+    guide.starting_state = StartingState::Template(5);
+    guide.steps.truncate(2);
+    let step = &mut guide.steps[1];
+    step.goal = Goal::TierExists("Table".to_owned());
+    assert!(step.perform.is_some(), "the step has a recipe to skip");
+    let title = step.title.clone();
+    let Err(message) = walk(&guide) else {
+        panic!("a goal that holds before its recipe fails the walk");
+    };
+    assert!(message.contains("holds before"), "{message}");
+    assert!(message.contains(title.as_str()), "{message}");
+}
+
+#[test]
+fn adopt_all_is_played_by_the_simulation() {
+    let guide = guide_named("tiers-adopt-imported-meets");
+    let mut sim = Sim::start(&guide.starting_state).expect("a Rich Teaching start");
+    crate::guide::tutorials::lesson_fixtures::make_imported(&mut sim.session);
+    sim.solved = false;
+    let goal = &guide.steps[2].goal;
+    assert!(!sim.met(goal), "nothing is adopted yet");
+    assert!(
+        sim.play(&Perform::command(CMD_ADOPT_ALL))
+            .expect("Adopt All is played")
+    );
+    assert!(sim.met(goal), "Adopt All finishes the adopt step");
+    let adopted = sim
+        .session
+        .design
+        .tiers
+        .iter()
+        .filter(|tier| {
+            tier.imported_meet
+                .as_ref()
+                .is_some_and(|stated| *stated == tier.constraint)
+        })
+        .count();
+    assert_eq!(
+        adopted, 2,
+        "Crown Main and Star adopted; Pavilion Main stays its block's fixed depth"
+    );
+}
+
+#[test]
+fn an_edit_recipe_resubmits_a_share_target_as_the_form_shows_it() {
+    let mut sim = Sim::start(&StartingState::Template(5)).expect("a Rich Teaching start");
+    let row = sim.row("Girdle").expect("the Girdle row");
+    sim.apply(Edit::SetTierTarget {
+        index: row,
+        target: Some(TierTarget::GirdleThicknessRatio(0.02345)),
+    })
+    .expect("the target applies");
+    let save = resolve_tier(&sim.session.design, &TierEntry::of("Girdle").rename("G2"))
+        .expect("the row resolves as the form shows it");
+    assert_eq!(save.constraint_kind, 4);
+    assert_eq!(save.constraint_text, "2.345%");
+    assert_eq!(save.name, "G2");
+    assert!(
+        sim.play(&Perform::Tier(TierEntry::of("Girdle").rename("G2")))
+            .expect("the edit plays")
+    );
+    let row = sim.row("G2").expect("the tier is renamed");
+    assert!(
+        matches!(
+            sim.session.design.tier_target(row),
+            Some(TierTarget::GirdleThicknessRatio(ratio)) if (ratio - 0.02345).abs() < 1e-12
+        ),
+        "the resubmitted form keeps the share target"
+    );
+}
+
+#[test]
+fn a_center_point_row_resolves_to_kind_six() {
+    let mut sim = Sim::start(&StartingState::Template(5)).expect("a Rich Teaching start");
+    let row = sim.row("Crown Main").expect("the Crown Main row");
+    sim.apply(Edit::SetTierTarget {
+        index: row,
+        target: Some(TierTarget::CenterPoint),
+    })
+    .expect("the target applies");
+    let save = resolve_tier(
+        &sim.session.design,
+        &TierEntry::of("Crown Main").rename("Crown"),
+    )
+    .expect("the row resolves as the form shows it");
+    assert_eq!(
+        (save.constraint_kind, save.constraint_text.as_str()),
+        (6, "")
+    );
+    assert_eq!(save.name, "Crown");
+    assert!(
+        sim.play(&Perform::Tier(TierEntry::of("Crown Main").rename("Crown")))
+            .expect("the edit plays")
+    );
+    let row = sim.row("Crown").expect("the tier is renamed");
+    assert!(matches!(
+        sim.session.design.tier_target(row),
+        Some(TierTarget::CenterPoint)
+    ));
+}
+
+#[test]
 fn ray_traced_view_recipe_is_valid_and_unknown_modes_remain_invalid() {
+    assert_eq!(Perform::ViewMode(3).problem(), None, "Diagram");
     assert_eq!(Perform::ViewMode(4).problem(), None);
     assert_eq!(Perform::ViewMode(5).problem(), None, "Solid + Ray-Traced");
-    assert!(Perform::ViewMode(6).problem().is_some());
-    assert!(Perform::ViewMode(-1).problem().is_some());
+    for mode in [-1, 6, 9] {
+        let recipe = Perform::ViewMode(mode);
+        let message = Some(format!("view mode {mode} does not exist"));
+        assert_eq!(recipe.problem(), message);
+        assert_eq!(Perform::solve().then(recipe).problem(), message);
+        validation::assert_no_default_perform(&Goal::ViewMode(mode));
+    }
     assert_eq!(
         default_perform(&Goal::ViewMode(4)),
         Some(Perform::ViewMode(4))
@@ -696,4 +683,101 @@ fn ray_traced_view_recipe_is_valid_and_unknown_modes_remain_invalid() {
         default_perform(&Goal::ViewMode(5)),
         Some(Perform::ViewMode(5))
     );
+}
+
+/// The Note and Cheater Offset fields clear on a blank entry and read a sum, as the Tier form's
+/// fields do.
+#[test]
+fn a_cheater_offset_and_a_note_are_read_like_the_fields_read_them() {
+    let mut sim = Sim::start(&StartingState::Template(5)).expect("a Rich Teaching start");
+    let crown = sim.row("Crown Main").expect("the Crown Main row");
+    let offset = Perform::CheaterOffset {
+        tier: "Crown Main".to_owned(),
+        text: "12+0.5".to_owned(),
+    };
+    assert!(sim.play(&offset).expect("the sum applies"));
+    assert_eq!(sim.session.design.cheater_offset_deg(crown), Some(12.5));
+    let cleared = Perform::CheaterOffset {
+        tier: "Crown Main".to_owned(),
+        text: String::new(),
+    };
+    assert!(sim.play(&cleared).expect("the blank clears the offset"));
+    assert_eq!(sim.session.design.cheater_offset_deg(crown), None);
+
+    let pavilion = sim.row("Pavilion Main").expect("the Pavilion Main row");
+    let note = Perform::TierNote {
+        tier: "Pavilion Main".to_owned(),
+        text: "check the meet here".to_owned(),
+    };
+    assert!(sim.play(&note).expect("the note applies"));
+    assert_eq!(
+        sim.session.design.tier_note(pavilion),
+        Some("check the meet here")
+    );
+    let cleared = Perform::TierNote {
+        tier: "Pavilion Main".to_owned(),
+        text: "  ".to_owned(),
+    };
+    assert!(sim.play(&cleared).expect("a blank note clears the note"));
+    assert_eq!(sim.session.design.tier_note(pavilion), None);
+}
+
+/// One tier-name rule (any `/`-separated name, ignoring case and surrounding spaces) serves the
+/// goals, the tiers lessons and the recipes alike.
+#[test]
+fn one_name_lookup_serves_goals_lessons_and_recipes() {
+    let mut sim = Sim::start(&StartingState::Template(5)).expect("a Rich Teaching start");
+    sim.session.design.tiers[0].name = "P1/P2".to_owned();
+    let mut concave = groove();
+    concave.name = " groove ".to_owned();
+    sim.session.design.concave_tiers.push(concave);
+    let design = &sim.session.design;
+    assert_eq!(tier_position(design, " p2 "), Some(0));
+    assert_eq!(concave_position(design, " GROOVE "), Some(0));
+    let context = GoalContext::new(design);
+    assert!(goal_met(&Goal::TierExists(" p2 ".into()), &context));
+    let saved = resolve_tier(design, &TierEntry::of(" p2 ").rename("X"))
+        .expect("the recipe finds the tier by the same names");
+    assert_eq!((saved.index, saved.name.as_str()), (0, "X"));
+    let cylinder = guide_named("tiers-concave-cylinder-cone");
+    let add_groove = cylinder
+        .steps
+        .iter()
+        .find(|step| step.title == "Add a cylinder groove")
+        .expect("the groove step");
+    assert!(goal_met(&add_groove.goal, &context));
+
+    let notes = guide_named("tiers-tier-notes");
+    let mut sim = Sim::start(&StartingState::Template(5)).expect("a Rich Teaching start");
+    let pavilion = sim
+        .session
+        .design
+        .tiers
+        .iter()
+        .position(|tier| tier.name == "Pavilion Main")
+        .expect("the template has a Pavilion Main tier");
+    sim.session.design.tiers[pavilion].name = " pavilion main ".to_owned();
+    let note = Perform::TierNote {
+        tier: " pavilion main ".to_owned(),
+        text: "check the meet here".to_owned(),
+    };
+    assert!(sim.play(&note).expect("the note applies"));
+    let add_note = notes
+        .steps
+        .iter()
+        .find(|step| step.title == "Add a note")
+        .expect("the note step");
+    assert!(
+        goal_met(&add_note.goal, &GoalContext::new(&sim.session.design)),
+        "the lesson's lookup finds the tier by the trimmed name"
+    );
+
+    let mut sim =
+        Sim::start(&StartingState::Template(1)).expect("a Standard Round Brilliant start");
+    let meets = Perform::Tier(TierEntry::of("Table").meets(0, ""));
+    assert!(sim.play(&meets).expect("Table meets the solver"));
+    let pick = Perform::PickMeetCorner("Table".to_owned());
+    assert!(sim.play(&pick).expect("a corner is picked"));
+    assert!(tier_has_meet_pick(&sim.session.design, " table "));
+    assert!(!tier_has_meet_pick(&sim.session.design, " no such tier "));
 }

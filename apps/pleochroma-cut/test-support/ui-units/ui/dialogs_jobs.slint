@@ -1,0 +1,157 @@
+import { ExportDialog } from "../../../ui/components/export_dialog.slint";
+import { PreviewBatchDialog } from "../../../ui/components/preview_batch_dialog.slint";
+import { PerformanceGraphDialog } from "../../../ui/components/performance_graph_dialog.slint";
+import { TiltModel } from "../../../ui/models/tilt.slint";
+import { TiltBatchDialog } from "../../../ui/components/tilt_batch_dialog.slint";
+import { RiRangeBatchDialog } from "../../../ui/components/ri_range_batch_dialog.slint";
+import { BatchModel } from "../../../ui/models/batch.slint";
+import { RiBatchModel } from "../../../ui/models/ri_batch.slint";
+import { RemoteWorkerDialog } from "../../../ui/components/remote_worker_dialog.slint";
+import { JobEditDialog } from "../../../ui/components/render_jobs/job_edit_dialog.slint";
+import { RenderJobsPanel } from "../../../ui/components/render_jobs/jobs_panel.slint";
+import { RemoteWorkerModel } from "../../../ui/models/remote_worker.slint";
+import { RenderJobsModel } from "../../../ui/models/render_jobs.slint";
+import { KeyboardSurface, KeyboardWatch } from "@pleochroma-kit/components/kit/keyboard.slint";
+import { KitButton } from "@pleochroma-kit/components/kit/kit.slint";
+import { CopyMaterialsDialog } from "../../../ui/components/render_jobs/copy_materials.slint";
+import { JobCopyModel } from "../../../ui/models/job_copy.slint";
+
+// The Remote Coordinator panel, tall enough that the whole edit form fits without scrolling.
+export component RemoteWorkerDialogUnit inherits Window {
+    in property <length> unit_width: 900px;
+    in property <length> unit_height: 1400px;
+    width: root.unit_width;
+    height: root.unit_height;
+    default-font-family: "FixedTestFont";
+    base := KeyboardSurface { layer: 0; }
+    KeyboardWatch { at_rest: base.has-focus; }
+    if RemoteWorkerModel.dialog_open: dialog := RemoteWorkerDialog { width: 100%; height: 100%; layer: 396; }
+    public function open() { RemoteWorkerModel.open_dialog(); }
+}
+
+// The Render Jobs window alone.
+export component RenderJobsPanelUnit inherits Window {
+    width: 720px;
+    height: 560px;
+    default-font-family: "FixedTestFont";
+    if RenderJobsModel.panel_open: panel := RenderJobsPanel { width: 100%; height: 100%; }
+}
+
+// The Tilt Chart over a window that reports every key and wheel turn that gets past it.
+export component PerformanceGraphDialogUnit inherits Window {
+    in property <length> unit_width: 1400px;
+    in property <length> unit_height: 1100px;
+    width: root.unit_width;
+    height: root.unit_height;
+    default-font-family: "FixedTestFont";
+    callback leaked(string);
+    callback wheeled_behind();
+    behind := FocusScope {
+        key-pressed(event) => {
+            // Tab must stay unanswered, as in the app's `ShortcutScope`: an accepted Tab moves no focus.
+            if event.text == Key.Tab || event.text == Key.Backtab { return reject; }
+            root.leaked(event.text);
+            return accept;
+        }
+        TouchArea { scroll-event(event) => { root.wheeled_behind(); accept } }
+        if TiltModel.dialog_open: PerformanceGraphDialog { width: 100%; height: 100%; layer: 350; }
+    }
+}
+
+// The three library batch dialogs, each mounted as the window mounts it.
+export component PreviewBatchDialogUnit inherits Window {
+    in property <length> unit_width: 900px;
+    in property <length> unit_height: 700px;
+    width: root.unit_width;
+    height: root.unit_height;
+    default-font-family: "FixedTestFont";
+    callback leaked(string);
+    callback wheeled_behind();
+    KeyboardWatch { at_rest: behind.has-focus; }
+    behind := FocusScope {
+        key-pressed(event) => {
+            // Tab must stay unanswered, as in the app's `ShortcutScope`: an accepted Tab moves no focus.
+            if event.text == Key.Tab || event.text == Key.Backtab { return reject; }
+            root.leaked(event.text);
+            return accept;
+        }
+        TouchArea { scroll-event(event) => { root.wheeled_behind(); accept } }
+        if BatchModel.preview_visible: PreviewBatchDialog { width: 100%; height: 100%; layer: 408; }
+    }
+}
+
+export component TiltBatchDialogUnit inherits Window {
+    // A click or a wheel turn that got past the dialog.
+    callback behind();
+    width: 800px;
+    height: 600px;
+    default-font-family: "FixedTestFont";
+    base := KeyboardSurface {
+        layer: 0;
+        TouchArea {
+            clicked => { root.behind(); }
+            scroll-event(event) => {
+                root.behind();
+                accept
+            }
+        }
+        KeyboardWatch { at_rest: base.has-focus; }
+        if BatchModel.tilt_visible: TiltBatchDialog { width: 100%; height: 100%; z: 410; layer: 410; }
+    }
+}
+
+export component RiBatchDialogUnit inherits Window {
+    width: 800px;
+    height: 600px;
+    default-font-family: "FixedTestFont";
+    base := KeyboardSurface {
+        layer: 0;
+        key-pressed(event) => {
+            if event.text == Key.Tab || event.text == Key.Backtab { return reject; }
+            return accept;
+        }
+        KeyboardWatch { at_rest: base.has-focus; }
+        if RiBatchModel.visible: RiRangeBatchDialog { width: 100%; height: 100%; z: 412; layer: 412; }
+    }
+}
+
+// The Edit Render Job dialog alone, tall enough that its body does not scroll.
+export component JobEditDialogUnit inherits Window {
+    width: 480px;
+    height: 2400px;
+    default-font-family: "FixedTestFont";
+    dialog := JobEditDialog { width: 100%; height: 100%; }
+}
+
+// The Copy to Materials dialog, mounted as the window mounts it.
+export component CopyMaterialsDialogUnit inherits Window {
+    width: 640px;
+    height: 800px;
+    default-font-family: "FixedTestFont";
+    base := KeyboardSurface {
+        layer: 0;
+        KeyboardWatch { at_rest: base.has-focus; }
+        if JobCopyModel.open: CopyMaterialsDialog { width: 100%; height: 100%; z: 428; layer: 428; }
+    }
+}
+
+// The export dialog over a window with a control behind it, tall enough that nothing is
+// scrolled out of sight. `leaked` reports a key that reaches the window.
+export component ExportDialogUnit inherits Window {
+    callback leaked(string);
+    in property <length> unit_width: 1000px;
+    in property <length> unit_height: 2600px;
+    width: root.unit_width;
+    height: root.unit_height;
+    default-font-family: "FixedTestFont";
+    base := KeyboardSurface {
+        key-pressed(event) => {
+            if event.text == Key.Tab || event.text == Key.Backtab { return reject; }
+            root.leaked(event.text);
+            return accept;
+        }
+        KeyboardWatch { at_rest: base.has-focus; }
+        behind := KitButton { x: 0px; y: 0px; text: "Behind"; hint: "Stands behind the dialog."; }
+        dialog := ExportDialog { width: 100%; height: 100%; z: 416; layer: 416; }
+    }
+}

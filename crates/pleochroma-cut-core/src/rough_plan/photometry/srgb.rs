@@ -1,5 +1,30 @@
 //! The sRGB transfer curve (IEC 61966-2-1) and its inverse.
 
+use pleochroma::cast::f64_to_f32;
+
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread evaluated the curve (a `powf`) instead of reading a table.
+    static CURVE_EVALUATIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The number of curve evaluations this thread has made so far: the mechanism the tests
+/// count, so that a table lookup that goes back to the curve is seen.
+#[cfg(test)]
+pub(super) fn curve_evaluations() -> u64 {
+    CURVE_EVALUATIONS.with(std::cell::Cell::get)
+}
+
+/// Counts one curve evaluation (tests only).
+#[cfg(test)]
+fn count_curve_evaluation() {
+    CURVE_EVALUATIONS.with(|count| count.set(count.get() + 1));
+}
+
+/// Counts one curve evaluation (tests only; nothing in a normal build).
+#[cfg(not(test))]
+const fn count_curve_evaluation() {}
+
 /// The inverse sRGB EOTF: encoded value in `[0, 1]` to linear light.
 #[must_use]
 pub fn srgb_to_linear(encoded: f32) -> f32 {
@@ -16,6 +41,7 @@ pub fn linear_to_srgb(linear: f32) -> f32 {
     if linear <= 0.003_130_8 {
         linear * 12.92
     } else {
+        count_curve_evaluation();
         1.055_f32.mul_add(linear.powf(1.0 / 2.4), -0.055)
     }
 }
@@ -34,6 +60,7 @@ fn srgb_to_linear_slope(encoded: f32) -> f32 {
     if encoded <= 0.040_45 {
         1.0 / 12.92
     } else {
+        count_curve_evaluation();
         2.4 / 1.055 * ((encoded + 0.055) / 1.055).powf(1.4)
     }
 }
@@ -94,6 +121,7 @@ fn slope_at_linear(linear: f32) -> f32 {
             if value <= 0.003_130_8 {
                 1.0 / 12.92
             } else {
+                count_curve_evaluation();
                 2.4 / 1.055 * value.powf(1.4 / 2.4)
             }
         },
@@ -166,60 +194,101 @@ pub fn estimate_compression_sigma(
     noise: &super::noise::NoiseModel,
     saturation_fraction: f32,
 ) -> Option<[f32; 3]> {
-    use super::linear::SourceKind;
-    if white.source != SourceKind::Rgb8 || !white.non_linear_source {
-        return None;
-    }
-    let (width, height) = (white.width, white.height);
-    if width < 2 * BOX_RADIUS + 3 || height < 2 * BOX_RADIUS + 3 {
-        return None;
-    }
-    let limit = white.full_scale * saturation_fraction;
-    let encoded: Vec<[f32; 3]> = white.pixels.iter().map(|p| p.map(encode_clamped)).collect();
-    let quantisation = 1.0 / (255.0 * 255.0 * 12.0);
-    let box_pixels = ((2 * BOX_RADIUS + 1) * (2 * BOX_RADIUS + 1)) as f64;
-    let mut out = [0.0_f32; 3];
-    for c in 0..3 {
-        let (mut squares, mut sensor, mut count) = (0.0_f64, 0.0_f64, 0_u64);
-        for y in BOX_RADIUS..height - BOX_RADIUS {
-            for x in BOX_RADIUS..width - BOX_RADIUS {
-                let (mut sum, mut saturated) = (0.0_f64, false);
-                for dy in 0..=2 * BOX_RADIUS {
-                    for dx in 0..=2 * BOX_RADIUS {
-                        let i = (y + dy - BOX_RADIUS) * width + (x + dx - BOX_RADIUS);
-                        saturated |= white.pixels[i][c] >= limit;
-                        sum += f64::from(encoded[i][c]);
-                    }
-                }
-                if saturated {
-                    continue;
-                }
-                let i = y * width + x;
-                let difference = f64::from(encoded[i][c]) - sum / box_pixels;
-                squares = difference.mul_add(difference, squares);
-                let slope = f64::from(slope_at_linear(white.pixels[i][c]));
-                sensor += f64::from(noise.variance(c, white.pixels[i][c])) / (slope * slope);
-                count += 1;
-            }
-        }
-        if count < 16 {
+    CompressionSums::of(white, saturation_fraction)?.sigma(noise)
+}
+
+/// The pixels of the box of [`estimate_compression_sigma`].
+const BOX_PIXELS: f64 = ((2 * BOX_RADIUS + 1) * (2 * BOX_RADIUS + 1)) as f64;
+
+/// What [`estimate_compression_sigma`] takes from a white frame: the sums over its usable
+/// pixels, per channel. The noise model is not needed for them, so they can be made while the
+/// frame is at hand and the model is not known yet.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct CompressionSums {
+    count: [u64; 3],
+    squares: [f64; 3],
+    per_slope: [f64; 3],
+    signal_per_slope: [f64; 3],
+}
+
+impl CompressionSums {
+    /// The sums of `white`; `None` for a source that is not an 8-bit file or a frame smaller
+    /// than 7 x 7 pixels.
+    pub(super) fn of(
+        white: &super::linear::LinearImage,
+        saturation_fraction: f32,
+    ) -> Option<Self> {
+        use super::linear::SourceKind;
+        if white.source != SourceKind::Rgb8 || !white.non_linear_source {
             return None;
         }
-        let n = count as f64;
-        let variance = squares / n / (1.0 - 1.0 / box_pixels) - sensor / n - quantisation;
-        out[c] = sigma_f32(variance);
+        let (width, height) = (white.width, white.height);
+        if width < 2 * BOX_RADIUS + 3 || height < 2 * BOX_RADIUS + 3 {
+            return None;
+        }
+        let limit = white.full_scale * saturation_fraction;
+        let encoded: Vec<[f32; 3]> = white.pixels.iter().map(|p| p.map(encode_clamped)).collect();
+        let mut sums = Self {
+            count: [0; 3],
+            squares: [0.0; 3],
+            per_slope: [0.0; 3],
+            signal_per_slope: [0.0; 3],
+        };
+        for c in 0..3 {
+            for y in BOX_RADIUS..height - BOX_RADIUS {
+                for x in BOX_RADIUS..width - BOX_RADIUS {
+                    let (mut sum, mut saturated) = (0.0_f64, false);
+                    for dy in 0..=2 * BOX_RADIUS {
+                        for dx in 0..=2 * BOX_RADIUS {
+                            let i = (y + dy - BOX_RADIUS) * width + (x + dx - BOX_RADIUS);
+                            saturated |= white.pixels[i][c] >= limit;
+                            sum += f64::from(encoded[i][c]);
+                        }
+                    }
+                    if saturated {
+                        continue;
+                    }
+                    let i = y * width + x;
+                    let difference = f64::from(encoded[i][c]) - sum / BOX_PIXELS;
+                    sums.squares[c] = difference.mul_add(difference, sums.squares[c]);
+                    let slope = f64::from(slope_at_linear(white.pixels[i][c]));
+                    let inverse = 1.0 / (slope * slope);
+                    sums.per_slope[c] += inverse;
+                    sums.signal_per_slope[c] = f64::from(white.pixels[i][c].max(0.0))
+                        .mul_add(inverse, sums.signal_per_slope[c]);
+                    sums.count[c] += 1;
+                }
+            }
+        }
+        Some(sums)
     }
-    Some(out)
+
+    /// The compression sigma with the sensor noise of `noise` taken out; `None` with fewer than
+    /// 16 usable pixels in a channel.
+    pub(super) fn sigma(&self, noise: &super::noise::NoiseModel) -> Option<[f32; 3]> {
+        let quantisation = 1.0 / (255.0 * 255.0 * 12.0);
+        let mut out = [0.0_f32; 3];
+        for c in 0..3 {
+            if self.count[c] < 16 {
+                return None;
+            }
+            let n = self.count[c] as f64;
+            let sensor = f64::from(noise.a[c]).mul_add(
+                self.per_slope[c],
+                f64::from(noise.b[c]) * self.signal_per_slope[c],
+            );
+            let variance =
+                self.squares[c] / n / (1.0 - 1.0 / BOX_PIXELS) - sensor / n - quantisation;
+            out[c] = sigma_f32(variance);
+        }
+        Some(out)
+    }
 }
 
 /// The standard deviation of a (possibly negative, estimated) variance as `f32`, capped at
 /// [`COMPRESSION_SIGMA_MAX`].
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "f32 is the image-sigma storage precision; a sigma of 8-bit data is far inside f32 range"
-)]
 fn sigma_f32(variance: f64) -> f32 {
-    (variance.max(0.0).sqrt() as f32).min(COMPRESSION_SIGMA_MAX)
+    f64_to_f32(variance.max(0.0).sqrt()).min(COMPRESSION_SIGMA_MAX)
 }
 
 /// The median of `values` (the upper middle element for an even count); reorders the slice.

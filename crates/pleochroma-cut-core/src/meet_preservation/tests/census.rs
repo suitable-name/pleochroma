@@ -61,7 +61,8 @@ fn measure_deltas_of_the_unchanged_design_is_zero_everywhere() {
     }
 }
 
-/// A ten-degree turn about the girdle outline moves the top apex by more than the constant
+/// The excesses are bounded by a number (about zero for a pure hinge turn), not merely
+/// finite. A ten-degree turn about the girdle outline moves the top apex by more than the constant
 /// Retarget bound. The constant policy alone refuses it; the census policy measures it, and the
 /// excess over the travel the gate would grant is the repair left after the turn (about zero
 /// for a pure hinge turn).
@@ -126,15 +127,27 @@ fn the_octahedron_baseline_reports_its_structure() {
     assert!(baseline.shape().aspect.is_finite());
 }
 
+/// A surface-annotated violation keeps the inner violation, so its census kind is the
+/// inner kind whatever its text says; the kind never comes from parsing the `Display` text.
 #[test]
 fn kinds_are_stable_strings() {
     let every = [
         (PreservationViolation::Cancelled, "cancelled"),
         (
+            PreservationViolation::GeometryIncomplete(
+                pleochroma::geometry::stone_metrics::SolidIncompleteReason::ResourceLimit,
+            ),
+            "geometry_incomplete",
+        ),
+        (
             PreservationViolation::InvalidBaseline(String::new()),
             "invalid_baseline",
         ),
         (PreservationViolation::Relation(String::new()), "relation"),
+        (
+            PreservationViolation::TargetResolution(String::new()),
+            "target_resolution",
+        ),
         (
             PreservationViolation::CandidateTopology(String::new()),
             "candidate_topology",
@@ -157,7 +170,7 @@ fn kinds_are_stable_strings() {
         (
             PreservationViolation::ProjectionFailed {
                 stage: String::new(),
-                reason: String::new(),
+                reason: Box::new(PreservationViolation::ShapeLimit),
             },
             "projection_failed",
         ),
@@ -177,12 +190,62 @@ fn kinds_are_stable_strings() {
     ] {
         let annotated = PreservationViolation::AtSurfaces {
             inner: Box::new(wrapped.clone()),
-            surfaces: vec!["name".into()],
+            surfaces: vec![AffectedSurface::Preform(1)],
         };
         assert_eq!(annotated.kind(), wrapped.kind(), "{wrapped}");
         assert_eq!(
             annotated.to_string(),
-            format!("{wrapped} Affected surfaces: name."),
+            format!("{wrapped} Affected surfaces: rough face 2."),
         );
     }
+}
+
+/// A phase is counted by its named slot, and the slot's number is its place in
+/// `SearchDiagnostics::phase_calls`; no call site passes a bare literal.
+#[test]
+fn each_phase_slot_counts_into_its_own_place_in_the_diagnostics() {
+    use crate::meet_preservation::telemetry::{PhaseSlot, Telemetry};
+    let slots = [
+        (PhaseSlot::Baseline, 0),
+        (PhaseSlot::Projection, 1),
+        (PhaseSlot::Solve, 2),
+        (PhaseSlot::Validation, 3),
+        (PhaseSlot::FastOptics, 4),
+        (PhaseSlot::FullOptics, 5),
+        (PhaseSlot::FinalChecks, 6),
+    ];
+    for (slot, place) in slots {
+        let telemetry = Telemetry::default();
+        drop(telemetry.phase_slot(slot));
+        let mut expected = [0_u64; 7];
+        expected[place] = 1;
+        assert_eq!(telemetry.snapshot().phase_calls, expected, "{slot:?}");
+    }
+}
+
+/// The counters of a shared baseline are cumulative, and a run reports its own share
+/// with `SearchDiagnostics::since`: the counters after the run less those before it.
+#[test]
+fn a_run_reports_only_what_accumulated_since_its_start() {
+    use crate::meet_preservation::{
+        SearchDiagnostics,
+        telemetry::{PhaseSlot, Telemetry},
+    };
+    let telemetry = Telemetry::default();
+    drop(telemetry.phase_slot(PhaseSlot::Solve));
+    telemetry.iteration();
+    let start = telemetry.snapshot();
+    drop(telemetry.phase_slot(PhaseSlot::Solve));
+    drop(telemetry.phase_slot(PhaseSlot::Solve));
+    telemetry.iteration();
+    telemetry.rejected();
+    let own = telemetry.snapshot().since(&start);
+    assert_eq!(own.phase_calls[2], 2);
+    assert_eq!(own.iterations, 1);
+    assert_eq!(own.rejected, 1);
+    // A snapshot taken after the counters were reset reports zero, never an underflow.
+    assert_eq!(
+        SearchDiagnostics::default().since(&start),
+        SearchDiagnostics::default()
+    );
 }

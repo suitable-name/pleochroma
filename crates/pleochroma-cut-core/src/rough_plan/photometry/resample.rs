@@ -10,6 +10,7 @@
 //! `var(mean) = sum(w_k^2 var_k) / (sum w_k)^2`.
 
 use glam::DVec2;
+use pleochroma::cast::{f64_to_f32, f64_to_usize};
 
 use super::{
     linear::PhotometryError,
@@ -17,22 +18,13 @@ use super::{
 };
 
 /// A non-negative whole-number pixel coordinate (already floored or ceiled) as an index.
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "callers pass floored/ceiled coordinates clamped to >= 0 and bounded by the image size"
-)]
-const fn pixel_index(value: f64) -> usize {
-    value as usize
+fn pixel_index(value: f64) -> usize {
+    f64_to_usize(value)
 }
 
 /// Narrows an accumulated `f64` to the `f32` pixel storage precision.
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "f32 is the pixel/variance storage precision; values are in the normal float range"
-)]
-const fn narrow(value: f64) -> f32 {
-    value as f32
+fn narrow(value: f64) -> f32 {
+    f64_to_f32(value)
 }
 
 /// The default longest side of the working grid, in pixels.
@@ -166,6 +158,67 @@ impl ResampledImage {
     }
 }
 
+/// The weighted sums over the source pixels one working pixel's footprint covers.
+struct FootprintSums {
+    /// The covered area, excluded pixels included.
+    total: f64,
+    /// The area of the pixels that are not excluded.
+    valid: f64,
+    /// The area-weighted sum of the values of those pixels.
+    sum: [f64; 3],
+    /// The sum of their variances times the squared weight.
+    var_sum: [f64; 3],
+    /// The excluded flags the covered pixels carry.
+    excluded_flags: u8,
+}
+
+/// The sums of `source` over the full-resolution rectangle `[u0, v0, u1, v1)`.
+fn footprint_sums(
+    source: &ResampleSource<'_>,
+    options: ResampleOptions,
+    [u0, v0, u1, v1]: [f64; 4],
+) -> FootprintSums {
+    let (w, h) = (source.width, source.height);
+    let (u0, u1) = (u0.max(0.0), u1.min(w as f64));
+    let (v0, v1) = (v0.max(0.0), v1.min(h as f64));
+    let mut sums = FootprintSums {
+        total: 0.0,
+        valid: 0.0,
+        sum: [0.0; 3],
+        var_sum: [0.0; 3],
+        excluded_flags: 0,
+    };
+    if u1 > u0 && v1 > v0 {
+        for j in pixel_index(v0.floor())..pixel_index(v1.ceil()).min(h) {
+            let wy = (v1.min(j as f64 + 1.0) - v0.max(j as f64)).max(0.0);
+            for i in pixel_index(u0.floor())..pixel_index(u1.ceil()).min(w) {
+                let wx = (u1.min(i as f64 + 1.0) - u0.max(i as f64)).max(0.0);
+                let weight = wx * wy;
+                if weight <= 0.0 {
+                    continue;
+                }
+                sums.total += weight;
+                let at = j * w + i;
+                let bits = source.mask.map_or(0, |m| m.bits()[at]);
+                if bits & options.exclude != 0 {
+                    sums.excluded_flags |= bits & options.exclude;
+                    continue;
+                }
+                sums.valid += weight;
+                for c in 0..3 {
+                    sums.sum[c] =
+                        f64::mul_add(weight, f64::from(source.values[at][c]), sums.sum[c]);
+                    if let Some(var) = source.variance {
+                        sums.var_sum[c] =
+                            f64::mul_add(weight * weight, f64::from(var[at][c]), sums.var_sum[c]);
+                    }
+                }
+            }
+        }
+    }
+    sums
+}
+
 /// Area-averages `source` onto `grid`.
 ///
 /// # Errors
@@ -195,51 +248,20 @@ pub fn resample(
             found: [mask.width(), mask.height()],
         });
     }
-    let count = grid.width * grid.height;
+    let mut mask = PixelMask::new(grid.width, grid.height)?;
+    let count = mask.bits().len();
     let mut values = Vec::with_capacity(count);
     let mut variance = Vec::with_capacity(count);
     let mut coverage = Vec::with_capacity(count);
-    let mut mask = PixelMask::new(grid.width, grid.height);
     for gy in 0..grid.height {
         for gx in 0..grid.width {
-            let [u0, v0, u1, v1] = grid.footprint(gx, gy);
-            let (u0, u1) = (u0.max(0.0), u1.min(w as f64));
-            let (v0, v1) = (v0.max(0.0), v1.min(h as f64));
-            let mut total = 0.0_f64;
-            let mut valid = 0.0_f64;
-            let mut sum = [0.0_f64; 3];
-            let mut var_sum = [0.0_f64; 3];
-            let mut excluded_flags = 0_u8;
-            if u1 > u0 && v1 > v0 {
-                for j in pixel_index(v0.floor())..pixel_index(v1.ceil()).min(h) {
-                    let wy = (v1.min(j as f64 + 1.0) - v0.max(j as f64)).max(0.0);
-                    for i in pixel_index(u0.floor())..pixel_index(u1.ceil()).min(w) {
-                        let wx = (u1.min(i as f64 + 1.0) - u0.max(i as f64)).max(0.0);
-                        let weight = wx * wy;
-                        if weight <= 0.0 {
-                            continue;
-                        }
-                        total += weight;
-                        let at = j * w + i;
-                        let bits = source.mask.map_or(0, |m| m.bits()[at]);
-                        if bits & options.exclude != 0 {
-                            excluded_flags |= bits & options.exclude;
-                            continue;
-                        }
-                        valid += weight;
-                        for c in 0..3 {
-                            sum[c] = f64::mul_add(weight, f64::from(source.values[at][c]), sum[c]);
-                            if let Some(var) = source.variance {
-                                var_sum[c] = f64::mul_add(
-                                    weight * weight,
-                                    f64::from(var[at][c]),
-                                    var_sum[c],
-                                );
-                            }
-                        }
-                    }
-                }
-            }
+            let FootprintSums {
+                total,
+                valid,
+                sum,
+                var_sum,
+                excluded_flags,
+            } = footprint_sums(source, *options, grid.footprint(gx, gy));
             let share = if total > 0.0 { valid / total } else { 0.0 };
             coverage.push(narrow(share));
             if valid > 0.0 {

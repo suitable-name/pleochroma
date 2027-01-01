@@ -1,7 +1,8 @@
-//! Candidate-vertex enumeration for `analyze_one`: per-tier facet normals from an
-//! `.asc` schedule, the triple-intersection candidate-vertex enumeration over the
-//! real plane arrangement, and grouping a descending value list into distinct
-//! levels.
+//! Candidate-vertex enumeration for `analyze_one`.
+//!
+//! Per-tier facet normals from an `.asc` schedule, the triple-intersection candidate-vertex
+//! enumeration over the real plane arrangement, and grouping a descending value list into
+//! distinct levels.
 
 use glam::{DMat3, DVec3};
 use pleochroma_formats::asc::AscSchedule;
@@ -35,51 +36,88 @@ pub fn side_and_normals(schedule: &AscSchedule) -> (Vec<bool>, Vec<Vec<DVec3>>) 
     (is_crown, normals)
 }
 
+/// The plane arrangement of a design: the six bounding-blank planes first, then every tier
+/// instance at its mast.
+pub fn arrangement_planes(normals: &[Vec<DVec3>], masts: &[f64]) -> Vec<Plane> {
+    let mut planes: Vec<Plane> = [
+        DVec3::X,
+        DVec3::NEG_X,
+        DVec3::Y,
+        DVec3::NEG_Y,
+        DVec3::Z,
+        DVec3::NEG_Z,
+    ]
+    .into_iter()
+    .map(|normal| Plane {
+        n: normal,
+        m: BLANK,
+        owner: usize::MAX,
+    })
+    .collect();
+    for (tier, tier_normals) in normals.iter().enumerate() {
+        for &normal in tier_normals {
+            planes.push(Plane {
+                n: normal,
+                m: masts[tier],
+                owner: tier,
+            });
+        }
+    }
+    planes
+}
+
+/// Whether a vertex lies in the arrangement, and which one tier it violates.
+enum Feasibility {
+    /// Outside the bounding blank, or violating two different tiers.
+    Dead,
+    /// Violating at most one tier (`None`: feasible for the full solid).
+    Violates(Option<usize>),
+}
+
+/// Collects the violated owner tiers of `vertex`, stopping at a second distinct one.
+fn feasibility(planes: &[Plane], vertex: DVec3) -> Feasibility {
+    let mut violated: Option<usize> = None;
+    for plane in planes {
+        if plane.n.dot(vertex) - plane.m > EPS_FEAS {
+            if plane.owner == usize::MAX {
+                return Feasibility::Dead; // outside the bounding blank
+            }
+            match violated {
+                None => violated = Some(plane.owner),
+                Some(tier) if tier == plane.owner => {}
+                Some(_) => return Feasibility::Dead,
+            }
+        }
+    }
+    Feasibility::Violates(violated)
+}
+
 /// Enumerates every feasible-or-one-tier-violating triple-intersection vertex of the
 /// real plane arrangement. Deterministic: plain nested loops over a fixed plane order.
-pub fn enumerate_candidates(planes: &[Plane], n_real_start: usize) -> Vec<Cand> {
-    let p = planes.len();
+pub fn enumerate_candidates(planes: &[Plane], first_tier_plane: usize) -> Vec<Cand> {
     let mut out = Vec::new();
-    for a in n_real_start..p {
-        for b in (a + 1)..p {
-            for c in (b + 1)..p {
-                let (pa, pb, pc) = (planes[a], planes[b], planes[c]);
-                let m = DMat3::from_cols(pa.n, pb.n, pc.n).transpose();
-                let det = m.determinant();
-                if det.abs() < MIN_DET {
+    for (first, plane_a) in planes.iter().enumerate().skip(first_tier_plane) {
+        for (second, plane_b) in planes.iter().enumerate().skip(first + 1) {
+            for plane_c in planes.iter().skip(second + 1) {
+                let matrix = DMat3::from_cols(plane_a.n, plane_b.n, plane_c.n).transpose();
+                if matrix.determinant().abs() < MIN_DET {
                     continue;
                 }
-                let v = m.inverse() * DVec3::new(pa.m, pb.m, pc.m);
-                if v.x.abs() > BLANK + 1.0 || v.y.abs() > BLANK + 1.0 || v.z.abs() > BLANK + 1.0 {
+                let vertex = matrix.inverse() * DVec3::new(plane_a.m, plane_b.m, plane_c.m);
+                if !vertex.is_finite()
+                    || vertex.x.abs() > BLANK + 1.0
+                    || vertex.y.abs() > BLANK + 1.0
+                    || vertex.z.abs() > BLANK + 1.0
+                {
                     continue;
                 }
-                // Feasibility: collect violated owner tiers, early-exit at 2 distinct.
-                let mut violated: Option<usize> = None;
-                let mut dead = false;
-                for q in planes {
-                    let d = q.n.dot(v) - q.m;
-                    if d > EPS_FEAS {
-                        if q.owner == usize::MAX {
-                            dead = true; // outside the bounding blank
-                            break;
-                        }
-                        match violated {
-                            None => violated = Some(q.owner),
-                            Some(t) if t == q.owner => {}
-                            Some(_) => {
-                                dead = true;
-                                break;
-                            }
-                        }
-                    }
-                }
-                if dead {
+                let Feasibility::Violates(violated) = feasibility(planes, vertex) else {
                     continue;
-                }
+                };
                 out.push(Cand {
-                    v,
+                    v: vertex,
                     violated,
-                    owners: [pa.owner, pb.owner, pc.owner],
+                    owners: [plane_a.owner, plane_b.owner, plane_c.owner],
                 });
             }
         }
@@ -87,7 +125,7 @@ pub fn enumerate_candidates(planes: &[Plane], n_real_start: usize) -> Vec<Cand> 
     out
 }
 
-/// Groups a descending-sorted value list into levels (values within LEVEL_TOL of the
+/// Groups a descending-sorted value list into levels (values within `LEVEL_TOL` of the
 /// level head belong to it). Returns the level head values, descending.
 pub fn group_levels(mut vals: Vec<f64>) -> Vec<f64> {
     vals.sort_by(|x, y| y.total_cmp(x));

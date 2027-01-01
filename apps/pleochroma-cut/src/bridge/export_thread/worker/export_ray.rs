@@ -1,15 +1,28 @@
 //! Deterministic local shares for stills, tilt frames and remote retries.
 
-use crate::bridge::export_thread::batch::ExportCtx;
+use crate::{bridge::export_thread::batch::ExportCtx, gui::background::run_parts};
 use glam::Vec3;
 use pleochroma::{
+    geometry::tool::PreparedTools,
     optics::raytracer::add_finite_sample,
-    renderer::{frame_scene::FrameScene, whitted::whitted_tap_xyz},
+    renderer::{
+        frame_scene::FrameScene,
+        whitted::{WhittedPrep, whitted_tap_xyz},
+    },
+    simd::PlanesSoA32,
 };
 use std::sync::{
     Mutex, PoisonError,
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
+
+/// The one frame of a Ray-Traced export: what was prepared, uploaded and is traced.
+#[derive(Clone, Copy)]
+pub(in crate::bridge::export_thread) struct RayTrace<'a> {
+    pub(in crate::bridge::export_thread) frame: &'a FrameScene<'a>,
+    pub(in crate::bridge::export_thread) prep: &'a WhittedPrep<'a>,
+    pub(in crate::bridge::export_thread) soa: &'a PlanesSoA32,
+}
 
 /// Reject unsupported physics before a final-picture request can cross the wire.
 /// The local frame preparation repeats this guard for direct accumulation callers.
@@ -33,6 +46,7 @@ pub(super) fn refusal(
 /// Preparation belongs to the whole export frame, never a claim or pixel.
 pub(in crate::bridge::export_thread) fn accumulate(
     ctx: &ExportCtx<'_>,
+    ray: RayTrace<'_>,
     first: u32,
     count: u32,
     sums: &mut [Vec3],
@@ -42,19 +56,7 @@ pub(in crate::bridge::export_thread) fn accumulate(
     if cancel.load(Ordering::Acquire) {
         return true;
     }
-    let (prep, soa) = ctx
-        .ray
-        .expect("Ray-Traced export preparation was validated once");
-    let scene = FrameScene {
-        camera: ctx.camera,
-        width: ctx.width,
-        height: ctx.height,
-        planes: &ctx.scene.active_planes,
-        facet_finishes: &ctx.scene.facet_finishes,
-        material: &ctx.scene.material,
-        max_bounces: ctx.scene.max_bounces,
-        environment: ctx.gpu_scene.environment,
-    };
+    let RayTrace { frame, prep, soa } = ray;
     if !ctx.gpu_retired.load(Ordering::Relaxed)
         && let Some((gpu, uploaded)) = ctx.ray_gpu
     {
@@ -64,15 +66,22 @@ pub(in crate::bridge::export_thread) fn accumulate(
         }) {
             GpuAccumulate::Done => return false,
             GpuAccumulate::Cancelled => return true,
-            GpuAccumulate::Declined => {
+            GpuAccumulate::Declined(reason) => {
+                tracing::debug!(reason, "GPU declined, the CPU renders this claim");
                 // Transactional: CPU retries this entire unchanged claim. A stale/lost
                 // device snapshot, or a result with a non-finite value, retires the GPU for
                 // this frame, avoiding repeated probes.
                 ctx.gpu_retired.store(true, Ordering::Relaxed);
             }
+            GpuAccumulate::Refused(error) => {
+                tracing::warn!(%error, "GPU refused the claim, the CPU renders it");
+                ctx.gpu_retired.store(true, Ordering::Relaxed);
+            }
         }
     }
     let end = first.saturating_add(count).min(u32::from(prep.taps));
+    // Each tool's pieces are built once for the claim, not per tap.
+    let tools = PreparedTools::new(&ctx.scene.tools);
     // Pixels are claimed in disjoint chunks from one atomic counter; every pixel's sum
     // depends only on its index, so the result is bit-identical for any thread count.
     let chunks = Mutex::new(
@@ -84,45 +93,34 @@ pub(in crate::bridge::export_thread) fn accumulate(
     let chunk_count = chunks.lock().unwrap_or_else(PoisonError::into_inner).len();
     let next = AtomicUsize::new(0);
     let threads = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
-    std::thread::scope(|scope| {
-        for _ in 0..threads.min(chunk_count.max(1)) {
-            let (chunks, next, scene) = (&chunks, &next, &scene);
-            scope.spawn(move || {
-                loop {
-                    let claim = next.fetch_add(1, Ordering::Relaxed);
-                    if claim >= chunk_count {
+    run_parts("export-ray-chunks", threads.min(chunk_count.max(1)), |_| {
+        loop {
+            let claim = next.fetch_add(1, Ordering::Relaxed);
+            if claim >= chunk_count {
+                break;
+            }
+            let (base, chunk) = chunks.lock().unwrap_or_else(PoisonError::into_inner)
+                [claim]
+                .take()
+                .expect("an atomic chunk index is claimed exactly once");
+            for (offset, sum) in chunk.iter_mut().enumerate() {
+                let pixel = u32::try_from(base + offset)
+                    .expect("validated export dimensions fit u32");
+                let mut contribution = Vec3::ZERO;
+                for tap in first..end {
+                    if cancel.load(Ordering::Relaxed) {
                         break;
                     }
-                    let (base, chunk) = chunks.lock().unwrap_or_else(PoisonError::into_inner)
-                        [claim]
-                        .take()
-                        .expect("an atomic chunk index is claimed exactly once");
-                    for (offset, sum) in chunk.iter_mut().enumerate() {
-                        let pixel = u32::try_from(base + offset)
-                            .expect("validated export dimensions fit u32");
-                        let mut contribution = Vec3::ZERO;
-                        for tap in first..end {
-                            if cancel.load(Ordering::Relaxed) {
-                                break;
-                            }
-                            add_finite_sample(
-                                &mut contribution,
-                                whitted_tap_xyz(
-                                    scene,
-                                    &ctx.scene.tools,
-                                    soa,
-                                    prep,
-                                    pixel,
-                                    tap,
-                                    None,
-                                ),
-                            );
-                        }
-                        *sum += contribution;
-                    }
+                    add_finite_sample(
+                        &mut contribution,
+                        whitted_tap_xyz(frame, &tools, soa, prep, pixel, tap, None),
+                    );
                 }
-            });
+                *sum += contribution;
+            }
         }
-    });
+    })
+    // The export guard reports lane panics as a failed export.
+    .unwrap_or_else(|text| std::panic::resume_unwind(Box::new(text)));
     cancel.load(Ordering::Acquire)
 }

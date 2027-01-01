@@ -6,7 +6,7 @@
 use super::{
     super::{
         super::{taps::RenderTaps, types::AccumulationCarry},
-        render_accumulation, with_export_ctx,
+        CtxBase, RenderSetup, render_accumulation, with_export_ctx,
     },
     remote_lane::RemoteLane,
     resident_wanted, *,
@@ -56,23 +56,24 @@ fn render(
 ) -> Accumulation {
     let cancel = AtomicBool::new(false);
     let outcome = render_accumulation(
-        scene,
-        0.3,
-        0.2,
-        ExportParams {
-            engine: scene.engine,
-            width: 24,
-            height: 24,
-            samples_per_pixel: 48,
-            max_bounces: scene.max_bounces,
+        RenderSetup {
+            scene,
+            pose: (0.3, 0.2),
+            params: ExportParams {
+                engine: scene.engine,
+                width: 24,
+                height: 24,
+                samples_per_pixel: 48,
+                max_bounces: scene.max_bounces,
+            },
+            gpu: &GpuBackend::disabled(),
+            local_compute: local,
         },
         ComputeTarget::LocalOnly,
         None,
-        &GpuBackend::disabled(),
-        local,
         &mut AccumulationCarry::with_taps(taps),
         &cancel,
-        |progress| notes.extend(progress.note),
+        |progress| notes.extend(progress.into_note()),
     );
     match outcome {
         AccumulationOutcome::Completed(done) => done,
@@ -117,20 +118,100 @@ fn a_declined_resident_run_renders_the_standard_adaptive_image() {
     );
 }
 
+#[test]
+fn placement_and_cache_declines_are_reported_once_before_either_gpu_path() {
+    use std::cell::RefCell;
+
+    for resident in [false, true] {
+        let notes = RefCell::new(Vec::new());
+        let chosen = after_opening_note(
+            (
+                Some(ProgressNote::new("Path cache unavailable.")),
+                Some(ProgressNote::new("Remote lane declined.")),
+            ),
+            &mut |tick| notes.borrow_mut().extend(tick.into_note()),
+            |report| {
+                assert_eq!(
+                    notes.borrow().as_slice(),
+                    &["Path cache unavailable. Remote lane declined."]
+                );
+                report(adaptive_tick(1.0, 48, 48));
+                resident
+            },
+        );
+        assert_eq!(chosen, resident);
+        assert_eq!(notes.into_inner().len(), 1);
+    }
+}
+
+/// Fails when a run that keeps its sums on the card does not say what the card lost, says it
+/// after its statistics, or says it for a clean stone.
+#[cfg(feature = "gpu")]
+#[test]
+fn a_resident_run_says_what_the_card_lost() {
+    use crate::bridge::gpu_test_support::adapter_or_skip;
+    use pleochroma::optics::materials::GemMaterial;
+
+    let gpu = GpuBackend::acquire();
+    if !adapter_or_skip(&gpu) {
+        return;
+    }
+    assert!(gpu.count_channel_three_as_failed());
+    for (material, expected) in [("Zircon", 1), ("Diamond", 0)] {
+        let mut scene = capture();
+        scene.material = GemMaterial::by_name(material).expect("a built-in material");
+        let cancel = AtomicBool::new(false);
+        let mut seen = Vec::new();
+        let outcome = render_accumulation(
+            RenderSetup {
+                scene: &scene,
+                pose: (0.3, 0.2),
+                params: ExportParams {
+                    engine: scene.engine,
+                    width: 24,
+                    height: 24,
+                    samples_per_pixel: 48,
+                    max_bounces: scene.max_bounces,
+                },
+                gpu: &gpu,
+                local_compute: LocalComputeTarget::CpuGpu,
+            },
+            ComputeTarget::LocalOnly,
+            None,
+            &mut AccumulationCarry::with_taps(taps(true)),
+            &cancel,
+            |message| seen.push(message),
+        );
+        assert!(matches!(outcome, AccumulationOutcome::Completed(_)));
+        let lost: Vec<usize> = seen
+            .iter()
+            .enumerate()
+            .filter(|(_, message)| matches!(message, ExportProgress::LostLight))
+            .map(|(at, _)| at)
+            .collect();
+        assert_eq!(lost.len(), expected, "{material}");
+        let statistics = seen
+            .iter()
+            .rposition(|message| matches!(message, ExportProgress::Note(_)))
+            .expect("the statistics");
+        assert!(lost.iter().all(|&at| at < statistics), "{material}");
+    }
+}
+
 /// Without the flag the render is untouched, and the CPU-only choice never offers the GPU.
 #[test]
 fn the_resident_path_is_asked_for_only_when_the_flag_and_the_gpu_allow_it() {
     let scene = capture();
     let cancel = AtomicBool::new(false);
     with_export_ctx(
-        &scene,
-        0.3,
-        0.2,
-        16,
-        16,
-        &GpuBackend::disabled(),
-        None,
-        &cancel,
+        CtxBase {
+            scene: &scene,
+            pose: (0.3, 0.2),
+            size: (16, 16),
+            gpu: &GpuBackend::disabled(),
+            ray_gpu: None,
+            cancel: &cancel,
+        },
         |ctx| {
             let ctx = ctx.expect("the context builds");
             let lane = RemoteLane::local_only();

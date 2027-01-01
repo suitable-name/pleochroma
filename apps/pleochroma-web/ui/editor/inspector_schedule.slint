@@ -5,12 +5,12 @@ import { GuideModel } from "../models/guide_model.slint";
 import { InspectorModel } from "inspector_model.slint";
 import { InfoLine, SectionTitle } from "inspector_widgets.slint";
 
-// The Schedule tab: the design's own cut order, built from the same conversion the `.asc`
+// The Cutting Instructions tab: the design's own cut order, built from the same conversion the `.asc`
 // export writes, with the cutting-sheet downloads beside it.
 export component ScheduleTab inherits VerticalLayout {
     spacing: 6px;
 
-    SectionTitle { text: "Schedule"; }
+    SectionTitle { text: "Cutting Instructions"; }
     if InspectorModel.schedule-rows.length == 0: Text {
         text: "Not solved -- the design's own cut order appears here once it solves.";
         font-size: 10px;

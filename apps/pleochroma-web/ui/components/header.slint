@@ -5,14 +5,14 @@ import { GuideModel } from "../models/guide_model.slint";
 import { VerdictBadge, VerdictModel } from "verdict_badge.slint";
 import { CuttingModeModel } from "../models/cutting_mode_model.slint";
 import { LibraryModel } from "../models/library_model.slint";
+import { ModeSwitch } from "mode_switch.slint";
+import { JobsChip, StillJobsModel } from "still_jobs.slint";
+import { KitPress } from "@pleochroma-kit/components/kit/press.slint";
 
 // One view-tab pill (Render / Solid / Diagram).
 component TabPill inherits Rectangle {
     in property <string> text;
     in property <bool> active;
-    // True while the guided walkthrough locks the tab (the Render tab, `view_tabs`): it
-    // dims, ignores clicks and its tooltip says why.
-    in property <bool> locked: false;
     // The guided lesson's outline around the tab a step points at.
     in property <bool> highlighted: false;
     // The tooltip (what the tab shows and its shortcut).
@@ -21,18 +21,14 @@ component TabPill inherits Rectangle {
 
     min-width: label.preferred-width + 20px;
     height: 26px;
-    opacity: root.locked ? 0.4 : 1.0;
     accessible-role: tab;
     accessible-label: root.text;
+    accessible-description: press.said;
+    accessible-action-default => { root.clicked(); }
     border-radius: Theme.radius-sm;
-    background: root.active ? Theme.accent-cyan-surface : (touch.has-hover && !root.locked ? Theme.bg-elevated : Theme.bg-input);
-    border-width: root.highlighted ? 2px : 1px;
-    border-color: (root.active || root.highlighted) ? Theme.accent-cyan : Theme.border-subtle;
-    touch := TouchArea {
-        enabled: !root.locked;
-        clicked => { root.clicked(); }
-    }
-    Tooltip { text: root.locked ? @markdown("\{GuideModel.locked-hint}") : @markdown("\{root.hint}"); }
+    background: root.active ? Theme.accent-cyan-surface : (press.has_hover ? Theme.bg-elevated : Theme.bg-input);
+    border-width: press.held || root.highlighted ? 2px : 1px;
+    border-color: press.held ? Theme.accent-cyan-hover : ((root.active || root.highlighted) ? Theme.accent-cyan : Theme.border-subtle);
     label := Text {
         text: root.text;
         font-size: 11px;
@@ -40,6 +36,11 @@ component TabPill inherits Rectangle {
         color: root.active ? Theme.accent-cyan : Theme.text-secondary;
         horizontal-alignment: center;
         vertical-alignment: center;
+    }
+    press := KitPress {
+        hint: root.hint;
+        takes_click: true;
+        pressed => { root.clicked(); }
     }
 }
 
@@ -50,7 +51,8 @@ component LightingCombo inherits Rectangle {
     border-radius: Theme.radius-sm;
     border-width: GuideModel.highlight-target == "lighting_combo" ? 2px : 0px;
     border-color: Theme.accent-cyan;
-    ComboBox {
+    list := ComboBox {
+        accessible-label: "Lighting";
         x: 2px;
         y: 2px;
         width: parent.width - 4px;
@@ -68,7 +70,6 @@ component ViewTabs inherits HorizontalLayout {
         text: "Render";
         hint: "Render: the stone traced on your CPU cores (Alt+1).";
         active: AppModel.view-tab == 0;
-        locked: !GuideModel.allows-view-tabs();
         // The view-mode steps outline all three tabs; the Live Render steps only this one.
         highlighted: GuideModel.highlight-target == "view_modes" || GuideModel.highlight-target == "live_render_tab";
         clicked => { AppModel.view-tab = 0; AppModel.view-tab-changed(0); }
@@ -107,21 +108,16 @@ component CutButton inherits Rectangle {
     accessible-role: button;
     accessible-label: "Cutting Mode";
     accessible-enabled: root.usable;
+    accessible-description: press.said;
     accessible-action-default => {
         if root.usable {
             CuttingModeModel.open-cutting-mode();
         }
     }
     border-radius: Theme.radius-sm;
-    background: touch.has-hover && root.usable ? Theme.bg-elevated : Theme.bg-input;
-    border-width: GuideModel.highlight-target == "cutting_mode_button" ? 2px : 1px;
-    border-color: GuideModel.highlight-target == "cutting_mode_button" ? Theme.accent-cyan : Theme.border-subtle;
-    touch := TouchArea {
-        enabled: root.usable;
-        mouse-cursor: root.usable ? pointer : default;
-        clicked => { CuttingModeModel.open-cutting-mode(); }
-    }
-    Tooltip { text: @markdown("\{root.hint}"); }
+    background: press.has_hover ? Theme.bg-elevated : Theme.bg-input;
+    border-width: press.held || GuideModel.highlight-target == "cutting_mode_button" ? 2px : 1px;
+    border-color: press.held ? Theme.accent-cyan-hover : (GuideModel.highlight-target == "cutting_mode_button" ? Theme.accent-cyan : Theme.border-subtle);
     label := Text {
         text: "Cut Mode";
         font-size: 11px;
@@ -130,37 +126,35 @@ component CutButton inherits Rectangle {
         horizontal-alignment: center;
         vertical-alignment: center;
     }
+    press := KitPress {
+        enabled: root.usable;
+        hint: root.hint;
+        reason: root.hint;
+        pressed => { CuttingModeModel.open-cutting-mode(); }
+    }
 }
 
-// Opens the design library screen (`library/library_screen.slint`), like File > Design Library
+// Opens the library screen (`library/library_screen.slint`), like File > Library...
 // (Alt+L). The screen itself says when this browser cannot keep a library.
 component LibraryButton inherits Rectangle {
     property <bool> usable: GuideModel.allows-file-ops();
-    property <string> hint: root.usable
-        ? "Design Library: the designs kept in this browser, with search, tags and import (Alt+L)."
-        : GuideModel.locked-hint;
 
     min-width: label.preferred-width + 20px;
     height: 26px;
     opacity: root.usable ? 1.0 : 0.4;
     accessible-role: button;
-    accessible-label: "Design Library";
+    accessible-label: "Library";
     accessible-enabled: root.usable;
+    accessible-description: press.said;
     accessible-action-default => {
         if root.usable {
             LibraryModel.open-library();
         }
     }
     border-radius: Theme.radius-sm;
-    background: touch.has-hover && root.usable ? Theme.bg-elevated : Theme.bg-input;
-    border-width: 1px;
-    border-color: Theme.border-subtle;
-    touch := TouchArea {
-        enabled: root.usable;
-        mouse-cursor: root.usable ? pointer : default;
-        clicked => { LibraryModel.open-library(); }
-    }
-    Tooltip { text: @markdown("\{root.hint}"); }
+    background: press.has_hover ? Theme.bg-elevated : Theme.bg-input;
+    border-width: press.held ? 2px : 1px;
+    border-color: press.held ? Theme.accent-cyan-hover : Theme.border-subtle;
     label := Text {
         text: "Library";
         font-size: 11px;
@@ -169,13 +163,19 @@ component LibraryButton inherits Rectangle {
         horizontal-alignment: center;
         vertical-alignment: center;
     }
+    press := KitPress {
+        enabled: root.usable;
+        hint: "Library: the designs kept in this browser, with search, tags and import (Alt+L).";
+        reason: GuideModel.locked-hint;
+        pressed => { LibraryModel.open-library(); }
+    }
 }
 
 // The logo tile.
 component Logo inherits Rectangle {
     width: 22px;
     height: 22px;
-    background: #1e3a8a;
+    background: Theme.brand-mark-bg;
     border-radius: 6px;
     border-width: 1px;
     border-color: Theme.accent-cyan;
@@ -189,13 +189,22 @@ component Logo inherits Rectangle {
     }
 }
 
-// The toolbar under the menu bar: logo and title, the material and lighting combos (the
-// settings the renderer uses) and the Render / Solid / Diagram view tabs. The File menu is
-// `app.slint`'s `MenuBar`, which must be a direct child of the Window.
+component RenderMaterialCombo inherits ComboBox {
+    accessible-label: "Render Material";
+    accessible-description: AppModel.material-description;
+    height: 28px;
+    model: AppModel.material-options;
+    current-index <=> AppModel.material-index;
+    selected(value) => { AppModel.material-changed(self.current-index, value); }
+}
+
+// The toolbar under the menu bar: logo, title and the Simple | Advanced pill, the material
+// and lighting combos (the settings the renderer uses) and the Render / Solid / Diagram view
+// tabs. The File menu is `app.slint`'s `MenuBar`, which must be a direct child of the Window.
 //
 // Wide (the default): one 40px row. `compact` (set by `app.slint` below 640px) stacks two
-// rows: logo, title and tabs on top, the two combos (sharing the width, labels dropped)
-// below. That keeps the minimum width at the tabs plus the logo, so a 360px view fits.
+// rows: logo, title, the Simple | Advanced pill and the tabs on top, the two combos
+// (sharing the width, labels dropped) below. The title elides when the top row is narrow.
 export component Header inherits Rectangle {
     in property <bool> compact: false;
 
@@ -223,8 +232,19 @@ export component Header inherits Rectangle {
             vertical-alignment: center;
         }
 
+        VerticalLayout {
+            alignment: center;
+            ModeSwitch {}
+        }
+
         // Filler: takes the slack, so the controls sit at the right edge.
         Rectangle { horizontal-stretch: 1; }
+
+        // The render jobs; hidden while no job waits, runs or is paused.
+        if StillJobsModel.chip-visible: VerticalLayout {
+            alignment: center;
+            JobsChip {}
+        }
 
         // The overall verdict on the open design; hidden until there is something to judge.
         if VerdictModel.level >= 0 && AppModel.has-design: VerticalLayout {
@@ -241,13 +261,9 @@ export component Header inherits Rectangle {
         }
         VerticalLayout {
             alignment: center;
-            ComboBox {
+            RenderMaterialCombo {
                 min-width: 90px;
                 preferred-width: 170px;
-                height: 28px;
-                model: AppModel.material-options;
-                current-index <=> AppModel.material-index;
-                selected(value) => { AppModel.material-changed(self.current-index); }
             }
         }
 
@@ -307,7 +323,15 @@ export component Header inherits Rectangle {
                 color: Theme.text-primary;
                 vertical-alignment: center;
             }
+            VerticalLayout {
+                alignment: center;
+                ModeSwitch {}
+            }
             Rectangle { horizontal-stretch: 1; }
+            if StillJobsModel.chip-visible: VerticalLayout {
+                alignment: center;
+                JobsChip {}
+            }
             if VerdictModel.level >= 0 && AppModel.has-design: VerticalLayout {
                 alignment: center;
                 VerdictBadge {}
@@ -319,13 +343,9 @@ export component Header inherits Rectangle {
         }
         HorizontalLayout {
             spacing: 6px;
-            ComboBox {
+            RenderMaterialCombo {
                 horizontal-stretch: 1;
                 min-width: 70px;
-                height: 28px;
-                model: AppModel.material-options;
-                current-index <=> AppModel.material-index;
-                selected(value) => { AppModel.material-changed(self.current-index); }
             }
             LightingCombo {
                 horizontal-stretch: 1;

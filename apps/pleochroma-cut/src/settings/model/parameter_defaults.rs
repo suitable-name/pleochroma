@@ -6,7 +6,9 @@
 //! `Default` impls of the settings structs.
 
 use super::{
-    app_settings::AppSettings, lighting_values::LightingValues, output_settings::OutputSettings,
+    app_settings::AppSettings,
+    lighting_values::{LightingValues, write_lighting_into},
+    output_settings::OutputSettings,
 };
 use pleochroma_cut_core::StoneRenderEffects;
 
@@ -24,13 +26,14 @@ pub enum ParameterTab {
 }
 
 impl ParameterTab {
-    /// The tab at Slint index `0`/`1`/`2`; anything else is the Stone tab.
+    /// The tab at Slint index `0`, `1` or `2`; `None` for any other number.
     #[must_use]
-    pub const fn from_index(index: i32) -> Self {
+    pub const fn from_index(index: i32) -> Option<Self> {
         match index {
-            1 => Self::Lighting,
-            2 => Self::RenderOutput,
-            _ => Self::Stone,
+            0 => Some(Self::Stone),
+            1 => Some(Self::Lighting),
+            2 => Some(Self::RenderOutput),
+            _ => None,
         }
     }
 
@@ -64,26 +67,26 @@ pub struct LegacyStoneDefaults {
 
 impl AppSettings {
     /// The app-level stone effects and width, when there is something to carry over: the
-    /// migration has not run yet ([`Self::migrated_stone_effects`] is `false`) and at least
+    /// migration has not run yet (`stone_flags.migrated_stone_effects` is `false`) and at least
     /// one legacy value is off its default. `None` otherwise.
     ///
     /// The caller applies them ONCE, as the starting values of the first design that is
-    /// opened with no `[render_effects]` table and no girdle diameter (an undoable
+    /// opened with no `[render_effects]` table and no girdle width (an undoable
     /// `Edit::SetRenderEffects` / `Edit::SetGirdleDiameterMm`), then calls
     /// [`Self::mark_stone_effects_migrated`]. The legacy fields stay in the file untouched and
     /// are not read for rendering.
     #[must_use]
     pub fn legacy_stone_defaults(&self) -> Option<LegacyStoneDefaults> {
-        if self.migrated_stone_effects {
+        if self.stone_flags.migrated_stone_effects {
             return None;
         }
         let effects = StoneRenderEffects::from_render_values(pleochroma_cut_core::RenderValues {
             inclusion_sigma_s: self.inclusion_sigma_s,
-            c_axis_override_enabled: self.c_axis_override_enabled,
+            c_axis_override_enabled: self.stone_flags.c_axis_override_enabled,
             c_axis_tilt_deg: self.c_axis_tilt_deg,
             c_axis_azimuth_deg: self.c_axis_azimuth_deg,
             c_axis_second_azimuth_deg: None,
-            girdle_frosted: self.girdle_frosted,
+            girdle_frosted: self.stone_flags.girdle_frosted,
             edge_rounding_radius: self.edge_rounding_radius,
         });
         let width = f64::from(self.stone_width_mm);
@@ -97,7 +100,7 @@ impl AppSettings {
     /// Records that the legacy stone values were consumed (or that there was nothing to
     /// carry over): [`Self::legacy_stone_defaults`] returns `None` from now on.
     pub const fn mark_stone_effects_migrated(&mut self) {
-        self.migrated_stone_effects = true;
+        self.stone_flags.migrated_stone_effects = true;
     }
 
     /// Resets the Render & Output tab to the built-in defaults: live quality, the local
@@ -117,8 +120,8 @@ impl AppSettings {
         self.live_compute_target = d.live_compute_target;
         self.local_compute_target = d.local_compute_target;
         self.tilt_video_compute_target = d.tilt_video_compute_target;
-        self.contribute_to_final_picture = d.contribute_to_final_picture;
-        self.denoise_enabled = d.denoise_enabled;
+        self.remote_flags.contribute_to_final_picture = d.remote_flags.contribute_to_final_picture;
+        self.lighting_flags.denoise_enabled = d.lighting_flags.denoise_enabled;
         self.preview_size = d.preview_size;
         self.thumbnail_renderer = d.thumbnail_renderer;
         self.thumbnail_backdrop = d.thumbnail_backdrop;
@@ -133,7 +136,7 @@ impl AppSettings {
     /// as designed (the Stone Pose, which sits on this tab). The camera pose is not lighting
     /// and is not touched. The caller sets the live Stone Pose to `StonePose::IDENTITY` too.
     pub fn reset_lighting_tab(&mut self) {
-        LightingValues::default().write_into(self);
+        write_lighting_into(&LightingValues::default(), self);
         self.stone_pose = [0.0, 0.0, 0.0];
     }
 }
@@ -159,12 +162,14 @@ pub fn reset_tab(settings: &mut AppSettings, tab: ParameterTab) -> Option<StoneR
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::settings::model::{SettingsFile, TiltVideoCompute};
+    use crate::settings::model::{
+        SettingsFile, TiltVideoCompute, lighting_values_from_app_settings,
+    };
 
     #[test]
     fn an_old_file_with_default_stone_values_has_nothing_to_migrate() {
         let parsed: SettingsFile = toml::from_str("[settings]\nexposure = 1.2\n").expect("parse");
-        assert!(!parsed.settings.migrated_stone_effects);
+        assert!(!parsed.settings.stone_flags.migrated_stone_effects);
         assert_eq!(parsed.settings.legacy_stone_defaults(), None);
     }
 
@@ -180,12 +185,12 @@ mod tests {
         parsed.settings.mark_stone_effects_migrated();
         assert_eq!(parsed.settings.legacy_stone_defaults(), None);
         // The legacy fields stay in the file untouched.
-        assert!(parsed.settings.girdle_frosted);
+        assert!(parsed.settings.stone_flags.girdle_frosted);
     }
 
     #[test]
     fn a_new_install_has_nothing_to_migrate() {
-        assert!(AppSettings::default().migrated_stone_effects);
+        assert!(AppSettings::default().stone_flags.migrated_stone_effects);
         assert_eq!(AppSettings::default().legacy_stone_defaults(), None);
     }
 
@@ -197,11 +202,14 @@ mod tests {
             toml::from_str("[settings]\ntarget_samples = 64\nexposure = 1.5\n").expect("parse");
         let s = parsed.settings;
         assert_eq!(s.target_samples, 64);
-        assert!(!s.design_panel_folded, "the panel starts expanded");
+        assert!(
+            !s.layout_flags.design_panel_folded,
+            "the panel starts expanded"
+        );
         assert_eq!(s.design_panel_tab, 0, "on the Tiers tab");
         assert_eq!(s.output, OutputSettings::default());
         assert!(
-            !s.migrated_stone_effects,
+            !s.stone_flags.migrated_stone_effects,
             "an old file still has values to offer"
         );
     }
@@ -210,10 +218,10 @@ mod tests {
     #[test]
     fn the_dock_state_and_the_output_defaults_survive_a_round_trip() {
         let mut settings = AppSettings {
-            design_panel_folded: true,
             design_panel_tab: 2,
             ..AppSettings::default()
         };
+        settings.layout_flags.design_panel_folded = true;
         settings.output.still.sample_exponent = 12;
         settings.output.still.bounces = 64;
         settings.output.tilt_video.filename_template = "mine_{design}".to_string();
@@ -221,25 +229,26 @@ mod tests {
             settings,
             ..SettingsFile::default()
         };
-        let text = toml::to_string_pretty(&file).expect("serialises");
+        let text = toml::to_string_pretty(&file).expect("serializes");
         let back: SettingsFile = toml::from_str(&text).expect("parses");
-        assert!(back.settings.design_panel_folded);
+        assert!(back.settings.layout_flags.design_panel_folded);
         assert_eq!(back.settings.design_panel_tab, 2);
         assert_eq!(back.settings.output, file.settings.output);
-        assert!(back.settings.migrated_stone_effects);
+        assert!(back.settings.stone_flags.migrated_stone_effects);
     }
 
     #[test]
-    fn the_tab_indices_round_trip_and_anything_else_is_the_stone_tab() {
+    fn the_tab_indices_round_trip_and_anything_else_is_no_tab() {
         for tab in [
             ParameterTab::Stone,
             ParameterTab::Lighting,
             ParameterTab::RenderOutput,
         ] {
-            assert_eq!(ParameterTab::from_index(tab.index()), tab);
+            assert_eq!(ParameterTab::from_index(tab.index()), Some(tab));
         }
-        assert_eq!(ParameterTab::from_index(-1), ParameterTab::Stone);
-        assert_eq!(ParameterTab::from_index(3), ParameterTab::Stone);
+        for index in [-1, 3, i32::MIN, i32::MAX] {
+            assert_eq!(ParameterTab::from_index(index), None, "{index}");
+        }
     }
 
     /// The Stone tab's "defaults" are the `Default` of the design's effects, and they are the
@@ -252,11 +261,11 @@ mod tests {
         assert!(
             StoneRenderEffects::from_render_values(pleochroma_cut_core::RenderValues {
                 inclusion_sigma_s: d.inclusion_sigma_s,
-                c_axis_override_enabled: d.c_axis_override_enabled,
+                c_axis_override_enabled: d.stone_flags.c_axis_override_enabled,
                 c_axis_tilt_deg: d.c_axis_tilt_deg,
                 c_axis_azimuth_deg: d.c_axis_azimuth_deg,
                 c_axis_second_azimuth_deg: None,
-                girdle_frosted: d.girdle_frosted,
+                girdle_frosted: d.stone_flags.girdle_frosted,
                 edge_rounding_radius: d.edge_rounding_radius,
             })
             .is_default()
@@ -267,11 +276,11 @@ mod tests {
     fn resetting_the_stone_tab_hands_back_the_default_effects_and_changes_no_setting() {
         let mut s = AppSettings {
             inclusion_sigma_s: 0.5,
-            girdle_frosted: true,
             stone_width_mm: 9.0,
             exposure: 2.0,
             ..AppSettings::default()
         };
+        s.stone_flags.girdle_frosted = true;
         let before = s.clone();
         assert_eq!(
             reset_tab(&mut s, ParameterTab::Stone),
@@ -297,8 +306,8 @@ mod tests {
         s.live_compute_target = LiveComputeTarget::LocalOnly;
         s.local_compute_target = LocalComputeTarget::Cpu;
         s.tilt_video_compute_target = TiltVideoCompute::Local;
-        s.contribute_to_final_picture = !s.contribute_to_final_picture;
-        s.denoise_enabled = !s.denoise_enabled;
+        s.remote_flags.contribute_to_final_picture = !s.remote_flags.contribute_to_final_picture;
+        s.lighting_flags.denoise_enabled = !s.lighting_flags.denoise_enabled;
         s.preview_size = 96;
         s.preview_spp = 32;
         s.export_filename_template = "mine".to_string();
@@ -335,17 +344,17 @@ mod tests {
             surface_glare: 0.5,
             backdrop: Backdrop::White,
             head_shadow_deg: 0.0,
-            stone_shadow: true,
             tray_reflection: 0.5,
             env_map_path: "C:/env/a.hdr".to_string(),
             camera_yaw: 0.9,
             target_samples: 8,
             ..AppSettings::default()
         };
+        s.lighting_flags.stone_shadow = true;
 
         assert!(reset_tab(&mut s, ParameterTab::Lighting).is_none());
         assert_eq!(
-            LightingValues::from_app_settings(&s),
+            lighting_values_from_app_settings(&s),
             LightingValues::default()
         );
         assert_eq!(s.env_map_path, "", "the HDR map is dropped");

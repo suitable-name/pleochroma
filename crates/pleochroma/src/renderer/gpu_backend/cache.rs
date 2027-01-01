@@ -32,13 +32,14 @@ use std::{
 use glam::Vec3;
 
 use crate::{
-    optics::raytracer::pixel_rotations,
+    optics::raytracer::{FieldSolveFailures, FrameSolveReport, pixel_rotations},
     renderer::{
         adaptive::LiveTiles,
         path_cache::{
             PathCacheFrame, Placement, TileCache, placement::MemoryBudget, shade::RESIDUAL_FLOOR,
         },
     },
+    share_out::{share_out, start_helper},
 };
 
 /// Slab budget of the video-memory tier: 256 MiB, within the storage-binding limit that desktop
@@ -105,6 +106,9 @@ pub struct MemoryHints {
     pub vram_free: Option<u64>,
     /// Available physical RAM in bytes.
     pub ram_available: Option<u64>,
+    /// Whether the GPU takes its video memory from system RAM (an integrated GPU or a software
+    /// adapter): both copies of a video-memory cache then come out of one pool.
+    pub shared_memory: bool,
 }
 
 /// The [`MemoryBudget`] of a render of `width` x `height` pixels on this GPU.
@@ -120,6 +124,7 @@ pub fn memory_budget(hints: MemoryHints, width: u32, height: u32) -> MemoryBudge
             .saturating_mul(VRAM_RESERVED_PER_PIXEL)
             .saturating_add(VRAM_RESERVED_FIXED_BYTES),
         ram_available: hints.ram_available,
+        shared_memory: hints.shared_memory,
     }
 }
 
@@ -167,6 +172,19 @@ pub fn plan_span(
         tile_count,
         bytes,
     }
+}
+
+/// The cancel flag was set while a slab was being planned ([`GpuPathCache::slab_until`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SlabCancelled;
+
+/// Why a walk over the slabs of a pass ended early ([`GpuPathCache::next_slab_with`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SlabWalkError {
+    /// The cancel flag was set.
+    Cancelled,
+    /// A slab of the plan could not be prepared (a missing tile, a tile offset beyond 32 bits).
+    PrepareFailed,
 }
 
 /// The slabs planned so far.
@@ -350,28 +368,70 @@ impl<'f, 's, 'a> GpuPathCache<'f, 's, 'a> {
     /// ([`Self::unbuildable_from`]).
     #[must_use]
     pub fn slab(&self, index: usize) -> Option<SlabSpan> {
+        self.slab_until(index, None).ok().flatten()
+    }
+
+    /// [`Self::slab`] that stops building tiles once `cancel` is set: a cancelled pass
+    /// does not finish a whole slab of phase A under the plan lock.
+    ///
+    /// `Err` leaves the plan as it was (the span being planned is dropped; the tiles already
+    /// built stay in the frame and serve the next pass).
+    ///
+    /// # Errors
+    ///
+    /// [`SlabCancelled`] when `cancel` was set before the span of the slab was complete.
+    pub fn slab_until(
+        &self,
+        index: usize,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Option<SlabSpan>, SlabCancelled> {
+        self.slab_until_probed(index, &mut || {
+            cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
+        })
+    }
+
+    /// [`Self::slab_until`] with the cancel question as a closure, asked once per tile before the
+    /// tile is built. The seam lets a test cancel in the middle of a span.
+    ///
+    /// # Errors
+    ///
+    /// [`SlabCancelled`] when `cancelled` answered `true` before the span of the slab was
+    /// complete.
+    pub(super) fn slab_until_probed(
+        &self,
+        index: usize,
+        cancelled: &mut dyn FnMut() -> bool,
+    ) -> Result<Option<SlabSpan>, SlabCancelled> {
         let total = u32::try_from(self.frame.tile_count()).unwrap_or(u32::MAX);
         let mut plan = self.lock_plan();
         while plan.spans.len() <= index {
             if plan.planned_tiles >= total {
-                return None;
+                return Ok(None);
             }
             let first = plan.planned_tiles;
+            let mut stopped = false;
             // A tile the frame refuses ends the span: it cannot be shaded by the cache at all.
             let sizes = (first..total).map_while(|tile| {
+                if cancelled() {
+                    stopped = true;
+                    return None;
+                }
                 self.frame
                     .tile(tile)
                     .map(|cache| u64::try_from(cache.byte_len()).unwrap_or(u64::MAX))
             });
             let span = plan_span(first, sizes, self.slab_budget_bytes);
+            if stopped {
+                return Err(SlabCancelled);
+            }
             if span.tile_count == 0 {
                 plan.unbuildable_from = Some(first);
-                return None;
+                return Ok(None);
             }
             plan.planned_tiles = span.end_tile();
             plan.spans.push(span);
         }
-        plan.spans.get(index).copied()
+        Ok(plan.spans.get(index).copied())
     }
 
     /// Prepares slab `index` for a pass over `live`: its tiles, their offsets, and the live pixels
@@ -443,12 +503,66 @@ impl<'f, 's, 'a> GpuPathCache<'f, 's, 'a> {
         found
     }
 
+    /// The next slab at or after `*index` that has cached live pixels, with `*index` moved past
+    /// it, or `None` when the live tiles end first. The live pixels of the slabs on the way that
+    /// the cache does not cover go to `rest`. `prepare` prepares slab `i` (a pass passes
+    /// [`Self::prepare_slab`] over its live tiles).
+    ///
+    /// A slab the plan holds that `prepare` cannot prepare is a failure
+    /// ([`SlabWalkError::PrepareFailed`]), never the end of the walk: ending there would
+    /// leave the live pixels of that and every later slab without samples.
+    ///
+    /// # Errors
+    ///
+    /// [`SlabWalkError::Cancelled`] when `cancel` is set before a slab is planned or built, and
+    /// [`SlabWalkError::PrepareFailed`] as above.
+    pub fn next_slab_with(
+        &self,
+        (live, last_live): (&LiveTiles, u32),
+        cancel: Option<&AtomicBool>,
+        (index, rest): (&mut usize, &mut Vec<u32>),
+        prepare: impl Fn(usize) -> Option<HostSlab<'f>>,
+    ) -> Result<Option<HostSlab<'f>>, SlabWalkError> {
+        loop {
+            if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                return Err(SlabWalkError::Cancelled);
+            }
+            let Some(span) = self
+                .slab_until(*index, cancel)
+                .map_err(|SlabCancelled| SlabWalkError::Cancelled)?
+            else {
+                // Tiles the frame cannot build (its byte budget is spent) have no slab: the path
+                // tracer shades their live pixels.
+                if let Some(unbuildable) = self.unbuildable_from().filter(|&tile| tile <= last_live)
+                {
+                    for &tile in live.indices().iter().filter(|&&tile| tile >= unbuildable) {
+                        let (x0, y0, x1, y1) = live.tile_rect(tile);
+                        for y in y0..y1 {
+                            rest.extend((x0..x1).map(|x| y * live.width() + x));
+                        }
+                    }
+                }
+                return Ok(None);
+            };
+            if span.first_tile > last_live {
+                return Ok(None);
+            }
+            let mut host = prepare(*index).ok_or(SlabWalkError::PrepareFailed)?;
+            *index += 1;
+            rest.append(&mut host.rest);
+            if !host.pixels.is_empty() {
+                return Ok(Some(host));
+            }
+        }
+    }
+
     /// Runs `body` while worker threads build the tiles up to `last_tile` that the plan has not
     /// reached yet, in ascending order: phase A ahead of the pass, overlapping the GPU's phase B of
     /// the slabs before them. The workers stop when `body` returns.
     ///
     /// With every tile up to `last_tile` already planned (every pass after the first), no thread
-    /// starts. Once `cancel` is set, the workers start no further tile and none starts at all.
+    /// starts. Once `cancel` is set, the workers start no further tile and none starts at all. A
+    /// helper the system refuses costs only the head start.
     pub fn with_prefetch<R>(
         &self,
         last_tile: u32,
@@ -468,7 +582,7 @@ impl<'f, 's, 'a> GpuPathCache<'f, 's, 'a> {
         let frame: &PathCacheFrame<'s, 'a> = self.frame;
         std::thread::scope(|scope| {
             for _ in 0..workers {
-                scope.spawn(|| {
+                let helper = start_helper(scope, || {
                     while !stop.load(Ordering::Relaxed) && !cancel.load(Ordering::Relaxed) {
                         let tile = next.fetch_add(1, Ordering::Relaxed);
                         if tile > last_tile {
@@ -478,6 +592,9 @@ impl<'f, 's, 'a> GpuPathCache<'f, 's, 'a> {
                         let _ = frame.tile(tile);
                     }
                 });
+                if helper.is_err() {
+                    break;
+                }
             }
             let result = body();
             stop.store(true, Ordering::Relaxed);
@@ -485,7 +602,9 @@ impl<'f, 's, 'a> GpuPathCache<'f, 's, 'a> {
         })
     }
 
-    /// The host completion of the samples phase B reported for `slab`.
+    /// The host completion of the samples phase B reported for `slab`, under `shader`: the
+    /// frame's `current_shader` for the scene being rendered, never the lighting the frame was
+    /// built under.
     ///
     /// It is the fallback of the GPU completion, for a renderer that cannot run
     /// `shaders/path_cache/complete.wgsl` or a cache built [`Self::with_cpu_completion`].
@@ -494,49 +613,90 @@ impl<'f, 's, 'a> GpuPathCache<'f, 's, 'a> {
     /// result does not depend on that order. Returns `(virtual pixel, sample index, XYZ)` in
     /// sorted order, computed on all available threads. An entry whose virtual pixel is not a
     /// pixel of `slab` is a corrupt record and is dropped: the result holds only entries a caller
-    /// may index `slab.pixels` with.
+    /// may index `slab.pixels` with. What the completions lost to failed field solves is
+    /// recorded in the frame's report (`take_solve_report`).
     #[must_use]
     pub fn complete_residuals(
         &self,
+        shader: &crate::renderer::path_cache::Shader<'_, '_>,
         slab: &HostSlab<'_>,
         width: u32,
         fired: &mut Vec<[u32; 4]>,
+    ) -> Vec<(usize, u32, Vec3)> {
+        let mut lost = FrameSolveReport::default();
+        let results = self.complete_residuals_reported(shader, slab, width, fired, &mut lost);
+        self.frame.record_solve_report(lost);
+        results
+    }
+
+    /// [`Self::complete_residuals`] merging the losses into `lost`, by frame pixel, instead of
+    /// the frame's report: for a pass that may still be discarded.
+    pub(in crate::renderer) fn complete_residuals_reported(
+        &self,
+        shader: &crate::renderer::path_cache::Shader<'_, '_>,
+        slab: &HostSlab<'_>,
+        width: u32,
+        fired: &mut Vec<[u32; 4]>,
+        lost: &mut FrameSolveReport,
+    ) -> Vec<(usize, u32, Vec3)> {
+        Self::complete_residuals_with(slab, width, fired, lost, |xy, sample, rot| {
+            self.frame
+                .complete_residual_counted(shader, xy, sample, rot)
+        })
+    }
+
+    fn complete_residuals_with(
+        slab: &HostSlab<'_>,
+        width: u32,
+        fired: &mut Vec<[u32; 4]>,
+        lost: &mut FrameSolveReport,
+        complete: impl Fn(
+            (u32, u32),
+            (u32, usize),
+            &crate::optics::raytracer::PixelRotations,
+        ) -> (Vec3, FieldSolveFailures)
+        + Sync,
     ) -> Vec<(usize, u32, Vec3)> {
         fired.sort_unstable();
         fired.dedup();
         if fired.is_empty() {
             return Vec::new();
         }
-        let frame: &PathCacheFrame<'s, 'a> = self.frame;
         let threads = std::thread::available_parallelism()
             .map_or(1, std::num::NonZero::get)
             .min(fired.len());
         let per_thread = fired.len().div_ceil(threads);
-        let one = |entry: &[u32; 4]| -> Option<(usize, u32, Vec3)> {
+        let one = |entry: &[u32; 4]| {
             let virtual_pixel = entry[0] as usize;
             let pixel = *slab.pixels.get(virtual_pixel)?;
             let rot = pixel_rotations(pixel);
-            let value = frame.complete_residual(
+            let (value, failed) = complete(
                 (pixel % width, pixel / width),
                 (entry[1], entry[2] as usize),
                 &rot,
             );
-            Some((virtual_pixel, entry[1], value))
+            Some(((virtual_pixel, entry[1], value), (pixel, failed)))
         };
+        // A test's injected solve failure holds on the threads that complete for it.
+        #[cfg(test)]
+        let injected = crate::optics::raytracer::refraction::InjectedFieldSolveFailure::current();
+        // A panic of one part reaches the caller, so no samples of the image are silently lost.
+        let parts = share_out(
+            fired.chunks(per_thread).collect(),
+            |part: &[[u32; 4]]| {
+                #[cfg(test)]
+                let _injected =
+                    crate::optics::raytracer::refraction::InjectedFieldSolveFailure::inherit(
+                        injected,
+                    );
+                part.iter().filter_map(one).collect::<Vec<_>>()
+            },
+        );
         let mut results = Vec::with_capacity(fired.len());
-        std::thread::scope(|scope| {
-            let handles: Vec<_> = fired
-                .chunks(per_thread)
-                .map(|part| scope.spawn(move || part.iter().filter_map(one).collect::<Vec<_>>()))
-                .collect();
-            for handle in handles {
-                match handle.join() {
-                    Ok(part) => results.extend(part),
-                    // A panicked worker must not silently drop samples of the image.
-                    Err(payload) => std::panic::resume_unwind(payload),
-                }
-            }
-        });
+        for (result, (pixel, failed)) in parts.into_iter().flatten() {
+            lost.record(pixel, failed);
+            results.push(result);
+        }
         results
     }
 }

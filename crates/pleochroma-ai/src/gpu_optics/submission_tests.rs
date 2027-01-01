@@ -87,3 +87,30 @@ fn fake_service_admission_keeps_bounded_backpressure_and_request_ownership() {
     let mut disconnected = Some(3);
     assert_eq!(try_admit(&send, &mut disconnected), Err(mpsc::SendError(3)));
 }
+
+#[test]
+fn scoped_optical_cancellation_isolated_and_does_not_hide_delivered_device_failure() {
+    let scope = Arc::new(AtomicBool::new(false));
+    let (mut abandoned, sender, _) = ticket();
+    let (mut healthy, reply, _) = ticket();
+    abandoned.set_scope(&scope);
+    assert!(!abandoned.poll());
+    scope.store(true, Ordering::Relaxed);
+    assert!(abandoned.poll());
+    assert!(abandoned.poll());
+    assert!(matches!(abandoned.complete(), Err(OpticalError::Cancelled)));
+    drop(sender);
+
+    reply.send(Ok(ScoredOptics::no_geometry())).unwrap();
+    assert!(healthy.poll());
+    assert!(!healthy.complete().unwrap().has_poses());
+
+    let (mut failed, reply, _) = ticket();
+    failed.set_scope(&scope);
+    reply
+        .send(Err(OpticalError::Runtime("injected driver loss".into())))
+        .unwrap();
+    assert!(
+        matches!(failed.complete(), Err(OpticalError::Runtime(reason)) if reason == "injected driver loss")
+    );
+}

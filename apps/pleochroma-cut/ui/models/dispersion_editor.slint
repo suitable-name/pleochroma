@@ -49,10 +49,27 @@ export global DispersionEditorModel {
     in property <int> prefill_kind: 2;
     in property <[string]> prefill_texts: [];
 
+    // ---- the shared labels ----
+    // The model combo's entries, set once by Rust.
+    in property <[string]> kind_labels;
+    // The equation the coefficients of a model kind (combo index) belong to.
+    pure callback formula(int) -> string;
+
     // ---- the save hand-off ----
     // The dialog writes the model JSON here ("" for the Simple mode) right before it calls
     // `ViewportModel.save_custom_material`; Rust reads and clears it in that handler.
     in-out property <string> save_json: "";
+
+    // ---- what the model lists keep ----
+    // The model list of a typed curve (0 the main one, 1 and 2 the per-axis ones) picked a kind (list index);
+    // the third argument are the six texts of its fields at the pick. Answers the six texts to show now: each
+    // kind keeps its own while the dialog is open, and the kind that is shown already answers the same texts.
+    callback switch_kind(int, int, [string]) -> [string];
+    // The fields of a typed curve were filled from somewhere else (the dialog opened, a seed, an undo) and
+    // belong to this kind (list index) now: what the curve's other kinds kept goes.
+    callback curve_refilled(int, int);
+    // Whether texts typed earlier may be shown again: the texts, the plain numbers they were left with, the numbers now.
+    pure callback texts_still_fit([string], [float], [float]) -> bool;
 
     // ---- pure helpers, answered by Rust ----
     // The live view for a model kind (combo index) and the six field texts.

@@ -12,8 +12,8 @@ PLEOCHROMA_VIDEOS_DEBUG=1 cargo tutorial-videos -- <part of the tutorial id>
 PowerShell: `$env:PLEOCHROMA_VIDEOS_DEBUG = "1"; cargo tutorial-videos -- welcome`.
 
 - Arguments after `--` that do not start with `-` pick tutorials by id substring (`welcome`
-  runs `welcome-tour`). Pick one video; the debug folder of every tutorial that runs is rewritten.
-- `UIPROBE_JOBS=serial` runs the tutorials one after another (easier to read in the console).
+  runs `welcome-tour`). Each selected tutorial gets its own debug folder.
+- `UIPROBE_JOBS=serial` runs the tutorials one after another (the default; `auto` or a number runs workers side by side, which starves the path-traced steps' cores and waits).
 - `PLEOCHROMA_VIDEOS_OUT` moves the output folder; `PLEOCHROMA_HARNESS_LIBRARY` picks the library
   as in a video run. Debug runs need no ffmpeg.
 
@@ -22,20 +22,52 @@ plain input driver (`debug_driver.rs`) gives the app the same pointer and key ev
 mock time as the recorder (holds are pumped in 33 ms steps, a glide ends in one hover move, a click
 is a rest, a press and release, then the ripple's time); the screenshots in the debug folder are
 the only pictures taken. Only the reading holds are shortened (150 ms per caption cue); every
-other hold and every wait is as in a video run, so a step behaves as it does when filmed. Captions,
-chapters and key badges do not exist in a debug run.
+other hold and every wait is as in a video run, so a step behaves as it does when filmed. The
+privacy check runs before and after each action, as it does in a video. Captions, chapters and key
+badges do not exist in a debug run.
+
+## Verify exact tutorials
+
+```text
+cargo test -p pleochroma-cut --features ui-harness --profile quick-release --test tutorial_videos -- --verify video:welcome-tour
+```
+
+Name every tutorial by its full `video:<id>`. Verification runs the real tutorial routes
+one at a time with the local fixture library and the debug driver. A missing, skipped or
+failed step fails the run. The report and debug artifacts go into a new directory under
+`target/capture-verification/tutorial-videos/`. Verification leaves recording, numbering,
+and playlists to ordinary runs.
 
 ## What is in the folder
 
-`<out>/debug/<tutorial-id>/` (default `<out>` is `videos/`), cleared at the start of the run:
+The console prints `debug/<tutorial-id>-<run-id>/` relative to the output folder. The default
+output folder is `videos/`.
+
+The newest three runs of a tutorial are kept, here and under `failures/`; older ones are removed
+when a new run starts. A folder you put a file of your own into stays.
+
+- `owned-files.txt` lists the artifacts created in this folder.
 
 - `steps.md` and `steps.json`: the same log. Header (video, window size and scale, library kind
   without a path, start time, total time, result, the finding text), then one section per step,
-  plus a "Setup before the first step" section and a tail after the last step.
+  plus a "Setup before the first step" section and a tail after the last step. Both are written
+  once, atomically, when the run ends. While it runs, `steps.journal.jsonl` gets one JSON line per
+  finished step (append only); a run that stops without ending leaves that journal as its log.
 - `NN-before-<window>.png`, `NN-after-<window>.png`: step `NN` before its route acted and after it
-  finished, for `main` and every open secondary window: `help`, `rough-planner`, `rough-color`
-  (the Rough Color wizard), `compare`, `locate`, `rig`, `color-pattern`. At most 1920 px wide
-  (logical size).
+  finished, for `main` and every open secondary window:
+  - `help` (Help)
+  - `rough-planner` (Rough Planner)
+  - `rough-color` (Rough Color wizard)
+  - `compare` (Compare)
+  - `locate` (Locate Inclusion)
+  - `rig` (Camera Rig)
+  - `color-pattern` (Color Pattern)
+  - `material-reference` (Material Reference)
+  - `paths` (Paths)
+
+  The pictures are at most 1920 px wide (logical size).
+- `NN-details-main.png`: a popup that no table lists, photographed by its route while it was open
+  (Editor Details).
 - `NN-during-<window>.png` (and `NN-during2-...`, up to `during4`): what a dialog, popup, overlay
   or secondary window looked like right before the step's route closed it, so a dialog that is
   opened and closed inside one step is still on a picture (see "During pictures"). `00-during-...`
@@ -45,7 +77,8 @@ chapters and key badges do not exist in a debug run.
 A step section lists: time, the guide state before and after (open, step n/total, done, title,
 waiting text, highlight target), the image names, and the events in order:
 
-- `route:` the route taken (an authored script, a `perform` recipe, a driven event, a command).
+- `route:` the route taken (an authored script, a `perform` recipe, the shared route of an
+  event, a command).
 - `C1 click ...`, `H1 move ...`, `W1 wheel ...`: pointer actions with the window, the point (logical
   pixels of that window), the control the route looked for (`target ... at [x, y, w x h]`) and the
   smallest elements under the point (`under the point`). `keys ...` and `typed ...` are key
@@ -61,12 +94,46 @@ where the cursor stood when the step began.
 ## During pictures
 
 The before and after pictures miss anything a step opens and closes again. `debug_overlays.rs`
-lists what counts as "up": the main window's dialogs and overlays (Command Palette, Shortcuts,
-Preferences, Cutting Mode, Glossary, Render Jobs, Angle Sweep, Edit as Text, New Design, Gear
-Remap, Anchor Explainer, Retarget, Material Editor, Performance Graph, Metadata Editor, the two
-batch dialogs) and every secondary window (Help, Rough Planner, Rough Color wizard, Compare,
-Locate, Camera Rig, Color Pattern). The tutorial browser and the verdict reasons popup have no
-entry (the first is part of every setup, the second has no open flag).
+lists what counts as "up": the main window's dialogs and overlays
+
+- Command Palette
+- Shortcuts
+- Preferences
+- Cutting Mode
+- Glossary
+- Render Jobs
+- Angle Sweep
+- Edit as Text
+- New Design
+- Gear Remap
+- Anchor Explainer
+- Retarget
+- Material Editor
+- Tilt Performance
+- Metadata Editor
+- Preview Batch
+- Tilt Batch
+- Export Dialog
+- Edit Render Job
+- Copy Render Job
+- Baseline Table
+- RI Chart
+- RI Ranges Batch
+- Design Paths
+- Design Sheet
+- Import Designs
+- Remote Coordinator
+- Unsaved Changes
+- Write Confirm
+- Restore at Start
+- Render Again
+- RI Export
+- Use the Coordinator
+- Close
+
+and every open secondary window (the list under "What is in the folder"). The tutorial browser,
+the verdict reasons popup and Editor Details have no entry (the first is part of every setup, the
+second has no open flag, the third is photographed by its route).
 
 While anything is up, debug mode photographs every open window before each click, wheel turn, key
 chord and typed text, and after each hold of 100 ms or more, and keeps only the latest set in

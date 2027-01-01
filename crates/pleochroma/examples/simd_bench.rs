@@ -4,9 +4,10 @@
 //! times, the detected SIMD dispatch level, and two CHECKSUMS that must never change
 //! unless a numerical change is deliberate and re-baselined:
 //!
-//! - tracer: [`TRACER_CHECKSUM`] -- checksum for a fixed ray set through Tourmaline (uniaxial),
-//!   sensitive to any physics change in `optics::raytracer`/`simd`; re-baseline deliberately,
-//!   never silently
+//! - tracer: `rays::TRACER_CHECKSUM` -- checksum for a fixed ray set through Tourmaline
+//!   (uniaxial), sensitive to any physics change in `optics::raytracer`/`simd`; re-baseline
+//!   deliberately, never silently. The test step computes the same checksum over a shorter
+//!   ray set (`tests/simd_bench_rays.rs`).
 //! - solver mast checksum: [`SOLVER_CHECKSUM`]; it changes only with a deliberate solver
 //!   numerics change
 //!
@@ -22,78 +23,46 @@
 //! cargo run --profile probe -p pleochroma --example simd_bench
 //! ```
 
-use glam::Vec3;
-use pleochroma::{
-    geometry::cuts::StandardGemCuts,
-    optics::{
-        materials::GemMaterial,
-        raytracer::{
-            LightingPreset, Ray, build_plane_soa, hash_u32, trace_spectral_ray_with_finish_soa,
-        },
-    },
-};
 use std::time::Instant;
 
-/// The pinned tracer checksum of the fixed ray set.
-const TRACER_CHECKSUM: Vec3 = Vec3::new(17811.94, 20155.729, 17381.953);
+use pleochroma_example_support::simd_bench_rays as rays;
+
+use glam::Vec3;
 
 /// The pinned solver mast checksum.
 const SOLVER_CHECKSUM: f64 = 154.252_885_863;
 
-/// Relative tolerance of the tracer comparison: the pinned digits were written with five to
-/// seven significant figures.
-const TRACER_TOLERANCE: f32 = 1e-6;
-
 /// Whether the tracer checksum matches the pinned one to the digits written down.
 fn tracer_matches(checksum: Vec3) -> bool {
-    checksum
-        .to_array()
-        .into_iter()
-        .zip(TRACER_CHECKSUM.to_array())
-        .all(|(got, want)| (got - want).abs() <= TRACER_TOLERANCE * want.abs())
+    rays::checksum_matches(checksum, rays::TRACER_CHECKSUM, rays::TRACER_TOLERANCE)
+}
+
+/// What a run measured.
+struct Measured {
+    /// The tracer checksum of the fixed ray set.
+    tracer: Vec3,
+    /// The solver's mast checksum; `None` when its design is not in the library.
+    solver: Option<f64>,
 }
 
 fn main() {
-    let rebaseline = std::env::args().any(|arg| arg == "--rebaseline");
-    println!("simd level: {:?}", pleochroma::simd::simd_level());
+    std::process::exit(run_main(std::env::args().skip(1), measure));
+}
 
+/// The program entry: `measure`s both hot paths, compares the checksums and returns the exit
+/// status.
+fn run_main(args: impl IntoIterator<Item = String>, measure: impl FnOnce() -> Measured) -> i32 {
+    let rebaseline = args.into_iter().any(|arg| arg == "--rebaseline");
+    println!("simd level: {:?}", pleochroma::simd::simd_level());
+    verdict(rebaseline, &measure())
+}
+
+/// Runs and times both benchmarks.
+fn measure() -> Measured {
     // ---- Tracer benchmark: fixed ray set, real material, deep bounces. ----
-    let planes = StandardGemCuts::standard_round_brilliant();
-    // Bare built-in on purpose (scale 1.0, no `material_for_stone`): a fixed material for a
-    // checksum that pins the numerics, not the render's color scale.
-    let material = GemMaterial::by_name("Tourmaline").expect("built-in material");
-    let lighting = LightingPreset::RingLights.studio(1.0, 0.85, 0.95);
-    // The `PlanesSoA32` arena is built once and reused for all 60,000 samples, the case
-    // `build_plane_soa` is meant for. The output is bit-identical to rebuilding per sample,
-    // so the pinned checksum above holds either way.
-    let plane_soa = build_plane_soa(&planes);
-    let samples = 60_000u32;
+    let samples = rays::TRACER_SAMPLES;
     let start = Instant::now();
-    let mut checksum = Vec3::ZERO;
-    for s in 0..samples {
-        let jitter = (hash_u32(s) as f32) / 4_294_967_295.0;
-        let ray = Ray {
-            origin: Vec3::new(0.0, 2.5, 0.0),
-            dir: Vec3::new(
-                0.30f32.mul_add(jitter, -0.15),
-                -1.0,
-                0.25f32.mul_add(jitter, 0.05),
-            )
-            .normalize(),
-        };
-        checksum += trace_spectral_ray_with_finish_soa(
-            ray,
-            &planes,
-            &plane_soa,
-            &[],
-            &material,
-            24,
-            lighting,
-            s,
-            (hash_u32(s.wrapping_mul(7919)) as f32) / 4_294_967_295.0,
-            None,
-        );
-    }
+    let checksum = rays::tracer_checksum(samples);
     let tracer_elapsed = start.elapsed();
     println!(
         "tracer: {samples} samples in {tracer_elapsed:.2?} ({:.1} ns/sample), checksum {checksum:?}",
@@ -105,14 +74,10 @@ fn main() {
         println!(
             "solver: skipped (its design, Round Trichecker-12, comes from the design library)"
         );
-        if !rebaseline && !tracer_matches(checksum) {
-            eprintln!(
-                "simd_bench: CHECKSUM MISMATCH (tracer CHANGED): expected tracer {TRACER_CHECKSUM:?}. \
-                 A numerical change that is deliberate is re-baselined with --rebaseline."
-            );
-            std::process::exit(1);
-        }
-        return;
+        return Measured {
+            tracer: checksum,
+            solver: None,
+        };
     };
     let schedule = pleochroma_formats::asc::parse_asc(&bench).expect("bench schedule parses");
     let mut tiers = pleochroma::geometry::meet_solver::meet_tier_inputs_from_asc(&schedule);
@@ -135,23 +100,45 @@ fn main() {
         solver_elapsed.as_secs_f64() * 1000.0 / f64::from(solves)
     );
 
+    Measured {
+        tracer: checksum,
+        solver: Some(mast_sum),
+    }
+}
+
+/// Compares what was measured with the pins, or prints the new pins of a `--rebaseline` run.
+/// Returns the exit status.
+fn verdict(rebaseline: bool, measured: &Measured) -> i32 {
+    let checksum = measured.tracer;
     let tracer_ok = tracer_matches(checksum);
-    let solver_ok = (mast_sum - SOLVER_CHECKSUM).abs() <= 1e-8 * SOLVER_CHECKSUM;
+    let solver_ok = measured
+        .solver
+        .map(|sum| (sum - SOLVER_CHECKSUM).abs() <= 1e-8 * SOLVER_CHECKSUM);
+    let matches: Vec<bool> = std::iter::once(tracer_ok).chain(solver_ok).collect();
+    let code = rays::exit_code_for(rebaseline, &matches);
     if rebaseline {
+        let solver = measured
+            .solver
+            .map_or_else(String::new, |sum| format!(", SOLVER_CHECKSUM = {sum:.9}"));
         println!(
-            "re-baseline: TRACER_CHECKSUM = Vec3::new({}, {}, {}), SOLVER_CHECKSUM = {mast_sum:.9}",
+            "re-baseline: TRACER_CHECKSUM = Vec3::new({}, {}, {}){solver}",
             checksum.x, checksum.y, checksum.z
         );
-    } else if !(tracer_ok && solver_ok) {
+        return code;
+    }
+    println!("checksums compared: {} of 2", matches.len());
+    if code != 0 {
+        let word = |ok: bool| if ok { "ok" } else { "CHANGED" };
+        let solver = solver_ok.map_or("not measured", word);
         eprintln!(
-            "simd_bench: CHECKSUM MISMATCH (tracer {}, solver {}): expected tracer {TRACER_CHECKSUM:?} \
+            "simd_bench: CHECKSUM MISMATCH (tracer {}, solver {solver}): expected tracer {:?} \
              and solver {SOLVER_CHECKSUM:.9}. A numerical change that is deliberate is re-baselined \
              with --rebaseline.",
-            if tracer_ok { "ok" } else { "CHANGED" },
-            if solver_ok { "ok" } else { "CHANGED" },
+            word(tracer_ok),
+            rays::TRACER_CHECKSUM,
         );
-        std::process::exit(1);
     }
+    code
 }
 
 /// The "Bench design" design: the five tiers of PC 45.149 Round Trichecker-12 (Fred W. Van Sant,
@@ -173,4 +160,107 @@ fn bench_design() -> Option<String> {
     Some(format!(
         "GemCad 5.0\ng 96 0.0\ny 6 y\nI 1.72\nH Bench design\n{tiers}a 0.000000 0.44000000 n T\n"
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use glam::Vec3;
+    use pleochroma_example_support::{
+        child_process::{self, ChildRun},
+        simd_bench_rays as rays,
+    };
+
+    use super::{Measured, SOLVER_CHECKSUM, run_main};
+
+    const PINNED: Option<f64> = Some(SOLVER_CHECKSUM);
+
+    /// The program entry of the child process, with a scripted measurement; does nothing in a
+    /// normal test run.
+    #[test]
+    fn child_process_entry() {
+        let Some(scenario) = child_process::scenario() else {
+            return;
+        };
+        let shifted = rays::TRACER_CHECKSUM * 1.01;
+        let (tracer, solver): (Vec3, Option<f64>) = match scenario.as_str() {
+            "match" => (rays::TRACER_CHECKSUM, PINNED),
+            "solver-shifted" => (rays::TRACER_CHECKSUM, Some(SOLVER_CHECKSUM * 1.01)),
+            "no-design" => (rays::TRACER_CHECKSUM, None),
+            "no-design-shifted" => (shifted, None),
+            _ => (shifted, PINNED),
+        };
+        let args = (scenario == "--rebaseline").then(|| scenario.clone());
+        std::process::exit(run_main(args, || Measured { tracer, solver }));
+    }
+
+    fn child(scenario: &str, directory: Option<&std::path::Path>) -> ChildRun {
+        child_process::run("tests::child_process_entry", scenario, directory)
+            .expect("the child starts")
+    }
+
+    /// The process exits 0 when every compared checksum matches and says how
+    /// many were compared, one of two when the solver's design is missing. Fails when the
+    /// count is wrong or a match exits with another status.
+    #[test]
+    fn matching_checksums_exit_zero_and_say_how_many_were_compared() {
+        for (scenario, compared) in [("match", "2 of 2"), ("no-design", "1 of 2")] {
+            let run = child(scenario, None);
+            assert_eq!(run.status, Some(0), "{scenario}: {}", run.stderr);
+            assert!(
+                run.stdout
+                    .contains(&format!("checksums compared: {compared}")),
+                "{scenario}: {}",
+                run.stdout
+            );
+            assert!(
+                !run.stderr.contains("MISMATCH"),
+                "{scenario}: {}",
+                run.stderr
+            );
+        }
+    }
+
+    /// A checksum that differs ends the process with status 1 and names which
+    /// one, also without the solver's design. Fails when the entry ignores the comparison.
+    #[test]
+    fn a_checksum_mismatch_exits_one_and_names_the_changed_one() {
+        for (scenario, reason) in [
+            ("tracer-shifted", "(tracer CHANGED, solver ok)"),
+            ("solver-shifted", "(tracer ok, solver CHANGED)"),
+            ("no-design-shifted", "(tracer CHANGED, solver not measured)"),
+        ] {
+            let run = child(scenario, None);
+            assert_eq!(run.status, Some(1), "{scenario}: {}", run.stderr);
+            assert!(run.stderr.contains(reason), "{scenario}: {}", run.stderr);
+        }
+    }
+
+    /// `--rebaseline` exits 0 on changed checksums, prints the new values and
+    /// writes no file into its working directory.
+    #[test]
+    fn a_rebaseline_run_exits_zero_prints_the_pins_and_writes_nothing() {
+        let dir = std::env::temp_dir().join(format!(
+            "pleochroma_simd_bench_rebaseline_{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("the directory can be created");
+        let run = child("--rebaseline", Some(&dir));
+        let written = std::fs::read_dir(&dir).expect("the directory").count();
+        std::fs::remove_dir_all(&dir).expect("the directory can be removed");
+
+        assert_eq!(run.status, Some(0), "{}", run.stderr);
+        assert!(
+            run.stdout
+                .contains("re-baseline: TRACER_CHECKSUM = Vec3::new("),
+            "{}",
+            run.stdout
+        );
+        assert!(
+            run.stdout.contains("SOLVER_CHECKSUM = 154.25"),
+            "{}",
+            run.stdout
+        );
+        assert!(!run.stderr.contains("MISMATCH"), "{}", run.stderr);
+        assert_eq!(written, 0);
+    }
 }

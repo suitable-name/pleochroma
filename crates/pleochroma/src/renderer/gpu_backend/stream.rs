@@ -1,11 +1,10 @@
 //! The streaming GPU pipeline: [`GpuBackend::open_stream`] and [`GpuStream`].
 //!
-//! A stream is one long-lived feeder thread that takes owned pictures
-//! ([`StreamItem`], prepared on any thread with
-//! [`PreparedPicture::build`](crate::renderer::gpu::frame::PreparedPicture::build)) from a bounded
-//! queue and traces them back to back on the shared renderer, keeping `R` chunks queued across
-//! picture boundaries. Each picture comes out as a [`StreamOutcome`] the moment it completes, in
-//! submission order; there is no waiting for a batch to end.
+//! A stream is one feeder thread that traces owned [`StreamItem`]s on the shared renderer.
+//! It overlaps GPU work across picture boundaries and delivers outcomes in submission order.
+//! [`StreamConfig::capacity`] limits all outstanding pictures, including unread outcomes.
+//! Each stream reserves up to 512 MiB of accumulation storage before admitting pictures.
+//! Zero-sample outcomes materialize their sums only when delivered.
 //!
 //! # Results
 //!
@@ -48,7 +47,7 @@ use std::{
     sync::{
         Arc, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
-        mpsc::{self, Receiver, SyncSender, TrySendError},
+        mpsc::{self, Receiver, Sender},
     },
     thread::JoinHandle,
     time::Instant,
@@ -57,10 +56,19 @@ use std::{
 use glam::Vec3;
 
 use super::GpuBackend;
-use crate::renderer::gpu::frame::{PreparedPicture, TimingKeyMode};
+use crate::{
+    optics::raytracer::FrameSolveReport,
+    renderer::gpu::frame::{PreparedPicture, TimingKeyMode},
+};
 
 mod engine;
 mod feeder;
+mod outcomes;
+mod reservations;
+use super::MAX_PICTURE_ACCUM_BYTES;
+pub use outcomes::StreamReceiver;
+use outcomes::{Completion, OutcomeSender, ReservedOutcome};
+use reservations::{Admitted, Budget};
 #[cfg(test)]
 mod gpu_tests;
 #[cfg(test)]
@@ -126,6 +134,8 @@ pub enum StreamOutcome {
         id: u64,
         /// The summed XYZ of every pixel.
         accum: Vec<Vec3>,
+        /// What this picture, and no other, lost to crystal boundary solves.
+        lost: FrameSolveReport,
     },
     /// The GPU did not trace this picture; trace it on the CPU. `reason` is a `DECLINE_*` text.
     Declined {
@@ -162,7 +172,7 @@ impl StreamOutcome {
 /// How to open a stream. `StreamConfig::default()` is what a desktop preview wants.
 #[derive(Clone, Copy, Debug)]
 pub struct StreamConfig {
-    /// Length of the bounded input queue; `0` for the default of `2 * ring + 4`.
+    /// Maximum outstanding pictures, including queued outcomes. `0` uses `2 * ring + 4`.
     pub capacity: usize,
     /// The ring depth, 2 to 4; `None` for the automatic choice (the environment override, else
     /// three on a discrete adapter and two on an integrated one).
@@ -208,23 +218,13 @@ impl std::fmt::Display for StreamUnavailable {
 
 impl std::error::Error for StreamUnavailable {}
 
-/// The stream is closed: nothing more can be submitted.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct StreamClosed;
-
-impl std::fmt::Display for StreamClosed {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("the GPU stream is closed")
-    }
-}
-
-impl std::error::Error for StreamClosed {}
-
 /// Why [`GpuStream::try_submit`] returned the item.
 #[derive(Debug)]
 pub enum TrySubmitError {
-    /// The input queue is full.
+    /// The stream has no picture slot or remaining accumulation bytes.
     Full(Box<StreamItem>),
+    /// A single picture exceeds the stream's accumulation byte budget.
+    TooLarge(Box<StreamItem>),
     /// The stream is closed.
     Closed(Box<StreamItem>),
 }
@@ -242,35 +242,35 @@ pub struct StreamStats {
     pub busy_ns: u64,
     /// Times a bigger picture made the feeder read the queue back and grow the ring.
     pub ring_barriers: u64,
+    /// Outcome transfers that failed because the receiver disconnected or the sink panicked.
+    pub undelivered: u64,
 }
 
 /// The counters and flags a stream's handles and its feeder share.
 struct StreamShared {
-    /// Pictures counted by a submitter, taken out of the queue by the feeder: see `submit_on`.
+    /// Pictures counted by a submitter, taken out of the queue by the feeder.
     submitted: AtomicU64,
     taken: AtomicU64,
-    /// The feeder ended: nothing is accepted any more.
-    dead: AtomicBool,
-    /// `close` was called: the feeder cancels what it has not started.
-    shutdown: AtomicBool,
+    budget: Arc<Budget>,
     pictures: AtomicU64,
     chunks: AtomicU64,
     wait_ns: AtomicU64,
     ring_barriers: AtomicU64,
+    undelivered: AtomicU64,
     started: Instant,
 }
 
 impl StreamShared {
-    fn new() -> Self {
+    fn new(capacity: usize, bytes: usize) -> Self {
         Self {
             submitted: AtomicU64::new(0),
             taken: AtomicU64::new(0),
-            dead: AtomicBool::new(false),
-            shutdown: AtomicBool::new(false),
+            budget: Arc::new(Budget::new(capacity, bytes)),
             pictures: AtomicU64::new(0),
             chunks: AtomicU64::new(0),
             wait_ns: AtomicU64::new(0),
             ring_barriers: AtomicU64::new(0),
+            undelivered: AtomicU64::new(0),
             started: Instant::now(),
         }
     }
@@ -284,6 +284,7 @@ impl StreamShared {
             wait_ns,
             busy_ns: total.saturating_sub(wait_ns),
             ring_barriers: self.ring_barriers.load(Ordering::Relaxed),
+            undelivered: self.undelivered.load(Ordering::Relaxed),
         }
     }
 
@@ -293,73 +294,52 @@ impl StreamShared {
         submitted.saturating_sub(self.taken.load(Ordering::Relaxed))
     }
 
-    /// Whether the stream takes no more pictures.
-    fn is_closed(&self) -> bool {
-        self.dead.load(Ordering::SeqCst) || self.shutdown.load(Ordering::SeqCst)
+    fn submit(
+        &self,
+        tx: &Sender<Admitted>,
+        item: StreamItem,
+        blocking: bool,
+    ) -> Result<(), TrySubmitError> {
+        self.budget.submit(tx, item, blocking, || {
+            self.submitted.fetch_add(1, Ordering::Relaxed);
+        })
     }
-}
-
-/// Queues `item`, blocking while the queue is full.
-///
-/// The picture is counted before it is sent and the counter is rolled back when it is not queued,
-/// so a feeder that ends waits for exactly the pictures that are on their way and answers each.
-fn submit_on(
-    tx: &SyncSender<StreamItem>,
-    shared: &StreamShared,
-    item: StreamItem,
-) -> Result<(), StreamClosed> {
-    shared.submitted.fetch_add(1, Ordering::SeqCst);
-    if shared.is_closed() || tx.send(item).is_err() {
-        shared.submitted.fetch_sub(1, Ordering::SeqCst);
-        return Err(StreamClosed);
-    }
-    Ok(())
-}
-
-/// [`submit_on`] without blocking: a full or closed queue hands the item back.
-fn try_submit_on(
-    tx: &SyncSender<StreamItem>,
-    shared: &StreamShared,
-    item: StreamItem,
-) -> Result<(), TrySubmitError> {
-    shared.submitted.fetch_add(1, Ordering::SeqCst);
-    if shared.is_closed() {
-        shared.submitted.fetch_sub(1, Ordering::SeqCst);
-        return Err(TrySubmitError::Closed(Box::new(item)));
-    }
-    tx.try_send(item).map_err(|error| {
-        shared.submitted.fetch_sub(1, Ordering::SeqCst);
-        match error {
-            TrySendError::Full(item) => TrySubmitError::Full(Box::new(item)),
-            TrySendError::Disconnected(item) => TrySubmitError::Closed(Box::new(item)),
-        }
-    })
 }
 
 /// A cloneable handle that submits to one stream from any thread.
 #[derive(Clone)]
 pub struct StreamSubmitter {
-    tx: SyncSender<StreamItem>,
+    tx: Sender<Admitted>,
     shared: Arc<StreamShared>,
 }
 
 impl StreamSubmitter {
-    /// Queues `item`, blocking while the queue is full (backpressure).
+    /// Queues a picture without waiting for capacity.
     ///
     /// # Errors
     ///
-    /// [`StreamClosed`] when the stream was closed or ended; the item is dropped.
-    pub fn submit(&self, item: StreamItem) -> Result<(), StreamClosed> {
-        submit_on(&self.tx, &self.shared, item)
+    /// Returns the item in [`TrySubmitError`] when admission fails.
+    pub fn submit(&self, item: StreamItem) -> Result<(), TrySubmitError> {
+        self.shared.submit(&self.tx, item, false)
     }
 
-    /// Queues `item` unless the queue is full or the stream is closed.
+    /// Queues a picture without waiting for capacity.
     ///
     /// # Errors
     ///
-    /// [`TrySubmitError::Full`] or [`TrySubmitError::Closed`], each returning the item.
+    /// Returns the item in [`TrySubmitError`] when admission fails.
     pub fn try_submit(&self, item: StreamItem) -> Result<(), TrySubmitError> {
-        try_submit_on(&self.tx, &self.shared, item)
+        self.submit(item)
+    }
+
+    /// Waits for admission while another thread receives outcomes or a sink handles them.
+    /// A sink submitting to its own stream receives backpressure without waiting.
+    ///
+    /// # Errors
+    ///
+    /// Returns the item in [`TrySubmitError`] if it cannot be admitted.
+    pub fn submit_blocking(&self, item: StreamItem) -> Result<(), TrySubmitError> {
+        self.shared.submit(&self.tx, item, true)
     }
 }
 
@@ -367,27 +347,59 @@ impl StreamSubmitter {
 ///
 /// Dropping it closes it like [`Self::close`].
 pub struct GpuStream {
-    tx: SyncSender<StreamItem>,
-    outcomes: Receiver<StreamOutcome>,
+    tx: Sender<Admitted>,
+    outcomes: StreamReceiver,
     shared: Arc<StreamShared>,
     handle: Option<JoinHandle<()>>,
 }
 
+/// Where a stream posts its outcomes instead of its own channel (see
+/// [`GpuBackend::open_stream_with_sink`]).
+///
+/// The sink is called on the feeder thread in submission order after releasing the renderer
+/// lock and turn. The feeder releases each picture's reservation at transfer. If a call panics,
+/// the feeder closes admission and attempts to deliver the remaining dispositions in order.
+/// The feeder drops the sink when the stream ends.
+pub trait OutcomeSink: Send + Sync {
+    /// Takes one outcome.
+    fn post(&self, outcome: StreamOutcome);
+}
+
 impl GpuStream {
     /// Starts a feeder thread running `run` over a queue of `capacity` pictures.
-    fn launch<F>(capacity: usize, run: F) -> io::Result<Self>
+    ///
+    /// The outcomes are posted to `sink` when there is one. A stream with a sink has no outcome
+    /// channel: [`Self::outcomes`] is closed from the start.
+    fn launch_with<F>(
+        capacity: usize,
+        sink: Option<Arc<dyn OutcomeSink>>,
+        run: F,
+    ) -> io::Result<Self>
     where
-        F: FnOnce(Receiver<StreamItem>, mpsc::Sender<StreamOutcome>, Arc<StreamShared>)
-            + Send
-            + 'static,
+        F: FnOnce(Receiver<Admitted>, OutcomeSender, Arc<StreamShared>) + Send + 'static,
     {
-        let (tx, rx) = mpsc::sync_channel(capacity.max(1));
-        let (outcome_tx, outcomes) = mpsc::channel();
-        let shared = Arc::new(StreamShared::new());
+        Self::launch_with_budget(capacity, MAX_PICTURE_ACCUM_BYTES, sink, run)
+    }
+
+    fn launch_with_budget<F>(
+        capacity: usize,
+        bytes: usize,
+        sink: Option<Arc<dyn OutcomeSink>>,
+        run: F,
+    ) -> io::Result<Self>
+    where
+        F: FnOnce(Receiver<Admitted>, OutcomeSender, Arc<StreamShared>) + Send + 'static,
+    {
+        let (tx, rx) = mpsc::channel();
+        let shared = Arc::new(StreamShared::new(capacity, bytes));
+        let (outcome_tx, outcomes) = OutcomeSender::new(sink, &shared);
         let feeder_shared = Arc::clone(&shared);
         let handle = std::thread::Builder::new()
             .name("pleochroma-gpu-stream".to_string())
-            .spawn(move || run(rx, outcome_tx, feeder_shared))?;
+            .spawn(move || {
+                feeder_shared.budget.set_feeder();
+                run(rx, outcome_tx, feeder_shared);
+            })?;
         Ok(Self {
             tx,
             outcomes,
@@ -396,22 +408,22 @@ impl GpuStream {
         })
     }
 
-    /// Queues `item`, blocking while the queue is full (backpressure).
+    /// Queues a picture without waiting, so the caller can continue receiving outcomes.
     ///
     /// # Errors
     ///
-    /// [`StreamClosed`] when the stream ended (a device loss) or was closed; the item is dropped.
-    pub fn submit(&self, item: StreamItem) -> Result<(), StreamClosed> {
-        submit_on(&self.tx, &self.shared, item)
+    /// Returns the item in [`TrySubmitError`] when admission fails.
+    pub fn submit(&self, item: StreamItem) -> Result<(), TrySubmitError> {
+        self.shared.submit(&self.tx, item, false)
     }
 
-    /// Queues `item` unless the queue is full or the stream is closed.
+    /// Queues a picture without waiting for capacity.
     ///
     /// # Errors
     ///
-    /// [`TrySubmitError::Full`] or [`TrySubmitError::Closed`], each returning the item intact.
+    /// Returns the item in [`TrySubmitError`] when admission fails.
     pub fn try_submit(&self, item: StreamItem) -> Result<(), TrySubmitError> {
-        try_submit_on(&self.tx, &self.shared, item)
+        self.submit(item)
     }
 
     /// A handle that submits to this stream from other threads.
@@ -423,10 +435,18 @@ impl GpuStream {
         }
     }
 
-    /// The outcomes, one per submitted picture, in submission order.
+    /// The outcomes, one per submitted picture, in submission order. A stream opened with
+    /// [`GpuBackend::open_stream_with_sink`] posts them to its sink instead: this receiver is
+    /// closed from the start.
     #[must_use]
-    pub const fn outcomes(&self) -> &Receiver<StreamOutcome> {
+    pub const fn outcomes(&self) -> &StreamReceiver {
         &self.outcomes
+    }
+
+    /// Transfers the outcome receiver to another owner. Dropping it closes admission.
+    #[must_use]
+    pub fn take_outcomes(&mut self) -> StreamReceiver {
+        std::mem::take(&mut self.outcomes)
     }
 
     /// What the stream did so far.
@@ -442,8 +462,10 @@ impl GpuStream {
     }
 
     fn shut_down(&mut self) -> StreamStats {
-        self.shared.shutdown.store(true, Ordering::SeqCst);
-        if let Some(handle) = self.handle.take() {
+        self.shared.budget.close(true);
+        if let Some(handle) = self.handle.take()
+            && handle.thread().id() != std::thread::current().id()
+        {
             // The feeder catches its own panics, so a join error has nothing more to tell.
             let _ = handle.join();
         }
@@ -471,7 +493,8 @@ pub(super) fn env_ring() -> Option<u8> {
 }
 
 impl GpuBackend {
-    /// Opens a stream over this backend's renderer: see the module documentation.
+    /// Opens a stream over this backend's renderer: see the module documentation. The stream
+    /// allocates its own picture buffers, so there is no caller length to check.
     ///
     /// # Errors
     ///
@@ -481,6 +504,30 @@ impl GpuBackend {
     pub fn open_stream(
         self: &Arc<Self>,
         cfg: StreamConfig,
+    ) -> Result<GpuStream, StreamUnavailable> {
+        self.open_stream_inner(cfg, None)
+    }
+
+    /// [`Self::open_stream`] with every outcome posted to `sink` (on the feeder thread) instead
+    /// of the stream's own channel, so one blocking wait of the caller can end on an outcome or
+    /// on anything else the caller posts into the same place. The sink is dropped when the
+    /// feeder ends.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::open_stream`].
+    pub fn open_stream_with_sink(
+        self: &Arc<Self>,
+        cfg: StreamConfig,
+        sink: Arc<dyn OutcomeSink>,
+    ) -> Result<GpuStream, StreamUnavailable> {
+        self.open_stream_inner(cfg, Some(sink))
+    }
+
+    fn open_stream_inner(
+        self: &Arc<Self>,
+        cfg: StreamConfig,
+        sink: Option<Arc<dyn OutcomeSink>>,
     ) -> Result<GpuStream, StreamUnavailable> {
         if self.renderer.is_none() {
             return Err(StreamUnavailable::NoGpu);
@@ -507,7 +554,7 @@ impl GpuBackend {
             timing: cfg.timing,
             hint: cfg.size_hint,
         };
-        GpuStream::launch(capacity, move |rx, tx, shared| {
+        GpuStream::launch_with(capacity, sink, move |rx, tx, shared| {
             engine::run(&backend, params, rx, tx, shared);
         })
         .map_err(|error| {

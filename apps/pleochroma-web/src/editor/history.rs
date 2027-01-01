@@ -135,5 +135,9 @@ fn jump(ctx: &Ctx, position: i32) {
 pub fn wire(ui: &AppWindow, ctx: &Ctx) {
     let c = ctx.clone();
     ui.global::<InspectorModel>()
-        .on_history_jump(move |position| jump(&c, position));
+        .on_history_jump(move |position| {
+            if crate::editor::settle_typed(&c) {
+                jump(&c, position);
+            }
+        });
 }

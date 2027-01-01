@@ -1,7 +1,10 @@
 import { CheckBox } from "std-widgets.slint";
 import { Theme } from "../../theme.slint";
+import { SettingsModel } from "../../models/settings.slint";
 import { SegmentPill } from "../pill_button.slint";
 import { WrappedNote } from "wrapped_note.slint";
+import { FieldCaption, TipBox } from "../tip_box.slint";
+import { RayTracedNote } from "../../models/ray_traced_note.slint";
 
 // Shared output controls; each host binds its own persisted model properties.
 export component OutputRendererPicker inherits VerticalLayout {
@@ -9,8 +12,15 @@ export component OutputRendererPicker inherits VerticalLayout {
     in-out property <int> ray_taps: 16;
     in-out property <bool> ray_fire: true;
     in property <bool> enabled: true;
+    // Why the controls are greyed out; empty while they are not.
+    in property <string> reason;
     spacing: 6px;
-    Text { text: "Renderer"; font-size: 11px; font-weight: 600; color: Theme.text-secondary; }
+    FieldCaption {
+        weight: 600;
+        ink: Theme.text-secondary;
+        text: "Renderer";
+        hint: "How the picture is computed.";
+    }
     HorizontalLayout {
         spacing: 4px;
         for label[index] in ["Path-Traced", "Ray-Traced"]: SegmentPill {
@@ -18,25 +28,35 @@ export component OutputRendererPicker inherits VerticalLayout {
             hint: index == 0 ? "Spectral path tracing, with progressive samples." : "Deterministic, noise-free ray tracing with approximate color and frost.";
             selected: root.engine_index == index;
             enabled: root.enabled;
+            reason: root.reason;
             picked => { root.engine_index = index; }
         }
     }
     if root.engine_index == 1: VerticalLayout {
         spacing: 6px;
-        Text { text: "Anti-Aliasing"; font-size: 11px; color: Theme.text-secondary; }
+        FieldCaption {
+            ink: Theme.text-secondary;
+            text: "Anti-Aliasing";
+            hint: "How smooth the edges of the facets are drawn.";
+        }
         HorizontalLayout {
             spacing: 4px;
             for taps in [1, 4, 8, 16]: SegmentPill {
                 text: taps == 1 ? "Off" : taps + "×";
-                hint: "Trace " + taps + " fixed taps per pixel.";
+                hint: SettingsModel.anti_aliasing_hint(taps);
                 selected: root.ray_taps == taps;
                 enabled: root.enabled;
+                reason: root.reason;
                 picked => { root.ray_taps = taps; }
             }
         }
-        CheckBox { text: "Fire"; checked <=> root.ray_fire; enabled: root.enabled; }
+        TipBox {
+            hint: "Split light into its colors in the stone. Off renders faster and shows no spectral colors.";
+            reason: root.reason;
+            CheckBox { text: "Fire"; checked <=> root.ray_fire; enabled: root.enabled; }
+        }
         WrappedNote {
-            text: "Ray-Traced uses one index per color chain and averaged color, approximate frost and a bounce limit. It omits polarization, doubling, haze, zoning and edge rounding. Metrics use their own analytic tracer.";
+            text: RayTracedNote.full + " Metrics use their own analytic tracer.";
             font-size: 10px;
             color: Theme.text-muted;
             wrap: word-wrap;

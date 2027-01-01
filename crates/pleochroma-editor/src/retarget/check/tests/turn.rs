@@ -12,6 +12,7 @@
 //! 0.18 W against the 0.17 W the stone deepens by.
 
 use super::*;
+use crate::retarget::{check::attempts::refit_attempt, test_fixtures::selection_at};
 use pleochroma_cut_core::meet_preservation::{PreservationViolation, tangent_changes};
 
 #[test]
@@ -110,10 +111,10 @@ fn a_refit_is_judged_by_the_request_not_by_the_projected_state_it_refits() {
     let live = brilliant();
     let original = analyze(&live, true).expect("original geometry and meet network");
     let never = || false;
-    let sapphire = selection("Sapphire").resolve(&BuiltinMaterials);
-    let plan = build_plan(&live, &sapphire, CrownShift::default(), &[]);
+    let sapphire = resolved(&selection_named("Sapphire"));
+    let plan = plan_for(&live, &sapphire, CrownShift::default(), &[]);
     let moves = plan.moving_angles();
-    let (requested, anchors) = anchored_candidate(&live, &plan, &original);
+    let (requested, anchors) = anchored_candidate(&live, &plan, &original).unwrap();
     let base = Attempt::new(
         &live,
         &original,
@@ -125,7 +126,8 @@ fn a_refit_is_judged_by_the_request_not_by_the_projected_state_it_refits() {
         },
         &moves,
         &never,
-    );
+    )
+    .expect("the plain projection completes");
     // The real flow: the refit inherits the ten-degree request and is the valid result.
     let honest = refit_attempt(&live, &original, &base, &moves, &never)
         .expect("the deeper pavilion refits the table and the culet");
@@ -134,19 +136,9 @@ fn a_refit_is_judged_by_the_request_not_by_the_projected_state_it_refits() {
     // The same projected state presented as the refit of a retarget to n 2.30, a turn of
     // about a degree and a half: its request grants a few hundredths of the width, the stone
     // deepens by 0.17 W, and the ten-degree angles the seed carries buy nothing.
-    let near = MaterialSelection {
-        name: None,
-        specific_gravity_override: None,
-        refractive_index_override: Some(2.30),
-        body_color_override: None,
-        body_color_bands_override: None,
-        absorption_path_scale_override: None,
-        color_pattern_override: None,
-        color_variant_override: None,
-    }
-    .resolve(&BuiltinMaterials);
-    let near_plan = build_plan(&live, &near, CrownShift::default(), &[]);
-    let (near_requested, _) = anchored_candidate(&live, &near_plan, &original);
+    let near = resolved(&selection_at(2.30));
+    let near_plan = plan_for(&live, &near, CrownShift::default(), &[]);
+    let (near_requested, _) = anchored_candidate(&live, &near_plan, &original).unwrap();
     let main = tier_named(&live, "Pavilion Main");
     let (near_turn, turn) = (
         tangent_changes(&live, &near_requested)[main],
@@ -160,12 +152,61 @@ fn a_refit_is_judged_by_the_request_not_by_the_projected_state_it_refits() {
     overturned.requested = near_requested;
     let judged = refit_attempt(&live, &original, &overturned, &moves, &never)
         .expect("the refit proposal is built the same way");
-    assert!(
-        judged.reasons.iter().any(|reason| matches!(
-            reason,
-            InvalidReason::Preservation(text) if text.contains("permitted change")
-        )),
-        "{:?}",
-        judged.reasons
+    let [InvalidReason::ProjectionFailed(failure)] = judged.reasons.as_slice() else {
+        panic!(
+            "expected exactly one projection refusal: {:?}",
+            judged.reasons
+        );
+    };
+    assert_eq!(
+        judged.analysis.as_ref().unwrap_err(),
+        &InvalidReason::ProjectionFailed(failure.clone())
     );
+    assert_eq!(
+        projection_cause(failure),
+        &PreservationViolation::ShapeLimit
+    );
+}
+
+/// Keep both layers of the refusal distinct, even if a surface is annotated.
+fn projection_cause(failure: &PreservationViolation) -> &PreservationViolation {
+    fn unwrapped(mut violation: &PreservationViolation) -> &PreservationViolation {
+        while let PreservationViolation::AtSurfaces { inner, .. } = violation {
+            violation = inner;
+        }
+        violation
+    }
+    let PreservationViolation::ProjectionFailed { reason, .. } = unwrapped(failure) else {
+        panic!("the projection must retain its stage and cause: {failure:?}");
+    };
+    unwrapped(reason)
+}
+
+#[test]
+fn an_annotated_turn_refusal_keeps_its_cause_even_when_the_sentences_match() {
+    use pleochroma_cut_core::meet_preservation::AffectedSurface;
+
+    let annotated = |reason| PreservationViolation::AtSurfaces {
+        inner: Box::new(PreservationViolation::ProjectionFailed {
+            stage: "bounded correction".into(),
+            reason: Box::new(reason),
+        }),
+        surfaces: vec![AffectedSurface::Preform(1)],
+    };
+    let shape = annotated(PreservationViolation::ShapeLimit);
+    let same_words = annotated(PreservationViolation::Relation(
+        "The candidate exceeds the permitted change to the original shape.".into(),
+    ));
+    assert_eq!(projection_cause(&shape), &PreservationViolation::ShapeLimit);
+    assert!(matches!(
+        projection_cause(&same_words),
+        PreservationViolation::Relation(_)
+    ));
+    for failure in [shape, same_words] {
+        assert_eq!(
+            InvalidReason::ProjectionFailed(failure).message(),
+            "Meet-preserving projection stopped during bounded correction. Candidate geometry check: \
+             The candidate exceeds the permitted change to the original shape. Affected surfaces: rough face 2."
+        );
+    }
 }

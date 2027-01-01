@@ -78,7 +78,10 @@
 //!   grid of equal cells.
 //! - [`refine`] / [`finish_plan`]: continuous optimisation of the cut
 //!   positions, then the final ranking ([`merge_and_rank_valued`]).
-//! - [`plan_rough`]: all of the above, sequentially.
+//! - [`plan_rough`]: all of the above, sequentially (the plain half of [`plan_with`] on one lane).
+//! - [`plan_with`]: the one pipeline behind [`plan()`](plan::plan) and [`plan_rough`], for both
+//!   paths, on any number of lanes, with [`PlanHooks`] for progress, hints and stopping (the
+//!   application's window runs it; the result is the same for every lane count).
 //! - [`orientation`]: the crystal axis in the planner: the rough's orientation, the rules (a
 //!   resolved rule on every `CandidateDesign` multiplies a stone's value by a factor per
 //!   assignment, so the DPs themselves are unchanged), the overrides, Lock and the alternatives
@@ -86,6 +89,18 @@
 //! - [`placement`] / [`stone_preform`]: where a planned stone sits in the rough and the piece it
 //!   comes from, as the editor's preform (the rigid map between the rough and the design's
 //!   frames, and the sawn piece box clipped by the rough's own planes, in model units).
+//! - [`measure`]: the design measuring rule: a solved design's planes measured into the cached
+//!   extents and convex hull the exact single-stone fit works on.
+//! - [`candidates`]: the plannable extents-cache rows and the convex outlines the exact fit
+//!   places, with the candidate ids left after exclusions.
+//! - [`mesh_io`]: reading OBJ, STL and PLY roughs and inclusions.
+//! - [`readout`]: the live geometry of an edited rough: its measure, the centred mesh and
+//!   inclusion layer a view draws, and the volume a selected cut removes.
+//! - [`job`]: a whole plan without a platform: the design store a job reads, the Crystal Axis
+//!   rules, the locked stones, the alternatives, the re-fit and the serde forms the worker
+//!   carries.
+//! - [`saved`]: the saved-plan file format (`.psrd`) the desktop and the browser share: its
+//!   documents, conversions, cross-checks, staleness check and plan naming rules.
 //!
 //! The piece table, the alternatives, the single-design pass and the refinement also exist as
 //! `_lanes` twins ([`build_piece_table_lanes`], [`plan_alternatives_lanes`],
@@ -102,21 +117,29 @@
 //! candidate list (it is sorted by `entry_id` first).
 
 pub mod camera_spectral;
+pub mod candidates;
 pub mod colour_fit;
 mod dp;
 mod dp_capped;
 pub mod fit;
+pub mod job;
 pub mod locate;
 mod lp;
 mod lp_dual;
+pub mod measure;
+pub mod mesh_io;
 pub mod orientation;
+pub(crate) mod parallel;
 mod pareto;
 pub mod photometry;
 mod piece;
+mod pipeline;
 pub mod placement;
 pub mod plan;
 mod rank;
+pub mod readout;
 mod refine;
+pub mod saved;
 pub mod shape;
 pub mod shaped;
 pub mod stone_preform;
@@ -154,9 +177,8 @@ pub use dp::{
 pub use fit::*;
 pub use pareto::pareto_front;
 pub use piece::{Grid, PieceTable, build_piece_table, build_piece_table_lanes, choose_grid};
-pub use placement::{
-    DesignPlacement, POSE_COUNT, RigidMap, candidate_poses, pose_variant, rough_to_stone_map,
-};
+pub use pipeline::{PlanHint, PlanHooks, plan_with};
+pub use placement::{DesignPlacement, POSE_COUNT, RigidMap, pose_variant, rough_to_stone_map};
 pub use plan::*;
 pub use rank::{
     Valuer, best_layout_valued, flatten_groups, merge_and_rank_valued, rank_indices_valued,
@@ -226,65 +248,7 @@ pub fn plan_rough(
     rough: &RoughBlock,
     settings: &PlanSettings,
     designs: &[CandidateDesign],
-    on_progress: &mut dyn FnMut(PlanProgress) -> bool,
+    on_progress: &mut (dyn FnMut(PlanProgress) -> bool + Send),
 ) -> Option<Vec<RoughLayout>> {
-    if settings.validate().is_err() || rough.validate().is_err() {
-        return Some(Vec::new());
-    }
-    if !on_progress(PlanProgress::Pareto) {
-        return None;
-    }
-    let clean = pareto::sanitize(designs);
-    let front = pareto_front(&clean);
-    if front.is_empty() {
-        return Some(Vec::new());
-    }
-    let grid = choose_grid(rough, settings);
-    let table = build_piece_table(&grid, &front, on_progress)?;
-    let mut mixed = Vec::new();
-    for order in CutOrder::ALL {
-        mixed.extend(plan_rough_for_order(
-            &grid,
-            &table,
-            &front,
-            order,
-            on_progress,
-        )?);
-    }
-    let max_designs = settings.max_designs_usize();
-    let (capped, alternatives, singles) = match rank::best_layout_valued(&mixed, &clean) {
-        Some(best) => {
-            let mut capped = plan_design_cap(&grid, &clean, best, max_designs, 1, on_progress)?;
-            let alternatives = plan_alternatives(&grid, &clean, best, on_progress)?;
-            // A cap of one has the single-design pass for the designs the chain misses; a
-            // larger cap branches the chain on the second least contributing design.
-            let singles = if max_designs == 1 {
-                plan_single_designs(&grid, &clean, SINGLE_DESIGN_DPS, 1, on_progress)?
-            } else {
-                capped.extend(plan_design_cap_branch(
-                    &grid,
-                    &clean,
-                    best,
-                    max_designs,
-                    1,
-                    on_progress,
-                )?);
-                Vec::new()
-            };
-            (capped, alternatives, singles)
-        }
-        None => (Vec::new(), Vec::new(), Vec::new()),
-    };
-    let mut groups = vec![LayoutGroup {
-        pool: front,
-        layouts: mixed,
-    }];
-    groups.extend(capped);
-    groups.extend(alternatives);
-    groups.extend(singles);
-    groups.push(LayoutGroup {
-        pool: Vec::new(),
-        layouts: uniform_layouts(rough, settings, &clean, on_progress)?,
-    });
-    finish_plan(rough, settings, &clean, &groups, on_progress)
+    pipeline::plan_block_standalone(rough, settings, designs, on_progress)
 }

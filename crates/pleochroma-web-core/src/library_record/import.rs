@@ -1,14 +1,15 @@
 //! The import plan of the browser library: what importing one parsed file comes to, and the
 //! file names the library holds (see the parent module's doc comment for the identity rules).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use pleochroma_vault::{
     local::{
-        ImportTarget, ImportedAsc, design_attachment_position, file_name_key, free_local_name,
-        native_design_attachment_position, reconcile_import, supplied_fields,
+        ImportTarget, ImportedAsc, SettleRules, design_attachment_position, family_place,
+        file_name_key, free_local_name, native_design_attachment_position,
+        reconcile_import_among, supplied_fields,
     },
-    model::{FieldSet, file::AttachedFile},
+    model::{FieldSet, entry::FullDiagramRecord, file::AttachedFile},
 };
 
 use super::{
@@ -59,6 +60,9 @@ pub struct StoreImport {
 pub struct LocalNames {
     /// `file_name_key` of each name, with the design id of the entry that holds it.
     by_key: HashMap<String, String>,
+    /// The design ids this run has stored or found unchanged: only a design file with the
+    /// entry's own `[meta]` id replaces one of them.
+    settled: HashSet<String>,
 }
 
 impl LocalNames {
@@ -76,6 +80,12 @@ impl LocalNames {
     pub fn record(&mut self, entry: &LibraryEntry) {
         self.by_key.retain(|_, id| *id != entry.design_id);
         self.insert(entry);
+        self.settled.insert(entry.design_id.clone());
+    }
+
+    /// Notes that a file of this run was found unchanged in the entry `design_id`.
+    pub fn note_unchanged(&mut self, design_id: &str) {
+        self.settled.insert(design_id.to_owned());
     }
 
     fn insert(&mut self, entry: &LibraryEntry) {
@@ -93,6 +103,20 @@ impl LocalNames {
         self.by_key
             .get(&file_name_key(file_name))
             .map(String::as_str)
+    }
+
+    /// The design ids of the entries of the name family of `file_name` (`round.asc`,
+    /// `round (2).asc`, ... in all four design kinds), the file's own kind first, then by number
+    /// and by design id.
+    #[must_use]
+    pub fn family(&self, file_name: &str) -> Vec<&str> {
+        let mut found: Vec<_> = self
+            .by_key
+            .iter()
+            .filter_map(|(key, id)| Some((family_place(file_name, key)?, id.as_str())))
+            .collect();
+        found.sort_unstable();
+        found.into_iter().map(|(_, id)| id).collect()
     }
 
     /// Whether an entry holds `file_name`.
@@ -158,11 +182,36 @@ pub fn plan_import(
     now_ms: f64,
     skip_identical: bool,
 ) -> ImportPlan {
+    let family: Vec<(&LibraryEntry, &[AttachedFile])> = existing.into_iter().collect();
+    plan_import_among(parsed, meta_id, &family, names, now_ms, skip_identical)
+}
+
+/// [`plan_import`] against the whole numbered name family of the file.
+///
+/// `family` holds the
+/// entries `round.asc`, `round (2).asc`, ... ([`LocalNames::family`]) or, for a file found by its
+/// `[meta]` id, the one entry that id names. The vault's `reconcile_import_among` picks the entry
+/// that holds the same file or is the same design; a file that is none of them is stored under
+/// the first free numbered name, so importing the same folder twice adds no entry. An entry
+/// found by name keeps its own name (`round (2).asc`) when it is replaced.
+#[must_use]
+pub fn plan_import_among(
+    parsed: ImportedAsc,
+    meta_id: Option<&str>,
+    family: &[(&LibraryEntry, &[AttachedFile])],
+    names: &LocalNames,
+    now_ms: f64,
+    skip_identical: bool,
+) -> ImportPlan {
     let own_name = local_file_name(&parsed.entry.url).to_owned();
-    let existing_name = existing.map(|(old, _)| local_file_name(&old.item.url));
+    let existing_name = family
+        .first()
+        .map(|(old, _)| local_file_name(&old.item.url));
     // The name belongs to an entry other than the one this file replaces.
     let held_by_other = names.is_taken(&own_name)
-        && existing_name.is_none_or(|held| file_name_key(held) != file_name_key(&own_name));
+        && !family.iter().any(|(old, _)| {
+            file_name_key(local_file_name(&old.item.url)) == file_name_key(&own_name)
+        });
     let mut parsed = parsed;
     if held_by_other {
         parsed = match under_free_name(parsed, names, None) {
@@ -172,14 +221,32 @@ pub fn plan_import(
     }
     // Before the merge, which fills the detail from the stored entry.
     let supplied = supplied_fields(&parsed.entry, &parsed.detail);
-    let record = existing.map(|(old, files)| old.full_record(design_files(files)));
-    let mut target = reconcile_import(
-        &mut parsed.entry,
-        &mut parsed.detail,
-        record.as_ref(),
+    let records: Vec<FullDiagramRecord> = family
+        .iter()
+        .map(|(old, files)| old.full_record(design_files(files)))
+        .collect();
+    let by_id_only: Vec<i64> = family
+        .iter()
+        .filter(|(old, _)| names.settled.contains(&old.design_id))
+        .map(|(old, _)| old.item.id)
+        .collect();
+    let rules = SettleRules {
         skip_identical,
-    );
-    let mut existing = existing;
+        by_id_only: &by_id_only,
+    };
+    let (mut target, found) =
+        reconcile_import_among(&mut parsed.entry, &mut parsed.detail, &records, &rules);
+    let mut existing = found
+        .and_then(|row| records.iter().position(|record| std::ptr::eq(record, row)))
+        .and_then(|position| family.get(position).copied());
+    if target == ImportTarget::Replaced
+        && !held_by_other
+        && let Some((old, _)) = existing
+        && family_place(&own_name, local_file_name(&old.item.url)).is_some()
+    {
+        // An entry of the name family keeps its own name, a numbered one included.
+        parsed = parsed.renamed(local_file_name(&old.item.url));
+    }
     if target == ImportTarget::OtherDesign {
         // Nothing was merged: the file is a design of its own, beside the entry that has its name.
         parsed = match under_free_name(parsed, names, existing_name) {
@@ -194,18 +261,63 @@ pub fn plan_import(
             design_id: old.design_id.clone(),
         };
     }
-    let renamed_to = {
-        let name = local_file_name(&parsed.entry.url);
-        (name != own_name).then(|| name.to_owned())
-    };
+    let name = local_file_name(&parsed.entry.url);
+    // An entry replaced under its own name (also a numbered one) was not renamed.
+    let renamed_to = (name != own_name && (target != ImportTarget::Replaced || held_by_other))
+        .then(|| name.to_owned());
+    store_plan(
+        parsed,
+        existing,
+        meta_id,
+        now_ms,
+        supplied,
+        target == ImportTarget::Replaced,
+        renamed_to,
+    )
+}
+
+/// The name a diagram image is stored under when the file did not name it.
+const DIAGRAM_IMAGE_FALLBACK_NAME: &str = "diagram-image";
+
+/// The [`ImportPlan::Store`] of `parsed`: a new entry, or `existing` replaced (its id, tags and
+/// marks kept, `supplied` as the file's fields).
+fn store_plan(
+    parsed: ImportedAsc,
+    existing: Option<(&LibraryEntry, &[AttachedFile])>,
+    meta_id: Option<&str>,
+    now_ms: f64,
+    supplied: FieldSet,
+    replaced: bool,
+    renamed_to: Option<String>,
+) -> ImportPlan {
     let ImportedAsc {
         entry,
         mut detail,
         extras,
         ..
     } = parsed;
-    let attachments = std::mem::take(&mut detail.attached_files);
-    detail.diagram_image_data = None;
+    let mut attachments = std::mem::take(&mut detail.attached_files);
+    // The diagram image (lifted out of a design file by the vault) is kept as a file of its own
+    // among the attachments, named by the light detail's `diagram_image_name`.
+    if let Some(data) = detail
+        .diagram_image_data
+        .take()
+        .filter(|data| !data.is_empty())
+    {
+        let name = detail
+            .diagram_image_name
+            .clone()
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| DIAGRAM_IMAGE_FALLBACK_NAME.to_owned());
+        if !attachments.iter().any(|file| file.name == name) {
+            attachments.push(AttachedFile {
+                name: name.clone(),
+                url: String::new(),
+                content: data,
+            });
+        }
+        detail.diagram_image_name = Some(name);
+    }
     let design_file = design_attachment(&attachments).map(|file| file.name.clone());
 
     let (design_id, id, added_ms, tags, ignored, planner_excluded) = match existing {
@@ -243,7 +355,7 @@ pub fn plan_import(
             file_fields: supplied,
         },
         attachments,
-        replaced: target == ImportTarget::Replaced,
+        replaced,
         renamed_to,
     }))
 }

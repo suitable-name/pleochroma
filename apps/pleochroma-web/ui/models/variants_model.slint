@@ -1,0 +1,101 @@
+// The Inspector's Variants view (a sub-view of the History tab): named copies of the open
+// design that live in the browser's library under the design's id; the variants themselves
+// are never in the design file. The Rust side is `editor::variants`; the view itself is
+// `editor/variants_section.slint`.
+// Which History view shows is `InspectorModel.history-view` (0 Steps, 1 Variants, 2 Trials).
+
+// One saved variant. `key` is its id in the library, as text: every callback that names a
+// variant passes it back, so a row that was deleted in the meantime is told apart from a
+// stale position.
+export struct VariantRowData {
+    key: string,
+    name: string,
+    // The cutter's note; empty when there is none.
+    note: string,
+    // "12 minutes ago" or a date.
+    age: string,
+    // The exact time, for the hover text.
+    exact: string,
+    // "from: Variant 2"; empty for a variant made from nothing.
+    parent: string,
+    // New variants are saved as made from this one.
+    opened-from: bool,
+    picture: image,
+    has-picture: bool,
+}
+
+// One line of the text comparison. `kind` is 0 for a line in both texts, 1 for a line only
+// the second design has (added), 2 for a line only the first design has (removed) and 3 for
+// a run of unchanged lines folded away (its `text` says how many). The line numbers are
+// empty where the line is not in that text, so the kinds can be told apart without color.
+export struct VariantDiffRow {
+    kind: int,
+    old-line: string,
+    new-line: string,
+    text: string,
+}
+
+export global VariantsModel {
+    // A real design is open (not the empty start-up placeholder), so variants can be saved.
+    in property <bool> design-open: false;
+    // The list for the open design has been read at least once.
+    in property <bool> loaded: false;
+    // A save, rename, delete or open is being worked out in the background.
+    in property <bool> busy: false;
+    // Why the list could not be read; empty when it could.
+    in property <string> list-error;
+    // The open design's variants, newest first.
+    in property <[VariantRowData]> rows;
+    // The variant whose "..." menu is open, copied by its row's button when it opens the menu.
+    // The menu reads it from here, never from the row: a `PopupWindow` inside a `for` row could
+    // act on another row's variant.
+    in-out property <VariantRowData> menu-entry;
+
+    // What can be compared: "Current Design" first, then the variants, newest first.
+    in property <[string]> choices;
+    in-out property <int> compare-first: 0;
+    in-out property <int> compare-second: 1;
+
+    // The small form above the list. 0 closed, 1 save a new variant, 2 rename, 3 edit the
+    // note, 4 ask before deleting.
+    in property <int> form-mode: 0;
+    in property <string> form-title;
+    // One plain sentence under the title (what is being saved, or what will be deleted).
+    in property <string> form-hint;
+    // The label of the form's confirm button.
+    in property <string> form-ok;
+    // What is wrong with the text typed so far; empty when nothing is.
+    in property <string> form-error;
+    in-out property <string> form-name;
+    in-out property <string> form-note;
+
+    // The text comparison. `diff-open` swaps the variants for the comparison.
+    in-out property <bool> diff-open: false;
+    in property <bool> diff-busy: false;
+    in property <string> diff-title;
+    in property <string> diff-summary;
+    in property <[VariantDiffRow]> diff-rows;
+
+    // The list is on screen: read it again if it is out of date.
+    callback refresh();
+    // Opens the save form. -1 saves the design as it is now, 0 or more saves the design as
+    // it was at that history step (the History tab's row button).
+    callback begin-save(int);
+    // Open the rename, note and delete forms for the variant with this key.
+    callback begin-rename(string);
+    callback begin-note(string);
+    callback begin-delete(string);
+    // The form's confirm button, and its cancel button.
+    callback submit-form();
+    callback cancel-form();
+    // Whether a button of the form has the keyboard, and how often the form was canceled.
+    in-out property <bool> form-held;
+    in-out property <int> cancels;
+    // Replaces the open design with the variant (one undo step).
+    callback open-variant(string);
+    // Compare the two chosen designs: as pictures in the compare dialog, or as text.
+    callback compare-pictures();
+    callback compare-text();
+    // Leaves the text comparison.
+    callback close-diff();
+}

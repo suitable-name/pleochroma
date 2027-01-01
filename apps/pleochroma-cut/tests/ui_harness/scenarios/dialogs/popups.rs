@@ -1,14 +1,14 @@
-//! Scenario: the header popups (filters, import, remote worker, editor log, value-slider menu).
+//! Scenario: the header popups (filters, editor log, value-slider menu).
 
-use super::{click_button, create_template_design};
-use crate::support::{
-    Control, Ctx, WindowView,
-    app::{pump, wait_until},
-    coverage,
+use super::sweep_shared::tier;
+use crate::{
+    scenarios::{design_helpers::raise_inspector, editor::{reach_tier_row, show_edit_tab, solved_template}},
+    support::{Control, Ctx, WindowView, app::pump, driving, effects::Credit},
 };
-use pleochroma_cut::{EditorModel, RemoteWorkerModel};
-use slint::ComponentHandle;
+use pleochroma_cut::{EditorModel, MainWindow, TierDraft, harness_routes};
+use slint::{ComponentHandle, Model};
 use std::time::Duration;
+use uiprobe::AccessibleRole;
 
 /// The keys of the interactive controls currently in `view`.
 fn control_keys(view: &WindowView) -> Vec<String> {
@@ -17,45 +17,31 @@ fn control_keys(view: &WindowView) -> Vec<String> {
 
 /// One user action on a popup.
 enum Action {
-    /// Click the last enabled button whose label starts with one of these.
-    Click(&'static [&'static str]),
+    /// Press the enabled button whose label starts with this.
+    Click(&'static str),
     /// Press Esc.
     Escape,
-    /// Activate the first control labelled "... Values" (a value slider's menu).
+    /// Activate the loaded pavilion angle's Typical Values button.
     ValueMenu,
-    /// Ask for the Remote Coordinator dialog as File > Remote Rendering... does
-    /// (`RemoteWorkerModel.open_dialog`): the window menu is not part of the accessibility tree.
-    OpenRemote,
 }
 
-/// Performs `action`; `false` when its target is not on screen.
-fn perform(ctx: &mut Ctx<'_>, action: &Action) -> bool {
+/// Performs `action`. A press gives the credit that owes the check of its effect.
+fn perform(ctx: &mut Ctx<'_>, action: &Action) -> Result<Option<Credit>, String> {
     match action {
-        Action::Click(prefixes) => click_button(&ctx.app.main_view(), prefixes).is_some(),
+        Action::Click(label) => driving::press(
+            ctx.app,
+            harness_routes::control::Control::starting(label).role(AccessibleRole::Button),
+        )
+        .map(Some),
         Action::Escape => {
             ctx.press("Escape");
-            true
+            Ok(None)
         }
         Action::ValueMenu => {
-            let handle = ctx
-                .app
-                .main_view()
-                .controls()
-                .into_iter()
-                .find(|c| c.label.ends_with(" Values"))
-                .map(|c| c.handle);
-            handle.is_some_and(|h| {
-                coverage::record_activation(&h);
-                h.invoke_accessible_default_action();
-                true
-            })
-        }
-        Action::OpenRemote => {
-            ctx.app
-                .ui()
-                .global::<RemoteWorkerModel>()
-                .invoke_open_dialog();
-            true
+            let typical = harness_routes::control::Control::named("Typical Values")
+                .inside_component("TierAngleRows");
+            driving::scroll_to(ctx.app, "EditorInspector", typical)?;
+            driving::press(ctx.app, typical).map(Some)
         }
     }
 }
@@ -66,7 +52,7 @@ fn control_slot(control: &Control) -> Option<String> {
     (!control.id.is_empty()).then(|| format!("{:?}|{}", control.role, control.id))
 }
 
-/// Opens a popup with `open` (when its opener is on screen), expects it to add controls to the
+/// Opens a popup with `open` (a missing opener is a finding), expects it to add controls to the
 /// window's tree, and closes it with `close`; the new controls must be gone afterwards. A control
 /// that was already on screen and only changed its label meanwhile (the status strip's message
 /// while a solve finishes) is not one of the popup's.
@@ -74,10 +60,13 @@ fn popup_cycle(ctx: &mut Ctx<'_>, name: &str, open: &Action, close: &Action) {
     let before_view = ctx.app.main_view().controls();
     let before: Vec<String> = before_view.iter().map(Control::key).collect();
     let before_slots: Vec<String> = before_view.iter().filter_map(control_slot).collect();
-    if !perform(ctx, open) {
-        println!("ui-harness:   GAP {name}: its opener is not on screen in this state");
-        return;
-    }
+    let opener = match perform(ctx, open) {
+        Ok(credit) => credit,
+        Err(why) => {
+            ctx.expect(false, "popup-opener", format!("{name}: {why}"));
+            return;
+        }
+    };
     pump(300);
     let inside: Vec<String> = ctx
         .app
@@ -95,14 +84,16 @@ fn popup_cycle(ctx: &mut Ctx<'_>, name: &str, open: &Action, close: &Action) {
         "popup-opens",
         format!("{name}: opening it added no interactive control to the window"),
     );
-    if !perform(ctx, close) {
-        ctx.expect(
-            false,
-            "popup-close-route",
-            format!("{name}: no way to close it was found"),
-        );
-        return;
+    if let Some(credit) = opener {
+        credit.judge(!inside.is_empty());
     }
+    let closer = match perform(ctx, close) {
+        Ok(credit) => credit,
+        Err(why) => {
+            ctx.expect(false, "popup-close-route", format!("{name}: {why}"));
+            return;
+        }
+    };
     pump(300);
     let after = control_keys(&ctx.app.main_view());
     let left: Vec<&String> = inside.iter().filter(|key| after.contains(key)).collect();
@@ -114,31 +105,52 @@ fn popup_cycle(ctx: &mut Ctx<'_>, name: &str, open: &Action, close: &Action) {
             left.len()
         ),
     );
+    if let Some(credit) = closer {
+        credit.judge(left.is_empty());
+    }
     ctx.check_health(&format!("popup {name}"));
 }
 
-/// `FilterPanel`, `ImportDialog`, `RemoteWorkerDialog` (header), `EditorLogPopup` and the
-/// value-slider menu: each opens by its button (the remote dialog as its menu entry asks for it),
-/// exposes controls and closes (Esc or its close button).
+/// `FilterPanel`, `EditorLogPopup` and the value-slider menu: each opens by its
+/// button, exposes controls and closes (Esc or its close button).
 pub(super) fn popups_open_and_close(ctx: &mut Ctx<'_>) {
-    if !create_template_design(ctx) {
-        return;
-    }
     // The new design's first solve relabels the status strip and adds and drops activity chips;
-    // let it finish so the popups are compared against a still window.
-    let ui = ctx.app.ui().clone_strong();
-    let editor = ui.global::<EditorModel>();
-    let _ = wait_until(Duration::from_secs(15), || !editor.get_solve_running());
+    // the popups are compared against a still window after it.
+    let Some(ui) = solved_template(ctx) else {
+        return;
+    };
     pump(200);
     let esc = Action::Escape;
-    popup_cycle(ctx, "FilterPanel", &Action::Click(&["Filters"]), &esc);
-    popup_cycle(ctx, "ImportDialog", &Action::Click(&["Import"]), &esc);
-    popup_cycle(ctx, "RemoteWorkerDialog", &Action::OpenRemote, &esc);
+    popup_cycle(ctx, "FilterPanel", &Action::Click("Filters"), &esc);
     popup_cycle(
         ctx,
         "EditorLogPopup",
-        &Action::Click(&["Details"]),
-        &Action::Click(&["Close Details"]),
+        &Action::Click("Details"),
+        &Action::Click("Close Details"),
     );
+    if let Err(why) = show_movable_angle(ctx, &ui) {
+        ctx.expect(false, "popup-opener", why);
+        return;
+    }
     popup_cycle(ctx, "value-slider menu", &Action::ValueMenu, &esc);
+}
+
+fn show_movable_angle(ctx: &Ctx<'_>, ui: &MainWindow) -> Result<(), String> {
+    show_edit_tab(ctx.app);
+    raise_inspector(ctx.app);
+    let editor = ui.global::<EditorModel>();
+    editor.set_inspector_tab(0);
+    let (index, _) = tier("Pavilion Main").ok_or("the template has no Pavilion Main")?;
+    let identity = editor.get_tier_form_identities().row_data(index)
+        .filter(|identity| !identity.is_empty()).ok_or("the Pavilion Main has no tier identity")?;
+    let row = reach_tier_row(ctx.app, index)?;
+    let credit = Credit::pressed(&ctx.app.main_view().root, &row);
+    row.invoke_accessible_default_action();
+    let draft = ui.global::<TierDraft>();
+    let selected = i32::try_from(index).map_err(|why| why.to_string())?;
+    let loaded = crate::support::reach("the movable Pavilion Main loads in the Tier form", Duration::from_secs(5), || {
+        editor.get_selected_tier_index() == selected && draft.get_loaded_tier_identity() == identity
+    });
+    credit.judge(loaded.is_ok());
+    loaded
 }

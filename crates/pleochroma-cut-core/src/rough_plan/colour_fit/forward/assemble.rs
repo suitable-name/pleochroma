@@ -4,7 +4,7 @@
 use super::{
     ForwardError, ForwardInput, ViewTraceInput,
     records::{CHROMA_NEUTRAL, PixelLoss, ViewRecords, status},
-    trace::{PixelScratch, TraceCtx, trace_working_pixel},
+    trace::{PixelScratch, PixelSink, PixelTask, TraceCtx, trace_working_pixel},
 };
 
 /// A run of pixels of one view that one task traces.
@@ -80,18 +80,19 @@ pub(super) fn trace_chunk(
             .copied()
             .filter(|t| t.is_finite() && *t > 0.0)
             .map_or(ctx.opts.target_rel_error, f64::from);
-        let px = trace_working_pixel(
-            ctx,
-            view.view,
-            &view.grid,
-            p % width,
-            p / width,
+        let task = PixelTask {
+            view: view.view,
+            grid: &view.grid,
+            x: p % width,
+            y: p / width,
             target,
-            &mut scratch,
-            &mut out.records,
-            &mut out.chroma,
-            &mut out.counts,
-        );
+        };
+        let sink = PixelSink {
+            records: &mut out.records,
+            chroma: &mut out.chroma,
+            counts: &mut out.counts,
+        };
+        let px = trace_working_pixel(ctx, &task, &mut scratch, sink);
         out.pixels.push(pixel_id);
         out.status.push(px.status);
         out.samples.push(px.samples);

@@ -1,9 +1,9 @@
-//! The path-aware L*C*h body-colour solve as a Worker job (`SolveRequest::BodyColor`).
+//! The path-aware L*C*h body-color solve as a Worker job (`SolveRequest::BodyColor`).
 //!
-//! The Design settings colour editor (`pleochroma_editor::lch_color`) solves a typed
+//! The Design settings color editor (`pleochroma_editor::lch_color`) solves a typed
 //! Tone / Saturation / Hue for the design's reference path with a grid search and a
 //! Levenberg-Marquardt polish. That is too slow for the page's UI thread on every slider
-//! release, so it runs here. The request carries only the typed colour and the path (no
+//! release, so it runs here. The request carries only the typed color and the path (no
 //! design), and the answer is the whole [`LchSolve`] as plain data.
 
 use std::sync::atomic::AtomicBool;
@@ -18,7 +18,7 @@ use super::SolveResponse;
 pub struct BodyColorParams {
     /// The typed target `[L*, C*, h]`.
     pub lch: [f64; 3],
-    /// The reference path (mm) the colour is solved for.
+    /// The reference path (mm) the color is solved for.
     pub path_mm: f64,
 }
 
@@ -27,15 +27,16 @@ pub struct BodyColorParams {
 pub struct BodyColorResultData {
     /// The typed target `[L*, C*, h]`.
     pub lch: [f64; 3],
-    /// The reference path (mm) the colour was solved for.
+    /// The reference path (mm) the color was solved for.
     pub path_mm: f64,
-    /// `Delta E 2000` of the solved colour from the target.
+    /// `Delta E 2000` of the solved color from the target.
     pub delta_e: f64,
     /// Whether the solver reached the target.
     pub reachable: bool,
-    /// The band rows `[centre_nm, width_nm, amplitude_per_mm]`, empty for a colourless solve.
+    /// The band rows `[centre_nm, width_nm, amplitude_per_mm]`, empty for a colorless solve.
     pub bands: Vec<[f32; 3]>,
-    /// The nearest body-colour absorption triple of the solved colour.
+    /// The legacy `[R, G, B]` triple nearest the solved color at the stone's own face-up path
+    /// (`LchSolve::legacy_triple`).
     pub triple: [f32; 3],
     /// sRGB (0..1) swatches at the fixed paths, then the stone's own.
     pub swatches: Vec<[f32; 3]>,
@@ -43,13 +44,14 @@ pub struct BodyColorResultData {
 
 impl From<LchSolve> for BodyColorResultData {
     fn from(solve: LchSolve) -> Self {
+        let triple = solve.legacy_triple();
         Self {
             lch: solve.lch,
             path_mm: solve.path_mm,
             delta_e: solve.delta_e,
             reachable: solve.reachable,
             bands: solve.bands,
-            triple: solve.triple,
+            triple,
             swatches: solve.swatches,
         }
     }
@@ -65,14 +67,13 @@ impl BodyColorResultData {
             delta_e: self.delta_e,
             reachable: self.reachable,
             bands: self.bands,
-            triple: self.triple,
             swatches: self.swatches,
         }
     }
 }
 
 /// Solves `params`: [`SolveResponse::BodyColor`], [`SolveResponse::Cancelled`] when `cancel`
-/// was set, or [`SolveResponse::AnalysisFailed`] for a colour or path that is not a number.
+/// was set, or [`SolveResponse::AnalysisFailed`] for a color or path that is not a number.
 #[must_use]
 pub fn run_body_color(params: &BodyColorParams, cancel: &AtomicBool) -> SolveResponse {
     if !params.lch.iter().all(|v| v.is_finite())
@@ -109,6 +110,11 @@ mod tests {
         assert!((data.path_mm - 5.0).abs() < 1e-12);
         assert_ne!(data.bands.len(), 0);
         let direct = solve_lch(BLUE, 5.0, &AtomicBool::new(false)).expect("not cancelled");
+        assert_eq!(
+            data.triple,
+            direct.legacy_triple(),
+            "the wire triple is the solved color's legacy triple"
+        );
         assert_eq!(
             data.clone().into_solve(),
             direct,

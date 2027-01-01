@@ -64,7 +64,8 @@ fn known_preset_names_resolve() {
     }
 }
 
-/// Every name the table covers is a real optical preset, and every optical preset has a row.
+/// Every name the table covers is a real optical preset, and every optical preset has a
+/// row; the table itself is checked (a private const), so an extra or duplicate row fails.
 #[test]
 fn sg_table_covers_exactly_the_built_in_materials() {
     use super::specific_gravity::SG_TABLE;
@@ -100,7 +101,7 @@ fn sg_table_covers_exactly_the_built_in_materials() {
     }
 }
 
-/// T-D7: the 14 rows that predate the full table keep their exact figures.
+/// The 14 rows that predate the full table keep their exact figures.
 #[test]
 fn the_fourteen_earlier_sg_rows_keep_their_values() {
     let expected: [(&str, f64, (f64, f64)); 14] = [
@@ -126,7 +127,8 @@ fn the_fourteen_earlier_sg_rows_keep_their_values() {
     }
 }
 
-/// T-D7: the garnet rows hold gem values, not the pure end-members.
+/// The garnet rows hold gem values, not the pure end-members: almandine is
+/// 4.19, and the end-member density 4.318 lies above its range.
 #[test]
 fn garnet_rows_hold_gem_values() {
     let pyrope = built_in_specific_gravity("Pyrope Garnet").expect("Pyrope Garnet");
@@ -135,9 +137,56 @@ fn garnet_rows_hold_gem_values() {
     let almandine = built_in_specific_gravity("Almandine Garnet").expect("Almandine Garnet");
     assert_eq!(almandine.representative, 4.19);
     assert_eq!(almandine.range, (3.95, 4.31));
+    assert!(
+        almandine.range.1 < 4.318,
+        "the end-member density is not a gem value"
+    );
 }
 
-/// T-D7: Peridot has a single cited value, stored as both ends of its range.
+/// The garnet ranges are the union of the two cited gem ranges, and the
+/// end-member densities lie outside them.
+#[test]
+fn the_pyrope_and_almandine_ranges_are_the_union_of_their_two_cited_gem_ranges() {
+    fn union(a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
+        (a.0.min(b.0), a.1.max(b.1))
+    }
+    // Webmineral almandine "4.09 - 4.31"; IGS almandine page 3.95-4.30; Handbook of Mineralogy
+    // end-member 4.318.
+    let almandine_union = union((4.09, 4.31), (3.95, 4.30));
+    // Webmineral pyrope 3.65-3.84; IGS pyrope page 3.65-3.87; Handbook of Mineralogy end-member
+    // 3.582.
+    let pyrope_union = union((3.65, 3.84), (3.65, 3.87));
+
+    let almandine = built_in_specific_gravity("Almandine Garnet").expect("Almandine Garnet");
+    let pyrope = built_in_specific_gravity("Pyrope Garnet").expect("Pyrope Garnet");
+    assert_eq!(almandine.range, almandine_union);
+    assert_eq!(pyrope.range, pyrope_union);
+    assert!(
+        almandine.range.1 < 4.318,
+        "the end-member lies above the range"
+    );
+    assert!(
+        almandine.range.0 <= almandine.representative
+            && almandine.representative <= almandine.range.1
+    );
+    assert!(
+        3.582 < pyrope.range.0,
+        "the end-member lies below the range"
+    );
+
+    let source = include_str!("specific_gravity.rs");
+    let start = source
+        .find("// Gem value, as the Pyrope row")
+        .expect("the almandine row comment");
+    let end = source
+        .find("(\"Almandine Garnet\"")
+        .expect("the almandine row");
+    let comment = source[start..end].replace("//", " ");
+    let flat = comment.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(flat.contains("union"), "{flat}");
+}
+
+/// Peridot has a single cited value, stored as both ends of its range.
 #[test]
 fn peridot_stores_its_single_value_as_both_range_ends() {
     let peridot = built_in_specific_gravity("Peridot").expect("Peridot");
@@ -145,7 +194,7 @@ fn peridot_stores_its_single_value_as_both_range_ends() {
     assert_eq!(peridot.range, (3.34, 3.34));
 }
 
-/// T-D7: only Morganite, the Color-Change Garnet and Nanosital are derived, and they carry their
+/// Only Morganite, the Color-Change Garnet and Nanosital are derived, and they carry their
 /// basis note; every other row is cited.
 #[test]
 fn only_morganite_color_change_garnet_and_nanosital_are_derived() {
@@ -174,7 +223,7 @@ fn only_morganite_color_change_garnet_and_nanosital_are_derived() {
     }
 }
 
-/// T-D7: each representative is within 0.05 of the density the app already holds for the
+/// Each representative is within 0.05 of the density the app already holds for the
 /// material's physics-color host, unless the difference is listed here with its reason.
 #[test]
 fn sg_rows_agree_with_the_physics_host_density_or_are_explained() {
@@ -403,7 +452,7 @@ fn built_in_refractive_index_matches_the_material_own_dispersion_curve() {
 // --- MaterialLookup::specific_gravity / effective_specific_gravity_with ---
 
 /// [`BuiltinMaterials::specific_gravity`] must agree with
-/// [`built_in_specific_gravity`] for every known preset.
+/// [`built_in_specific_gravity`] for every known preset (all of them, not Diamond only).
 #[test]
 fn builtin_materials_specific_gravity_matches_the_table() {
     for name in ALL_SG_NAMES {
@@ -555,7 +604,7 @@ fn catalogue_find_is_case_insensitive() {
 
 /// Every built-in entry's `ri_d`/`birefringent` must agree with the resolved
 /// `GemMaterial` itself -- the catalogue must describe the real material, not an
-/// approximation of it.
+/// approximation of it (every built-in entry is checked, not two against literals).
 #[test]
 fn catalogue_entries_carry_the_real_material_ri_and_birefringence() {
     let catalogue = MaterialCatalogue::build(&[]);

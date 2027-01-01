@@ -1,0 +1,334 @@
+// The units of the shared press area, of the controls built on it and of the inline name field.
+import { LineEdit } from "std-widgets.slint";
+import { KeyboardSurface } from "@pleochroma-kit/components/kit/keyboard.slint";
+import { KitButton, KitIconButton, KitSegment } from "@pleochroma-kit/components/kit/parts.slint";
+import { KitIcons } from "@pleochroma-kit/components/kit/icons.slint";
+import { KitPress } from "@pleochroma-kit/components/kit/press.slint";
+import { InlineEdit } from "@pleochroma-kit/components/kit/inline_edit.slint";
+import { ModePill, PillButton, SegmentPill } from "../../../ui/components/pill_button.slint";
+import { IconButton } from "../../../ui/components/icon_button.slint";
+import { ActionButton, ChipToggle } from "../../../ui/components/chip_toggle.slint";
+import { CompactButton, CompactIcon, TipButton } from "../../../ui/components/compact_controls.slint";
+import { HelpButton, HelpToolButton } from "../../../ui/components/help_button.slint";
+import { TipBox } from "../../../ui/components/tip_box.slint";
+
+export component KitPressUnit inherits Window {
+    in property <bool> on: true;
+    in property <bool> reachable: true;
+    in property <string> hint;
+    in property <string> reason;
+    in property <bool> takes_click;
+    in property <bool> opens;
+    in property <bool> grab;
+    in property <bool> second_there;
+    in property <bool> second_on: true;
+    callback pressed();
+    callback behind();
+    callback second_pressed();
+    out property <bool> held: press.held;
+    out property <bool> down: press.down;
+    out property <bool> has_hover: press.has_hover;
+    out property <bool> before_held: before.has-focus;
+
+    public function take() {
+        press.focus();
+    }
+
+    width: 200px;
+    height: 200px;
+    default-font-family: "FixedTestFont";
+
+    before := FocusScope {
+        x: 0px;
+        y: 0px;
+        width: 10px;
+        height: 10px;
+        init => {
+            self.focus();
+        }
+    }
+    TouchArea {
+        x: 0px;
+        y: 40px;
+        width: 100px;
+        height: 40px;
+        clicked => { root.behind(); }
+    }
+    button := Rectangle {
+        x: 0px;
+        y: 40px;
+        width: 100px;
+        height: 40px;
+        accessible-role: AccessibleRole.button;
+        accessible-label: "Example";
+        accessible-description: press.said;
+        press := KitPress {
+            enabled: root.on;
+            reachable: root.reachable;
+            hint: root.hint;
+            reason: root.reason;
+            takes_click: root.takes_click;
+            opens: root.opens;
+            pressed => { root.pressed(); }
+        }
+    }
+    if root.second_there: Rectangle {
+        x: 0px;
+        y: 100px;
+        width: 100px;
+        height: 40px;
+        KitPress {
+            grab: root.grab;
+            enabled: root.second_on;
+            pressed => { root.second_pressed(); }
+        }
+    }
+}
+
+// One of every shared control, each with the same `on`, `hint` and `reason`.
+export component SharedControlsUnit inherits Window {
+    in property <bool> on: true;
+    in property <bool> reachable: true;
+    in property <bool> show_hint: true;
+    in property <string> hint: "Does it.";
+    in property <string> reason: "Open a design first.";
+    callback log(string);
+    out property <string> box_said: box.said;
+
+    public function start_again() {
+        start.focus();
+    }
+
+    width: 400px;
+    height: 800px;
+    default-font-family: "FixedTestFont";
+
+    start := FocusScope {
+        x: 0px;
+        y: 0px;
+        width: 10px;
+        height: 10px;
+        init => {
+            self.focus();
+        }
+    }
+    kitbutton := KitButton {
+        x: 20px;
+        y: 20px;
+        text: "KitButton";
+        enabled: root.on;
+        hint: root.hint;
+        reason: root.reason;
+        clicked => { root.log("kitbutton"); }
+    }
+    kiticon := KitIconButton {
+        x: 20px;
+        y: 70px;
+        d: KitIcons.check;
+        label: "KitIconButton";
+        enabled: root.on;
+        hint: root.hint;
+        reason: root.reason;
+        clicked => { root.log("kiticon"); }
+    }
+    kitsegment := KitSegment {
+        x: 20px;
+        y: 120px;
+        text: "KitSegment";
+        enabled: root.on;
+        hint: root.hint;
+        reason: root.reason;
+        picked => { root.log("kitsegment"); }
+    }
+    pill := PillButton {
+        x: 20px;
+        y: 170px;
+        width: 100px;
+        text: "PillButton";
+        enabled: root.on;
+        hint: root.hint;
+        reason: root.reason;
+        clicked => { root.log("pill"); }
+    }
+    mode := ModePill {
+        x: 20px;
+        y: 220px;
+        width: 100px;
+        text: "ModePill";
+        enabled: root.on;
+        hint: root.hint;
+        reason: root.reason;
+        picked => { root.log("mode"); }
+    }
+    segment := SegmentPill {
+        x: 20px;
+        y: 270px;
+        width: 100px;
+        text: "SegmentPill";
+        enabled: root.on;
+        hint: root.hint;
+        reason: root.reason;
+        picked => { root.log("segment"); }
+    }
+    icon := IconButton {
+        x: 20px;
+        y: 320px;
+        enabled: root.on;
+        hint: root.hint;
+        reason: root.reason;
+        clicked => { root.log("icon"); }
+    }
+    chip := ChipToggle {
+        x: 20px;
+        y: 370px;
+        width: 100px;
+        text: "ChipToggle";
+        enabled: root.on;
+        hint: root.hint;
+        reason: root.reason;
+        toggled => { root.log("chip"); }
+    }
+    action := ActionButton {
+        x: 20px;
+        y: 420px;
+        width: 100px;
+        text: "ActionButton";
+        enabled: root.on;
+        hint: root.hint;
+        reason: root.reason;
+        clicked => { root.log("action"); }
+    }
+    compact := CompactButton {
+        x: 20px;
+        y: 470px;
+        width: 100px;
+        text: "CompactButton";
+        enabled: root.on;
+        reachable: root.reachable;
+        hint: root.hint;
+        reason: root.reason;
+        clicked => { root.log("compact"); }
+    }
+    compacticon := CompactIcon {
+        x: 20px;
+        y: 520px;
+        enabled: root.on;
+        reachable: root.reachable;
+        hint: root.hint;
+        reason: root.reason;
+        clicked => { root.log("compacticon"); }
+    }
+    tool := HelpToolButton {
+        x: 20px;
+        y: 570px;
+        label: "HelpToolButton";
+        active: root.on;
+        hint: root.hint;
+        reason: root.reason;
+        clicked => { root.log("tool"); }
+    }
+    tip := TipButton {
+        x: 20px;
+        y: 620px;
+        width: 100px;
+        height: 32px;
+        text: "TipButton";
+        enabled: root.on;
+        show_hint: root.show_hint;
+        hint: root.hint;
+        reason: root.reason;
+        clicked => { root.log("tip"); }
+    }
+    box := TipBox {
+        x: 20px;
+        y: 670px;
+        width: 200px;
+        height: 32px;
+        hint: root.hint;
+        reason: root.reason;
+        LineEdit { accessible-label: "TipBox field"; }
+    }
+    help := HelpButton {
+        x: 20px;
+        y: 720px;
+        topic: "tier-form";
+        hint: root.hint;
+    }
+}
+
+export component InlineEditUnit inherits Window {
+    in-out property <bool> shown;
+    in property <string> draft: "Oval";
+    in property <bool> empty_ok;
+    in property <bool> refuse;
+    callback committed(string, bool);
+    callback cancelled(bool);
+    callback edited(string, bool);
+    callback window_key(string);
+    out property <bool> opener_held: opener.held;
+
+    // The field stands under an `if`, so it is told to reopen through a count it watches.
+    property <int> reopen_calls;
+
+    public function again() {
+        root.reopen_calls += 1;
+    }
+
+    width: 400px;
+    height: 200px;
+    default-font-family: "FixedTestFont";
+
+    base := KeyboardSurface {
+        width: 100%;
+        height: 100%;
+        key-pressed(event) => {
+            if event.text == Key.Tab || event.text == Key.Backtab {
+                return reject;
+            }
+            // The modifiers of a chord bubble here too; no control uses them.
+            if event.text == Key.Shift || event.text == Key.ShiftR
+                || event.text == Key.Control || event.text == Key.ControlR
+                || event.text == Key.Alt || event.text == Key.AltGr
+                || event.text == Key.Meta || event.text == Key.MetaR
+            {
+                return reject;
+            }
+            root.window_key(event.text);
+            return accept;
+        }
+        opener := KitButton {
+            x: 0px;
+            y: 0px;
+            text: "Rename";
+        }
+        if root.shown: edit := InlineEdit {
+            x: 0px;
+            y: 40px;
+            width: 200px;
+            height: 32px;
+            initial: "Oval";
+            draft: root.draft;
+            label: "New Name";
+            allow_empty: root.empty_ok;
+            property <int> calls: root.reopen_calls;
+            changed calls => {
+                self.reopen();
+            }
+            committed(text) => {
+                root.committed(text, self.has_focus);
+                if !root.refuse {
+                    root.shown = false;
+                }
+            }
+            cancelled => {
+                root.cancelled(self.has_focus);
+                if !root.refuse {
+                    root.shown = false;
+                }
+            }
+            edited(text) => {
+                root.edited(text, self.has_focus);
+            }
+        }
+    }
+}

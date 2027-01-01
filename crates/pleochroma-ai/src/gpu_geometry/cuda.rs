@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 // one implementation in `gpu_solid::normalize`.
 use crate::gpu_solid::pow2_scale_norm as arrangement_scale;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ArrangementOutcome {
     Refuted,
     Witnessed,
@@ -18,7 +19,7 @@ pub(super) enum ArrangementOutcome {
     Capacity,
 }
 
-#[derive(Default)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct ArrangementWork {
     pub tiles: u64,
     pub triples: u64,
@@ -83,6 +84,18 @@ impl Runtime {
         work: &mut ArrangementWork,
         check: &dyn Fn() -> Result<(), String>,
     ) -> Result<ArrangementOutcome, String> {
+        self.arrangement_tiles(net, device, planes, work, check, 32_768)
+    }
+
+    pub(super) fn arrangement_tiles(
+        &self,
+        net: &Network,
+        device: &DeviceNetwork,
+        planes: &[Plane],
+        work: &mut ArrangementWork,
+        check: &dyn Fn() -> Result<(), String>,
+        tile_size: usize,
+    ) -> Result<ArrangementOutcome, String> {
         let n = planes.len();
         if !(3..=256).contains(&n) {
             return Ok(ArrangementOutcome::Capacity);
@@ -100,49 +113,27 @@ impl Runtime {
         let Some(total) = net.arrangement_triples_within_budget() else {
             return Ok(ArrangementOutcome::Capacity);
         };
-        let max = planes
-            .iter()
-            .map(|(_, d)| d.abs())
-            .fold(net.scale, f64::max);
-        let scale = arrangement_scale(max);
-        // These guards keep every interval intermediate finite, including the
-        // inverse of a determinant whose interval excludes zero. Cases outside
-        // this generous range keep the original gate.
-        if !(1e-100..=1e100).contains(&scale)
-            || planes.iter().any(|(normal, d)| {
-                !normal.is_finite()
-                    || !d.is_finite()
-                    || normal.abs().max_element() > 2.0
-                    || (d / scale).abs() > 2.0
-            })
-            || net
-                .junctions
-                .iter()
-                .any(|j| !j.bound.is_finite() || j.bound < 0.0)
-        {
+        device.layout.check(net)?;
+        let Some((original, normalized, scale)) = arrangement_coefficients(net, planes) else {
             return Ok(ArrangementOutcome::Uncertain);
-        }
-        let original: Vec<f64> = planes
-            .iter()
-            .flat_map(|(v, d)| [v.x, v.y, v.z, *d])
-            .collect();
-        let normalized: Vec<f64> = planes
-            .iter()
-            .flat_map(|(v, d)| [v.x, v.y, v.z, *d / scale])
-            .collect();
+        };
         let stream = &device.stream;
         // The device stream is shared with residual batches for this episode.
         let _guard = device.scratch.lock().map_err(|e| e.to_string())?;
         let raw = stream.clone_htod(&original).map_err(|e| e.to_string())?;
         let normalized = stream.clone_htod(&normalized).map_err(|e| e.to_string())?;
+        // Zero initialization, every tile, and readback use the same stream.
+        // Each kernel only atomically publishes 1, with no device-side reads.
+        // The per-call flags outlive all contributing tiles and are never reused.
         let mut flags = stream
             .alloc_zeros::<u32>(net.junctions.len() + 1)
             .map_err(|e| e.to_string())?;
         let ns = n as i32;
         let nj = i32::try_from(net.junctions.len()).map_err(|e| e.to_string())?;
-        for start in (0..total).step_by(32_768) {
+        let tile_size = tile_size.clamp(1, 32_768);
+        for start in (0..total).step_by(tile_size) {
             check()?;
-            let count = (total - start).min(32_768) as u32;
+            let count = (total - start).min(tile_size as u64) as u32;
             let mut launch = stream.launch_builder(&self.arrangement);
             launch
                 .arg(&normalized)
@@ -171,14 +162,8 @@ impl Runtime {
         }
         check()?;
         let flags = stream.clone_dtoh(&flags).map_err(|e| e.to_string())?;
-        if flags[net.junctions.len()] != 0 {
-            return Ok(ArrangementOutcome::Uncertain);
-        }
-        if flags[..net.junctions.len()].iter().all(|&v| v != 0) {
-            Ok(ArrangementOutcome::Witnessed)
-        } else {
-            Ok(ArrangementOutcome::Refuted)
-        }
+        check()?;
+        Ok(classify_arrangement_flags(&flags))
     }
 
     #[cfg(test)]
@@ -203,6 +188,7 @@ impl Runtime {
     }
 
     pub fn prepare(&self, network: &Network) -> Result<DeviceNetwork, String> {
+        let layout = ResidualLayout::prepare(network)?;
         let mut meta = Vec::<i32>::new();
         let mut supports = Vec::<i32>::new();
         let mut targets = vec![0.0; network.rows];
@@ -243,6 +229,7 @@ impl Runtime {
         // Independent episode streams let concurrent rollout slots overlap.
         let stream = self.context.new_stream().map_err(|e| e.to_string())?;
         Ok(DeviceNetwork {
+            layout,
             meta: stream.clone_htod(&meta).map_err(|e| e.to_string())?,
             supports: stream.clone_htod(&supports).map_err(|e| e.to_string())?,
             targets: stream.clone_htod(&targets).map_err(|e| e.to_string())?,
@@ -263,9 +250,41 @@ impl Runtime {
         fixed_outline: bool,
         lock_gauge: bool,
     ) -> Result<Vec<Probe>, String> {
+        let result = self.batch_rows(
+            net,
+            device,
+            batch,
+            limits,
+            PrecheckFlags {
+                enabled: limits.is_some(),
+                fixed_outline,
+                lock_gauge,
+            },
+        )?;
+        Ok(result
+            .chunks_exact(net.rows + 1)
+            .map(|result| {
+                let rows = result[..net.rows].to_vec();
+                let usable = rows.iter().all(|r| r.is_finite());
+                Probe {
+                    rows: usable.then_some(rows),
+                    possible: !usable || result[net.rows] != 0.0,
+                }
+            })
+            .collect())
+    }
+    fn batch_rows(
+        &self,
+        net: &Network,
+        device: &DeviceNetwork,
+        batch: &[Vec<Plane>],
+        limits: Option<&[f64]>,
+        flags: PrecheckFlags,
+    ) -> Result<Vec<f64>, String> {
         if batch.is_empty() {
             return Ok(Vec::new());
         }
+        device.layout.check(net)?;
         // Bounded scratch: <= 32 MiB total plane, residual and point buffers.
         let per = scratch_per_probe(net);
         if batch.len() > 64
@@ -297,7 +316,7 @@ impl Runtime {
                     .alloc_zeros::<f64>(input.len())
                     .map_err(|e| e.to_string())?,
                 output: stream
-                    .alloc_zeros::<f64>(batch.len() * (net.rows + 1))
+                    .alloc_zeros::<f64>(batch.len() * (net.rows + 1) + usize::from(cfg!(test)))
                     .map_err(|e| e.to_string())?,
                 points: stream
                     .alloc_zeros::<f64>(batch.len() * net.junctions.len() * 7)
@@ -316,31 +335,47 @@ impl Runtime {
                 .memcpy_htod(limits, &mut scratch.displacements.slice_mut(..limits.len()))
                 .map_err(|e| e.to_string())?;
         }
-        self.launch(
+        let output_len = batch.len() * (net.rows + 1);
+        #[cfg(test)]
+        const GUARD: f64 = 17_271.25;
+        #[cfg(test)]
+        stream
+            .memcpy_htod(
+                &[GUARD],
+                &mut scratch.output.slice_mut(output_len..output_len + 1),
+            )
+            .map_err(|e| e.to_string())?;
+        self.launch(net, device, scratch, batch.len(), flags)?;
+        let result = stream
+            .clone_dtoh(&scratch.output.slice(..output_len + usize::from(cfg!(test))))
+            .map_err(|e| e.to_string())?;
+        #[cfg(test)]
+        if result[output_len].to_bits() != GUARD.to_bits() {
+            return Err("CUDA residual write crossed the last result row".into());
+        }
+        Ok(result.into_iter().take(output_len).collect())
+    }
+
+    #[cfg(test)]
+    pub(super) fn inspect_rows(
+        &self,
+        net: &Network,
+        device: &DeviceNetwork,
+        batch: &[Vec<Plane>],
+    ) -> Result<Vec<f64>, String> {
+        self.batch_rows(
             net,
             device,
-            scratch,
-            batch.len(),
+            batch,
+            None,
             PrecheckFlags {
-                enabled: limits.is_some(),
-                fixed_outline,
-                lock_gauge,
+                enabled: false,
+                fixed_outline: false,
+                lock_gauge: false,
             },
-        )?;
-        let result = stream
-            .clone_dtoh(&scratch.output.slice(..batch.len() * (net.rows + 1)))
-            .map_err(|e| e.to_string())?;
-        Ok(result
-            .chunks_exact(net.rows + 1)
-            .map(|result| {
-                let rows = result[..net.rows].to_vec();
-                Probe {
-                    rows: rows.iter().all(|r| r.is_finite()).then_some(rows),
-                    possible: result[net.rows] != 0.0,
-                }
-            })
-            .collect())
+        )
     }
+
     fn launch(
         &self,
         net: &Network,
@@ -418,7 +453,140 @@ impl Runtime {
     }
 }
 
+fn arrangement_coefficients(net: &Network, planes: &[Plane]) -> Option<(Vec<f64>, Vec<f64>, f64)> {
+    let max = planes
+        .iter()
+        .map(|(_, d)| d.abs())
+        .fold(net.scale, f64::max);
+    let scale = arrangement_scale(max);
+    // These guards keep every interval intermediate finite, including the
+    // inverse of a determinant whose interval excludes zero. Cases outside
+    // this generous range keep the original gate.
+    if !(1e-100..=1e100).contains(&scale)
+        || planes.iter().any(|(normal, d)| {
+            !normal.is_finite()
+                || !d.is_finite()
+                || normal.abs().max_element() > 2.0
+                || (d / scale).abs() > 2.0
+        })
+        || net
+            .junctions
+            .iter()
+            .any(|j| !j.bound.is_finite() || j.bound < 0.0)
+    {
+        return None;
+    }
+    let original: Vec<f64> = planes
+        .iter()
+        .flat_map(|(v, d)| [v.x, v.y, v.z, *d])
+        .collect();
+    let normalized: Vec<f64> = planes
+        .iter()
+        .flat_map(|(v, d)| [v.x, v.y, v.z, *d / scale])
+        .collect();
+    Some((original, normalized, scale))
+}
+
+fn classify_arrangement_flags(flags: &[u32]) -> ArrangementOutcome {
+    let (unknown, witnessed) = flags
+        .split_last()
+        .expect("proof always has one uncertainty flag");
+    if *unknown != 0 {
+        ArrangementOutcome::Uncertain
+    } else if witnessed.iter().all(|&value| value != 0) {
+        ArrangementOutcome::Witnessed
+    } else {
+        ArrangementOutcome::Refuted
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn unknown_arrangement_flag_takes_precedence_after_complete_readback() {
+    assert_eq!(
+        classify_arrangement_flags(&[1, 1, 1]),
+        ArrangementOutcome::Uncertain
+    );
+    assert_eq!(
+        classify_arrangement_flags(&[1, 0, 1]),
+        ArrangementOutcome::Uncertain
+    );
+    assert_eq!(
+        classify_arrangement_flags(&[1, 1, 0]),
+        ArrangementOutcome::Witnessed
+    );
+    assert_eq!(
+        classify_arrangement_flags(&[1, 0, 0]),
+        ArrangementOutcome::Refuted
+    );
+}
+
+#[derive(PartialEq, Eq)]
+pub(super) struct ResidualLayout {
+    surfaces: usize,
+    junctions: usize,
+    rows: usize,
+    gauge: usize,
+}
+
+impl ResidualLayout {
+    fn dimensions(net: &Network) -> Self {
+        Self {
+            surfaces: net.surfaces,
+            junctions: net.junctions.len(),
+            rows: net.rows,
+            gauge: net.gauge.len(),
+        }
+    }
+
+    pub(super) fn prepare(net: &Network) -> Result<Self, String> {
+        if net.junctions.is_empty()
+            || net.surfaces < 3
+            || net.gauge.iter().any(|&index| index >= net.junctions.len())
+        {
+            return Err("geometry network dimensions or gauge index are invalid".into());
+        }
+        let mut row = 0usize;
+        for junction in &net.junctions {
+            let [a, b, c] = junction.basis;
+            if a == b
+                || b == c
+                || a == c
+                || junction.support.iter().any(|&index| index >= net.surfaces)
+                || junction.support.windows(2).any(|pair| pair[0] >= pair[1])
+                || !junction
+                    .basis
+                    .iter()
+                    .all(|i| junction.support.binary_search(i).is_ok())
+                || junction.support.len().checked_sub(3) != Some(junction.targets.len())
+            {
+                return Err(
+                    "geometry network has invalid basis, support order or target count".into(),
+                );
+            }
+            row = row
+                .checked_add(junction.targets.len())
+                .and_then(|end| end.checked_add(1))
+                .filter(|&end| end <= net.rows.saturating_sub(2))
+                .ok_or("geometry residual prefix exceeds output rows")?;
+        }
+        if row.checked_add(2) != Some(net.rows) || i32::try_from(net.rows).is_err() {
+            return Err("geometry residual row layout disagrees with output capacity".into());
+        }
+        Ok(Self::dimensions(net))
+    }
+
+    fn check(&self, net: &Network) -> Result<(), String> {
+        if *self == Self::dimensions(net) {
+            Ok(())
+        } else {
+            Err("geometry residual network dimensions differ from the upload".into())
+        }
+    }
+}
+
 pub(super) struct DeviceNetwork {
+    layout: ResidualLayout,
     meta: CudaSlice<i32>,
     supports: CudaSlice<i32>,
     targets: CudaSlice<f64>,

@@ -39,6 +39,30 @@ pub fn normalize_design_uuid(text: &str) -> Option<String> {
     is_uuid(trimmed).then(|| trimmed.to_ascii_lowercase())
 }
 
+/// The UUID a design opens with.
+///
+/// `stored_id` is the `[meta].id` the design arrived with (empty when it has none). A
+/// valid one is returned exactly as written, so opening and saving a file never rewrites
+/// its id (not even its letter case). Otherwise a design that names a `catalogue_url` (a
+/// local catalogue entry's `url`, or the browser's name of an opened file) gets the
+/// name-based UUID of that url, and anything else gets `fresh()`, which runs only then.
+///
+/// A non-empty `stored_id` that is not a UUID cannot come from a parsed design file (the
+/// file reader refuses it); it is treated as absent rather than trusted as a key.
+#[must_use]
+pub fn resolve_design_uuid(
+    stored_id: &str,
+    catalogue_url: Option<&str>,
+    fresh: impl FnOnce() -> String,
+) -> String {
+    if normalize_design_uuid(stored_id).is_some() {
+        return stored_id.to_string();
+    }
+    catalogue_url
+        .filter(|url| !url.trim().is_empty())
+        .map_or_else(fresh, catalogue_design_uuid)
+}
+
 /// The deterministic UUID of the catalogue entry whose `url` is given: a version-5
 /// (name-based, SHA-1) UUID under the RFC 4122 URL namespace.
 ///
@@ -223,5 +247,72 @@ mod tests {
             assert_eq!(normalize_design_uuid(bad), None, "{bad:?}");
             assert!(require_design_uuid(bad).is_err(), "{bad:?}");
         }
+    }
+
+    const FILE_ID: &str = "0b9e6a4e-5f1d-4c7a-9a52-1e3f7d8c2b10";
+
+    const fn never() -> String {
+        panic!("a fresh id must not be made when one is already decided");
+    }
+
+    #[test]
+    fn a_file_id_is_kept_exactly_as_written() {
+        assert_eq!(resolve_design_uuid(FILE_ID, None, never), FILE_ID);
+        let upper = FILE_ID.to_ascii_uppercase();
+        assert_eq!(
+            resolve_design_uuid(&upper, None, never),
+            upper,
+            "opening and saving must not rewrite the file's id"
+        );
+    }
+
+    #[test]
+    fn a_file_id_beats_the_catalogue_entry_it_was_loaded_through() {
+        assert_eq!(
+            resolve_design_uuid(FILE_ID, Some("local://capps.psdd"), never),
+            FILE_ID
+        );
+    }
+
+    #[test]
+    fn a_design_without_an_id_gets_a_fresh_one() {
+        let made = resolve_design_uuid("", None, || "made-here".to_string());
+        assert_eq!(made, "made-here");
+        let real = resolve_design_uuid("", None, || catalogue_design_uuid("local://fresh"));
+        assert!(is_uuid(&real), "{real}");
+    }
+
+    #[test]
+    fn a_stored_id_that_is_not_a_uuid_is_replaced_not_trusted() {
+        assert_eq!(
+            resolve_design_uuid("not-a-uuid", None, || "fresh".to_string()),
+            "fresh"
+        );
+        assert_eq!(
+            resolve_design_uuid("   ", None, || "fresh".to_string()),
+            "fresh"
+        );
+    }
+
+    #[test]
+    fn a_catalogue_design_without_an_id_gets_the_entrys_deterministic_uuid() {
+        let url = "local://capps-brilliant.asc";
+        let first = resolve_design_uuid("", Some(url), never);
+        let again = resolve_design_uuid("", Some(url), never);
+        assert_eq!(first, again, "reopening the same entry must find its data");
+        assert_eq!(first, catalogue_design_uuid(url));
+        assert!(is_uuid(&first), "{first}");
+        assert_ne!(
+            first,
+            resolve_design_uuid("", Some("local://other.asc"), never)
+        );
+    }
+
+    #[test]
+    fn a_blank_catalogue_url_counts_as_no_catalogue_entry() {
+        assert_eq!(
+            resolve_design_uuid("", Some("  "), || "fresh".to_string()),
+            "fresh"
+        );
     }
 }

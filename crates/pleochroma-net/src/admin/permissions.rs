@@ -9,7 +9,8 @@
 //!
 //! | Request | Monitor | Admin | Local |
 //! |---|---|---|---|
-//! | `Subscribe`, `Status`, `FetchResult` | yes | yes | yes |
+//! | `Subscribe`, `Status` | yes | yes | yes |
+//! | `FetchResult` (a customer's picture) | **no** | yes | yes |
 //! | `IssueToken` for Viewer or Worker | no | yes | yes |
 //! | `IssueToken` for Monitor or Admin | no | **no** | yes |
 //! | every other request | no | yes | yes |
@@ -37,73 +38,170 @@ pub enum AccessRole {
     Monitor,
 }
 
-/// What the caller may do. The GUI greys out an action whose flag is false; the coordinator
-/// enforces the same table (`PERMISSION_DENIED`), so a stale flag is harmless.
+/// One thing a caller may be allowed to do; [`Capabilities::can`] asks for it.
 ///
-/// Never remote (false for `Admin` and `Monitor`, true only for `Local`): `change_network`,
-/// `change_remote_admin`, `reset_pairings`, `rotate_secret`, `export_backup`, `stop`,
-/// `issue_privileged_tokens`.
+/// Never remote (granted to `Local` only): `ChangeNetwork`, `ChangeRemoteAdmin`,
+/// `ManageSecrets` (resetting pairings, rotating the issuing secret, exporting a backup),
+/// `Stop` and `IssuePrivilegedTokens`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Capability {
+    /// Read status, devices, jobs, the log.
+    View,
+    /// Fetch a finished job's picture (the work of a customer: administrators only).
+    FetchResults,
+    /// Make device and render computer pairing codes.
+    IssueTokens,
+    /// Cancel a code.
+    CancelTokens,
+    /// Remove a device's access.
+    Revoke,
+    /// Rename devices.
+    Rename,
+    /// Cancel jobs.
+    CancelJobs,
+    /// Delete jobs.
+    DeleteJobs,
+    /// Disconnect a render computer.
+    DisconnectWorkers,
+    /// Change the safe settings ([`super::status::SettingsPatch`]).
+    ApplySettings,
+    /// Restart the coordinator.
+    Restart,
+    /// Stop the coordinator (Local only).
+    Stop,
+    /// Change ports, bind address or who can connect (Local only).
+    ChangeNetwork,
+    /// Switch remote administration on or off (Local only).
+    ChangeRemoteAdmin,
+    /// Make monitor and administrator codes (Local only).
+    IssuePrivilegedTokens,
+    /// Reset all pairings, rotate the issuing secret or export a backup (Local only).
+    ManageSecrets,
+}
+
+impl Capability {
+    /// Every capability, in declaration order.
+    pub const ALL: [Self; 16] = [
+        Self::View,
+        Self::FetchResults,
+        Self::IssueTokens,
+        Self::CancelTokens,
+        Self::Revoke,
+        Self::Rename,
+        Self::CancelJobs,
+        Self::DeleteJobs,
+        Self::DisconnectWorkers,
+        Self::ApplySettings,
+        Self::Restart,
+        Self::Stop,
+        Self::ChangeNetwork,
+        Self::ChangeRemoteAdmin,
+        Self::IssuePrivilegedTokens,
+        Self::ManageSecrets,
+    ];
+
+    /// The capabilities that only the coordinator's own computer has.
+    pub const NEVER_REMOTE: [Self; 5] = [
+        Self::Stop,
+        Self::ChangeNetwork,
+        Self::ChangeRemoteAdmin,
+        Self::IssuePrivilegedTokens,
+        Self::ManageSecrets,
+    ];
+
+    /// The bit of this capability in [`Capabilities`]'s set.
+    const fn bit(self) -> u16 {
+        1 << (self as u16)
+    }
+}
+
+/// The bits of a set of capabilities.
+const fn bits(list: &[Capability]) -> u16 {
+    let mut out = 0;
+    let mut at = 0;
+    while at < list.len() {
+        out |= list[at].bit();
+        at += 1;
+    }
+    out
+}
+
+/// What the caller may do. The GUI greys out an action whose capability is missing; the
+/// coordinator enforces the same table (`PERMISSION_DENIED`), so a stale capability is harmless.
+///
+/// The set is one bit field, asked with [`Self::can`] or the named accessors (`view()`,
+/// `revoke()`, ...). Never remote (missing for `Admin` and `Monitor`, present only for
+/// `Local`): see [`Capability::NEVER_REMOTE`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[allow(clippy::struct_excessive_bools)]
 pub struct Capabilities {
     /// How the caller is connected.
     pub role: AccessRole,
+    /// The capabilities, one bit each ([`Capability`]).
+    granted: u16,
+}
+
+/// One named accessor per capability: `caps.revoke()` is `caps.can(Capability::Revoke)`.
+macro_rules! accessors {
+    ($($(#[$doc:meta])* $name:ident => $capability:ident,)*) => {
+        impl Capabilities {
+            $(
+                $(#[$doc])*
+                #[must_use]
+                pub const fn $name(&self) -> bool {
+                    self.can(Capability::$capability)
+                }
+            )*
+        }
+    };
+}
+
+accessors! {
     /// May read status, devices, jobs, the log.
-    pub view: bool,
-    /// May fetch a finished job's picture.
-    pub fetch_results: bool,
+    view => View,
+    /// May fetch a finished job's picture (the work of a customer: administrators only).
+    fetch_results => FetchResults,
     /// May make device and render computer pairing codes.
-    pub issue_tokens: bool,
+    issue_tokens => IssueTokens,
     /// May cancel a code.
-    pub cancel_tokens: bool,
+    cancel_tokens => CancelTokens,
     /// May remove a device's access.
-    pub revoke: bool,
+    revoke => Revoke,
     /// May rename devices.
-    pub rename: bool,
+    rename => Rename,
     /// May cancel jobs.
-    pub cancel_jobs: bool,
+    cancel_jobs => CancelJobs,
     /// May delete jobs.
-    pub delete_jobs: bool,
+    delete_jobs => DeleteJobs,
     /// May disconnect a render computer.
-    pub disconnect_workers: bool,
+    disconnect_workers => DisconnectWorkers,
     /// May change the safe settings ([`super::status::SettingsPatch`]).
-    pub apply_settings: bool,
+    apply_settings => ApplySettings,
     /// May restart the coordinator.
-    pub restart: bool,
+    restart => Restart,
     /// May stop the coordinator (Local only).
-    pub stop: bool,
+    stop => Stop,
     /// May change ports, bind address or who can connect (Local only).
-    pub change_network: bool,
+    change_network => ChangeNetwork,
     /// May switch remote administration on or off (Local only).
-    pub change_remote_admin: bool,
+    change_remote_admin => ChangeRemoteAdmin,
     /// May make monitor and administrator codes (Local only).
-    pub issue_privileged_tokens: bool,
+    issue_privileged_tokens => IssuePrivilegedTokens,
     /// May reset all pairings, rotate the issuing secret or export a backup (Local only).
-    pub manage_secrets: bool,
+    manage_secrets => ManageSecrets,
 }
 
 impl Capabilities {
+    /// Every capability.
+    const ALL_BITS: u16 = bits(&Capability::ALL);
+    /// The capabilities that only look: nothing that changes the coordinator.
+    const READ_BITS: u16 = bits(&[Capability::View, Capability::FetchResults]);
+
     /// The in-process GUI: everything.
     #[must_use]
     pub const fn local() -> Self {
         Self {
             role: AccessRole::Local,
-            view: true,
-            fetch_results: true,
-            issue_tokens: true,
-            cancel_tokens: true,
-            revoke: true,
-            rename: true,
-            cancel_jobs: true,
-            delete_jobs: true,
-            disconnect_workers: true,
-            apply_settings: true,
-            restart: true,
-            stop: true,
-            change_network: true,
-            change_remote_admin: true,
-            issue_privileged_tokens: true,
-            manage_secrets: true,
+            granted: Self::ALL_BITS,
         }
     }
 
@@ -112,48 +210,29 @@ impl Capabilities {
     pub const fn admin() -> Self {
         Self {
             role: AccessRole::Admin,
-            stop: false,
-            change_network: false,
-            change_remote_admin: false,
-            issue_privileged_tokens: false,
-            manage_secrets: false,
-            ..Self::local()
+            granted: Self::ALL_BITS & !bits(&Capability::NEVER_REMOTE),
         }
     }
 
-    /// A remote monitor: it may look and fetch pictures, nothing else.
+    /// A remote monitor: it may look at the state, nothing else (not a job's picture either).
     #[must_use]
     pub const fn monitor() -> Self {
         Self {
             role: AccessRole::Monitor,
-            view: true,
-            fetch_results: true,
-            issue_tokens: false,
-            cancel_tokens: false,
-            revoke: false,
-            rename: false,
-            cancel_jobs: false,
-            delete_jobs: false,
-            disconnect_workers: false,
-            apply_settings: false,
-            restart: false,
-            stop: false,
-            change_network: false,
-            change_remote_admin: false,
-            issue_privileged_tokens: false,
-            manage_secrets: false,
+            granted: Capability::View.bit(),
         }
     }
 
     /// No permission at all (a backend that is not connected yet).
     #[must_use]
     pub const fn none(role: AccessRole) -> Self {
-        Self {
-            role,
-            view: false,
-            fetch_results: false,
-            ..Self::monitor()
-        }
+        Self { role, granted: 0 }
+    }
+
+    /// May the caller do `capability`?
+    #[must_use]
+    pub const fn can(&self, capability: Capability) -> bool {
+        self.granted & capability.bit() != 0
     }
 
     /// True if the caller is the in-process GUI.
@@ -171,20 +250,7 @@ impl Capabilities {
     /// True if the caller can change nothing (a monitor, or not connected).
     #[must_use]
     pub const fn is_read_only(&self) -> bool {
-        !(self.issue_tokens
-            || self.cancel_tokens
-            || self.revoke
-            || self.rename
-            || self.cancel_jobs
-            || self.delete_jobs
-            || self.disconnect_workers
-            || self.apply_settings
-            || self.restart
-            || self.stop
-            || self.change_network
-            || self.change_remote_admin
-            || self.issue_privileged_tokens
-            || self.manage_secrets)
+        self.granted & !Self::READ_BITS == 0
     }
 
     /// May the caller make a pairing code for `role`? Viewer and Worker codes need
@@ -192,8 +258,8 @@ impl Capabilities {
     #[must_use]
     pub const fn can_issue(&self, role: PeerRole) -> bool {
         match role {
-            PeerRole::Viewer | PeerRole::Worker => self.issue_tokens,
-            PeerRole::Monitor | PeerRole::Admin => self.issue_privileged_tokens,
+            PeerRole::Viewer | PeerRole::Worker => self.issue_tokens(),
+            PeerRole::Monitor | PeerRole::Admin => self.issue_privileged_tokens(),
         }
     }
 
@@ -293,10 +359,9 @@ pub fn allowed(role: AccessRole, req: &AdminRequest) -> Result<(), AdminError> {
     match role {
         AccessRole::Local => Ok(()),
         AccessRole::Monitor => match req {
-            AdminRequest::Subscribe { .. }
-            | AdminRequest::Status { .. }
-            | AdminRequest::FetchResult { .. } => Ok(()),
-            AdminRequest::IssueToken { .. }
+            AdminRequest::Subscribe { .. } | AdminRequest::Status { .. } => Ok(()),
+            AdminRequest::FetchResult { .. }
+            | AdminRequest::IssueToken { .. }
             | AdminRequest::CancelToken { .. }
             | AdminRequest::Revoke { .. }
             | AdminRequest::Rename { .. }
@@ -341,7 +406,7 @@ pub const fn access_role_for(role: PeerRole) -> Option<AccessRole> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::admin::status::{JobId, SettingsPatch, TokenId, WorkerId};
+    use crate::admin::status::{JobId, SettingsPatch, TokenId};
 
     fn job() -> JobId {
         JobId([1; 16])
@@ -354,6 +419,7 @@ mod tests {
                 req_id: 1,
                 status_ms: 1000,
                 level: None,
+                after: None,
             },
             AdminRequest::Status { req_id: 2 },
             AdminRequest::CancelToken {
@@ -379,7 +445,7 @@ mod tests {
             },
             AdminRequest::DisconnectWorker {
                 req_id: 9,
-                id: WorkerId(1),
+                fingerprint: "ab".repeat(32),
             },
             AdminRequest::ApplySettings {
                 req_id: 10,
@@ -406,12 +472,11 @@ mod tests {
         all
     }
 
+    /// What a monitor may send: the state, not a customer's picture.
     fn is_read(req: &AdminRequest) -> bool {
         matches!(
             req,
-            AdminRequest::Subscribe { .. }
-                | AdminRequest::Status { .. }
-                | AdminRequest::FetchResult { .. }
+            AdminRequest::Subscribe { .. } | AdminRequest::Status { .. }
         )
     }
 
@@ -468,7 +533,7 @@ mod tests {
         let ok = |role| all.iter().filter(|r| allowed(role, r).is_ok()).count();
         assert_eq!(ok(AccessRole::Local), 15);
         assert_eq!(ok(AccessRole::Admin), 13);
-        assert_eq!(ok(AccessRole::Monitor), 3);
+        assert_eq!(ok(AccessRole::Monitor), 2);
     }
 
     #[test]
@@ -480,17 +545,17 @@ mod tests {
         ] {
             for req in matrix() {
                 let flag = match &req {
-                    AdminRequest::Subscribe { .. } | AdminRequest::Status { .. } => caps.view,
-                    AdminRequest::FetchResult { .. } => caps.fetch_results,
+                    AdminRequest::Subscribe { .. } | AdminRequest::Status { .. } => caps.view(),
+                    AdminRequest::FetchResult { .. } => caps.fetch_results(),
                     AdminRequest::IssueToken { role, .. } => caps.can_issue(*role),
-                    AdminRequest::CancelToken { .. } => caps.cancel_tokens,
-                    AdminRequest::Revoke { .. } => caps.revoke,
-                    AdminRequest::Rename { .. } => caps.rename,
-                    AdminRequest::CancelJob { .. } => caps.cancel_jobs,
-                    AdminRequest::DeleteJob { .. } => caps.delete_jobs,
-                    AdminRequest::DisconnectWorker { .. } => caps.disconnect_workers,
-                    AdminRequest::ApplySettings { .. } => caps.apply_settings,
-                    AdminRequest::Restart { .. } => caps.restart,
+                    AdminRequest::CancelToken { .. } => caps.cancel_tokens(),
+                    AdminRequest::Revoke { .. } => caps.revoke(),
+                    AdminRequest::Rename { .. } => caps.rename(),
+                    AdminRequest::CancelJob { .. } => caps.cancel_jobs(),
+                    AdminRequest::DeleteJob { .. } => caps.delete_jobs(),
+                    AdminRequest::DisconnectWorker { .. } => caps.disconnect_workers(),
+                    AdminRequest::ApplySettings { .. } => caps.apply_settings(),
+                    AdminRequest::Restart { .. } => caps.restart(),
                 };
                 assert_eq!(allowed(role, &req).is_ok(), flag, "{role:?} {req:?}");
             }
@@ -532,28 +597,72 @@ mod tests {
     fn capabilities_local_admin_monitor() {
         let local = Capabilities::local();
         assert!(local.is_local() && !local.is_remote() && !local.is_read_only());
-        assert!(local.stop && local.change_network && local.can_issue(PeerRole::Admin));
+        assert!(local.stop() && local.change_network() && local.can_issue(PeerRole::Admin));
 
         let admin = Capabilities::admin();
         assert_eq!(admin.role, AccessRole::Admin);
         assert!(admin.is_remote() && !admin.is_read_only());
-        assert!(admin.revoke && admin.apply_settings && admin.restart);
+        assert!(admin.revoke() && admin.apply_settings() && admin.restart());
         assert!(admin.can_issue(PeerRole::Viewer) && admin.can_issue(PeerRole::Worker));
         assert!(!admin.can_issue(PeerRole::Admin) && !admin.can_issue(PeerRole::Monitor));
-        assert!(!admin.stop && !admin.change_network && !admin.change_remote_admin);
-        assert!(!admin.manage_secrets);
+        assert!(!admin.stop() && !admin.change_network() && !admin.change_remote_admin());
+        assert!(!admin.manage_secrets());
 
         let monitor = Capabilities::monitor();
-        assert!(monitor.view && monitor.fetch_results);
+        assert!(monitor.view() && !monitor.fetch_results());
         assert!(monitor.is_read_only());
         assert!(!monitor.can_issue(PeerRole::Viewer));
-        assert!(!monitor.revoke && !monitor.restart && !monitor.apply_settings);
+        assert!(!monitor.revoke() && !monitor.restart() && !monitor.apply_settings());
 
         let none = Capabilities::none(AccessRole::Monitor);
-        assert!(!none.view && none.is_read_only());
+        assert!(!none.view() && none.is_read_only());
         assert_eq!(Capabilities::local().denied_reason(), "");
         assert_ne!(monitor.denied_reason(), "");
         assert_ne!(admin.denied_reason(), "");
+    }
+
+    /// The bit field behind `Capabilities` (it replaced sixteen `bool` fields under a lint
+    /// exception): every role holds exactly the capabilities of its table, and every named
+    /// accessor reads its own bit.
+    #[test]
+    fn each_role_holds_exactly_its_capabilities() {
+        let accessor = |caps: &Capabilities, capability: Capability| match capability {
+            Capability::View => caps.view(),
+            Capability::FetchResults => caps.fetch_results(),
+            Capability::IssueTokens => caps.issue_tokens(),
+            Capability::CancelTokens => caps.cancel_tokens(),
+            Capability::Revoke => caps.revoke(),
+            Capability::Rename => caps.rename(),
+            Capability::CancelJobs => caps.cancel_jobs(),
+            Capability::DeleteJobs => caps.delete_jobs(),
+            Capability::DisconnectWorkers => caps.disconnect_workers(),
+            Capability::ApplySettings => caps.apply_settings(),
+            Capability::Restart => caps.restart(),
+            Capability::Stop => caps.stop(),
+            Capability::ChangeNetwork => caps.change_network(),
+            Capability::ChangeRemoteAdmin => caps.change_remote_admin(),
+            Capability::IssuePrivilegedTokens => caps.issue_privileged_tokens(),
+            Capability::ManageSecrets => caps.manage_secrets(),
+        };
+        let local = Capabilities::local();
+        let admin = Capabilities::admin();
+        let monitor = Capabilities::monitor();
+        let none = Capabilities::none(AccessRole::Admin);
+        assert_eq!(none.role, AccessRole::Admin);
+        for capability in Capability::ALL {
+            assert!(local.can(capability), "{capability:?}");
+            assert_eq!(local.can(capability), accessor(&local, capability));
+            let remote_may = !Capability::NEVER_REMOTE.contains(&capability);
+            assert_eq!(admin.can(capability), remote_may, "{capability:?}");
+            assert_eq!(admin.can(capability), accessor(&admin, capability));
+            assert_eq!(
+                monitor.can(capability),
+                capability == Capability::View,
+                "{capability:?}"
+            );
+            assert_eq!(monitor.can(capability), accessor(&monitor, capability));
+            assert!(!none.can(capability), "{capability:?}");
+        }
     }
 
     #[test]

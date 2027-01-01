@@ -2,33 +2,35 @@
 //! and its callers share.
 
 use super::taps::RenderTaps;
-use crate::bridge::export_thread::remote::RemoteCapability;
+use crate::{
+    bridge::export_thread::remote::{FinalPictureStamp, RemoteCapability, stamp_final_picture},
+    settings::WorkerSettings,
+};
 use glam::Vec3;
 
 /// One frame/still image's finished linear accumulation buffer, before tone-mapping --
 /// [`super::core::render_accumulation`]'s successful output. `accum` holds exactly
-/// `width * height` summed XYZ radiance samples; `samples_per_pixel` always equals the
-/// [`super::super::params::ExportParams::samples_per_pixel`] that call was rendered
-/// with.
+/// `width * height` summed XYZ radiance samples; `samples_per_pixel` is the depth of those
+/// sums (see the field).
 pub struct Accumulation {
     /// Summed XYZ radiance, one entry per pixel, `width * height` long. An adaptive render
-    /// (the `adaptive` field, `adaptive-sampling` builds) holds each pixel's MEAN here, already
+    /// (the `adaptive` field) holds each pixel's MEAN here, already
     /// divided by its own count.
     pub accum: Vec<Vec3>,
     /// How many samples deep each pixel in [`Self::accum`] is. An adaptive render has no
     /// frame-wide count: its buffer holds means, so this is `1` and the tone-map divides by one.
     pub samples_per_pixel: u32,
     /// Per-pixel counts and figures of an adaptive render; `None` for every other render.
-    /// Present only with the `adaptive-sampling` feature.
-    #[cfg(feature = "adaptive-sampling")]
+    /// Present only with the `adaptive-sampling` feature and in unit test builds.
+    #[cfg(any(test, feature = "adaptive-sampling"))]
     pub adaptive: Option<AdaptiveStats>,
 }
 
 /// What an adaptive render traced: the per-pixel counts and the figures of its log line.
 ///
 /// Only an adaptive render builds one, so it exists only in a build with the
-/// `adaptive-sampling` feature, like [`Accumulation::adaptive`].
-#[cfg(feature = "adaptive-sampling")]
+/// `adaptive-sampling` feature and in unit test builds, like [`Accumulation::adaptive`].
+#[cfg(any(test, feature = "adaptive-sampling"))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdaptiveStats {
     /// The samples each pixel received, row-major.
@@ -45,7 +47,7 @@ pub struct AdaptiveStats {
     pub tiles_converged: usize,
 }
 
-#[cfg(feature = "adaptive-sampling")]
+#[cfg(any(test, feature = "adaptive-sampling"))]
 impl AdaptiveStats {
     /// The one-line note an adaptive render ends with: samples traced, the saving against the
     /// fixed `width x height x max_spp` render, and the tiles that converged.
@@ -58,8 +60,8 @@ impl AdaptiveStats {
             100.0 * (1.0 - self.samples_traced as f64 / full as f64)
         };
         format!(
-            "adaptive sampling: {} samples traced, {saving:.1} % fewer than {width} x {height} x {} \
-             ({} of {} tiles converged)",
+            "Adaptive sampling: {} samples traced, {saving:.1} % fewer than {width} x {height} x {} \
+             ({} of {} tiles converged).",
             self.samples_traced, self.max_spp, self.tiles_converged, self.tiles_total
         )
     }
@@ -75,8 +77,10 @@ pub enum AccumulationOutcome {
     Completed(Accumulation),
     /// `cancel` was observed before this render finished.
     Cancelled,
-    /// The render failed outright (only reachable via `ComputeTarget::RemoteOnly` with
-    /// no local fallback to pick up a lost remote chunk).
+    /// The picture could not be rendered; the text says why. Under every compute choice: a
+    /// scene or sample range that is refused, a CPU refusal. With Remote Only also a refusal of
+    /// the coordinator, or `REMOTE_ONLY_ATTEMPTS` failed requests in a row, because no local
+    /// lane takes over.
     Failed(String),
 }
 
@@ -87,16 +91,18 @@ pub(in crate::bridge::export_thread::worker) enum FinalPictureTransferMemory {
     /// Nothing yet: a final picture may still be asked for and no note was shown.
     #[default]
     Untried,
-    /// The note "the remote does not support final-picture transfer" was shown: the remote
-    /// refused before this sweep, so nothing was asked in it.
+    /// The note "The coordinator does not support Final Picture Only; using Full Data." was
+    /// shown: the coordinator refused before this sweep, so nothing was asked in it.
     RefusalNoted,
-    /// The remote declined or failed a `FinalImageRequest` during this sweep (its note was
-    /// shown then): every later frame goes straight to full data instead of asking again.
+    /// One request of this sweep failed; the next frame asks once more.
+    FailedOnce,
+    /// The coordinator refused, or a second request of this sweep failed: every later frame
+    /// goes straight to full data.
     Declined,
 }
 
 impl FinalPictureTransferMemory {
-    /// Whether a final-picture request was declined or failed during this sweep.
+    /// Whether no final picture is asked for any more in this sweep.
     #[must_use]
     pub(in crate::bridge::export_thread::worker) const fn declined(self) -> bool {
         matches!(self, Self::Declined)
@@ -105,7 +111,20 @@ impl FinalPictureTransferMemory {
     /// Whether the note about the missing final-picture transfer was already shown.
     #[must_use]
     pub(in crate::bridge::export_thread::worker) const fn noted(self) -> bool {
-        !matches!(self, Self::Untried)
+        matches!(self, Self::RefusalNoted | Self::Declined)
+    }
+
+    /// The memory after a request that did not bring a picture; `refused`: the coordinator said
+    /// no.
+    #[must_use]
+    pub(in crate::bridge::export_thread::worker) const fn after_failure(
+        self,
+        refused: bool,
+    ) -> Self {
+        match self {
+            Self::Untried | Self::RefusalNoted if !refused => Self::FailedOnce,
+            _ => Self::Declined,
+        }
     }
 }
 
@@ -119,7 +138,8 @@ impl FinalPictureTransferMemory {
 /// ([`AccumulationCarry::with_taps`]).
 #[derive(Default)]
 pub struct AccumulationCarry {
-    /// Small deterministic GPU backend, reused across tilt frames.
+    /// The Ray-Traced GPU backend, acquired once per sweep, for full data and for the
+    /// viewer's share.
     pub(in crate::bridge::export_thread::worker) ray_gpu:
         Option<std::sync::Arc<pleochroma::renderer::gpu_backend::whitted::WhittedGpuBackend>>,
     /// Whether remote availability has been probed for this carry. Once `true`,
@@ -131,11 +151,6 @@ pub struct AccumulationCarry {
     /// [`Self::remote_probed`] is `false`) and "probed and unavailable" (once it's
     /// `true`).
     pub(in crate::bridge::export_thread::worker) remote_capability: Option<RemoteCapability>,
-    /// Beam-tile connections kept across the frames of one sweep, so a tilt video does not
-    /// reconnect for every frame.
-    #[cfg(feature = "beam")]
-    pub(in crate::bridge::export_thread::worker) beam_clients:
-        crate::bridge::export_thread::remote::BeamClientPool,
     /// The local hybrid CPU/GPU split's current best estimate -- seeded from a prior
     /// frame's calibration/adaptation instead of re-measuring one from scratch. Reset
     /// to whatever the most recent frame ended on (including `None` if the GPU
@@ -144,24 +159,48 @@ pub struct AccumulationCarry {
     /// because the GPU does 70 % or more of the work (`batch::settled_gpu_share`), and every
     /// later frame of the sweep keeps it without measuring again.
     pub(in crate::bridge::export_thread::worker) hybrid_frac: Option<f64>,
+    /// Final pictures of this export in a row that this computer had no share of.
+    pub(in crate::bridge::export_thread::worker) without_share: u32,
     /// The remote lane's current best throughput estimate, samples/sec -- seeded from
     /// a prior frame's calibration/adaptation instead of re-measuring one from
     /// scratch.
     pub(in crate::bridge::export_thread::worker) remote_rate: Option<f64>,
-    /// What this sweep knows about the remote's final-picture transfer: whether a
-    /// `FinalImageRequest` was declined or failed (every later frame then goes straight to
-    /// full data), and whether the note about it was shown (a video shows it once, not once
-    /// per frame).
+    /// The local lane's measured speed, samples per second, from the frame before.
+    pub(in crate::bridge::export_thread::worker) local_rate: Option<f64>,
+    /// What this sweep knows about the coordinator's final pictures: one failure is tried
+    /// again with the next frame, a refusal or a second failure is not.
     pub(in crate::bridge::export_thread::worker) final_picture_transfer: FinalPictureTransferMemory,
+    /// Cache generation pinned for the whole sweep against this worker.
+    pub(in crate::bridge::export_thread::worker) final_picture_worker: Option<FinalPictureStamp>,
     /// A frame of this sweep asked for a path cache it does not keep and was told that it is not
     /// used (`placement::ONE_SHOT_NOTE`). The later frames are the same request, so they skip the
     /// cache's decision and the note is said once.
     pub(in crate::bridge::export_thread::worker) one_shot_cache_refused: bool,
+    /// The coordinator's connection of an adaptive sweep, opened by its first frame.
+    #[cfg(any(test, feature = "adaptive-sampling"))]
+    pub(in crate::bridge::export_thread::worker) adaptive_lane: Option<super::core::SweepLane>,
+    /// The sentences this picture or sweep has said already.
+    pub(in crate::bridge::export_thread::worker) notes_said: std::collections::BTreeSet<String>,
     /// The optional taps of this sweep (sample offset, linear-image sink); none by default.
     pub(in crate::bridge::export_thread::worker) taps: RenderTaps,
 }
 
 impl AccumulationCarry {
+    pub(in crate::bridge::export_thread::worker) fn bind_final_picture_worker(
+        &mut self,
+        worker: Option<&WorkerSettings>,
+    ) {
+        let unchanged = match (self.final_picture_worker.as_ref(), worker) {
+            (Some(stamp), Some(worker)) => stamp.matches(worker),
+            (None, None) => true,
+            _ => false,
+        };
+        if !unchanged {
+            self.final_picture_worker = worker.map(stamp_final_picture);
+            self.final_picture_transfer = FinalPictureTransferMemory::default();
+        }
+    }
+
     /// A fresh carry whose renders use `taps`.
     #[must_use]
     pub fn with_taps(taps: RenderTaps) -> Self {
@@ -179,17 +218,63 @@ impl AccumulationCarry {
 
 #[cfg(test)]
 mod tests {
-    use super::FinalPictureTransferMemory;
+    use super::{AdaptiveStats, FinalPictureTransferMemory};
 
     #[test]
-    fn the_transfer_memory_has_the_three_states_of_the_two_former_flags() {
-        // (declined, noted) was (false, false), (false, true) or (true, true).
-        let untried = FinalPictureTransferMemory::default();
-        assert_eq!(untried, FinalPictureTransferMemory::Untried);
-        assert!(!untried.declined() && !untried.noted());
-        let noted = FinalPictureTransferMemory::RefusalNoted;
-        assert!(!noted.declined() && noted.noted());
-        let declined = FinalPictureTransferMemory::Declined;
-        assert!(declined.declined() && declined.noted());
+    fn the_transfer_ends_after_the_second_failure_and_at_once_after_a_refusal() {
+        use FinalPictureTransferMemory::{Declined, FailedOnce, RefusalNoted, Untried};
+        for (state, refused, after) in [
+            (Untried, false, FailedOnce),
+            (Untried, true, Declined),
+            (RefusalNoted, false, FailedOnce),
+            (RefusalNoted, true, Declined),
+            (FailedOnce, false, Declined),
+            (FailedOnce, true, Declined),
+            (Declined, false, Declined),
+            (Declined, true, Declined),
+        ] {
+            assert_eq!(state.after_failure(refused), after, "{state:?} {refused}");
+        }
+        assert!(!FailedOnce.declined() && !FailedOnce.noted());
+    }
+
+    #[test]
+    fn the_adaptive_line_is_a_sentence() {
+        let stats = AdaptiveStats {
+            counts: Vec::new(),
+            samples_done: 64,
+            samples_traced: 9_216,
+            max_spp: 64,
+            tiles_total: 9,
+            tiles_converged: 4,
+        };
+        assert_eq!(
+            stats.note(24, 24),
+            "Adaptive sampling: 9216 samples traced, 75.0 % fewer than 24 x 24 x 64 (4 of 9 \
+             tiles converged)."
+        );
+        assert_eq!(
+            stats.note(0, 0),
+            "Adaptive sampling: 9216 samples traced, 0.0 % fewer than 0 x 0 x 64 (4 of 9 \
+             tiles converged)."
+        );
+    }
+
+    #[test]
+    fn the_transfer_memory_says_what_was_declined_and_what_was_noted() {
+        use FinalPictureTransferMemory::{Declined, FailedOnce, RefusalNoted, Untried};
+        assert_eq!(FinalPictureTransferMemory::default(), Untried);
+        for (state, declined, noted) in [
+            (Untried, false, false),
+            (RefusalNoted, false, true),
+            (FailedOnce, false, false),
+            (Declined, true, true),
+        ] {
+            assert_eq!(
+                (state.declined(), state.noted()),
+                (declined, noted),
+                "{state:?}"
+            );
+        }
     }
 }

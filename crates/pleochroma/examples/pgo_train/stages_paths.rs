@@ -52,12 +52,33 @@ use pleochroma::{
     renderer::{
         cpu_frame::trace_pixels_interleaved_surface_cached,
         engine::RayOptions,
+        frame_scene::StoneExtras,
         path_cache::{CacheOptions, PathCacheFrame},
         whitted::{WhittedPrep, whitted_pixels_interleaved_geom},
     },
     simd::PlanesSoA32,
 };
-use std::time::Instant;
+use std::{
+    fmt::Display,
+    sync::atomic::{AtomicU32, Ordering},
+    time::Instant,
+};
+
+/// How many scenes of these stages the engine refused. A refused scene leaves its
+/// path cold in the profile, so `main` fails the run when this is not zero instead of letting the
+/// instrumented build ship untrained.
+static SKIPPED_SCENES: AtomicU32 = AtomicU32::new(0);
+
+/// Prints that `stage` refused a scene for `reason` and counts it.
+fn skip(stage: &str, reason: impl Display) {
+    println!("  {stage}: SKIPPED ({reason})");
+    SKIPPED_SCENES.fetch_add(1, Ordering::Relaxed);
+}
+
+/// The number of scenes the stages above refused so far.
+pub fn skipped_scenes() -> u32 {
+    SKIPPED_SCENES.load(Ordering::Relaxed)
+}
 
 /// What every compact scene shares: the round brilliant, its plane arena, the camera and the
 /// frame size.
@@ -78,7 +99,7 @@ impl Rig {
         Self {
             planes,
             soa,
-            camera: Camera::new(0.6, 0.45, 2.4, 42.0),
+            camera: Camera::new(0.6, 0.45, 2.4, 42.0).expect("a fixed pose is a valid camera"),
             width: scaled(96, scale, 16),
             height: scaled(72, scale, 12),
             spp: scaled(8, scale, 1),
@@ -147,12 +168,11 @@ pub fn train_ray(scale: f32) -> f32 {
                     &prep,
                     0,
                     1,
-                    0,
-                    u32::from(prep.taps),
+                    pleochroma::renderer::frame_scene::SampleRange::new(0, u32::from(prep.taps)),
                 );
                 checksum += radiance_sum(&sums);
             }
-            Err(reason) => println!("  ray: {name} skipped ({reason})"),
+            Err(reason) => skip(&format!("ray: {name}"), reason),
         }
         println!("  ray: {name}: {:.2?}", t0.elapsed());
     }
@@ -167,28 +187,36 @@ pub fn train_path_cache(scale: f32) -> f32 {
     let material = built_in("Ruby");
     let job = rig.job(&material, &[], rig_lighting());
     let scene = frame_scene(&job);
-    let tools: &[ToolPrimitive] = &[];
+    let extras = StoneExtras {
+        tools: &[],
+        fluorescence: Fluorescence::none(),
+        surface: SurfaceScene::IDEAL,
+    };
     let t0 = Instant::now();
-    let frame = match PathCacheFrame::new(
-        &scene,
-        &rig.soa,
-        (tools, Fluorescence::none(), SurfaceScene::IDEAL),
-        CacheOptions::default(),
-    ) {
+    let frame = match PathCacheFrame::new(&scene, &rig.soa, extras, CacheOptions::default()) {
         Ok(frame) => frame,
         Err(off) => {
-            println!("  path_cache: skipped ({})", off.message());
+            skip("path_cache", off.message());
             return 0.0;
         }
     };
-    let sums = trace_pixels_interleaved_surface_cached(
+    let sums = match trace_pixels_interleaved_surface_cached(
         &scene,
-        (tools, Fluorescence::none(), SurfaceScene::IDEAL),
+        extras,
         &rig.soa,
-        (0, 1),
-        (0, rig.spp),
+        pleochroma::renderer::frame_scene::PixelPartition {
+            first_pixel: 0,
+            stride: 1,
+        },
+        pleochroma::renderer::frame_scene::SampleRange::new(0, rig.spp),
         Some(&frame),
-    );
+    ) {
+        Ok(sums) => sums,
+        Err(error) => {
+            skip("path_cache", error.message());
+            return 0.0;
+        }
+    };
     println!(
         "  path_cache: {}x{} spp={}, {} of {} tiles, {} bytes: {:.2?}",
         rig.width,
@@ -347,13 +375,9 @@ pub fn train_tables(scale: f32) -> f32 {
 
 /// Stage `image`: the analytical overlay (`evaluate_optical_image_threaded`) of an
 /// alexandrite with fire and the scintillation term, as the overlay worker runs it.
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "the hit count is a checksum term; rounding above 2^24 is fine"
-)]
 pub fn train_optical_image(scale: f32) -> f32 {
     let planes = StandardGemCuts::standard_round_brilliant();
-    let camera = Camera::new(0.6, 0.45, 2.4, 42.0);
+    let camera = Camera::new(0.6, 0.45, 2.4, 42.0).expect("a fixed pose is a valid camera");
     let material = built_in("Alexandrite");
     let request = OpticalImageRequest {
         camera: &camera,
@@ -373,9 +397,11 @@ pub fn train_optical_image(scale: f32) -> f32 {
     let threads = std::thread::available_parallelism().map_or(8, std::num::NonZero::get);
     let t0 = Instant::now();
     let checksum = match evaluate_optical_image_threaded(&request, threads, || false) {
-        Ok(image) => (image.total.hits as f32).mul_add(1e-6, image.scintillation_pct()),
+        Ok(image) => {
+            (image.total.hits as f32).mul_add(1e-6, image.scintillation_pct().unwrap_or(0.0))
+        }
         Err(error) => {
-            println!("  image: skipped ({error})");
+            skip("image", error);
             0.0
         }
     };

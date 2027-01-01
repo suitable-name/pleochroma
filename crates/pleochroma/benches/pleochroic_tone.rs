@@ -3,7 +3,7 @@
 //! Each case runs `evaluate_gem_optical_metrics_with_tone_geom_core` (the call the optimiser's
 //! objectives make) on a standard round brilliant at the table-up pose under daylight: the grid
 //! of entry rays is traced, every returned ray is offered to the tone accumulator, and the
-//! accumulator turns them into a CIELAB colour. For a pleochroic material the accumulator keeps
+//! accumulator turns them into a CIELAB color. For a pleochroic material the accumulator keeps
 //! every returned ray and evaluates one exponential per ray and wavelength at the end; for any
 //! other material it mixes a 128-bin histogram.
 //!
@@ -16,17 +16,16 @@
 //!
 //! Cases:
 //!
-//! - `c9_tone_tanzanite`: biaxial, trichroic (three principal absorptions).
-//! - `c9_tone_tanzanite_histogram`: its histogram twin.
-//! - `c9_tone_tourmaline`: uniaxial negative, dichroic.
-//! - `c9_tone_tourmaline_histogram`: its histogram twin.
+//! - `tone_tanzanite`: biaxial, trichroic (three principal absorptions).
+//! - `tone_tanzanite_histogram`: its histogram twin.
+//! - `tone_tourmaline`: uniaxial negative, dichroic.
+//! - `tone_tourmaline_histogram`: its histogram twin.
 //!
-//! A fix of the item (binning the rays on the principal coordinates, or a coarser wavelength grid
-//! for the mixture) should shorten the two pleochroic cases towards their twins; the twins
-//! should not move.
+//! The twins run the histogram path and none of the per-ray evaluation, so each is the control of
+//! its pleochroic case.
 //!
 //! Run: `cargo bench -p pleochroma --bench pleochroic_tone`; one case:
-//! `cargo bench -p pleochroma --bench pleochroic_tone -- c9_tone_tanzanite`.
+//! `cargo bench -p pleochroma --bench pleochroic_tone -- tone_tanzanite`.
 //!
 //! Profile, on the Linux server: `cargo bench -p pleochroma --bench pleochroic_tone --no-run`
 //! (cargo prints the path of the bench binary), then
@@ -75,35 +74,35 @@ fn tone(bencher: divan::Bencher, material: &GemMaterial) {
 
 /// Tanzanite, a trichroic biaxial stone: every returned ray keeps its three principal paths.
 ///
-/// Serves the pleochroic-tone finding (one exponential per ray and wavelength). A fix should
-/// shorten this case towards [`c9_tone_tanzanite_histogram`].
+/// Measures the pleochroic tone (one exponential per ray and wavelength). Against
+/// [`tone_tanzanite_histogram`] the difference is the per-ray evaluation.
 #[divan::bench(sample_count = 20)]
-fn c9_tone_tanzanite(bencher: divan::Bencher) {
+fn tone_tanzanite(bencher: divan::Bencher) {
     tone(bencher, &material("Tanzanite"));
 }
 
 /// Tanzanite with an isotropic tensor: the histogram tone on the same trace.
 ///
-/// The reference for the finding's saving; it should not change with the fix.
+/// The control of [`tone_tanzanite`]: it runs none of the per-ray evaluation.
 #[divan::bench(sample_count = 20)]
-fn c9_tone_tanzanite_histogram(bencher: divan::Bencher) {
+fn tone_tanzanite_histogram(bencher: divan::Bencher) {
     tone(bencher, &histogram_twin(material("Tanzanite")));
 }
 
 /// Tourmaline, a dichroic uniaxial stone: every returned ray keeps its principal paths.
 ///
-/// Serves the pleochroic-tone finding on a uniaxial stone, whose trace returns up to twice as
-/// many rays (ordinary and extraordinary). A fix should shorten this case towards
-/// [`c9_tone_tourmaline_histogram`].
+/// Measures the pleochroic tone on a uniaxial stone, whose trace returns up to twice as
+/// many rays (ordinary and extraordinary). Against [`tone_tourmaline_histogram`] the
+/// difference is the per-ray evaluation.
 #[divan::bench(sample_count = 20)]
-fn c9_tone_tourmaline(bencher: divan::Bencher) {
+fn tone_tourmaline(bencher: divan::Bencher) {
     tone(bencher, &material("Tourmaline"));
 }
 
 /// Tourmaline with an isotropic tensor: the histogram tone on the same trace.
 ///
-/// The reference for the finding's saving; it should not change with the fix.
+/// The control of [`tone_tourmaline`]: it runs none of the per-ray evaluation.
 #[divan::bench(sample_count = 20)]
-fn c9_tone_tourmaline_histogram(bencher: divan::Bencher) {
+fn tone_tourmaline_histogram(bencher: divan::Bencher) {
     tone(bencher, &histogram_twin(material("Tourmaline")));
 }

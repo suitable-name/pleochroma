@@ -1,0 +1,187 @@
+import { Theme } from "../components/theme.slint";
+import { RoughPlanModel } from "../models/rough_plan_model.slint";
+import { KitButton } from "@pleochroma-kit/components/kit/kit.slint";
+import { FillBar } from "parts.slint";
+import { AppModel } from "../models/app_model.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
+
+// The sticky Plan block under the steps, taken from the desktop's
+// `components/rough_planner/plan_block.slint`. Idle it is one large Plan button (Plan Again
+// once there are layouts) with its shortcut; while a plan runs it holds the stage, Cancel, a
+// progress bar and the best layout so far; while there is no material or a mesh is being read
+// the button is off and says why.
+export component PlanBlock inherits Rectangle {
+    property <bool> busy: RoughPlanModel.running;
+    property <float> fraction: Math.max(0.0, Math.min(1.0, RoughPlanModel.progress-fraction));
+    // Plan needs a material with a known specific gravity and no mesh being read. Whether the rough
+    // can be planned is decided when Plan is pressed, which says why not.
+    property <bool> can_plan: RoughPlanModel.materials.length > 0 && !RoughPlanModel.mesh-busy;
+    // The short reason shown in the off button.
+    property <string> reason: RoughPlanModel.materials.length == 0 ? "no material available"
+        : (RoughPlanModel.mesh-busy ? (RoughPlanModel.scan-reading ? "waits for the scan" : "waits for the mesh")
+        : "");
+    // What the Plan button does, or why it is off.
+    property <string> plan_hint: root.can_plan
+        ? "Work out how to cut the stones out of the rough, and show the best layouts. Ctrl+Enter does the same."
+        : (RoughPlanModel.materials.length == 0
+            ? "No material with a known specific gravity is available, so the rough cannot be weighed."
+            : "Plan is off while the mesh is being read or scaled. It is back in a moment.");
+
+    // Plan and Cancel take each other's place: the new one takes the keyboard when the old one
+    // held it.
+    property <bool> plan_held;
+    property <bool> cancel_held;
+    // A run that ends while the window is in the background has dropped both flags.
+    property <bool> ran;
+
+    function plan_now() {
+        if root.can_plan && !root.busy {
+            RoughPlanModel.plan();
+        }
+    }
+
+    height: root.busy ? 96px : 48px;
+    border-radius: 10px;
+    background: root.busy ? Theme.bg-card : transparent;
+    border-width: root.busy ? 1px : 0px;
+    border-color: Theme.border-subtle;
+
+    if !root.busy: Rectangle {
+        border-radius: 10px;
+        background: !root.can_plan ? Theme.bg-elevated
+            : (plan_touch.has-hover ? Theme.accent-cyan-hover : Theme.accent-cyan);
+        border-width: plan_focus.has-focus ? 2px : 0px;
+        border-color: Theme.text-primary;
+        accessible-role: AccessibleRole.button;
+        accessible-label: "Plan";
+        accessible-description: root.plan_hint;
+        accessible-enabled: root.can_plan;
+        accessible-action-default => { root.plan_now(); }
+
+        plan_focus := FocusScope {
+            enabled: root.can_plan;
+            init => {
+                // The flag is set here: a focus taken during creation runs no change handler.
+                // A Plan button that is off takes no focus, so the screen takes the keys.
+                if root.cancel_held {
+                    root.cancel_held = false;
+                    if root.can_plan {
+                        self.focus();
+                        root.plan_held = true;
+                    } else {
+                        RoughPlanModel.focus-pulse += 1;
+                    }
+                } else if root.ran && !AppModel.text-focus {
+                    RoughPlanModel.focus-pulse += 1;
+                }
+                root.ran = false;
+            }
+            changed has-focus => { root.plan_held = self.has-focus; }
+            key-pressed(event) => {
+                if !self.enabled { return reject; }
+                if event.text == Key.Space || event.text == Key.Return {
+                    root.plan_now();
+                    return accept;
+                }
+                return reject;
+            }
+        }
+        HorizontalLayout {
+            alignment: center;
+            spacing: 10px;
+            Text {
+                text: RoughPlanModel.results.length > 0 ? "Plan Again" : "Plan";
+                font-size: 15px;
+                font-weight: 700;
+                color: root.can_plan ? Theme.text-on-accent : Theme.text-disabled;
+                vertical-alignment: center;
+                horizontal-stretch: 0;
+            }
+            Text {
+                text: root.can_plan ? "Ctrl+Enter" : root.reason;
+                font-size: 11px;
+                color: root.can_plan ? Theme.text-on-accent : Theme.text-muted;
+                vertical-alignment: center;
+                horizontal-stretch: 0;
+            }
+        }
+        plan_touch := TouchArea {
+            enabled: root.can_plan;
+            mouse-cursor: root.can_plan ? pointer : default;
+            clicked => { root.plan_now(); }
+        }
+        Tooltip { TooltipText { text: @markdown("\{root.plan_hint}"); } }
+    }
+
+    if root.busy: VerticalLayout {
+        padding: 12px;
+        spacing: 8px;
+
+        HorizontalLayout {
+            spacing: 8px;
+            Rectangle {
+                horizontal-stretch: 1;
+                min-width: 0px;
+                Text {
+                    x: 0px;
+                    width: parent.width;
+                    height: parent.height;
+                    text: RoughPlanModel.stage;
+                    font-size: 12px;
+                    font-weight: 600;
+                    color: Theme.text-primary;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+            }
+            Text {
+                text: Math.round(root.fraction * 100) + "%";
+                font-size: 12px;
+                font-weight: 700;
+                color: Theme.accent-cyan;
+                vertical-alignment: center;
+                horizontal-stretch: 0;
+            }
+            KitButton {
+                text: "Cancel";
+                kind: 2;
+                h: 26px;
+                accessible-label: "Cancel the Plan";
+                hint: "Stop the plan. The layouts found so far are dropped. Escape does the same.";
+                clicked => { RoughPlanModel.cancel(); }
+                init => {
+                    if root.plan_held {
+                        root.plan_held = false;
+                        self.focus();
+                        root.cancel_held = true;
+                    }
+                    root.ran = true;
+                }
+                changed held => { root.cancel_held = self.held; }
+            }
+        }
+
+        FillBar {
+            height: 6px;
+            border-radius: 3px;
+            fraction: root.fraction;
+            accessible-role: AccessibleRole.progress-indicator;
+            accessible-label: "Planning Progress";
+            accessible-value: Math.round(root.fraction * 100) + " percent";
+        }
+
+        Rectangle {
+            height: 16px;
+            Text {
+                x: 0px;
+                width: parent.width;
+                height: parent.height;
+                text: RoughPlanModel.best-so-far-text;
+                font-size: 11px;
+                color: Theme.text-secondary;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+    }
+}

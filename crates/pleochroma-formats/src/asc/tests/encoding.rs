@@ -3,8 +3,8 @@
 //! and LF/CRLF surviving a parse -> write round trip byte for byte.
 
 use super::super::{
-    AscLineEnding, AscSchedule, AscTier, decode_asc_bytes, parse_asc, parse_asc_bytes,
-    to_asc_string,
+    AscLineEnding, AscParseError, AscSchedule, AscTier, decode_asc_bytes, parse_asc,
+    parse_asc_bytes, to_asc_string,
 };
 use std::borrow::Cow;
 
@@ -75,7 +75,7 @@ fn utf16_files_with_a_byte_order_mark_parse() {
 }
 
 /// UTF-16 edge cases: a trailing odd byte is dropped and an unpaired surrogate becomes
-/// U+FFFD, in the position it stood.
+/// U+FFFD, in the position it stood; fails when either case is an error or a panic.
 #[test]
 fn utf16_odd_byte_and_unpaired_surrogate_decode_leniently() {
     let cases: [(&[u8], &str); 2] = [
@@ -87,7 +87,8 @@ fn utf16_odd_byte_and_unpaired_surrogate_decode_leniently() {
     }
 }
 
-/// UTF-16 text with CR-only line endings reads with `\n` endings, like its UTF-8 twin.
+/// UTF-16 text with CR-only line endings reads with `\n` endings, like its UTF-8 twin;
+/// fails when the CR rewrite is skipped on the UTF-16 branch.
 #[test]
 fn utf16_cr_only_line_endings_become_lf() {
     let bytes: Vec<u8> = [0xFF, 0xFE]
@@ -119,8 +120,8 @@ fn a_missing_final_newline_changes_nothing() {
 }
 
 /// UTF-16 without a byte-order mark is not recognised: its ASCII text is valid UTF-8 full
-/// of NUL characters, so it is borrowed as is and the parser refuses it. It must neither
-/// panic nor succeed.
+/// of NUL characters, so it is borrowed as is and the parser refuses it with a missing-header
+/// error. It must neither panic nor succeed; fails when a BOM-less guess decodes it.
 #[test]
 fn bom_less_utf16_is_refused_not_misread() {
     let bytes: Vec<u8> = "GemCad 5.0\ng 96 0.0\ny 8 y\nI 1.54\na 41 0.5 0\n"
@@ -128,10 +129,22 @@ fn bom_less_utf16_is_refused_not_misread() {
         .flat_map(u16::to_le_bytes)
         .collect();
     assert!(matches!(decode_asc_bytes(&bytes), Cow::Borrowed(_)));
-    assert!(parse_asc_bytes(&bytes).is_err());
+    // The refusal is a missing-header error, not a different failure and not a success.
+    let error = parse_asc_bytes(&bytes).expect_err("NUL-filled text is not a schedule");
+    assert!(
+        matches!(
+            error,
+            AscParseError::MissingGearLine
+                | AscParseError::MissingSymmetryLine
+                | AscParseError::MissingRefractiveIndexLine
+                | AscParseError::NoTierRecords
+        ),
+        "{error:?}"
+    );
 }
 
-/// CR-only (classic Mac) line endings parse once decoded, and count as LF.
+/// CR-only (classic Mac) line endings parse once decoded, and count as LF; fails when a
+/// lone CR stays in the text.
 #[test]
 fn cr_only_line_endings_parse_through_parse_asc_bytes() {
     let bytes: &[u8] = b"GemCad 5.0\rg 96 0.0\ry 8 y\rI 1.54\ra 41 0.5 0\r";

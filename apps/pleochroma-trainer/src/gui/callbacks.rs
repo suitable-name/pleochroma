@@ -4,7 +4,7 @@ use std::rc::Rc;
 
 use slint::ComponentHandle;
 
-use super::Gui;
+use super::{Gui, charts::ChartKind};
 use crate::{AppWindow, TrainingController};
 
 impl Gui {
@@ -16,6 +16,7 @@ impl Gui {
         self.wire_data(&c);
         self.wire_files(&c);
         self.wire_misc(&c);
+        self.wire_charts(&c);
         self.wire_updates(&c);
     }
 
@@ -55,6 +56,16 @@ impl Gui {
         let g = self.clone();
         c.on_pick_database(move || g.pick_database());
         let g = self.clone();
+        c.on_database_save(move || g.database_save());
+        let g = self.clone();
+        c.on_database_discard(move || {
+            g.decide_database(crate::trainer_worker::DatabaseDecision::Discard);
+        });
+        let g = self.clone();
+        c.on_database_cancel(move || {
+            g.decide_database(crate::trainer_worker::DatabaseDecision::Cancel);
+        });
+        let g = self.clone();
         c.on_filter_designs(move |text| g.filter_designs(text.as_str()));
         let g = self.clone();
         c.on_select_design(move |index| g.select_design(index));
@@ -72,11 +83,25 @@ impl Gui {
         let g = self.clone();
         c.on_load_weights(move || g.load_weights());
         let g = self.clone();
+        c.on_resolve_checkpoint(move |load| g.resolve_checkpoint(load));
+        let g = self.clone();
         c.on_import_run(move || g.import_run());
         let g = self.clone();
         c.on_export_run(move || g.export_run());
         let g = self.clone();
         c.on_return_to_live(move || g.return_to_live());
+    }
+
+    fn wire_charts(self: &Rc<Self>, c: &TrainingController<'_>) {
+        let g = self.clone();
+        c.on_chart_size(move |index, width, height| g.set_chart_size(index, width, height));
+        let g = self.clone();
+        c.on_chart_tooltip(move |index, fraction| {
+            ChartKind::from_index(index)
+                .and_then(|kind| g.charts.borrow().tooltip(kind, fraction))
+                .unwrap_or_default()
+                .into()
+        });
     }
 
     fn wire_updates(self: &Rc<Self>, c: &TrainingController<'_>) {

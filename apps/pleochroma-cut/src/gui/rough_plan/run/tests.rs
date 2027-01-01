@@ -1,30 +1,326 @@
-//! The run orchestration: candidates, the cache notes in the summary, gathering cached
-//! designs, the id sources and the model check.
+//! The run orchestration: the planner thread, the Cancel line, gathering cached designs and
+//! the id sources.
 
-use super::{
-    ALL_EXCLUDED_MESSAGE, CANCELLING_STAGE, Candidates, FilterSnapshot, IdSource, Reporter,
-    cache_note, candidates_from, concave_note, excluded_note, gather, outline_note, summary_text,
-    unmeasured_note, validate_model, without_excluded,
+use super::{CANCELLING_STAGE, Candidates, FilterSnapshot, IdSource, Reporter, gather};
+use pleochroma_cut_core::rough_plan::{
+    RoughBase, RoughCut, RoughModel, candidates::ALL_EXCLUDED_MESSAGE,
 };
-use pleochroma_cut_core::rough_plan::{BoxFace, CandidateDesign, RoughBase, RoughCut, RoughModel};
 use pleochroma_vault::{
     db::sqlite::Database,
     model::{
         entry::FacetingDiagramEntry,
         filter::RangeFilter,
-        solid_extents::{SolidExtents, SolidExtentsSource, StoredSolidExtents},
+        solid_extents::{SolidExtents, SolidExtentsSource},
         solid_hull::SolidHull,
     },
 };
 use slint::Weak;
 use std::{
-    collections::{BTreeMap, BTreeSet},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
 };
+
+/// After a cancelled and after a failed run the list stands there as before, and the note about
+/// the action is not in its line.
+#[test]
+fn a_run_without_layouts_brings_the_list_back_as_it_was() {
+    use super::{RunAnswer, Screen, ShownPlan, apply_outcome, results, start};
+    use crate::{
+        RoughPlanModel, RoughPlanResult,
+        gui::rough_plan::{
+            editor_link::tests::memory_db,
+            host::{close_planner_window, host_for_test},
+            saved::fixtures::sample_layout,
+        },
+    };
+    use slint::{ComponentHandle as _, Model as _};
+
+    const LINE: &str = "1 layout from 2 designs -- 0.4 s";
+
+    /// An answer of a run and the texts it leaves.
+    struct Unfinished {
+        outcome: fn() -> RunAnswer,
+        status: &'static str,
+        error: &'static str,
+    }
+
+    pleochroma_cut_ui_units::on_ui_thread(|| {
+        let ends = [
+            Unfinished {
+                outcome: || RunAnswer::Cancelled,
+                status: "Planning cancelled.",
+                error: "",
+            },
+            Unfinished {
+                outcome: || RunAnswer::Failed("The rough is too thin.".to_owned()),
+                status: "",
+                error: "The rough is too thin.",
+            },
+        ];
+        for Unfinished {
+            outcome,
+            status,
+            error,
+        } in ends
+        {
+            let (_main, host) = host_for_test(&memory_db());
+            let model = host.window.global::<RoughPlanModel>();
+            {
+                let mut session = host.session.borrow_mut();
+                session.run.shown = ShownPlan {
+                    layouts: vec![sample_layout()],
+                    summary: LINE.to_owned(),
+                    ..ShownPlan::default()
+                };
+                session.run.keep = vec![true];
+                session.run.results_unsaved = true;
+            }
+            host.result_rows.set_vec(vec![RoughPlanResult {
+                rank: 1,
+                ..Default::default()
+            }]);
+            model.set_selected_result(0);
+            model.set_selected_group(1);
+            results::push_list_facts(&host);
+
+            let screen = Screen::capture(&model);
+            host.session.borrow_mut().begin_result_run(screen);
+            start::clear_outputs(&host);
+            assert_eq!(model.get_summary(), "");
+            assert_eq!(host.result_rows.row_count(), 0);
+            assert!(model.get_running());
+
+            apply_outcome(&host, outcome());
+
+            assert_eq!(model.get_summary(), LINE, "{status}{error}");
+            assert_eq!(host.result_rows.row_count(), 1);
+            assert_eq!(model.get_selected_result(), 0);
+            assert_eq!(model.get_selected_group(), 1);
+            assert_eq!(model.get_keep_count(), 1);
+            assert!(model.get_results_unsaved());
+            assert!(!model.get_running());
+            assert_eq!(model.get_stage(), "");
+            assert_eq!(model.get_status_text(), status);
+            assert_eq!(model.get_status_level(), 0);
+            assert_eq!(model.get_error_text(), error);
+            assert!(!start::restore_previous(&host));
+            close_planner_window();
+        }
+    });
+}
+
+/// Sets up the planner as a run finds it: one saved-over layout "old" on screen, set aside, with
+/// the progress display on.
+fn run_over_a_list(host: &std::rc::Rc<super::Host>) {
+    use super::{Screen, ShownPlan, results, start};
+    use crate::{RoughPlanModel, RoughPlanResult, gui::rough_plan::saved::fixtures::sample_layout};
+    use slint::ComponentHandle as _;
+
+    let model = host.window.global::<RoughPlanModel>();
+    {
+        let mut session = host.session.borrow_mut();
+        session.run.shown = ShownPlan {
+            layouts: vec![sample_layout()],
+            summary: "old".to_owned(),
+            ..ShownPlan::default()
+        };
+        session.run.keep = vec![true];
+        session.run.results_unsaved = true;
+    }
+    host.result_rows.set_vec(vec![RoughPlanResult {
+        rank: 1,
+        ..Default::default()
+    }]);
+    model.set_selected_result(0);
+    model.set_selected_group(1);
+    results::push_list_facts(host);
+    let screen = Screen::capture(&model);
+    host.session.borrow_mut().begin_result_run(screen);
+    start::clear_outputs(host);
+}
+
+/// A plan whose rows could not be formatted gives the old list back and finishes no lesson step.
+#[test]
+fn only_layouts_on_screen_finish_a_plan() {
+    use super::{RunAnswer, ShownPlan, apply_outcome, results};
+    use crate::{
+        GuideModel, RoughPlanModel,
+        gui::rough_plan::{
+            editor_link::tests::memory_db,
+            host::{close_planner_window, host_for_test},
+            saved::fixtures::sample_layout,
+        },
+    };
+    use pleochroma_cut_ui_units::Calls;
+    use pleochroma_editor::guide::viewing_events::ROUGH_PLAN_FINISHED;
+    use slint::{ComponentHandle as _, Model as _, SharedString};
+
+    pleochroma_cut_ui_units::on_ui_thread(|| {
+        for formatted in [true, false] {
+            let (main, host) = host_for_test(&memory_db());
+            let guide = main.global::<GuideModel>();
+            guide.set_open(true);
+            let events = Calls::<SharedString>::default();
+            guide.on_event(events.sink());
+            run_over_a_list(&host);
+            let model = host.window.global::<RoughPlanModel>();
+
+            let plan = Box::new(ShownPlan {
+                layouts: vec![sample_layout(); 2],
+                summary: "new".to_owned(),
+                ..ShownPlan::default()
+            });
+            let rendered = if formatted {
+                results::render_result(&host.db, &plan, None, None)
+            } else {
+                Err("Could not format the layouts.".to_owned())
+            };
+            apply_outcome(&host, RunAnswer::Layouts { plan, rendered });
+
+            assert!(!model.get_running(), "{formatted}");
+            assert_eq!(model.get_stage(), "", "{formatted}");
+            assert_eq!(model.get_best_so_far_text(), "", "{formatted}");
+            let (summary, rows, fraction, error) = if formatted {
+                ("new", 2, 1.0, "")
+            } else {
+                ("old", 1, 0.0, "Could not format the layouts.")
+            };
+            let raised = events.take();
+            if formatted {
+                assert_eq!(raised, [ROUGH_PLAN_FINISHED]);
+                assert!(host.session.borrow().run.shown.data.is_some());
+            } else {
+                assert!(raised.is_empty(), "{raised:?}");
+            }
+            assert_eq!(model.get_summary(), summary);
+            assert_eq!(host.result_rows.row_count(), rows);
+            assert!((model.get_progress_fraction() - fraction).abs() < f32::EPSILON);
+            assert_eq!(model.get_error_text(), error);
+            close_planner_window();
+        }
+    });
+}
+
+/// `end_run` ends the progress for each of the three ends, and shows the material list that
+/// waited.
+#[test]
+fn every_end_of_a_run_clears_its_progress() {
+    use super::{RunEnd, end_run};
+    use crate::{
+        GuideModel, RoughPlanModel,
+        gui::rough_plan::{
+            editor_link::tests::memory_db,
+            host::{close_planner_window, host_for_test},
+        },
+    };
+    use pleochroma_cut_ui_units::Calls;
+    use pleochroma_editor::rough_planner::inputs::{MaterialChoice, built_in_choices};
+    use slint::{ComponentHandle as _, Model as _, SharedString};
+
+    pleochroma_cut_ui_units::on_ui_thread(|| {
+        let rows: [(RunEnd, f32, &str, &str, usize); 3] = [
+            (RunEnd::Finished, 1.0, "", "", 1),
+            (RunEnd::Cancelled, 0.0, "Planning cancelled.", "", 0),
+            (
+                RunEnd::Failed("No thread.".to_owned()),
+                0.0,
+                "",
+                "No thread.",
+                0,
+            ),
+        ];
+        for (end, fraction, status, error, events_raised) in rows {
+            let (main, host) = host_for_test(&memory_db());
+            let guide = main.global::<GuideModel>();
+            guide.set_open(true);
+            let events = Calls::<SharedString>::default();
+            guide.on_event(events.sink());
+            host.session.borrow_mut().choices = built_in_choices();
+            run_over_a_list(&host);
+            let model = host.window.global::<RoughPlanModel>();
+            model.set_stage("Refining".into());
+            model.set_best_so_far_text("6 layouts so far".into());
+            model.set_progress_fraction(0.4);
+            let mut longer = built_in_choices();
+            longer.push(MaterialChoice {
+                name: "Mine".to_owned(),
+                specific_gravity: 3.0,
+            });
+            let shown = host.session.borrow_mut().materials_arrived(true, longer);
+            assert_eq!(shown, None);
+            let finished = end == RunEnd::Finished;
+
+            end_run(&host, end);
+
+            assert!(!model.get_running(), "{error}{status}");
+            assert_eq!(model.get_stage(), "");
+            assert_eq!(model.get_best_so_far_text(), "");
+            let materials = model.get_materials();
+            let last = materials.row_data(materials.row_count().saturating_sub(1));
+            assert!(last.is_some_and(|name| name.starts_with("Mine")));
+            assert!((model.get_progress_fraction() - fraction).abs() < f32::EPSILON);
+            assert_eq!(events.take().len(), events_raised);
+            assert_eq!(model.get_status_text(), status);
+            assert_eq!(model.get_error_text(), error);
+            // A finished run leaves the old list aside: publishing the new one ends it.
+            assert_eq!(host.session.borrow().run.replaced.is_some(), finished);
+            assert_eq!(host.result_rows.row_count(), usize::from(!finished));
+            close_planner_window();
+        }
+
+        // Without the main window there is nothing to tell.
+        let (main, host) = host_for_test(&memory_db());
+        run_over_a_list(&host);
+        drop(main);
+        end_run(&host, RunEnd::Finished);
+        assert!(!host.window.global::<RoughPlanModel>().get_running());
+        close_planner_window();
+    });
+}
+
+#[test]
+fn a_refused_planner_run_returns_its_start_error() {
+    use super::{CandidateSource, PlanJob, spawn_worker};
+    use crate::harness_support::refuse_next_thread;
+    use pleochroma_cut_core::rough_plan::{PlanSettings, orientation::PlanSettingsOverrides};
+
+    let db = Database::new(Some(":memory:")).expect("in-memory database opens");
+    let job = PlanJob {
+        source_frame: None,
+        ids: IdSource::Library,
+        job: pleochroma_cut_core::rough_plan::job::PlanJob {
+            ids: Vec::new(),
+            model: block_with(Vec::new()),
+            settings: PlanSettings {
+                max_designs: 1,
+                max_stones: 1,
+                kerf_mm: 0.0,
+                allowance_mm: 0.0,
+                skin_mm: 0.0,
+                min_width_mm: 5.0,
+                specific_gravity: 4.0,
+            },
+            material_name: "Sapphire".to_owned(),
+            overrides: PlanSettingsOverrides::default(),
+            locked: Vec::new(),
+        },
+        weighed_ct: None,
+        candidate_source: CandidateSource::from_use_filter(false),
+        time_limit_secs: 0,
+    };
+    let fault = refuse_next_thread("rough-plan");
+    let error = spawn_worker(
+        Weak::default(),
+        Arc::new(Mutex::new(db)),
+        job,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .expect_err("the planner was refused");
+    assert_eq!(error.to_string(), "refused by the UI harness");
+    assert!(fault.reached());
+}
 
 fn extents(width: f64, length: f64, height: f64, volume: f64) -> SolidExtents {
     SolidExtents {
@@ -35,87 +331,6 @@ fn extents(width: f64, length: f64, height: f64, volume: f64) -> SolidExtents {
         height,
         volume,
     }
-}
-
-fn row(source: SolidExtentsSource, extents: Option<SolidExtents>) -> StoredSolidExtents {
-    StoredSolidExtents { extents, source }
-}
-
-#[test]
-fn candidates_are_the_usable_design_file_rows_in_entry_id_order_with_width_below_length() {
-    let stored = BTreeMap::from([
-        (
-            9,
-            row(
-                SolidExtentsSource::DesignFile,
-                Some(extents(3.0, 1.0, 0.7, 1.4)),
-            ),
-        ),
-        (
-            2,
-            row(
-                SolidExtentsSource::DesignFile,
-                Some(extents(1.0, 2.0, 0.5, 0.8)),
-            ),
-        ),
-        (
-            3,
-            row(
-                SolidExtentsSource::AngleTable,
-                Some(extents(1.0, 2.0, 0.5, 0.8)),
-            ),
-        ),
-        (4, row(SolidExtentsSource::DesignFile, None)),
-        (5, row(SolidExtentsSource::Unbounded, None)),
-    ]);
-    assert_eq!(
-        candidates_from(&stored),
-        vec![
-            CandidateDesign {
-                entry_id: 2,
-                width: 1.0,
-                length: 2.0,
-                height: 0.5,
-                volume: 0.8,
-                orientation: None,
-            },
-            CandidateDesign {
-                entry_id: 9,
-                width: 1.0,
-                length: 3.0,
-                height: 0.7,
-                volume: 1.4,
-                orientation: None,
-            },
-        ]
-    );
-}
-
-#[test]
-fn candidates_with_a_non_finite_or_non_positive_figure_are_left_out() {
-    let bad = [
-        extents(f64::NAN, 2.0, 0.5, 0.8),
-        extents(1.0, f64::INFINITY, 0.5, 0.8),
-        extents(1.0, 2.0, 0.0, 0.8),
-        extents(1.0, 2.0, 0.5, -0.8),
-    ];
-    let mut stored: BTreeMap<i64, StoredSolidExtents> = bad
-        .into_iter()
-        .zip(1..)
-        .map(|(e, id)| (id, row(SolidExtentsSource::DesignFile, Some(e))))
-        .collect();
-    stored.insert(
-        10,
-        row(
-            SolidExtentsSource::DesignFile,
-            Some(extents(1.0, 2.0, 0.5, 0.8)),
-        ),
-    );
-    let ids: Vec<i64> = candidates_from(&stored)
-        .iter()
-        .map(|c| c.entry_id)
-        .collect();
-    assert_eq!(ids, vec![10]);
 }
 
 fn reporter(cancel: &Arc<AtomicBool>) -> Reporter {
@@ -132,19 +347,6 @@ fn once_cancel_is_requested_every_progress_push_reads_cancelling() {
     assert_eq!(
         reporter.shown_stage("Fitting single stones: exact search 1 / 48"),
         "Cancelling..."
-    );
-}
-
-#[test]
-fn an_abort_from_inside_the_run_reads_as_a_cancel_to_every_lane() {
-    let cancel = Arc::new(AtomicBool::new(false));
-    let reporter = reporter(&cancel);
-    assert!(!reporter.cancelled());
-    reporter.abort();
-    assert!(reporter.cancelled());
-    assert!(
-        cancel.load(Ordering::Relaxed),
-        "the shared flag is the one set"
     );
 }
 
@@ -196,6 +398,7 @@ fn gathering_fully_cached_designs_reads_them_back_and_scans_nothing() {
     };
     assert!(!gathered.scanned, "everything was cached");
     assert_eq!(gathered.save_failures, 0);
+    assert_eq!(gathered.unresolved, 0);
     assert_eq!(
         gathered.stored.keys().copied().collect::<Vec<_>>(),
         vec![bounded, unbounded]
@@ -246,9 +449,48 @@ fn the_library_source_lists_every_entry_sorted_and_says_when_there_is_none() {
     );
 }
 
-/// An in-memory database holding one design per label, and the ids it gave them.
+/// The design library's lock: the candidates are read through a connection of their
+/// own, so they arrive while another holder keeps the shared lock. It fails (no answer while
+/// the lock is held) when resolving takes that lock.
+#[test]
+fn the_candidates_are_read_without_the_library_lock() {
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let path = dir.path().join("library.sqlite");
+    let path = path.to_str().expect("a UTF-8 path");
+    let (db, ids) = designs_in(Database::new(Some(path)).expect("opens"), &["a", "b", "c"]);
+    exclude(&db, &ids[1..2]);
+    let expected = || {
+        Ok(Candidates {
+            ids: vec![ids[0], ids[2]],
+            excluded: 1,
+        })
+    };
+    for filtered in [false, true] {
+        let source = || {
+            if filtered {
+                IdSource::Filter(Box::new(unfiltered()))
+            } else {
+                IdSource::Library
+            }
+        };
+        let found =
+            crate::gui::answer_while_locked(&db, || source().resolve_through(Some(path), &db));
+        assert_eq!(found, Some(expected()));
+        // Control: the same answer through the shared handle.
+        assert_eq!(source().resolve_through(None, &db), expected());
+    }
+}
+
 fn database_with_designs(labels: &[&str]) -> (Mutex<Database>, Vec<i64>) {
-    let db = Mutex::new(Database::new(Some(":memory:")).expect("in-memory database opens"));
+    designs_in(
+        Database::new(Some(":memory:")).expect("in-memory database opens"),
+        labels,
+    )
+}
+
+/// `library` with one design per label, and their ids.
+fn designs_in(library: Database, labels: &[&str]) -> (Mutex<Database>, Vec<i64>) {
+    let db = Mutex::new(library);
     let ids = {
         let guard = db.lock().expect("lock");
         labels
@@ -274,11 +516,11 @@ fn database_with_designs(labels: &[&str]) -> (Mutex<Database>, Vec<i64>) {
 fn unfiltered() -> FilterSnapshot {
     FilterSnapshot {
         search: String::new(),
-        shape: "All".to_string(),
-        gear: "All".to_string(),
+        clean_shape: "All".to_string(),
+        clean_gear: "All".to_string(),
         range: RangeFilter::default(),
         local_only: false,
-        tag_name: None,
+        tag_filter_name: None,
         id_filter: None,
     }
 }
@@ -359,117 +601,6 @@ fn exclusions_that_match_no_design_of_the_source_change_nothing() {
     );
 }
 
-#[test]
-fn removing_the_excluded_ids_keeps_the_order_and_counts_what_went() {
-    let excluded: BTreeSet<i64> = BTreeSet::from([3, 7, 40]);
-    assert_eq!(
-        without_excluded(vec![1, 3, 5, 7, 9], &excluded),
-        (vec![1, 5, 9], 2)
-    );
-    assert_eq!(without_excluded(vec![1, 5], &excluded), (vec![1, 5], 0));
-    assert_eq!(without_excluded(vec![3, 7], &excluded), (Vec::new(), 2));
-    assert_eq!(
-        without_excluded(vec![1, 2], &BTreeSet::new()),
-        (vec![1, 2], 0)
-    );
-    assert_eq!(without_excluded(Vec::new(), &excluded), (Vec::new(), 0));
-}
-
-#[test]
-fn the_excluded_note_is_empty_for_none_and_counts_otherwise() {
-    assert_eq!(excluded_note(0), "");
-    assert_eq!(excluded_note(1), "; 1 design excluded from planning");
-    assert_eq!(excluded_note(2), "; 2 designs excluded from planning");
-    assert_eq!(
-        excluded_note(1234),
-        "; 1,234 designs excluded from planning"
-    );
-}
-
-#[test]
-fn the_unmeasured_note_is_empty_for_none_and_counts_otherwise() {
-    assert_eq!(unmeasured_note(0), "");
-    assert_eq!(unmeasured_note(1), "; 1 design could not be measured");
-    assert_eq!(
-        unmeasured_note(1234),
-        "; 1,234 designs could not be measured"
-    );
-}
-
-#[test]
-fn the_concave_note_names_the_designs_skipped_for_unresolvable_tiers() {
-    assert_eq!(concave_note(0), "");
-    assert_eq!(
-        concave_note(1),
-        "; 1 design skipped: its concave tiers could not be resolved"
-    );
-    assert_eq!(
-        concave_note(1200),
-        "; 1,200 designs skipped: their concave tiers could not be resolved"
-    );
-}
-
-#[test]
-fn the_cache_note_names_the_designs_whose_measurement_could_not_be_kept() {
-    assert_eq!(cache_note(0), "");
-    assert_eq!(cache_note(1), "; cache could not be saved (1 design)");
-    assert_eq!(cache_note(2), "; cache could not be saved (2 designs)");
-    assert_eq!(
-        cache_note(1500),
-        "; cache could not be saved (1,500 designs)"
-    );
-}
-
-#[test]
-fn the_outline_note_names_the_designs_planned_as_boxes_only() {
-    assert_eq!(outline_note(0), "");
-    assert_eq!(
-        outline_note(1),
-        "; 1 design without an outline was only planned as a box"
-    );
-    assert_eq!(
-        outline_note(12),
-        "; 12 designs without an outline were only planned as boxes"
-    );
-}
-
-#[test]
-fn the_summary_names_the_layouts_the_designs_and_the_time() {
-    let took = Duration::from_millis(3210);
-    assert_eq!(
-        summary_text(10, 2431, took, ""),
-        "10 layouts from 2,431 designs -- 3.2 s"
-    );
-    assert_eq!(
-        summary_text(1, 5, took, "; 1 design could not be measured"),
-        "1 layout from 5 designs -- 3.2 s; 1 design could not be measured"
-    );
-    assert_eq!(
-        summary_text(3, 1, took, ""),
-        "3 layouts from 1 design -- 3.2 s"
-    );
-    assert!(summary_text(0, 5, took, "").starts_with("No layout fits"));
-}
-
-#[test]
-fn the_excluded_clause_leads_the_notes_of_every_summary() {
-    let took = Duration::from_millis(3210);
-    let note = format!("{}{}", excluded_note(2), unmeasured_note(1));
-    assert_eq!(
-        summary_text(3, 40, took, &note),
-        "3 layouts from 40 designs -- 3.2 s; 2 designs excluded from planning\
-         ; 1 design could not be measured"
-    );
-    let none_fit = summary_text(0, 40, took, &note);
-    assert!(none_fit.starts_with("No layout fits"), "{none_fit}");
-    assert!(
-        none_fit.ends_with(
-            "small enough; 2 designs excluded from planning; 1 design could not be measured."
-        ),
-        "{none_fit}"
-    );
-}
-
 fn block_with(cuts: Vec<RoughCut>) -> RoughModel {
     RoughModel::new(
         RoughBase::Block {
@@ -481,25 +612,3 @@ fn block_with(cuts: Vec<RoughCut>) -> RoughModel {
     )
 }
 
-#[test]
-fn a_valid_model_passes_and_an_invalid_one_says_why_instead_of_planning_nothing() {
-    assert_eq!(validate_model(&block_with(Vec::new())), Ok(()));
-
-    let too_deep = RoughCut::Edge {
-        faces: [BoxFace::Top, BoxFace::Front],
-        setbacks_mm: [50.0, 1.0],
-    };
-    let message = validate_model(&block_with(vec![too_deep])).unwrap_err();
-    assert!(message.contains("Cut 1"), "{message}");
-    assert!(message.contains("setback"), "{message}");
-
-    let flat = RoughModel::new(
-        RoughBase::Block {
-            x_mm: 10.0,
-            y_mm: 0.0,
-            z_mm: 6.0,
-        },
-        Vec::new(),
-    );
-    assert!(validate_model(&flat).is_err());
-}

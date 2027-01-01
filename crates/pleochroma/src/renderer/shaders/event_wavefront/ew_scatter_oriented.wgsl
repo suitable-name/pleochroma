@@ -20,21 +20,22 @@ fn ew_scatter_oriented(
     if (i >= ew.chunk_rays) {
         return;
     }
-    let core = ray_core[i];
-    if (core.ray_meta.z != TAG_SCATTER_ORIENTED) {
+    let core = &ray_core[i];
+    if ((*core).ray_meta.z != TAG_SCATTER_ORIENTED) {
         return;
     }
 
     var s = ew_load(i);
     var h = ew_hit_load(i);
-    let rc = transport_hoist_ray_constants(s.lambdas);
-    let seed0 = core.ray_meta.y;
+    let rc = transport_hoist_ray_constants(HOIST_ALL);
+    let seed0 = (*core).ray_meta.y;
 
     var tag: u32 = TAG_SURFACE;
     if (bounce_scatter_applies(&s)) {
-        var alphas: array<f32, 8> = array<f32, 8>();
-        bounce_scatter_alphas(&s, rc, &alphas);
-        let ev = bounce_scatter_sample(&s, &h, rc, ew.bounce, seed0, alphas);
+        prepare_scatter_alphas(&s, rc);
+        // The scatter event's oriented medium, built once for the sample and the commit.
+        let m = oriented_medium();
+        let ev = bounce_scatter_sample(&s, &h, rc, m, ew.bounce, seed0);
         if (ev.scattered != 0u) {
             // No scatter in a stone with a play-of-color structure takes a scattering-point NEE or
             // leaves a MIS carry (`ew_scatter_nee_allowed`; a Bragg reflection is one of its
@@ -44,7 +45,7 @@ fn ew_scatter_oriented(
                 s.pending_light_mis_dir = ev.new_dir;
                 tag = TAG_NEE_HG;
             } else {
-                let r = bounce_scatter_commit(&s, ew.bounce, seed0, ev);
+                let r = bounce_scatter_commit(&s, m, ew.bounce, seed0, ev);
                 tag = select(TAG_EXTEND, TAG_FINALIZE, r == PHASE_TERMINATE);
             }
         }

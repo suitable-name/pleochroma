@@ -6,16 +6,17 @@
 // Rust (`gui::radv_workaround`) seeds these from the settings, raises the question once the GPU
 // adapter is known, saves every answer and does the restart.
 export global RadvWorkaroundModel {
-    // The Preferences section shows only where the driver exists: set by Rust (Linux only).
-    in-out property <bool> available: false;
+    // The Preferences section shows only in a build that can use the workaround (Linux, drawing
+    // on the GPU); set by Rust.
+    in property <bool> available: false;
     // The stored answer is "use the workaround" (the Preferences switch). Applies after a restart.
     in-out property <bool> enabled: false;
     // `true` while the question is still to be asked: the GPU is RADV, nothing was answered yet and
     // the workaround is not in force anyway. The main window shows the question only when no other
     // dialog is open (`MainWindow.radv_prompt_open`).
-    in-out property <bool> prompt_pending: false;
+    in property <bool> prompt_pending: false;
     // The driver as the question names it ("Mesa 26.2.5 (RADV)"), set by Rust with `prompt_pending`.
-    in-out property <string> driver_text: "";
+    in property <string> driver_text: "";
 
     // "Restart With Workaround": store `on`, then restart the program (after the unsaved-changes
     // guard).

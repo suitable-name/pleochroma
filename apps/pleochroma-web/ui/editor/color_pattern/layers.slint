@@ -1,0 +1,370 @@
+import { ScrollView } from "std-widgets.slint";
+import { InlineEdit } from "@pleochroma-kit/components/kit/inline_edit.slint";
+import { Theme } from "../../components/theme.slint";
+import { ColorPatternModel, PatternZoneRow } from "model.slint";
+import { PatternIcon, PatternIcons } from "icons.slint";
+import { PatternUi } from "state.slint";
+import { PatternButton, PatternIconButton, PatternChip } from "parts.slint";
+import { PatternCardBody } from "zone_properties.slint";
+import { KitPress } from "@pleochroma-kit/components/kit/press.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
+
+// The height of a collapsed card plus the gap under it: the pitch drag to reorder measures in.
+// (While a card is dragged every card shows collapsed, so the pitch is the same for all.)
+global PatternCardMetrics {
+    out property <length> head: 52px;
+    out property <length> pitch: 60px;
+}
+
+// One layer card. Collapsed it is a 52 px head: grip, swatch, name, shape and summary, eye and
+// the "..." menu. The selected card has a cyan border and shows its body inline. A click, or
+// Space / Enter with the card focused, selects it; a double-click on the name (or F2, or
+// "..." > Rename) renames it in place. Alt+Up and Alt+Down move the card that has the keyboard.
+component PatternLayerCard inherits Rectangle {
+    in property <PatternZoneRow> layer;
+    // The view index (0 is the top layer) and the number of cards (the base is the last).
+    in property <int> index;
+    in property <int> count;
+
+    property <bool> renaming: ColorPatternModel.rename_id == root.layer.id;
+    property <bool> dragging: ColorPatternModel.drag_id == root.layer.id;
+    property <bool> bar_shown: ColorPatternModel.drag_id >= 0 && PatternUi.drag_target == root.index && PatternUi.drag_target != PatternUi.drag_from;
+
+    // A card that is created while its layer is dragged did not get the press, so the release
+    // would never come: the drag ends. A card that was made anew for a moved layer takes the
+    // keyboard back.
+    init => {
+        if root.dragging {
+            ColorPatternModel.drag_id = -1;
+        }
+        if PatternUi.moved_id == root.layer.id {
+            press.focus();
+            PatternUi.moved_id = -1;
+        }
+    }
+    changed index => {
+        if root.dragging {
+            PatternUi.drag_from = root.index;
+        }
+        // A card that was kept still has the keyboard.
+        if PatternUi.moved_id == root.layer.id {
+            PatternUi.moved_id = -1;
+        }
+    }
+
+    border-radius: 10px;
+    background: root.layer.selected ? Theme.bg-card : (press.has_hover || name_touch.has-hover ? Theme.bg-card : Theme.bg-dark);
+    border-width: press.held ? 2px : 1px;
+    border-color: press.held ? Theme.accent-cyan-hover : (root.layer.selected ? Theme.accent-cyan : Theme.border-subtle);
+    opacity: root.dragging ? 0.5 : 1.0;
+    accessible-role: AccessibleRole.radio-button;
+    accessible-label: root.layer.title + ": " + root.layer.name;
+    accessible-description: root.layer.shape + ". " + root.layer.summary + (root.layer.is_base ? "" : ". Alt+Up and Alt+Down move the layer.");
+    accessible-checkable: true;
+    accessible-checked: root.layer.selected;
+    accessible-action-default => { ColorPatternModel.select_layer(root.layer.id); }
+
+    keys := FocusScope {
+    focus-on-click: false;
+    focus-on-tab-navigation: false;
+    key-pressed(event) => {
+        if event.text == Key.F2 && !root.renaming {
+            ColorPatternModel.start_rename(root.layer.id);
+            return accept;
+        }
+        // Accepted in every case, so the dialog does not move the selected layer as well.
+        if event.modifiers.alt && (event.text == Key.UpArrow || event.text == Key.DownArrow) {
+            if !root.renaming && !root.layer.is_base {
+                if event.text == Key.UpArrow && root.index > 0 {
+                    PatternUi.moved_id = root.layer.id;
+                    ColorPatternModel.move_layer(root.layer.id, -1);
+                } else if event.text == Key.DownArrow && root.index < root.count - 2 {
+                    PatternUi.moved_id = root.layer.id;
+                    ColorPatternModel.move_layer(root.layer.id, 1);
+                }
+            }
+            return accept;
+        }
+        return reject;
+    }
+
+    // Below the layout, so the grip, the eye and the menu button lie above it.
+    press := KitPress {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: PatternCardMetrics.head;
+        takes_click: true;
+        pressed => { ColorPatternModel.select_layer(root.layer.id); }
+    }
+
+    // The drop marker while another card is dragged over this one.
+    if root.bar_shown: Rectangle {
+        x: 10px;
+        y: PatternUi.drag_target < PatternUi.drag_from ? -5px : parent.height + 3px;
+        width: parent.width - 20px;
+        height: 3px;
+        border-radius: 1.5px;
+        background: Theme.accent-cyan;
+    }
+
+    VerticalLayout {
+        HorizontalLayout {
+            height: PatternCardMetrics.head;
+            padding-left: 6px;
+            padding-right: 6px;
+            spacing: 10px;
+
+            // The grip: drag to reorder (the base has none).
+            Rectangle {
+                width: 16px;
+                if !root.layer.is_base: Rectangle {
+                    width: parent.width;
+                    height: parent.height;
+                    Rectangle {
+                        x: (parent.width - 8px) / 2;
+                        y: (parent.height - 14px) / 2;
+                        width: 8px;
+                        height: 14px;
+                        for dot[k] in 6: Rectangle {
+                            x: Math.mod(k, 2) * 5px;
+                            y: Math.floor(k / 2) * 5px;
+                            width: 3px;
+                            height: 3px;
+                            border-radius: 1.5px;
+                            background: grip_touch.has-hover ? Theme.text-secondary : Theme.text-muted;
+                        }
+                    }
+                    grip_touch := TouchArea {
+                        mouse-cursor: MouseCursor.grab;
+                        accessible-role: AccessibleRole.button;
+                        accessible-label: "Drag " + root.layer.name;
+                        accessible-description: "Drag to move this layer up or down the list. Alt+Up and Alt+Down on the card do the same.";
+                        pointer-event(e) => {
+                            if e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
+                                PatternUi.drag_from = root.index;
+                                PatternUi.drag_target = root.index;
+                                ColorPatternModel.drag_id = root.layer.id;
+                            } else if e.kind == PointerEventKind.up || e.kind == PointerEventKind.cancel {
+                                if root.dragging && PatternUi.drag_target >= 0 && PatternUi.drag_target != root.index && e.kind == PointerEventKind.up {
+                                    ColorPatternModel.reorder_layer(root.layer.id, PatternUi.drag_target);
+                                }
+                                ColorPatternModel.drag_id = -1;
+                                PatternUi.drag_from = -1;
+                                PatternUi.drag_target = -1;
+                            }
+                        }
+                        moved => {
+                            if root.dragging {
+                                PatternUi.drag_target = Math.clamp(Math.floor((self.absolute-position.y + self.mouse-y - (root.absolute-position.y - root.index * PatternCardMetrics.pitch)) / PatternCardMetrics.pitch), 0, root.count - 2);
+                            }
+                        }
+                    }
+                    Tooltip { TooltipText { text: @markdown("Drag to move this layer up or down the list. Alt+Up and Alt+Down on the card do the same."); } }
+                }
+            }
+
+            // The swatch: split on the diagonal for a pleochroic layer.
+            VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 36px;
+                    height: 36px;
+                    opacity: root.layer.hidden ? 0.4 : 1.0;
+                    PatternChip {
+                        a: root.layer.swatch;
+                        b: root.layer.swatch_across;
+                        split: root.layer.dichroic;
+                    }
+                }
+            }
+
+            // The name, and the shape icon and summary under it.
+            Rectangle {
+            horizontal-stretch: 1;
+            VerticalLayout {
+                alignment: center;
+                spacing: 2px;
+                if !root.renaming: Text {
+                    text: root.layer.name;
+                    font-size: 13px;
+                    font-weight: 600;
+                    color: root.layer.hidden ? Theme.text-muted : Theme.text-primary;
+                    overflow: elide;
+                    accessible-role: AccessibleRole.text;
+                }
+                if root.renaming: InlineEdit {
+                    height: 28px;
+                    initial: root.layer.name;
+                    // A card that is built again shows what was typed so far.
+                    draft: ColorPatternModel.rename_text;
+                    label: "Layer Name";
+                    placeholder: "Layer Name";
+                    hint: "Type the layer's name. Enter keeps it, Escape does not.";
+                    edited(text) => { ColorPatternModel.rename_text = text; }
+                    committed(text) => {
+                        // Enter: the card keeps the keyboard.
+                        if self.has_focus {
+                            press.focus();
+                        }
+                        ColorPatternModel.rename_text = text;
+                        ColorPatternModel.commit_rename();
+                    }
+                    cancelled => {
+                        // Escape: the same.
+                        if self.has_focus {
+                            press.focus();
+                        }
+                        ColorPatternModel.cancel_rename();
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 5px;
+                    alignment: start;
+                    if PatternIcons.shape(root.layer.shape_icon) != "": VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 0;
+                        PatternIcon {
+                            d: PatternIcons.shape(root.layer.shape_icon);
+                            size: 12px;
+                            stroke: 1.6px;
+                            ink: Theme.text-muted;
+                        }
+                    }
+                    Text {
+                        text: root.layer.summary;
+                        font-size: 11px;
+                        color: Theme.text-secondary;
+                        overflow: elide;
+                        horizontal-stretch: 1;
+                        accessible-role: AccessibleRole.text;
+                    }
+                }
+            }
+            // Off while the name field is open, so the press reaches it.
+            name_touch := TouchArea {
+                enabled: !root.renaming;
+                mouse-cursor: MouseCursor.pointer;
+                clicked => {
+                    press.focus();
+                    ColorPatternModel.select_layer(root.layer.id);
+                }
+                double-clicked => { ColorPatternModel.start_rename(root.layer.id); }
+            }
+            }
+
+            // The eye (a session-only hide), or the lock of the base.
+            VerticalLayout {
+                alignment: center;
+                if root.layer.is_base: Rectangle {
+                    width: 28px;
+                    height: 28px;
+                    accessible-role: AccessibleRole.text;
+                    accessible-label: "Base layer, locked";
+                    Tooltip { TooltipText { text: @markdown("The base layer fills everything the other layers do not cover. It stays last."); } }
+                    PatternIcon {
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        d: PatternIcons.lock;
+                        size: 14px;
+                        ink: Theme.text-muted;
+                    }
+                }
+                if !root.layer.is_base: PatternIconButton {
+                    d: root.layer.hidden ? PatternIcons.eye-off : PatternIcons.eye;
+                    size: 28px;
+                    label: root.layer.hidden ? "Show layer" : "Hide layer";
+                    hint: root.layer.hidden
+                        ? "Show this layer in the preview again. Hiding is for this session only: nothing is stored."
+                        : "Hide this layer in the preview to see the ones below. It only affects this session: nothing is stored.";
+                    clicked => { ColorPatternModel.toggle_layer(root.layer.id); }
+                }
+            }
+
+            // The "..." menu.
+            VerticalLayout {
+                alignment: center;
+                PatternIconButton {
+                    d: PatternIcons.more;
+                    size: 28px;
+                    stroke: 2.6px;
+                    label: "Layer menu";
+                    hint: "Rename, duplicate, move or delete this layer.";
+                    clicked => {
+                        PatternUi.add_open = false;
+                        PatternUi.menu_x = self.absolute-position.x + self.width - 190px;
+                        PatternUi.menu_y = self.absolute-position.y + self.height + 2px;
+                        ColorPatternModel.open_menu(root.layer.id);
+                    }
+                }
+            }
+        }
+        if root.layer.selected && ColorPatternModel.drag_id < 0: PatternCardBody { }
+    }
+    }
+}
+
+// The layers panel: its title, the Add menu button and one card per layer, top layer first.
+// Dragging a card by its grip, Alt+Up and Alt+Down, and "..." > Move Up / Move Down reorder.
+export component PatternLayers inherits Rectangle {
+    background: Theme.bg-dark;
+    border-radius: 14px;
+    border-width: 1px;
+    border-color: Theme.border-subtle;
+
+    VerticalLayout {
+        padding: 12px;
+        spacing: 8px;
+        HorizontalLayout {
+            height: 32px;
+            spacing: 8px;
+            Text {
+                text: "Layers";
+                font-size: 14px;
+                font-weight: 600;
+                color: Theme.text-primary;
+                vertical-alignment: center;
+                horizontal-stretch: 0;
+                accessible-role: AccessibleRole.text;
+            }
+            Text {
+                horizontal-stretch: 1;
+                text: "upper layers cover lower ones";
+                font-size: 11px;
+                color: Theme.text-muted;
+                vertical-alignment: center;
+                overflow: elide;
+                accessible-role: AccessibleRole.text;
+            }
+            VerticalLayout {
+                alignment: center;
+                add_button := PatternButton {
+                    text: "Add";
+                    icon: PatternIcons.plus;
+                    chevron: true;
+                    enabled: ColorPatternModel.can_add_zone;
+                    active: PatternUi.add_open;
+                    hint: ColorPatternModel.can_add_zone ? "Add a layer of the shape you choose, on top of the others. It starts in the middle of the stone." : ColorPatternModel.add_zone_hint;
+                    clicked => {
+                        ColorPatternModel.menu_id = -1;
+                        PatternUi.add_x = self.absolute-position.x + self.width - 200px;
+                        PatternUi.add_y = self.absolute-position.y + self.height + 4px;
+                        PatternUi.add_open = !PatternUi.add_open;
+                    }
+                }
+            }
+        }
+        ScrollView {
+            vertical-stretch: 1;
+            VerticalLayout {
+                alignment: start;
+                spacing: 8px;
+                for zone[i] in ColorPatternModel.zone_rows: PatternLayerCard {
+                    layer: zone;
+                    index: i;
+                    count: ColorPatternModel.zone_rows.length;
+                }
+            }
+        }
+    }
+}

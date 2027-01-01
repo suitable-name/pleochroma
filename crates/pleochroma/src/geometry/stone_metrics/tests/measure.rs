@@ -2,6 +2,8 @@
 //! fixtures, the axis-vs-caliper width convention, duplicate-plane handling,
 //! and the determinism contract.
 
+pub(super) const SOURCE: &str = file!();
+
 use glam::DVec3;
 
 use crate::geometry::{
@@ -160,7 +162,7 @@ fn exact_repeats_merge_below_the_old_absolute_threshold() {
     assert_eq!(m.vertex_count, 8);
 }
 
-/// `combined_deviation` is the mean relative deviation over the figures both sides carry.
+/// `combined_deviation` is the mean relative deviation over the supplied measured figures.
 #[test]
 fn combined_deviation_averages_the_overlapping_figures() {
     use crate::geometry::stone_metrics::ExternalProportions;
@@ -201,6 +203,77 @@ fn combined_deviation_averages_the_overlapping_figures() {
             .combined_deviation(&m)
             .is_none(),
         "nothing printed means nothing to compare"
+    );
+}
+
+#[test]
+fn printed_proportion_observation_keeps_zero_and_requires_complete_overlap() {
+    use crate::{
+        geometry::stone_metrics::ExternalProportions,
+        observation::{Observation, ObservationCoverage, ObservationReason, ObservationStatus},
+    };
+
+    let planes = [
+        (DVec3::X, 1.0),
+        (DVec3::NEG_X, 1.0),
+        (DVec3::Y, 1.0),
+        (DVec3::NEG_Y, 1.0),
+        (DVec3::Z, 1.0),
+        (DVec3::NEG_Z, 1.0),
+    ];
+    let mut metrics = measure_solid(&planes).expect("cube measures");
+    let targets = ExternalProportions {
+        lw: Some(1.0),
+        hw: Some(1.0),
+        ..Default::default()
+    };
+    let score = targets.combined_deviation_observed(&metrics);
+    assert_eq!(
+        score.coverage,
+        ObservationCoverage::new(ObservationStatus::Measured, 2, 2)
+    );
+    assert_eq!(
+        score.measured_value().map(f64::to_bits),
+        Some(0.0_f64.to_bits())
+    );
+
+    metrics.crown_height = None;
+    let incomplete = ExternalProportions {
+        cw: Some(0.25),
+        ..targets
+    };
+    let partial = incomplete.combined_deviation_observed(&metrics);
+    assert_eq!(incomplete.combined_deviation(&metrics), None);
+    assert_eq!(partial.value.map(f64::to_bits), Some(0.0_f64.to_bits()));
+    assert_eq!(
+        partial.coverage,
+        ObservationCoverage::new(
+            ObservationStatus::Estimated(ObservationReason::PartialCoverage),
+            2,
+            3,
+        )
+    );
+    assert!(partial.measured_value().is_none());
+
+    let invalid = ExternalProportions {
+        cw: Some(f64::INFINITY),
+        ..targets
+    };
+    let score = invalid.combined_deviation_observed(&metrics);
+    assert_eq!(
+        score.coverage,
+        ObservationCoverage::new(
+            ObservationStatus::Estimated(ObservationReason::NonFinite),
+            2,
+            3,
+        )
+    );
+    assert_eq!(invalid.combined_deviation(&metrics), None);
+
+    let absent = ExternalProportions::default().combined_deviation_observed(&metrics);
+    assert_eq!(
+        absent,
+        Observation::unavailable(ObservationReason::MissingReference, 0)
     );
 }
 
@@ -342,13 +415,15 @@ fn golden_fixtures() -> Vec<(&'static str, Vec<(DVec3, f64)>)> {
 /// between two calls of the same code path, this fails when the measuring rule
 /// (and with it the cached `SOLID_EXTENTS_VERSION` contract) changes.
 // A changed literal means the measuring rule or its arithmetic changed.
+// Volume is the tetrahedral sum over
+// exact-incidence face rings (chained from shared edges), not `Σ m·area/3` with an EPS tolerance.
 #[test]
 fn measure_solid_figures_are_pinned_bit_for_bit() {
     let golden: [(&str, u64, u64, u64); 4] = [
         (
             "brilliant",
-            0x3ffb_0a48_00da_e156,
-            0x3fff_ffff_e989_4f9e,
+            0x3ffb_0a47_c013_b29f,
+            0x3fff_ffff_e989_4f9c,
             0x3ff3_3333_3000_0000,
         ),
         (
@@ -359,13 +434,13 @@ fn measure_solid_figures_are_pinned_bit_for_bit() {
         ),
         (
             "roof",
-            0x400a_aaaa_aaaa_aaac,
+            0x400a_aaaa_aaaa_aaaa,
             0x4000_0000_0000_0000,
             0x3ff8_0000_0000_0000,
         ),
         (
             "rotated",
-            0x400f_ffff_ffff_ffff,
+            0x400f_ffff_ffff_fffe,
             0x4000_0000_0000_0000,
             0x3ff0_0000_0000_0000,
         ),

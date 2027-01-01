@@ -1,0 +1,195 @@
+8e98477190a2041a	T3.1-P2	WK-023	failed-key-write-keeps-matching-pair	required	A failed or killed key write during reissue leaves a server certificate and key that still match
+8e98477190a2041a	T3.1-P2	WK-023	key-rename-failure-restores-old-cert	required	If the key rename fails, the old certificate is put back
+8e98477190a2041a	T3.1-P2	WK-023	temp-files-synced-before-rename	required	Certificate and key temp files are written and synced before either rename
+8e98477190a2041a	T3.1-P2	WK-023	unloadable-pair-reissued-at-start	required	A mismatched or empty pair at startup is reissued when the CA key is present
+8e98477190a2041a	T3.1-P2	WK-023	watch-reissues-unloadable-pair	required	The watch treats a pair that does not load as needing reissue now
+8e98477190a2041a	T3.1-P2	WK-023	first-check-uses-served-cert	required	The watch's first check compares against the served certificate, not the file on disk
+0af35c3ebc76c6ab	T3.1-P2	WK-024	allowlist-written-before-reply	required	The allowlist line is written before the claim reply leaves
+0af35c3ebc76c6ab	T3.1-P2	WK-024	failed-reply-removes-allowlist-line	required	A reply that cannot be written removes the allowlist line again and logs the rollback
+0af35c3ebc76c6ab	T3.1-P2	WK-024	failed-reply-keeps-code-valid	required	After a failed reply the code stays claimable for the rest of its lifetime
+0af35c3ebc76c6ab	T3.1-P2	WK-024	paired-event-only-after-reply	required	The paired event is sent only after the reply was written
+8e69eb2b412d5f46	T3.1-P2	WK-025	failed-ca-write-leaves-no-orphan	required	A failed CA key or certificate write removes what init created
+8e69eb2b412d5f46	T3.1-P2	WK-025	unfinished-init-can-complete	required	Init completes a CA with a certificate but no key instead of refusing for good
+8e69eb2b412d5f46	T3.1-P2	WK-025	init-refusal-names-file	required	Any other init refusal names the file that blocks it
+8e69eb2b412d5f46	T3.1-P2	WK-025	ca-files-written-atomically	required	CA key then certificate are each written through temp, sync and rename
+524b733c8086a4ad	T3.1-P2	WK-026	handshake-slots-capped-per-address	required	One address cannot hold all enrollment handshake slots
+524b733c8086a4ad	T3.1-P2	WK-026	request-slots-capped-per-address	required	One address cannot hold all post-handshake enrollment slots
+524b733c8086a4ad	T3.1-P2	WK-026	request-read-short-deadline	required	Reading the enrollment request has its own short deadline of a few seconds
+c82590977dddc68e	T3.1-P2	WK-027	enroll-tests-within-file-limit	required	Every enrollment test file is at most 800 lines, split by subject
+833eabc11258d1f7	T3.1-P3	WK-165	address-read-from-parsed-san	required	Whether a certificate lists an address or the fixed name is decided from its parsed SAN entries
+833eabc11258d1f7	T3.1-P3	WK-165	colliding-address-bytes-not-listed	unconfirmed	An address whose bytes occur elsewhere in the certificate is not counted as listed
+6908d8a942fbd9c8	T3.1-P3	WK-166	no-reissue-when-already-listed	required	A shrinking or returning address set does not reissue while the served certificate lists all wanted addresses
+6908d8a942fbd9c8	T3.1-P3	WK-166	address-change-reported-separately	required	Address changes reach the hook separately from certificate changes
+861916e322dbd241	T3.1-P3	WK-167	failed-reissue-retried-with-delay	required	A failed reissue is retried for the same address set with a growing, capped delay
+861916e322dbd241	T3.1-P3	WK-167	failed-reissue-one-warning	required	A failing reissue warns once per address set
+861916e322dbd241	T3.1-P3	WK-167	success-after-failure-logged	required	The eventual successful reissue is logged once
+10a0d52c9dab180c	T3.1-P3	WK-168	server-cert-renewed-before-expiry	required	The watch renews the server certificate well before expiry with the same CA
+10a0d52c9dab180c	T3.1-P3	WK-168	leaf-never-outlives-ca	required	A leaf certificate's end date never passes the CA's
+10a0d52c9dab180c	T3.1-P3	WK-168	expiry-warning-in-status	required	The status warns about a CA or client certificate close to expiry
+1452566824929f25	T3.1-P3	WK-169	server-frames-zeroized	required	The server's enrollment frame read and write buffers are zeroized
+1452566824929f25	T3.1-P3	WK-169	client-key-zeroizing-to-wire	required	The issued client key stays in a zeroizing wrapper up to the wire buffer
+1452566824929f25	T3.1-P3	WK-169	ca-key-read-zeroizing	required	The CA key text is read into a zeroizing string
+1452566824929f25	T3.1-P3	WK-169	rcgen-zeroize-enabled	required	Key pairs and PEM temporaries are wiped, with rcgen's zeroize feature on
+36ad1ef3615f6954	T3.1-P3	WK-170	unused-public-functions-removed	required	Uncalled public enrollment and PKI functions are removed
+36ad1ef3615f6954	T3.1-P3	WK-170	tests-use-production-issue-path	required	Tests issue through the role path production uses; test-only helpers are cfg(test)
+36ad1ef3615f6954	T3.1-P3	WK-170	enroll-config-single-key-load	required	The enrollment config takes the swappable resolver and does not load the server key a second time
+487b6aa8f7b5f0dd	T3.1-P3	WK-171	write-order-docs-match	required	Docs state the real write order and crash behaviour of a reissue
+487b6aa8f7b5f0dd	T3.1-P3	WK-171	role-and-layout-docs-match	required	Docs name all four roles, their allowlist files and the folder layout, also in the reserved-prefix error
+487b6aa8f7b5f0dd	T3.1-P3	WK-171	ca-reload-doc-matches	required	The doc on reloading the CA says the server reloads it for every token and reissue
+487b6aa8f7b5f0dd	T3.1-P3	WK-171	enroll-module-docs-match	required	Enrollment docs describe the refused Issue arm, the real allowlist names and anonymous connections
+487b6aa8f7b5f0dd	T3.1-P3	WK-171	sanitize-and-debug-docs-match	required	Docs put name sanitizing where it happens and do not deny the QrStyle Debug derive
+487b6aa8f7b5f0dd	T3.1-P3	WK-171	security-doc-ca-key-exposure	required	security.md states exactly which run-time paths read ca.key
+487b6aa8f7b5f0dd	T3.1-P3	WK-171	security-doc-certificate-names	required	security.md states how server certificate names accumulate and when virtual adapters are listed
+afadb69056c48ce5	T3.1-P3	WK-172	cert-derived-from-settings-and-addresses	required	The server certificate lists only settings names plus current addresses
+afadb69056c48ce5	T3.1-P3	WK-172	removed-name-leaves-certificate	required	A name removed from settings is absent from the next certificate
+afadb69056c48ce5	T3.1-P3	WK-172	cli-host-ip-stored-in-settings	required	Names given to cert issue-server with --host or --ip are stored in settings and survive reissues
+f3683740b2a1b702	T3.1-P3	WK-173	unclaimable-role-refused-at-issue	required	A code for another role with no registered allowlist is refused at issue
+f3683740b2a1b702	T3.1-P3	WK-173	pending-cap-checked-before-mint	required	At the pending cap, issue is refused before the CA key is read or a certificate minted
+f3683740b2a1b702	T3.1-P3	WK-173	pending-cap-rechecked-under-lock	required	Concurrent issues cannot pass the pending cap
+6f1ed4c893972783	T3.1-P3	WK-174	enroll-name-rule-on-every-path	required	Every issue path limits the name length and removes control characters
+34b2c4d85b3dd766	T3.1-P3	WK-175	token-from-stdin	required	cert claim and join read the token from standard input with --token -
+34b2c4d85b3dd766	T3.1-P3	WK-175	token-from-file	required	cert claim and join read the token from a file with --token-file
+34b2c4d85b3dd766	T3.1-P3	WK-175	token-argument-warns	required	--token with a value still works and warns that other users can see the code
+34b2c4d85b3dd766	T3.1-P3	WK-175	docs-use-token-file	required	Docs and service templates use the token file form
+5d7405cee117645d	T3.1-P3	WK-176	duplicate-addresses-removed-in-order	required	Non-adjacent duplicate addresses are removed while order is kept
+8f5ac28c730ec138	T3.1-P3	WK-177	constant-time-test-observes-registry	required	The constant-time token test runs the registry comparison over all pending entries
+8f5ac28c730ec138	T3.1-P3	WK-177	server-sans-asserted	required	The server issue test reads back the requested SANs
+8f5ac28c730ec138	T3.1-P3	WK-177	client-issue-without-ca-tested	required	Issuing a client certificate without a CA fails clearly
+8f5ac28c730ec138	T3.1-P3	WK-177	connect-tests-without-wall-clock	required	Connect tests use no tight wall-clock bound or reused dead port
+8f5ac28c730ec138	T3.1-P3	WK-177	test-temp-dirs-removed	required	Certificate test helpers remove their temp folders
+8f5ac28c730ec138	T3.1-P3	WK-177	shared-temp-dir-and-duplex-helpers	required	PKI and enrollment tests share one temp-dir helper and one duplex helper
+8f5ac28c730ec138	T3.1-P3	WK-177	eku-separation-tested	required	A client certificate is refused as server and a server certificate as client
+8f5ac28c730ec138	T3.1-P3	WK-177	bmpstring-decode-tested	required	The BMPString branch of the role name decoder is tested
+d05328dd319ac164	T3.2-P1	WK-002	restore-keeps-live-data-folder	required	A restore writes certificates to the data folder the restored settings name, keeping this computer's folder
+d05328dd319ac164	T3.2-P1	WK-002	restore-stops-and-restarts-coordinator	required	A window or remote restore stops the coordinator, restores and starts it again, with no restart note
+d05328dd319ac164	T3.2-P1	WK-002	restore-drops-foreign-data-folder	required	The backup's data folder path from another computer is not applied
+f1fefbe8f6257d64	T3.2-P2	WK-028	settings-without-lint-attribute	required	CoordinatorSettings has no allow or expect attribute
+f1fefbe8f6257d64	T3.2-P2	WK-028	settings-toml-keys-unchanged	required	Regrouping the settings fields keeps the same TOML keys
+7a28ec1c3f1ccf57	T3.2-P2	WK-029	settings-model-files-within-limit	required	The settings model is split into files of at most 800 lines
+7a28ec1c3f1ccf57	T3.2-P2	WK-029	settings-log-files-within-limit	required	The settings log is split into files of at most 800 lines
+49c7b09db26982ec	T3.2-P2	WK-030	settings-synced-before-rename	required	coordinator.toml and remotes.toml are synced before the rename
+49c7b09db26982ec	T3.2-P2	WK-030	empty-settings-file-is-broken	required	A zero-length settings file is treated as broken, not as defaults
+49c7b09db26982ec	T3.2-P2	WK-030	broken-file-kept-and-warned	required	An unparsable file is kept as .broken, defaults load and the status warns
+49c7b09db26982ec	T3.2-P2	WK-030	bad-value-falls-back-per-key	required	One bad value falls back for that key only, with a warning naming the key
+49c7b09db26982ec	T3.2-P2	WK-030	bad-value-file-not-rewritten	required	A file with a bad value is not rewritten until the next save
+c403b27ba8d86d8e	T3.2-P2	WK-031	running-matches-saved-after-race	required	Concurrent changes to one setting leave the running value equal to the saved one
+c403b27ba8d86d8e	T3.2-P2	WK-031	concurrent-job-knobs-both-applied	required	Concurrent changes to different job settings both take effect live
+5be911139b2c2ca9	T3.2-P2	WK-032	restore-writes-under-writer-lock	required	A settings change racing a restore cannot overwrite or tear the restored settings
+91fa875098cc9b68	T3.2-P3	WK-178	restart-refusal-is-the-answer	required	A remote Restart that cannot be prepared answers with the error
+91fa875098cc9b68	T3.2-P3	WK-178	pending-restart-refuses-second	required	A second Restart while one is pending does not restart twice
+91fa875098cc9b68	T3.2-P3	WK-178	failed-start-retried	required	A failed start after a restart is retried a bounded number of times with the previous arguments
+a6d5bb7ae528d5af	T3.2-P3	WK-179	oversized-status-reduced	required	A status over the frame cap is sent reduced with a warning and the session stays open
+a6d5bb7ae528d5af	T3.2-P3	WK-179	log-line-length-capped	required	Stored log messages are capped in length
+a6d5bb7ae528d5af	T3.2-P3	WK-179	oversized-reply-answers-error	required	An oversized reply to a request is an AdminError, not a closed connection
+08b60a2a4b41b925	T3.2-P3	WK-180	key-after-stray-begin-scrubbed	required	A private key following an unterminated BEGIN marker is still scrubbed
+9729db88f9ba302a	T3.2-P3	WK-181	token-scrub-matches-decoder	required	Every spelling the token decoder accepts is scrubbed, tested with a really encoded token
+9729db88f9ba302a	T3.2-P3	WK-181	unquoted-secret-value-removed-fully	required	An unquoted secret value with spaces is removed up to the line end or next field
+c7c478440a4d2ce5	T3.2-P3	WK-182	change-summary-passed-to-hook	required	The change hook receives its own change summary and no global last summary exists
+c7c478440a4d2ce5	T3.2-P3	WK-182	one-settings-changed-announcement	required	Only the store announces a change, and an empty change announces nothing
+c7c478440a4d2ce5	T3.2-P3	WK-182	session-uses-core-settings-sink	required	An admin session saves through its coordinator's settings sink, not process globals
+ee09b1beeb3b2471	T3.2-P3	WK-183	failed-export-keeps-old-backup	required	A failed export leaves the previous backup intact
+205684e201894f9a	T3.2-P3	WK-184	oversized-backup-refused-before-read	required	Restore refuses an oversized file from its size and header without reading it whole
+205684e201894f9a	T3.2-P3	WK-184	excessive-argon-cost-refused	required	Restore refuses Argon2 memory or pass values beyond a small multiple of the strong setting
+0e18b3e2684258ab	T3.2-P3	WK-185	archive-buffer-reserved-once	required	The backup archive buffer is sized up front so no unwiped key copy is freed
+0e18b3e2684258ab	T3.2-P3	WK-185	success-names-old-keys-folder	required	The restore success message names the set-aside folder and says it holds the previous keys
+0e18b3e2684258ab	T3.2-P3	WK-185	old-keys-not-auto-deleted	required	The set-aside certificate folder is not deleted automatically
+6925845ce81a8e42	T3.2-P3	WK-186	unreadable-remotes-blocks-writes	required	An unreadable remotes.toml is an error that stops every write; only a missing file is empty
+6925845ce81a8e42	T3.2-P3	WK-186	unknown-entries-preserved	required	Entries this build does not understand are written back unchanged
+6925845ce81a8e42	T3.2-P3	WK-186	broken-remotes-copy-stamped	required	A broken remotes.toml is kept under a stamped name without overwriting earlier copies
+6925845ce81a8e42	T3.2-P3	WK-186	failed-repair-keeps-credentials	required	A re-pairing whose rename fails keeps the old credentials
+6925845ce81a8e42	T3.2-P3	WK-186	failed-remove-reported	required	Forgetting a coordinator reports failure when its key folder cannot be deleted
+9f49238f6ea5db42	T3.2-P3	WK-187	computer-name-looked-up-once	required	The computer name is looked up once and cached
+9f49238f6ea5db42	T3.2-P3	WK-187	settings-read-without-clone	required	Readers of one setting do not clone the whole settings struct
+69232e0f9dcd3d0f	T3.2-P3	WK-188	settings-read-during-save-not-blocked	required	Reading current settings does not wait for disk work of a save or reload
+91fcd117382486d0	T3.2-P3	WK-189	event-formatted-and-scrubbed-once	required	Each log event is built and scrubbed once for ring and file
+91fcd117382486d0	T3.2-P3	WK-189	file-writes-off-logging-threads	required	A writer thread owns the log file, so a slow disk does not block logging threads
+91fcd117382486d0	T3.2-P3	WK-189	one-timestamp-per-line	required	A line's time, milliseconds and day file come from one clock read
+91fcd117382486d0	T3.2-P3	WK-189	log-file-unavailable-warns	required	An unavailable log folder produces one warning
+91fcd117382486d0	T3.2-P3	WK-189	day-file-size-capped	required	One day's log file has a size bound
+9a77870945c6be26	T3.2-P3	WK-190	folder-paths-absolute-nonempty	required	data_folder, library and worker_cert_dir must be non-empty absolute paths
+9a77870945c6be26	T3.2-P3	WK-190	certificate-names-validated	required	A certificate name must be an IP address or valid DNS labels
+9a77870945c6be26	T3.2-P3	WK-190	compression-choice-mapped-directly	required	Each compression setting maps directly to its payload choice with no silent fallback
+04680ddf97f9e58b	T3.2-P3	WK-191	unused-admin-settings-items-removed	required	Uncalled admin and settings items are removed and the module docs corrected
+04680ddf97f9e58b	T3.2-P3	WK-191	one-stamp-and-date-source	required	File stamps come from one helper and dates from the time crate
+04680ddf97f9e58b	T3.2-P3	WK-191	one-atomic-write-helper	required	All atomic file writes go through one helper
+6e766e89dc6b8acb	T3.2-P3	WK-192	frame-test-gap-exceeds-poll	required	The split-frame test uses a poll shorter than the gap between halves
+6e766e89dc6b8acb	T3.2-P3	WK-192	headless-settings-test-never-skips	required	The headless settings test does not depend on test order or return early
+6e766e89dc6b8acb	T3.2-P3	WK-192	remote-admin-flag-asserts-fixture	required	The remote-admin status assertion reads the fixture's status, not a constructor default
+6e766e89dc6b8acb	T3.2-P3	WK-192	monitor-gets-no-log-lines	required	A monitor subscribing with a log level receives no log lines
+6e766e89dc6b8acb	T3.2-P3	WK-192	saved-settings-path-over-session	required	Applying settings through a session with saved settings is tested
+6e766e89dc6b8acb	T3.2-P3	WK-192	restart-scheduled-over-session	required	A Restart through a session with a hook is tested
+6e766e89dc6b8acb	T3.2-P3	WK-192	fetch-result-success-over-session	required	A successful result fetch over a session is tested
+6e766e89dc6b8acb	T3.2-P3	WK-192	idle-session-closes	required	The idle close of an admin session is tested
+6e766e89dc6b8acb	T3.2-P3	WK-192	log-tests-do-not-share-hub	required	Log tests do not flake through the process-wide hub
+6e766e89dc6b8acb	T3.2-P3	WK-192	constant-only-assertion-replaced	required	The assertion that only checks two constants are non-empty is replaced by a real one
+e42bfee05e4bd613	T3.2-L	L-ADM-1	monitor-picture-fetch-refused	required	A monitor session cannot fetch job pictures; the shared permission table puts it at administrator
+e42bfee05e4bd613	T3.2-L	L-ADM-1	monitor-refusal-audited	required	The refused picture fetch writes an audit line
+e42bfee05e4bd613	T3.2-L	L-ADM-1	administrator-still-gets-picture	required	An administrator session still receives the job picture
+e42bfee05e4bd613	T3.2-L	L-ADM-1	monitor-window-hides-action	required	The coordinator window hides the picture fetch for a monitor session
+65f4a4da7916e83e	T3.3-P2	WK-033	bom-listed-device-removable	required	The device on the first line of a BOM allowlist can be removed
+65f4a4da7916e83e	T3.3-P2	WK-033	bom-listed-device-renamable	required	The device on the first line of a BOM allowlist can be renamed
+87bd57ebd7be3604	T3.3-P2	WK-034	partial-revoke-still-disconnects	required	If any list line is removed, live connections close, the cache drops and the event is sent
+87bd57ebd7be3604	T3.3-P2	WK-034	partial-failure-names-file	required	A partly failed revoke or rename reports the file that could not be written
+87bd57ebd7be3604	T3.3-P2	WK-034	partial-rename-still-updates	required	A partly failed rename still updates the table, cache and event
+87bd57ebd7be3604	T3.3-P2	WK-034	labels-validated-before-write	required	Every new label is computed before the first allowlist write
+fa69bc9760763bab	T3.3-P2	WK-035	worker-registered-before-allowlist-check	required	A revoke during a worker join closes the connection; it registers after TLS, before the allowlist check
+fa69bc9760763bab	T3.3-P2	WK-035	viewer-registered-before-allowlist-check	required	A revoke during a viewer handshake closes the connection; same registration order on the viewer port
+60babe628615f1a2	T3.3-P2	WK-036	render-rows-grouped-by-fingerprint	required	Two computers with the same label stay two rows, identified by certificate fingerprint
+60babe628615f1a2	T3.3-P2	WK-036	disconnect-hits-one-certificate	required	Disconnect removes only the connections of the chosen certificate
+60babe628615f1a2	T3.3-P2	WK-036	row-id-stable-across-reconnect	required	A render computer's row id does not change when a connection reconnects
+60babe628615f1a2	T3.3-P2	WK-036	rates-keyed-by-fingerprint	required	The rate book is keyed by certificate fingerprint
+60babe628615f1a2	T3.3-P2	WK-036	duplicate-pairing-name-numbered	required	Pairing with a name already in use appends the lowest unused number
+b8b49cd3567162b0	T3.3-P2	WK-037	claim-event-carries-token-id	required	TokenClaimed carries the id of the claimed code, none for codes not issued by the control API
+b8b49cd3567162b0	T3.3-P2	WK-037	viewer-dialog-matches-own-code	required	The viewer pairing dialog reacts only to the claim of its own code
+b8b49cd3567162b0	T3.3-P2	WK-037	worker-dialog-matches-own-code	required	The render computer dialog reacts only to the claim of its own code
+b8b49cd3567162b0	T3.3-P2	WK-037	dropped-live-code-cancelled	required	Every path that drops a dialog's live code cancels it unless that code was claimed
+582fb2d42ffe120e	T3.3-P2	WK-038	serve-info-without-lint-attribute	required	ServeInfo groups its flags and has no lint attribute
+582fb2d42ffe120e	T3.3-P2	WK-038	render-rate-carried-as-f64	required	The render rate reaches the wire struct as f64 with no narrowing cast or attribute
+24b9f4ebed9d22fe	T3.3-P2	WK-039	control-api-within-file-limit	required	The control API is split into files of at most 800 lines
+24b9f4ebed9d22fe	T3.3-P2	WK-039	control-status-within-file-limit	required	The status code is split into files of at most 800 lines
+adcfb8ae3d294563	T3.3-P3	WK-193	status-does-no-io-on-caller	required	status() returns a stored snapshot without file, interface or environment work on the caller
+adcfb8ae3d294563	T3.3-P3	WK-193	snapshot-refreshed-on-events-and-tick	required	A refresher thread rebuilds the snapshot on events and a one-second tick
+0147c9ae49d39aa0	T3.3-P3	WK-194	job-list-from-store-memory	required	The admin job list comes from the store under one lock, without reading the job folder
+0147c9ae49d39aa0	T3.3-P3	WK-194	job-admin-finds-owner-in-store	required	Cancel and delete take a job's owner from the store record
+0147c9ae49d39aa0	T3.3-P3	WK-194	state-file-read-cannot-fail-replace	unconfirmed	The status view never makes the store's state-file rename fail on Windows
+d38a43cbe99154c1	T3.3-P3	WK-195	footer-reports-limits-in-force	required	The jobs footer reports the limits the running store enforces
+d38a43cbe99154c1	T3.3-P3	WK-195	retention-under-a-day-not-zero	required	Retention goes over the wire in seconds and under 24 hours does not show as 0 days
+d38a43cbe99154c1	T3.3-P3	WK-195	retention-change-shows-restart-note	required	A saved retention differing from the running one shows a restart note
+72a6c194379810b2	T3.3-P3	WK-196	admin-cancel-note-names-admin	required	A job cancelled by an administrator is not noted as cancelled by its owner
+52375756a164ad59	T3.3-P3	WK-197	unreadable-allowlist-warns	required	An unreadable allowlist raises a status warning naming the file and line
+861678466d5560c5	T3.3-P3	WK-198	stale-device-read-not-cached	required	A read that started before a list change is not stored in the device cache
+b41a86e34f7d32f4	T3.3-P3	WK-199	expired-code-leaves-registry	required	An expired code's key and certificate are removed from the enroll registry
+1f6f112148078f30	T3.3-P3	WK-200	renamed-worker-row-shows-new-name	required	The connected render computer row shows the allowlist name, certificate label as fallback
+1f6f112148078f30	T3.3-P3	WK-200	disconnect-audit-uses-new-name	required	The disconnect audit event uses the renamed name
+63c9e9b595765ae2	T3.3-P3	WK-201	ping-not-reported-as-rendering	required	A pinged idle connection is not counted busy or shown as Rendering
+63c9e9b595765ae2	T3.3-P3	WK-201	overdue-ping-shows-not-answering	required	An overdue ping can be shown as Not answering
+227147d040c570e2	T3.3-P3	WK-202	lagging-subscriber-told-missed-count	required	A subscriber that lost events receives a Lagged event with the count before the next event
+227147d040c570e2	T3.3-P3	WK-202	lagged-dialog-rechecks-code	required	After Lagged a consumer re-reads status and checks its pending code
+89cefaa6810f766d	T3.3-P3	WK-203	control-thread-wakes-on-events	required	The control thread blocks until a claim, code change or next expiry instead of polling
+89cefaa6810f766d	T3.3-P3	WK-203	control-thread-spawn-failure-fails-start	required	A failed control thread spawn makes serve fail to start
+0771acc055dce0f8	T3.3-P3	WK-204	stop-independent-of-self-connect	unconfirmed	A listener stops even when its own wake connection cannot reach it
+0771acc055dce0f8	T3.3-P3	WK-204	stop-flag-fields-private	required	The stop flag and wake address are private and used through methods
+e0d1484b85458f4a	T3.3-P3	WK-205	untrackable-connection-refused	required	A connection that cannot be tracked for shutdown is refused
+69587211134db44b	T3.3-P3	WK-206	no-worker-port-refusal-true	required	A render computer code refused for lack of a worker port says so
+69587211134db44b	T3.3-P3	WK-206	one-endpoint-per-role	required	Issue takes one optional pairing endpoint per role so registry and port cannot disagree
+c87d9d44ce380a3d	T3.3-P3	WK-207	every-admin-action-audited	required	Every administrative action, including revoke, rename, issue and cancel, is audited from any origin
+c87d9d44ce380a3d	T3.3-P3	WK-207	audit-names-origin	required	The audit entry and disconnect reason name who acted
+c87d9d44ce380a3d	T3.3-P3	WK-207	failed-attempts-audited	required	Denials, validation failures and failed actions are audited
+c87d9d44ce380a3d	T3.3-P3	WK-207	one-audit-vocabulary	required	Audit actions come from one enum through one helper, with no duplicate session copy
+f4fe50f777a50d4c	T3.3-P3	WK-208	uncalled-control-items-removed	required	Control items without a production caller are removed, narrowed or cfg(test)
+f4fe50f777a50d4c	T3.3-P3	WK-208	dead-display-name-removed	required	The never-read display name fields are removed
+f4fe50f777a50d4c	T3.3-P3	WK-208	misleading-names-and-docs-fixed	required	The token record's side field is named role and the kill_connection doc matches the code
+f4fe50f777a50d4c	T3.3-P3	WK-208	live-apply-failure-not-hidden	required	A failed live apply is not reported as nothing changed
+7d2f898f5241ef72	T3.3-P3	WK-209	stale-render-rate-cleared	required	The render rate clears on re-anchor and after two windows without progress
+7d2f898f5241ef72	T3.3-P3	WK-209	probe-port-change-clears-warnings	required	Changed ports do not show warnings taken for the old ports
+7d2f898f5241ef72	T3.3-P3	WK-209	panicked-probe-runs-again	required	A probe that panics does not freeze warnings for the life of the process
+7d2f898f5241ef72	T3.3-P3	WK-209	picture-size-largest-fit	required	The reported picture size is the largest 16:9 size that fits
+7d2f898f5241ef72	T3.3-P3	WK-209	unassigned-render-not-own-lane	unconfirmed	A render with no lane assigned does not mark this computer busy
+7d2f898f5241ef72	T3.3-P3	WK-209	this-computer-spelled-once	required	Job and render rows name this computer the same way
+7d2f898f5241ef72	T3.3-P3	WK-209	unfilled-fields-documented	required	The status module doc lists every field that is never filled
+6897aa3eaf8c7194	T3.3-P3	WK-210	cancel-token-failure-shown	required	A failed code cancel returns an error that the dialog shows
+d7d64cb13ebe170e	T3.3-P3	WK-211	constant-pump-assertion-removed	required	The assertion on a constant interval is replaced by a test of behaviour
+d7d64cb13ebe170e	T3.3-P3	WK-211	claim-test-without-background-thread	required	The claim and expiry test runs without the background pump thread
+d7d64cb13ebe170e	T3.3-P3	WK-211	probe-test-without-wall-clock	required	The background probe test uses a channel instead of a time threshold
+d7d64cb13ebe170e	T3.3-P3	WK-211	summary-test-uses-explicit-limits	required	The job summary test does not depend on the machine's environment or settings
+d7d64cb13ebe170e	T3.3-P3	WK-211	render-registry-isolated-per-coordinator	required	Render listings and their tests are not shared between coordinators in one process

@@ -10,9 +10,9 @@
 //!   `PRAGMA table_info` column probes.
 //! - [`schema`]: the raw `CREATE TABLE`/`CREATE INDEX` SQL text shared verbatim between
 //!   a migration and `create_tables_if_not_exist`.
-//! - [`tables`]: the migrations that create a whole side table (previews, tilt curves,
-//!   solid extents and hull, saved plans, planner exclusions, per-design variants,
-//!   cutting progress and lighting, render jobs, RI ranges, tags) and the tilt-curve prune.
+//! - [`tables`]: the migrations of side tables that do more than create them (previews, tilt
+//!   curves, saved plans, render jobs, RI ranges) and the tilt-curve prune. A table that only
+//!   needs creating has no migration: `create_tables_if_not_exist` is its one place.
 //!
 //! The column-level migrations stay here, in declaration/run order.
 
@@ -30,6 +30,7 @@ mod tables;
 
 pub(super) use helpers::sql_identifier;
 use helpers::{retype_text_column_to_numeric, split_facets_count_column};
+pub use schema::TILT_FIGURE_MODEL_TRIGGER_SQL;
 pub(super) use schema::{
     DESIGN_CUT_PROGRESS_TABLE_SQL, DESIGN_LIGHTING_TABLE_SQL, DESIGN_VARIANTS_TABLE_SQL,
     DIAGRAM_FROSTING_TABLE_SQL, DIAGRAM_PLANNER_EXCLUSIONS_TABLE_SQL, DIAGRAM_PREVIEWS_TABLE_SQL,
@@ -223,7 +224,7 @@ impl Database {
     /// an equality index cannot serve, so the index only adds write cost to `diagram_details`.
     ///
     /// `DROP INDEX IF EXISTS` is naturally idempotent, so this always runs rather than
-    /// checking first, the same way [`Self::migrate_search_indexes`] does.
+    /// checking first.
     ///
     /// # Errors
     ///
@@ -272,24 +273,6 @@ impl Database {
         )
         .context("Failed to add custom_gem_materials crystal-classification columns")?;
         info!("Crystal-optics column migration complete.");
-        Ok(())
-    }
-
-    /// Creates the library search predicate's supporting indexes on an existing database. See
-    /// [`SEARCH_INDEXES_SQL`] for which, and why.
-    ///
-    /// `CREATE INDEX IF NOT EXISTS` is naturally idempotent, so this always runs rather
-    /// than checking first. `create_tables_if_not_exist` has already run the same text, so the
-    /// tables it names (`diagram_tag_links` among them) exist whatever the file's age; it is
-    /// kept after [`Database::migrate_tag_tables`] for the reader's sake only.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if creating either index fails.
-    pub(super) fn migrate_search_indexes(&self) -> Result<()> {
-        self.conn
-            .execute_batch(SEARCH_INDEXES_SQL)
-            .context("Failed to create the library search indexes")?;
         Ok(())
     }
 
@@ -629,11 +612,11 @@ impl Database {
     }
 
     /// Adds `custom_gem_materials.absorption_bands_json`, a nullable TEXT column holding a
-    /// custom material's seven-band body colour (the path-aware L*C*h editor's result) as JSON
+    /// custom material's seven-band body color (the path-aware L*C*h editor's result) as JSON
     /// rows.
     ///
     /// Purely additive and nullable, like [`Self::migrate_custom_material_dispersion_model`]:
-    /// `NULL` for every pre-existing row, which keeps colouring from its legacy absorption
+    /// `NULL` for every pre-existing row, which keeps coloring from its legacy absorption
     /// triple exactly as before. The column is opaque text to this crate.
     ///
     /// # Errors

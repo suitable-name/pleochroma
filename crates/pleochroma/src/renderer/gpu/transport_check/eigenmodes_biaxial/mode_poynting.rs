@@ -2,15 +2,16 @@
 
 use glam::Vec3;
 
-use crate::{
-    optics::birefringence::BiaxialIndicatrix,
-    renderer::gpu::{
-        compute,
-        transport_check::{SHADER_SRC, UlpAccumulator, UlpCheckResult},
-    },
+use crate::renderer::gpu::{
+    compute,
+    self_check_error::{InCheck, SelfCheck},
+    transport_check::{SHADER_SRC, UlpAccumulator, UlpCheckResult},
 };
 
-use super::{biaxial_test_directions, biaxial_test_indicatrices};
+use super::{
+    alpha_axis_flag, biaxial_test_directions_in_frame, biaxial_test_frames,
+    biaxial_test_indicatrices, case_indicatrix,
+};
 
 /// One input case for the biaxial mode poynting check.
 #[repr(C)]
@@ -24,6 +25,9 @@ pub struct BiaxialModePoyntingCase {
     _pad1: f32,
     wave_normal: [f32; 3],
     want_slow: u32,
+    /// `.xyz` the requested alpha direction, `.w` 1.0 when set; all zero is the gamma-only
+    /// completion.
+    a_axis_and_flag: [f32; 4],
 }
 
 const BIAXIAL_MODE_POYNTING_ULP_BUDGET: u32 = 48;
@@ -32,18 +36,24 @@ const BIAXIAL_MODE_POYNTING_ABS_FLOOR: f32 = 1e-5;
 fn build_biaxial_mode_poynting_cases() -> Vec<BiaxialModePoyntingCase> {
     let mut cases = Vec::new();
     for (_, n_alpha, n_beta, n_gamma, gamma_axis) in biaxial_test_indicatrices() {
-        for wave_normal in biaxial_test_directions(n_alpha, n_beta, n_gamma, gamma_axis) {
-            for want_slow in [false, true] {
-                cases.push(BiaxialModePoyntingCase {
-                    n_alpha,
-                    n_beta,
-                    n_gamma,
-                    _pad0: 0.0,
-                    gamma_axis: gamma_axis.to_array(),
-                    _pad1: 0.0,
-                    wave_normal: wave_normal.to_array(),
-                    want_slow: u32::from(want_slow),
-                });
+        // Each crystal frame has its own principal and optic axis directions.
+        for alpha_axis in biaxial_test_frames(gamma_axis) {
+            for wave_normal in
+                biaxial_test_directions_in_frame((n_alpha, n_beta, n_gamma), gamma_axis, alpha_axis)
+            {
+                for want_slow in [false, true] {
+                    cases.push(BiaxialModePoyntingCase {
+                        n_alpha,
+                        n_beta,
+                        n_gamma,
+                        _pad0: 0.0,
+                        gamma_axis: gamma_axis.to_array(),
+                        _pad1: 0.0,
+                        wave_normal: wave_normal.to_array(),
+                        want_slow: u32::from(want_slow),
+                        a_axis_and_flag: alpha_axis_flag(alpha_axis),
+                    });
+                }
             }
         }
     }
@@ -52,13 +62,17 @@ fn build_biaxial_mode_poynting_cases() -> Vec<BiaxialModePoyntingCase> {
 
 /// Runs the biaxial mode poynting check against the CPU reference.
 ///
+/// # Errors
+///
+/// A [`SelfCheckError`](crate::renderer::gpu::self_check_error::SelfCheckError) naming the check
+/// when the dispatch or the readback fails or the context recorded a GPU failure.
+///
 /// # Panics
 ///
-/// Panics if the number of cases does not fit in `u32`, which the fixed case table never reaches.
-#[must_use]
+/// If the number of cases does not fit in `u32`, which the fixed case table never reaches.
 pub fn run_biaxial_mode_poynting(
     ctx: &crate::renderer::gpu::GpuContext,
-) -> UlpCheckResult<BiaxialModePoyntingCase> {
+) -> SelfCheck<UlpCheckResult<BiaxialModePoyntingCase>> {
     let cases = build_biaxial_mode_poynting_cases();
     let total = cases.len();
     let in_buf = compute::upload(
@@ -94,8 +108,10 @@ pub fn run_biaxial_mode_poynting(
         &pipeline,
         &bind_group,
         (workgroups, 1, 1),
-    );
-    let gpu_out: Vec<f32> = compute::readback(&ctx.device, &ctx.queue, &out_buf, total * 3);
+    )
+    .in_check("eigenmodes_biaxial::mode_poynting")?;
+    let gpu_out: Vec<f32> =
+        ctx.checked_readback(&out_buf, total * 3, "eigenmodes_biaxial::mode_poynting")?;
 
     let mut acc = UlpAccumulator::new(
         "BiaxialIndicatrix::mode_poynting_dir",
@@ -103,16 +119,45 @@ pub fn run_biaxial_mode_poynting(
         BIAXIAL_MODE_POYNTING_ABS_FLOOR,
     );
     for (idx, case) in cases.iter().enumerate() {
-        let ind = BiaxialIndicatrix::from_gamma_axis(
-            case.n_alpha,
-            case.n_beta,
-            case.n_gamma,
-            Vec3::from_array(case.gamma_axis),
+        let ind = case_indicatrix(
+            (case.n_alpha, case.n_beta, case.n_gamma),
+            case.gamma_axis,
+            case.a_axis_and_flag,
         );
         let dir = ind.mode_poynting_dir(Vec3::from_array(case.wave_normal), case.want_slow != 0);
         for (c_idx, comp) in ["x", "y", "z"].iter().enumerate() {
             acc.record(case, comp, dir.to_array()[c_idx], gpu_out[idx * 3 + c_idx]);
         }
     }
-    acc.finish()
+    Ok(acc.finish())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        super::required_cases::{BankRow, assert_bank_holds_every_case},
+        build_biaxial_mode_poynting_cases,
+    };
+
+    /// The mode-Poynting bank holds every tensor, identified
+    /// by all three indices, gamma and the actual alpha axis, unframed and framed, for the slow
+    /// and for the fast mode. Fails when the bank drops the framed or the unframed rows of one
+    /// repeated-index tensor, or marks an identity frame as turned.
+    #[test]
+    fn the_mode_poynting_bank_holds_every_tensor_in_every_frame() {
+        let cases = build_biaxial_mode_poynting_cases();
+        for want_slow in [0, 1] {
+            let rows: Vec<BankRow> = cases
+                .iter()
+                .filter(|case| case.want_slow == want_slow)
+                .map(|case| BankRow {
+                    indices: [case.n_alpha, case.n_beta, case.n_gamma],
+                    gamma_axis: case.gamma_axis,
+                    a_axis_and_flag: case.a_axis_and_flag,
+                    wave_normal: case.wave_normal,
+                })
+                .collect();
+            assert_bank_holds_every_case(&rows);
+        }
+    }
 }

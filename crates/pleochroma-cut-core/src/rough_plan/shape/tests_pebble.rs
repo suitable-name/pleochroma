@@ -10,7 +10,10 @@ use pleochroma::geometry::stone_metrics::measure_solid_with_vertices;
 
 use super::{
     ShapeError,
-    base::{COARSE_PEBBLE_FREQUENCY, FINE_PEBBLE_FREQUENCY, pebble_halfspaces, pebble_vertices},
+    base::{
+        COARSE_PEBBLE_FREQUENCY, FINE_PEBBLE_FREQUENCY, cached_pebble_directions,
+        pebble_halfspaces, pebble_vertices,
+    },
     pebble_offsets::{PEBBLE_OFFSETS_COARSE, PEBBLE_OFFSETS_FINE},
     sampling::pebble_directions,
 };
@@ -291,6 +294,48 @@ fn pinned_pebble_offsets_are_the_fixed_point() {
 /// The lower bound on the coarse (42-plane) unit polytope's volume fraction of the ball,
 /// just under what the pinned table measures.
 const COARSE_MIN_FRACTION: f64 = 0.89;
+
+/// The geodesic directions of a pebble are computed once with its unit polytope (about
+/// 24,000 distance tests and a sort), not on every call of `pebble_halfspaces`: every call
+/// reads the one cached array, and its planes are the ones those directions give.
+#[test]
+fn the_pebble_directions_are_computed_once_and_reused_by_every_call() {
+    for frequency in [COARSE_PEBBLE_FREQUENCY, FINE_PEBBLE_FREQUENCY] {
+        let first = cached_pebble_directions(frequency).expect("a pinned frequency");
+        let _ = pebble_halfspaces(10.0, 12.0, 14.0, frequency).expect("planes");
+        let _ = pebble_halfspaces(20.0, 8.0, 9.0, frequency).expect("planes");
+        let again = cached_pebble_directions(frequency).expect("a pinned frequency");
+        assert!(
+            std::ptr::eq(first.as_ptr(), again.as_ptr()),
+            "frequency {frequency}: the directions were built again"
+        );
+        assert_eq!(first, pebble_directions(frequency).as_slice());
+        assert_eq!(
+            pebble_halfspaces(10.0, 12.0, 14.0, frequency)
+                .expect("planes")
+                .len(),
+            first.len()
+        );
+    }
+    assert!(cached_pebble_directions(3).is_none(), "no pinned offsets");
+}
+
+/// A pebble of size zero or not finite is refused, not returned as non-finite planes.
+#[test]
+fn a_pebble_without_a_usable_size_has_no_planes() {
+    for size in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+        assert_eq!(
+            pebble_halfspaces(size, 10.0, 10.0, FINE_PEBBLE_FREQUENCY),
+            Err(ShapeError::NonPositiveSize),
+            "{size}"
+        );
+        assert_eq!(
+            pebble_vertices(10.0, size, 10.0, FINE_PEBBLE_FREQUENCY),
+            Err(ShapeError::NonPositiveSize),
+            "{size}"
+        );
+    }
+}
 
 #[test]
 fn frequencies_without_a_pinned_table_have_no_pebble() {

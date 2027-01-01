@@ -1,5 +1,6 @@
-//! Shared tuning constants and record types for the meet-oracle probe: tolerance
-//! knobs used by candidate enumeration and the core per-design analysis, plus the
+//! Shared tuning constants and record types for the meet-oracle probe.
+//!
+//! Tolerance knobs used by candidate enumeration and the core per-design analysis, plus the
 //! `AscRow` input record, `Plane`/`Cand` arrangement primitives, and the
 //! `TierStats`/`DesignResult` output accumulators.
 
@@ -27,15 +28,10 @@ pub const MAX_PLANES: usize = 400;
 /// Minimum |det| for a triple of unit normals to define a candidate vertex.
 pub const MIN_DET: f64 = 1e-6;
 
-/// One `.asc` schedule row loaded from the database.
-pub struct AscRow {
-    /// Database id of the design the file belongs to.
-    pub detail_id: i64,
-    /// Raw bytes of the attached `.asc` file.
-    pub content: Vec<u8>,
-}
+/// One `.asc` schedule row loaded from the database (defined with the catalogue reader).
+pub use pleochroma_example_support::meet_oracle_db::AscRow;
 
-/// One plane of the design: unit normal, offset (mast), owning tier (usize::MAX for
+/// One plane of the design: unit normal, offset (mast), owning tier (`usize::MAX` for
 /// the bounding blank).
 #[derive(Clone, Copy)]
 pub struct Plane {
@@ -59,26 +55,32 @@ pub struct Cand {
     pub owners: [usize; 3],
 }
 
+/// Whether one selection rule hit, without and with the named-reference rule in front of it.
+#[derive(Default, Clone, Copy)]
+pub struct RuleHit {
+    /// The rule alone predicted the true mast within `MATCH_REL`.
+    pub plain: bool,
+    /// The named-reference rule, falling back to this rule, predicted the true mast.
+    pub named: bool,
+}
+
 /// Per-tier outcome of the oracle analysis.
 #[derive(Default)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "a probe record of independent per-rule hit flags, printed as columns"
-)]
 pub struct TierStats {
     /// Relative mast error, instance 0.
     pub err0: f64,
     /// Relative mast error, worst instance.
     pub err_worst: f64,
     /// Rank (0-based level index, descending by value) of the true level, instance 0.
-    /// `None` when err0 >= MATCH_REL (no matching level).
+    /// `None` when `err0 >= MATCH_REL` (no matching level).
     pub rank: Option<usize>,
     /// Rank after intersecting candidate values across all instances.
     pub rank_sym: Option<usize>,
     /// Total candidate levels (instance 0).
     pub n_levels: usize,
     /// Tangency overshoot: (max candidate value) / true mast, instance 0.
-    pub tangency_ratio: f64,
+    /// No measurement when no feasible candidate supplies a finite value.
+    pub tangency_ratio: Option<f64>,
     /// Rank of the deepest level at which every other tier's facet keeps >= 3
     /// corner vertices ("deepest safe cut").
     pub deepest_safe_rank: Option<usize>,
@@ -93,35 +95,40 @@ pub struct TierStats {
     /// the design's global system could not be assembled/solved for this tier.
     pub global_err: Option<f64>,
     /// Selection-rule experiment hits (others pinned at truth): did each rule's
-    /// predicted level match the true mast within MATCH_REL?
-    pub hit_rank1: bool,
-    /// Hit flag of the named-reference rank-1 rule.
-    pub hit_named_rank1: bool,
-    /// Hit flag of the incidence-degree rule.
-    pub hit_degree: bool,
-    /// Hit flag of the named-reference incidence-degree rule.
-    pub hit_named_degree: bool,
+    /// predicted level match the true mast within `MATCH_REL`?
+    pub rank1: RuleHit,
+    /// Hit flags of the incidence-degree rule.
+    pub degree: RuleHit,
     /// Relative error of the named->rank1 rule's prediction (not just hit/miss).
     pub named_rank1_err: Option<f64>,
     /// True if the tier is meet-derived (scored at all).
     pub scored: bool,
 }
 
+/// How far one design's analysis got.
+#[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DesignStatus {
+    /// The schedule did not parse.
+    #[default]
+    ParseFailed,
+    /// The design exceeded `MAX_PLANES` and was skipped.
+    TooBig,
+    /// The design's arrangement was degenerate (no tiers, or no candidate vertex) and could not
+    /// be analysed.
+    Degenerate,
+    /// The analysis ran.
+    Analyzed,
+}
+
 /// Everything one design's analysis contributes to the aggregate report.
 #[derive(Default)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "a probe record of independent per-design outcome flags, printed as columns"
-)]
 pub struct DesignResult {
-    /// The schedule parsed successfully.
-    pub parsed: bool,
-    /// The design exceeded `MAX_PLANES` and was skipped.
-    pub skipped_too_big: bool,
-    /// The design's arrangement was degenerate and could not be analysed.
-    pub degenerate: bool,
+    /// How far the analysis got.
+    pub status: DesignStatus,
     /// Per-tier statistics.
     pub tiers: Vec<TierStats>,
+    /// Why the checked geometric corner comparison was unavailable.
+    pub corner_error: Option<pleochroma::geometry::brep::BrepError>,
     /// Every scored tier was reachable in the incremental simulation.
     pub all_reachable: bool,
     /// At least one tier was meet-derived and scored.

@@ -20,6 +20,7 @@
 //! Checkpoints are task-specific: the optimizer wrapper accepts an optimizer checkpoint only.
 
 use super::{
+    PolicyWork,
     config::InferenceConfig,
     error::InferenceError,
     policy::{check_network, network_of, run_policy},
@@ -105,9 +106,8 @@ impl RlOptimizerModel {
     /// describe the single entry of `candidates`; `mast_changes` holds the masts of the
     /// hinge-anchored tiers the policy turned; with nothing to improve, `candidates` and the
     /// changes are empty and `after` equals `before`. Angles of tiers that follow a relation
-    /// are not listed (the apply path works them out). `evaluations` counts the candidate
-    /// evaluations the rollout spent (between one and the number of line-search scales per
-    /// step; the before and after report evaluations are not counted). The result includes
+    /// are not listed (the apply path works them out). `evaluations` counts candidate
+    /// scorer calls during rollout and excludes the before and after measurements. The result includes
     /// tones measured under the configured lighting, plus the configured tone goal if weighted.
     ///
     /// # Errors
@@ -121,6 +121,19 @@ impl RlOptimizerModel {
         design: &Design,
         weights: ObjectiveWeights,
     ) -> Result<OptimizeResult, InferenceError> {
+        self.optimize_with_accounting(design, weights)
+            .map(|(result, _)| result)
+    }
+
+    /// Optimize and report the exact line-search work alongside the certified endpoint.
+    ///
+    /// # Errors
+    /// Returns any error documented by [`Self::optimize`], including evaluation count overflow.
+    pub fn optimize_with_accounting(
+        &self,
+        design: &Design,
+        weights: ObjectiveWeights,
+    ) -> Result<(OptimizeResult, PolicyWork), InferenceError> {
         let config = &self.config;
         let mut env = OptimizerEnv::new(
             design.clone(),
@@ -148,7 +161,8 @@ impl RlOptimizerModel {
             config.stall_steps,
         )?;
 
-        env.optimizer_result(config.report_fidelity, run.evaluations)
+        let result = env.optimizer_result(config.report_fidelity, run.evaluations)?;
+        Ok((result, run.work()))
     }
 }
 
@@ -338,16 +352,16 @@ fn build_result(
 }
 
 #[cfg(test)]
+#[path = "optimizer_checkpoint_tests.rs"]
+mod checkpoint_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        env::{DEFAULT_LINE_SEARCH, OBS_LAYOUT_VERSION, observation::projection_overrides_tier},
-        model::{ModelTier, WeightError},
-    };
+    use crate::{env::observation::projection_overrides_tier, model::ModelTier};
     use pleochroma_cut_core::{ObjectiveFidelity, ObjectivePreset};
-    use std::path::PathBuf;
 
-    fn fast_config() -> InferenceConfig {
+    pub(super) fn fast_config() -> InferenceConfig {
         InferenceConfig::optimizer()
             .with_steps(4)
             .with_report_fidelity(ObjectiveFidelity::Fast)
@@ -361,18 +375,19 @@ mod tests {
     #[test]
     fn the_result_describes_real_changes_of_the_given_design() {
         let design = Design::concave_fixture();
-        let result = model()
-            .optimize(&design, ObjectiveWeights::default())
+        let (result, work) = model()
+            .optimize_with_accounting(&design, ObjectiveWeights::default())
             .expect("the fixture optimizes");
         let outcome = &result.outcome;
         assert!(outcome.before_score.is_finite());
         assert!(outcome.after_score <= outcome.before_score);
-        // Between one and the whole line search per step (four steps).
+        assert_eq!(outcome.evaluations, work.evaluations);
+        assert!(work.evaluations <= work.attempted_scales);
         assert!(
-            (1..=4 * DEFAULT_LINE_SEARCH.len()).contains(&outcome.evaluations),
-            "{}",
-            outcome.evaluations
+            (1..=fast_config().candidate_evaluation_limit())
+                .contains(&(work.attempted_scales as u128))
         );
+        assert_eq!(work.speculative_evaluations, 0);
         for change in &outcome.changes {
             assert_eq!(change.from_deg, design.tiers[change.index].angle_deg);
             assert_ne!(change.from_deg.to_bits(), change.to_deg.to_bits());
@@ -562,9 +577,8 @@ mod tests {
 
     #[test]
     fn a_stalled_run_spends_only_the_steps_up_to_the_stall_limit() {
-        // A zero turn costs no evaluation, so the stall rule is measured with the constant turn
-        // in the direction that does NOT improve the fixture: every step scores its line search
-        // and is refused, the design never changes, and each step therefore costs the same.
+        // A zero turn costs no evaluation. Use a constant nonzero turn the fixture refuses.
+        // This policy ignores progress, so each rejected step spends the same scoring work.
         let design = envelope_fixture();
         let run = |bias: f32, stall_steps: usize| {
             let result = RlOptimizerModel::new(
@@ -586,7 +600,8 @@ mod tests {
             .expect("a uniform turn in one direction is scored and refused at every scale");
         let (_, one) = run(bias, 1);
         let (_, all) = run(bias, 0);
-        assert!((1..=DEFAULT_LINE_SEARCH.len()).contains(&one), "{one}");
+        let limit = fast_config().with_steps(1).candidate_evaluation_limit();
+        assert!((1..=limit).contains(&(one as u128)), "{one}");
         // Four steps of the same refused search; a stall limit of one stops after the first.
         assert_eq!(all, 4 * one, "{all} against {one}");
     }
@@ -665,98 +680,5 @@ mod tests {
                 "{preset:?}"
             );
         }
-    }
-
-    fn checkpoint_of(mode: TrainingMode) -> Checkpoint {
-        let tier = ModelTier::Small;
-        Checkpoint::new(
-            mode,
-            tier,
-            OBS_LAYOUT_VERSION,
-            16,
-            0,
-            0,
-            tier.init_network(2),
-        )
-    }
-
-    #[test]
-    fn probe_displacement_survives_in_memory_and_file_loading() {
-        let checkpoint = checkpoint_of(TrainingMode::Optimizer).with_probe_scale_deg(0.03125);
-        let direct =
-            RlOptimizerModel::from_checkpoint(checkpoint.clone(), InferenceConfig::optimizer())
-                .unwrap();
-        let path = checkpoint_file(TrainingMode::Optimizer, "probe-displacement");
-        checkpoint.save(&path).unwrap();
-        let loaded = RlOptimizerModel::load(&path, InferenceConfig::optimizer()).unwrap();
-        std::fs::remove_file(path).unwrap();
-        assert_eq!(direct.config().probe_scale_deg, Some(0.03125));
-        assert_eq!(direct.config(), loaded.config());
-    }
-
-    /// Writes a checkpoint of `mode` to a file of its own in the temp directory.
-    fn checkpoint_file(mode: TrainingMode, name: &str) -> PathBuf {
-        let path = std::env::temp_dir().join(format!(
-            "pleochroma-ai-{}-optimizer-{name}.json",
-            std::process::id()
-        ));
-        checkpoint_of(mode)
-            .save(&path)
-            .expect("the checkpoint is written");
-        path
-    }
-
-    #[test]
-    fn only_an_optimizer_checkpoint_serves_the_optimizer() {
-        let model = RlOptimizerModel::from_checkpoint(
-            checkpoint_of(TrainingMode::Optimizer),
-            fast_config(),
-        )
-        .expect("an optimizer checkpoint serves the optimizer");
-        assert_eq!(model.config(), &fast_config());
-        // Checkpoints are task-specific: a retarget model is refused by its mode.
-        assert!(matches!(
-            RlOptimizerModel::from_checkpoint(checkpoint_of(TrainingMode::Retarget), fast_config()),
-            Err(InferenceError::Weights(WeightError::ModeMismatch {
-                expected: TrainingMode::Optimizer,
-                got: TrainingMode::Retarget,
-            }))
-        ));
-    }
-
-    #[test]
-    fn a_damaged_checkpoint_is_still_refused_whatever_its_mode() {
-        let damaged = |mode: TrainingMode| {
-            let mut checkpoint = checkpoint_of(mode);
-            checkpoint.network.tier_proj.weights.pop();
-            checkpoint
-        };
-        assert!(matches!(
-            RlOptimizerModel::from_checkpoint(damaged(TrainingMode::Optimizer), fast_config()),
-            Err(InferenceError::Weights(
-                WeightError::DimensionMismatch { .. }
-            ))
-        ));
-        // The mode is checked before the network: a damaged retarget checkpoint is refused for
-        // its mode, and never reaches the optimizer.
-        assert!(matches!(
-            RlOptimizerModel::from_checkpoint(damaged(TrainingMode::Retarget), fast_config()),
-            Err(InferenceError::Weights(WeightError::ModeMismatch { .. }))
-        ));
-    }
-
-    #[test]
-    fn loading_a_file_follows_the_same_mode_rule() {
-        let optimizer = checkpoint_file(TrainingMode::Optimizer, "optimizer-file");
-        let retarget = checkpoint_file(TrainingMode::Retarget, "retarget-file");
-        let from_optimizer = RlOptimizerModel::load(&optimizer, fast_config());
-        let from_retarget = RlOptimizerModel::load(&retarget, fast_config());
-        let _ = std::fs::remove_file(&optimizer);
-        let _ = std::fs::remove_file(&retarget);
-        assert!(from_optimizer.is_ok());
-        assert!(matches!(
-            from_retarget,
-            Err(InferenceError::Weights(WeightError::ModeMismatch { .. }))
-        ));
     }
 }

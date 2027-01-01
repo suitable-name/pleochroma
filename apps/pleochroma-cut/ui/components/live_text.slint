@@ -1,0 +1,6 @@
+export component LiveText inherits Text {
+    in property <bool> urgent: false;
+
+    accessible-role: AccessibleRole.text;
+    accessible-live-region: root.urgent ? AccessibleLiveness.assertive : AccessibleLiveness.polite;
+}

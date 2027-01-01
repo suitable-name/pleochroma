@@ -18,17 +18,12 @@
 
 use super::{
     actor_critic::{GemstoneSetAttentionNetwork, ModelTier},
+    checkpoint_export::publish,
     weights::WeightError,
 };
-use crate::env::{GLOBAL_DIM, N_COMPONENTS, TIER_DIM, WEIGHT_FRACTION_INDEX};
+use crate::{env::OBS_LAYOUT_VERSION, training::MAX_TIERS_LIMIT};
 use serde::{Deserialize, Serialize};
-use std::{
-    ffi::OsString,
-    fmt,
-    fs::File,
-    io::{BufWriter, Write},
-    path::Path,
-};
+use std::{fmt, fs::File, io, path::Path};
 
 /// Schema version written by [`Checkpoint::save`] and required by [`Checkpoint::load`].
 pub const CHECKPOINT_SCHEMA_VERSION: u32 = 7;
@@ -116,7 +111,7 @@ impl Checkpoint {
         self
     }
 
-    pub(crate) fn validate_probe_scale(&self) -> Result<(), WeightError> {
+    fn validate_probe_scale(&self) -> Result<(), WeightError> {
         if self
             .probe_scale_deg
             .is_some_and(|degrees| !crate::env::is_observable_displacement(degrees))
@@ -128,100 +123,112 @@ impl Checkpoint {
         Ok(())
     }
 
-    /// Write the checkpoint as compact JSON to `<path>.tmp` and then rename it over `path`, so an
-    /// interrupted save never leaves a truncated checkpoint behind.
+    /// Validate, sync and reopen a compact JSON checkpoint before publishing it atomically.
     ///
     /// # Errors
-    /// [`WeightError::Io`] / [`WeightError::Json`]; the temporary file is removed on failure.
+    ///
+    /// Validation, serialization or IO errors, [`WeightError::PublicationBusy`] on reservation
+    /// contention, or [`WeightError::PublicationUncertain`] if a possible replacement could not be
+    /// confirmed durable.
     pub fn save(&self, path: &Path) -> Result<(), WeightError> {
-        self.validate_probe_scale()?;
-        let mut tmp_name: OsString = path
-            .file_name()
-            .ok_or_else(|| WeightError::Invalid("checkpoint path has no file name".to_owned()))?
-            .to_owned();
-        tmp_name.push(".tmp");
-        let tmp_path = path.with_file_name(tmp_name);
+        self.save_guarded(path, |_| Ok(()))
+    }
 
-        let write = || -> Result<(), WeightError> {
-            let file = File::create(&tmp_path)?;
-            let mut writer = BufWriter::new(file);
-            serde_json::to_writer(&mut writer, self)?;
-            writer.flush()?;
-            writer.get_ref().sync_all()?;
-            Ok(())
-        };
-        if let Err(e) = write() {
-            // Best effort: the original error is the one worth reporting.
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(e);
+    /// Save a checkpoint and check the destination immediately before replacement.
+    ///
+    /// The guard runs with the publication lock held and receives the open, validated staged file
+    /// so the caller can record the identity that will be installed. If it returns an error, the
+    /// destination is left untouched.
+    ///
+    /// # Errors
+    ///
+    /// The same errors as [`Self::save`], plus [`WeightError::Io`] for a rejected guard.
+    pub fn save_guarded(
+        &self,
+        path: &Path,
+        before_replace: impl FnOnce(&File) -> io::Result<()>,
+    ) -> Result<(), WeightError> {
+        if self.schema_version != CHECKPOINT_SCHEMA_VERSION {
+            return Err(unsupported_schema(self.schema_version));
         }
-        if let Err(e) = std::fs::rename(&tmp_path, path) {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(e.into());
+        self.validate(OBS_LAYOUT_VERSION)?;
+        publish(self, path, before_replace)
+    }
+
+    /// Load and validate a checkpoint, migrating schema 6 to the current schema.
+    ///
+    /// # Errors
+    ///
+    /// Unsupported schema, observation layout mismatch, other validation errors, or IO/JSON errors.
+    pub fn load(path: &Path, expected_obs_layout_version: u32) -> Result<Self, WeightError> {
+        Self::load_bytes(&std::fs::read(path)?, expected_obs_layout_version)
+    }
+
+    /// Decode and validate the captured bytes of a checkpoint file.
+    ///
+    /// # Errors
+    ///
+    /// Unsupported schema, observation layout mismatch, invalid metadata or network, or JSON errors.
+    pub fn load_bytes(bytes: &[u8], expected_obs_layout_version: u32) -> Result<Self, WeightError> {
+        let probe: SchemaProbe = serde_json::from_slice(bytes)?;
+        check_readable_schema(probe.schema_version)?;
+        let mut checkpoint: Self = serde_json::from_slice(bytes)?;
+        checkpoint.validate(expected_obs_layout_version)?;
+        checkpoint.schema_version = CHECKPOINT_SCHEMA_VERSION;
+        Ok(checkpoint)
+    }
+
+    fn validate(&self, expected_obs_layout_version: u32) -> Result<(), WeightError> {
+        self.validate_header(expected_obs_layout_version)?;
+        self.validate_payload()
+    }
+
+    fn validate_header(&self, expected_obs_layout_version: u32) -> Result<(), WeightError> {
+        check_readable_schema(self.schema_version)?;
+        check_layout_stamp(self.obs_layout_version, expected_obs_layout_version)?;
+        check_layout_stamp(self.obs_layout_version, OBS_LAYOUT_VERSION)
+    }
+
+    fn validate_payload(&self) -> Result<(), WeightError> {
+        if self.schema_version == 6 && self.probe_scale_deg.is_some() {
+            return Err(WeightError::Invalid(
+                "schema 6 checkpoint cannot carry probe displacement metadata".into(),
+            ));
+        }
+        self.validate_probe_scale()?;
+        if !(1..=MAX_TIERS_LIMIT).contains(&self.max_tiers) {
+            return Err(WeightError::Invalid(format!(
+                "checkpoint max_tiers must be 1..={MAX_TIERS_LIMIT} (got {})",
+                self.max_tiers
+            )));
+        }
+        self.network.validate_observation_model()?;
+        let (width, heads, layers) = self.tier.config();
+        for (what, expected, got) in [
+            ("d_model", width, self.network.d_model),
+            ("num_heads", heads, self.network.num_heads),
+            ("attn_layers", layers, self.network.attn_layers.len()),
+        ] {
+            if expected != got {
+                return Err(WeightError::DimensionMismatch {
+                    what: format!("{what} for model tier {}", self.tier.code_str()),
+                    expected,
+                    got,
+                });
+            }
         }
         Ok(())
     }
 
-    /// Load and validate a checkpoint.
-    ///
-    /// Checks the schema version (before the network is parsed), the observation layout, the
-    /// network ([`GemstoneSetAttentionNetwork::validate`], covering every head), a global token
-    /// wide enough for the weight fractions, and agreement with the recorded tier.
+    /// Validate an in-memory checkpoint for use with this build and the requested training mode.
     ///
     /// # Errors
-    /// [`WeightError::UnsupportedSchema`], [`WeightError::ObsLayoutMismatch`], validation errors,
-    /// or IO / JSON errors.
-    pub fn load(path: &Path, expected_obs_layout_version: u32) -> Result<Self, WeightError> {
-        let bytes = std::fs::read(path)?;
-        let probe: SchemaProbe = serde_json::from_slice(&bytes)?;
-        if !matches!(probe.schema_version, 6 | CHECKPOINT_SCHEMA_VERSION) {
-            return Err(WeightError::UnsupportedSchema {
-                expected: CHECKPOINT_SCHEMA_VERSION,
-                got: probe.schema_version,
-            });
-        }
-        let mut checkpoint: Self = serde_json::from_slice(&bytes)?;
-        checkpoint.schema_version = CHECKPOINT_SCHEMA_VERSION;
-        checkpoint.validate_probe_scale()?;
-        if checkpoint.obs_layout_version != expected_obs_layout_version {
-            return Err(WeightError::ObsLayoutMismatch {
-                expected: expected_obs_layout_version,
-                got: checkpoint.obs_layout_version,
-            });
-        }
-        checkpoint.network.validate()?;
-        if checkpoint.network.d_tier != TIER_DIM || checkpoint.network.d_global != GLOBAL_DIM {
-            return Err(WeightError::Invalid(format!(
-                "network observation width {}x{} does not match layout {}x{}",
-                checkpoint.network.d_tier, checkpoint.network.d_global, TIER_DIM, GLOBAL_DIM
-            )));
-        }
-
-        let (d_model, num_heads, num_layers) = checkpoint.tier.config();
-        let net = &checkpoint.network;
-        // The composed mean reads the weight fractions from the global token: a network too
-        // narrow to carry them can never run, whatever its layout tag says.
-        let needed_global = WEIGHT_FRACTION_INDEX + N_COMPONENTS;
-        if net.d_global < needed_global {
-            return Err(WeightError::Invalid(format!(
-                "network global width {} cannot carry the {N_COMPONENTS} weight fractions at \
-                 entry {WEIGHT_FRACTION_INDEX} (needs at least {needed_global})",
-                net.d_global
-            )));
-        }
-        if net.d_model != d_model
-            || net.num_heads != num_heads
-            || net.attn_layers.len() != num_layers
-        {
-            return Err(WeightError::Invalid(format!(
-                "network ({}x{} heads, {} layers) does not match tier {}",
-                net.d_model,
-                net.num_heads,
-                net.attn_layers.len(),
-                checkpoint.tier.code_str()
-            )));
-        }
-        Ok(checkpoint)
+    ///
+    /// Unsupported schema, mode or observation layout mismatch, or an invalid network or metadata.
+    pub fn validate_for(&self, expected_mode: TrainingMode) -> Result<(), WeightError> {
+        self.validate_header(OBS_LAYOUT_VERSION)?;
+        self.ensure_mode(expected_mode)?;
+        self.validate_payload()
     }
 
     /// Reject the checkpoint unless it was trained for `expected`.
@@ -240,10 +247,36 @@ impl Checkpoint {
     }
 }
 
+const fn check_readable_schema(version: u32) -> Result<(), WeightError> {
+    if matches!(version, 6 | CHECKPOINT_SCHEMA_VERSION) {
+        Ok(())
+    } else {
+        Err(unsupported_schema(version))
+    }
+}
+
+const fn unsupported_schema(got: u32) -> WeightError {
+    WeightError::UnsupportedSchema {
+        expected: CHECKPOINT_SCHEMA_VERSION,
+        got,
+    }
+}
+
+const fn check_layout_stamp(got: u32, expected: u32) -> Result<(), WeightError> {
+    if expected == got {
+        Ok(())
+    } else {
+        Err(WeightError::ObsLayoutMismatch { expected, got })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::env::{OBS_LAYOUT_VERSION, TierFeature};
+    use crate::{
+        env::{GLOBAL_DIM, TIER_DIM, WEIGHT_FRACTION_INDEX},
+        model::{Linear, validation_fixtures::NETWORK_CORRUPTIONS},
+    };
 
     fn temp_path(name: &str) -> std::path::PathBuf {
         std::env::temp_dir().join(format!("pleochroma-ai-{}-{name}", std::process::id()))
@@ -283,7 +316,18 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         assert_eq!(migrated.schema_version, CHECKPOINT_SCHEMA_VERSION);
         assert_eq!(migrated.probe_scale_deg, None);
-        assert_eq!(migrated.network, small_checkpoint().network);
+        let original = small_checkpoint();
+        assert_eq!(migrated.network, original.network);
+        migrated.save(&path).unwrap();
+        let reloaded = Checkpoint::load(&path, OBS_LAYOUT_VERSION).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(reloaded, migrated);
+        let tiers = vec![vec![0.1; TIER_DIM]; 3];
+        let global = vec![0.2; GLOBAL_DIM];
+        assert_eq!(
+            reloaded.network.forward_full(&tiers, &global).unwrap(),
+            original.network.forward_full(&tiers, &global).unwrap()
+        );
         let config = crate::inference::InferenceConfig {
             probe_scale_deg: Some(0.0625),
             ..crate::inference::InferenceConfig::optimizer()
@@ -343,7 +387,7 @@ mod tests {
         let path = temp_path("schema.json");
         let mut checkpoint = small_checkpoint();
         checkpoint.schema_version = CHECKPOINT_SCHEMA_VERSION + 1;
-        checkpoint.save(&path).unwrap();
+        encode_fixture(&path, &checkpoint);
         let result = Checkpoint::load(&path, OBS_LAYOUT_VERSION);
         std::fs::remove_file(&path).unwrap();
         assert!(matches!(result, Err(WeightError::UnsupportedSchema { .. })));
@@ -429,41 +473,31 @@ mod tests {
     #[test]
     fn a_network_that_cannot_carry_the_weight_fractions_is_refused() {
         let path = temp_path("narrow.json");
-        let (d_model, num_heads, num_layers) = ModelTier::Small.config();
-        // Shaped like the Small tier, but a global token that stops before the fractions.
-        let narrow = GemstoneSetAttentionNetwork::new(
-            TierFeature::FEATURE_DIM,
-            WEIGHT_FRACTION_INDEX,
-            d_model,
-            num_heads,
-            num_layers,
-            4,
-        )
-        .unwrap();
-        Checkpoint::new(
-            TrainingMode::Retarget,
-            ModelTier::Small,
-            OBS_LAYOUT_VERSION,
-            24,
-            0,
-            1,
-            narrow,
-        )
-        .save(&path)
-        .unwrap();
+        let mut checkpoint = small_checkpoint();
+        checkpoint.network.d_global = WEIGHT_FRACTION_INDEX;
+        checkpoint.network.global_proj =
+            Linear::init_xavier(WEIGHT_FRACTION_INDEX, checkpoint.network.d_model, 4);
+        encode_fixture(&path, &checkpoint);
         let result = Checkpoint::load(&path, OBS_LAYOUT_VERSION);
         std::fs::remove_file(&path).unwrap();
         let err = result.unwrap_err();
-        assert!(matches!(err, WeightError::Invalid(_)), "{err}");
-        assert!(err.to_string().contains("weight fractions"), "{err}");
+        assert!(
+            matches!(err, WeightError::DimensionMismatch { .. }),
+            "{err}"
+        );
+        assert!(err.to_string().contains("d_global"), "{err}");
     }
 
-    /// Save a small checkpoint after `damage` and return the error `load` reports for it.
+    fn encode_fixture(path: &Path, checkpoint: &Checkpoint) {
+        std::fs::write(path, serde_json::to_vec(checkpoint).unwrap()).unwrap();
+    }
+
+    /// Encode a small checkpoint after `damage` and return the decoder error.
     fn load_error_after(name: &str, damage: impl FnOnce(&mut Checkpoint)) -> WeightError {
         let path = temp_path(name);
         let mut checkpoint = small_checkpoint();
         damage(&mut checkpoint);
-        checkpoint.save(&path).unwrap();
+        encode_fixture(&path, &checkpoint);
         let result = Checkpoint::load(&path, OBS_LAYOUT_VERSION);
         std::fs::remove_file(&path).unwrap();
         result.unwrap_err()
@@ -496,11 +530,101 @@ mod tests {
     }
 
     #[test]
+    fn legacy_checkpoint_with_conflicting_probe_metadata_is_rejected() {
+        let error = load_error_after("legacy-explicit-probe.json", |checkpoint| {
+            checkpoint.schema_version = 6;
+            checkpoint.probe_scale_deg = Some(0.125);
+        });
+        assert!(matches!(error, WeightError::Invalid(_)), "{error}");
+        assert!(error.to_string().contains("schema 6"), "{error}");
+    }
+
+    #[test]
+    fn raw_malformed_models_are_rejected_by_the_decoder() {
+        for &(name, corrupt) in NETWORK_CORRUPTIONS {
+            let error = load_error_after("malformed-network.json", |checkpoint| {
+                corrupt(&mut checkpoint.network);
+            });
+            if matches!(
+                name,
+                "attn_layers[0].v_proj"
+                    | "post_attn_norms[0]"
+                    | "sens_head"
+                    | "final_norm"
+                    | "log_std_raw[0]"
+            ) {
+                // JSON represents non-finite numbers as null, so these cannot form a typed model.
+                assert!(matches!(error, WeightError::Json(_)), "{name}: {error}");
+            } else {
+                assert!(error.to_string().contains(name), "{name}: {error}");
+            }
+        }
+    }
+
+    #[test]
+    fn raw_malformed_metadata_is_rejected_by_the_decoder() {
+        let path = temp_path("malformed-metadata.json");
+        let good = serde_json::to_value(small_checkpoint()).unwrap();
+        for (field, bad) in [
+            ("mode", serde_json::json!("UnknownMode")),
+            ("tier", serde_json::json!("UnknownTier")),
+            ("tier", serde_json::json!("Large")),
+            (
+                "obs_layout_version",
+                serde_json::json!(OBS_LAYOUT_VERSION + 1),
+            ),
+            ("max_tiers", serde_json::json!(0)),
+            ("max_tiers", serde_json::json!(MAX_TIERS_LIMIT + 1)),
+            ("probe_scale_deg", serde_json::json!(-1.0)),
+        ] {
+            let mut raw = good.clone();
+            raw[field] = bad;
+            std::fs::write(&path, raw.to_string()).unwrap();
+            let load = Checkpoint::load(&path, OBS_LAYOUT_VERSION);
+            assert!(load.is_err(), "decoder accepted invalid {field}");
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn malformed_exports_cannot_replace_the_last_checkpoint() {
+        let path = temp_path("preserve-existing.json");
+        let good = small_checkpoint();
+        good.save(&path).unwrap();
+        let prior = std::fs::read(&path).unwrap();
+
+        for &(name, corrupt) in NETWORK_CORRUPTIONS {
+            let mut candidate = good.clone();
+            corrupt(&mut candidate.network);
+            let error = candidate.save(&path).unwrap_err();
+            assert!(error.to_string().contains(name), "{error}");
+            assert_eq!(std::fs::read(&path).unwrap(), prior, "{name}");
+        }
+        let metadata: &[fn(&mut Checkpoint)] = &[
+            |item| item.schema_version += 1,
+            |item| item.schema_version = 6,
+            |item| item.obs_layout_version += 1,
+            |item| item.max_tiers = 0,
+            |item| item.max_tiers = MAX_TIERS_LIMIT + 1,
+            |item| item.tier = ModelTier::Large,
+            |item| item.probe_scale_deg = Some(f64::INFINITY),
+        ];
+        for corrupt in metadata {
+            let mut candidate = good.clone();
+            corrupt(&mut candidate);
+            assert!(candidate.save(&path).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), prior);
+        }
+        assert_eq!(Checkpoint::load(&path, OBS_LAYOUT_VERSION).unwrap(), good);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn truncated_weights_are_rejected_on_load() {
         let path = temp_path("truncated.json");
         let mut checkpoint = small_checkpoint();
         checkpoint.network.tier_proj.weights.pop();
-        checkpoint.save(&path).unwrap();
+        encode_fixture(&path, &checkpoint);
         let result = Checkpoint::load(&path, OBS_LAYOUT_VERSION);
         std::fs::remove_file(&path).unwrap();
         assert!(matches!(result, Err(WeightError::DimensionMismatch { .. })));

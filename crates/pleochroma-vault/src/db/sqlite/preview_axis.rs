@@ -85,14 +85,51 @@ fn is_constraint_failure(err: &anyhow::Error) -> bool {
 /// of a file an older build wrote runs no migration) into `when_missing`; every other error
 /// stays an error. Lets a reader run its query directly instead of looking in
 /// `sqlite_master` before every read.
+///
+/// SQLite reports a missing table as its general error (no code of its own), whose message is
+/// `no such table: <name>`; that message, as an error of SQLite itself and not the text of any
+/// other error, is the only sign it gives, and a probe would cost every successful read a
+/// statement. Only a failure SQLite itself raised, whose message starts with that wording,
+/// counts.
 pub(super) fn tolerate_missing_table<T>(
     result: rusqlite::Result<T>,
     when_missing: T,
 ) -> rusqlite::Result<T> {
     match result {
-        Err(err) if err.to_string().contains("no such table") => Ok(when_missing),
+        Err(rusqlite::Error::SqliteFailure(failure, Some(message)))
+            if failure.code == rusqlite::ffi::ErrorCode::Unknown
+                && message.starts_with("no such table: ") =>
+        {
+            Ok(when_missing)
+        }
         other => other,
     }
+}
+
+/// Collects the rows of a listing, leaving out (and logging) a row whose number is out of range
+/// and failing on any other error.
+///
+/// One row with an impossible `version`, `view`, `width` or `pose` is a damaged file, not a
+/// reason to lose the whole listing; the search of the tilt curves treats a damaged row the same
+/// way.
+pub(super) fn collect_skipping_damaged<T>(
+    rows: impl Iterator<Item = rusqlite::Result<T>>,
+    what: &str,
+) -> rusqlite::Result<Vec<T>> {
+    let mut kept = Vec::new();
+    for row in rows {
+        match row {
+            Ok(row) => kept.push(row),
+            Err(rusqlite::Error::IntegralValueOutOfRange(column, value)) => {
+                tracing::warn!(
+                    "skipping a row of the {what} whose column {column} holds {value}, which is \
+                     out of range; the library file may be damaged"
+                );
+            }
+            Err(other) => return Err(other),
+        }
+    }
+    Ok(kept)
 }
 
 /// Reads the `INTEGER` column `index` of `row` as a `u32`; a stored value outside that range is
@@ -177,14 +214,27 @@ fn backfill_design_file(
 /// file, or whose file states nothing for a table, gets no row there. A file that cannot be
 /// read, or a row that cannot be stored, is logged and skipped.
 fn backfill_from_design_files(conn: &Connection, missing: DesignFileTables) -> Result<()> {
+    for_each_design_file(conn, "", |entry_id, content| {
+        backfill_design_file(conn, entry_id, content, missing)
+    })
+}
+
+/// Calls `each` with the entry id and bytes of the first design file (`.psdd` attachment, in
+/// attachment order) of every entry that has one, restricted by `extra_filter` (SQL that
+/// starts with `AND`, or empty). A file that cannot be read is logged and skipped.
+pub(super) fn for_each_design_file(
+    conn: &Connection,
+    extra_filter: &str,
+    mut each: impl FnMut(i64, &[u8]) -> Result<()>,
+) -> Result<()> {
     let mut stmt = conn
-        .prepare(
+        .prepare(&format!(
             "SELECT dd.entry_id, af.name, af.content
              FROM attached_files af
              JOIN diagram_details dd ON dd.id = af.detail_id
-             WHERE lower(af.name) LIKE '%.psdd'
-             ORDER BY dd.entry_id, af.id",
-        )
+             WHERE lower(af.name) LIKE '%.psdd' {extra_filter}
+             ORDER BY dd.entry_id, af.id"
+        ))
         .context("Failed to prepare the design-file backfill query")?;
     let rows = stmt
         .query_map([], |row| {
@@ -212,9 +262,36 @@ fn backfill_from_design_files(conn: &Connection, missing: DesignFileTables) -> R
         if !crate::local::is_native_design_name(&name) || !done.insert(entry_id) {
             continue;
         }
-        backfill_design_file(conn, entry_id, &content, missing)?;
+        each(entry_id, &content)?;
     }
     Ok(())
+}
+
+/// What [`Database::migrate_inclusion_effects_text`] writes: for every entry whose stored
+/// choice text is in the old form and whose first design file reads, the entry id and the
+/// canonical text its file states (`None` removes the row).
+fn inclusion_effects_text_decisions(conn: &Connection) -> Result<Vec<(i64, Option<String>)>> {
+    let mut decisions = Vec::new();
+    for_each_design_file(conn, &old_form_filter(), |entry_id, content| {
+        if let Some(file) = std::str::from_utf8(content)
+            .ok()
+            .and_then(|text| design::parse(text).ok())
+        {
+            decisions.push((entry_id, crate::local::inclusion_effects_of(&file)));
+        }
+        Ok(())
+    })?;
+    Ok(decisions)
+}
+
+/// The rows of `diagram_inclusion_effects` whose text is not in the current form: the entries
+/// whose first design file is read again by [`Database::migrate_inclusion_effects_text`].
+fn old_form_filter() -> String {
+    format!(
+        "AND dd.entry_id IN (SELECT entry_id FROM diagram_inclusion_effects
+                            WHERE effects_text NOT LIKE '{}|%')",
+        crate::local::INCLUSION_EFFECTS_TEXT_VERSION
+    )
 }
 
 /// Replaces design `entry_id`'s stored crystal axis on `conn` (a plain connection or an open
@@ -296,6 +373,13 @@ impl Database {
     /// Returns an error if the transaction cannot start or commit, a table cannot be created,
     /// or the backfill fails for a reason other than one unreadable or refused row.
     pub(super) fn migrate_design_file_tables(&self, wanted: DesignFileTables) -> Result<()> {
+        // Every open runs this three times. A library that already holds the tables has nothing
+        // to create or fill, so it must not take the write lock (a second process holding it, or
+        // a read-only medium, would fail the open for nothing). The pass below checks again under
+        // the lock, so a table another process creates in between is not filled twice.
+        if Self::design_file_tables_present(&self.conn, wanted)? {
+            return Ok(());
+        }
         let tx = self
             .conn
             .unchecked_transaction()
@@ -322,6 +406,59 @@ impl Database {
         }
         tx.commit()
             .context("Failed to commit the design-file side-table migration")
+    }
+
+    /// Whether every table of `wanted` exists on `conn` (both finish tables included).
+    fn design_file_tables_present(conn: &Connection, wanted: DesignFileTables) -> Result<bool> {
+        let mut tables = Vec::new();
+        if wanted.axes {
+            tables.push("diagram_preview_axes");
+        }
+        if wanted.finish {
+            tables.push("diagram_surface_finish");
+            tables.push("diagram_edge_abrasion");
+        }
+        if wanted.effects {
+            tables.push("diagram_inclusion_effects");
+        }
+        for table in tables {
+            if !Self::table_exists(conn, table)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Rewrites every `diagram_inclusion_effects` row whose text is not in the current
+    /// canonical form (it does not start with `v1|`; the older builds stored the `Debug` form
+    /// of the two tables) from the design's stored design file: a file that states a choice
+    /// gives the row its canonical text, a file that states none removes the row, and a row
+    /// whose design has no readable design file stays as it is. All in one transaction, and
+    /// idempotent: a second run finds no row in the old form that it can read.
+    ///
+    /// Runs on every writable open, after [`Self::migrate_inclusion_effects_table`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the transaction cannot start or commit, or a read or write fails
+    /// for a reason other than one unreadable file.
+    pub(super) fn migrate_inclusion_effects_text(&self) -> Result<()> {
+        // Read first, without the write lock: a library with nothing in the old form (every
+        // open after the first) is not written to, and does not wait for another writer.
+        if inclusion_effects_text_decisions(&self.conn)?.is_empty() {
+            return Ok(());
+        }
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .context("Failed to start the inclusion-effects text migration")?;
+        // Read again under the lock: another process may have converted the rows meanwhile.
+        let decisions = inclusion_effects_text_decisions(&tx)?;
+        for (entry_id, text) in decisions {
+            write_inclusion_effects(&tx, entry_id, text.as_deref())?;
+        }
+        tx.commit()
+            .context("Failed to commit the inclusion-effects text migration")
     }
 
     /// Records the crystal axis design `entry_id`'s own file sets; `None` removes it (the
@@ -380,15 +517,12 @@ impl Database {
 }
 
 /// The axis in the first three columns of `row` (`tilt`, `azimuth`, `second`).
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "angles in degrees were stored from f32 values"
-)]
+/// The angles were stored from `f32` values, so they are read back as `f32`.
 fn axis_of_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PreviewAxis> {
     Ok(PreviewAxis {
-        tilt_deg: row.get::<_, f64>(0)? as f32,
-        azimuth_deg: row.get::<_, f64>(1)? as f32,
-        second_deg: row.get::<_, Option<f64>>(2)?.map(|v| v as f32),
+        tilt_deg: row.get(0)?,
+        azimuth_deg: row.get(1)?,
+        second_deg: row.get(2)?,
     })
 }
 

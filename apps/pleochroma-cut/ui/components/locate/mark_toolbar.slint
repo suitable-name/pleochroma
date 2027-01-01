@@ -1,0 +1,95 @@
+import { RoughPill, ElidedText } from "../rough_planner/fields.slint";
+
+// The row above the photo of the Calibrate tab: the view's title, what a click marks, Undo
+// Click, Clear View and the zoom.
+export component MarkToolbar inherits HorizontalLayout {
+    in property <string> view_title;
+    in property <bool> busy;
+    // The tool the next click marks with.
+    in-out property <int> mode_index;
+    in-out property <int> zoom: 1;
+    callback undo();
+    callback clear();
+
+    property <string> busy_reason: "A calibration is running. Wait for it to finish.";
+
+    height: 22px;
+    spacing: 6px;
+
+    ElidedText {
+        text: root.view_title;
+        font_size: 12px;
+        font_weight: 700;
+        tip: true;
+    }
+    RoughPill {
+        text: "Edge";
+        hint: "Click the two ends of a visible outer edge of the cube. Any two points along the edge will do. Mark every edge you can see.";
+        choice: true;
+        active: root.mode_index == 0;
+        clicked => { root.mode_index = 0; }
+    }
+    RoughPill {
+        text: "Dot";
+        hint: "Click the orientation dot at the cube's +X +Y +Z corner.";
+        choice: true;
+        active: root.mode_index == 1;
+        clicked => { root.mode_index = 1; }
+    }
+    RoughPill {
+        text: "Diag 1";
+        hint: "Click several points along the first edge of the coated diagonal, as seen through the glass.";
+        choice: true;
+        active: root.mode_index == 2;
+        clicked => { root.mode_index = 2; }
+    }
+    RoughPill {
+        text: "Diag 2";
+        hint: "Click several points along the second edge of the coated diagonal.";
+        choice: true;
+        active: root.mode_index == 3;
+        clicked => { root.mode_index = 3; }
+    }
+    RoughPill {
+        text: "Diag 3";
+        hint: "Click several points along the third edge of the coated diagonal.";
+        choice: true;
+        active: root.mode_index == 4;
+        clicked => { root.mode_index = 4; }
+    }
+    RoughPill {
+        text: "Diag 4";
+        hint: "Click several points along the fourth edge of the coated diagonal.";
+        choice: true;
+        active: root.mode_index == 5;
+        clicked => { root.mode_index = 5; }
+    }
+    RoughPill {
+        text: "Undo Click";
+        hint: "Take back the last click of the chosen tool in this view.";
+        enabled: !root.busy;
+        reason: root.busy_reason;
+        clicked => { root.undo(); }
+    }
+    RoughPill {
+        text: "Clear View";
+        hint: "Remove every mark in this view.";
+        enabled: !root.busy;
+        reason: root.busy_reason;
+        clicked => { root.clear(); }
+    }
+    RoughPill {
+        text: "1x";
+        hint: "Show the whole photo.";
+        choice: true;
+        active: root.zoom == 1;
+        clicked => { root.zoom = 1; }
+    }
+    RoughPill {
+        text: "4x";
+        hint: "Zoom in four times. Scroll to move around.";
+        choice: true;
+        active: root.zoom == 4;
+        clicked => { root.zoom = 4; }
+    }
+}

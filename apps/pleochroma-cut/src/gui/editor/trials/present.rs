@@ -1,496 +1,34 @@
-//! What the Trials view shows: the rows with their figures, and the push into `TrialsModel`.
-//! Everything but [`push`] and [`push_static`] is Slint-free.
+//! The push of the shared Trials view (`pleochroma_editor::trials::TrialsView`) into
+//! `TrialsModel`. What the view shows, row by row, is decided in the editor crate.
 
-use super::record::{axis_part, material_part};
-use crate::{MainWindow, TrialCellItem, TrialFigureGroup, TrialFigureRow, TrialRow, TrialsModel};
-use pleochroma::color::metrics::PatternFigures;
-use pleochroma_cut_core::explore::PathFigures;
-use pleochroma_editor::{
-    explore_view::{
-        Direction, FigureSpec,
-        figures::{NOISE_PATTERN_POINTS, NOISE_SCINTILLATION_POINTS, NOISE_TILT_POINTS},
-        text::rated_tilt_caption,
+use crate::{
+    MainWindow, TrialCellItem, TrialFigureGroup, TrialFigureRow, TrialRow, TrialsModel,
+    gui::{
+        editor::stone_preview::PreviewStatus,
+        model_sync::{RowSync, push_rows, sync_rows},
     },
-    live_deltas::DeltaFigure,
-    sweep::RowMetrics,
-    trials::{RunFigures, Trial, TrialCell, TrialPattern, TrialRowView, TrialSort},
 };
-use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
+use pleochroma_editor::trials::{
+    COLUMNS, FigureGroup, LEGEND_TEXT, PICKED_HINT, PICKED_SHOWN_HINT, PREVIEW_OTHER_VIEW_TEXT,
+    PREVIEW_SHOWN_TEXT, PREVIEW_SOLVING_TEXT, RowView, SORTS, TrialsView,
+};
+use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
-/// The figure columns of the table, in order.
-pub(super) const COLUMNS: [DeltaFigure; 5] = [
-    DeltaFigure::Brilliance,
-    DeltaFigure::Windowing,
-    DeltaFigure::Extinction,
-    DeltaFigure::Fire,
-    DeltaFigure::Yield,
-];
-
-/// The orders the table can take, as the drop-down names them.
-pub(super) const SORTS: [(&str, TrialSort); 6] = [
-    ("Number", TrialSort::Number),
-    ("Brilliance", TrialSort::Figure(DeltaFigure::Brilliance)),
-    ("Windowing", TrialSort::Figure(DeltaFigure::Windowing)),
-    ("Extinction", TrialSort::Figure(DeltaFigure::Extinction)),
-    ("Fire", TrialSort::Figure(DeltaFigure::Fire)),
-    ("Yield", TrialSort::Figure(DeltaFigure::Yield)),
-];
-
-/// The tooltip of a figure that was scored in another material than the design now has.
-pub(super) const OTHER_MATERIAL: &str =
-    "Scored in another material \u{2014} press Re-score Trials.";
-
-/// The tooltip note of a figure scored in the same material under another Crystal Axis than the
-/// design has now: the figure is real (a trial is scored in its own orientation), so it keeps
-/// its tone and is not greyed.
-pub(super) const OTHER_AXIS: &str = "Other Crystal Axis \u{2014} scored in its own orientation.";
-
-/// The tooltip of a figure that has not been scored yet.
-pub(super) const NOT_SCORED: &str = "Not scored yet.";
-
-/// The caption of the table-up group of the detail's figures block.
-pub(super) const TABLE_UP_CAPTION: &str = "Table up";
-
-/// The caption of an optimizer trial's tilt group: its tilt figures are the scoring tools',
-/// over every tilt to 90 degrees, whatever the Tilt Average Range preference says.
-pub(super) const SCORED_TILT_CAPTION: &str = "Tilt average, all tilts to \u{b1}90\u{b0}";
-
-/// The caption of the pattern group.
-pub(super) const PATTERN_CAPTION: &str = "Pattern, center (grading tray)";
-
-/// What a figure shows where there is none.
-const DASH: &str = "\u{2014}";
-
-/// The sentence that replaces the table while there are no trials.
-pub(super) const EMPTY_TEXT: &str = "No trials yet. Press Keep as Trial (Ctrl+Shift+K) to keep the design as it is. Every sweep angle you use, every Optimize candidate you apply and every Retarget you apply is kept here too.";
-
-/// The order for the drop-down's entry `index`; the first for one that does not exist.
-#[must_use]
-pub(super) fn sort_for(index: i32) -> TrialSort {
-    usize::try_from(index)
-        .ok()
-        .and_then(|index| SORTS.get(index))
-        .map_or(TrialSort::Number, |&(_, sort)| sort)
-}
-
-/// One figure of a row, as `TrialsModel` takes it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct CellView {
-    pub text: String,
-    pub change_text: String,
-    /// 0 about the same, 1 better, 2 worse.
-    pub tone: i32,
-    pub best: bool,
-    pub tooltip: String,
-}
-
-/// One row of the table (or the Baseline's).
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub(super) struct RowView {
-    pub number: i32,
-    pub label: String,
-    pub note: String,
-    pub origin: String,
-    pub starred: bool,
-    pub has_metrics: bool,
-    /// One cell per entry of [`COLUMNS`].
-    pub cells: Vec<CellView>,
-}
-
-/// Everything the view shows at one moment; pushed only where it differs from the last push.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "one flag per property of `TrialsModel` that is pushed only where it changed"
-)]
-pub(super) struct View {
-    pub rows: Vec<RowView>,
-    pub baseline: RowView,
-    /// The selected trial's number, or -1.
-    pub selected: i32,
-    pub selected_label: String,
-    pub selected_note: String,
-    pub empty_text: String,
-    pub design_open: bool,
-    pub rescore_needed: bool,
-    pub rescoring: bool,
-    /// The figures block of the selected trial's detail; empty without a selection.
-    pub figures: Vec<FigureGroup>,
-    /// The selected trial has no pattern figures: "Pattern not measured." and the link.
-    pub pattern_missing: bool,
-    /// The pattern of the selected trial is being measured.
-    pub pattern_measuring: bool,
-}
-
-/// One row of the figures block: a value and its change against the Baseline (or the run's base).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct FigureLine {
-    pub label: String,
-    pub value: String,
-    /// The signed change, "same" inside the noise band, empty when there is nothing to read it
-    /// against.
-    pub change: String,
-    /// 0 about the same, 1 better, 2 worse.
-    pub tone: i32,
-    pub tooltip: String,
-}
-
-/// A captioned group of rows of the figures block.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct FigureGroup {
-    pub title: String,
-    pub rows: Vec<FigureLine>,
-}
-
-/// The figures block of one trial.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub(super) struct FiguresBlock {
-    pub groups: Vec<FigureGroup>,
-    /// The trial carries no pattern figures.
-    pub pattern_missing: bool,
-}
-
-/// The row of `spec`; the change is left empty when `compared` is false (nothing to read the
-/// trial against).
-fn line_of(spec: &FigureSpec, compared: bool) -> FigureLine {
-    FigureLine {
-        label: spec.label.clone(),
-        value: spec.value_text(spec.path),
-        change: if compared {
-            spec.change_text()
-        } else {
-            String::new()
-        },
-        tone: if compared { spec.tone().code() } else { 0 },
-        tooltip: if compared {
-            spec.tooltip()
-        } else {
-            "No Baseline to read this against.".to_owned()
-        },
-    }
-}
-
-/// A pattern percentage of the center: whole numbers with a percent sign, lower is better when
-/// `lower_better`.
-fn percent_spec(label: &str, base: f32, now: f32, lower_better: bool) -> FigureSpec {
-    let direction = if lower_better {
-        Direction::LowerBetter
-    } else {
-        Direction::HigherBetter
-    };
-    FigureSpec::new(
-        label,
-        f64::from(base),
-        f64::from(now),
-        direction,
-        NOISE_PATTERN_POINTS,
-    )
-    .with_decimals(0)
-    .with_suffix(" %")
-}
-
-/// The rows of the pattern group: the center's viewer's reflection, static area and light mix,
-/// and the face's Contrast when both stones carry one. `base` is what they are read against.
-fn pattern_rows(
-    now: &PatternFigures,
-    base: Option<&PatternFigures>,
-    contrast: (Option<f32>, Option<f32>),
-) -> Vec<FigureLine> {
-    let reference = base.unwrap_or(now);
-    let compared = base.is_some();
-    let (was, is) = (&reference.center, &now.center);
-    let mut rows = vec![
-        line_of(
-            &percent_spec(
-                "Viewer's reflection",
-                was.observer_pct,
-                is.observer_pct,
-                true,
-            ),
-            compared,
-        ),
-        line_of(
-            &percent_spec("Static area", was.static_pct, is.static_pct, true),
-            compared,
-        ),
-        line_of(
-            &FigureSpec::new(
-                "Light mix",
-                f64::from(was.zone_evenness * 100.0),
-                f64::from(is.zone_evenness * 100.0),
-                Direction::HigherBetter,
-                NOISE_PATTERN_POINTS,
-            )
-            .with_decimals(0),
-            compared,
-        ),
-    ];
-    let (before, after) = contrast;
-    if let Some(after) = after {
-        rows.push(line_of(
-            &FigureSpec::new(
-                "Contrast (face)",
-                f64::from(before.unwrap_or(after)),
-                f64::from(after),
-                Direction::HigherBetter,
-                NOISE_PATTERN_POINTS,
-            )
-            .with_decimals(0),
-            before.is_some() && compared,
-        ));
-    }
-    rows
-}
-
-/// The three rows of a tilt group: brilliance, windowing and extinction as `[b, w, e]`.
-fn tilt_rows(base: Option<[f32; 3]>, now: [f32; 3]) -> Vec<FigureLine> {
-    let reference = base.unwrap_or(now);
-    [
-        ("Brilliance", Direction::HigherBetter),
-        ("Windowing", Direction::LowerBetter),
-        ("Extinction", Direction::LowerBetter),
-    ]
-    .iter()
-    .enumerate()
-    .map(|(index, &(label, direction))| {
-        let spec = FigureSpec::new(
-            label,
-            f64::from(reference[index]),
-            f64::from(now[index]),
-            direction,
-            NOISE_TILT_POINTS,
-        )
-        .with_suffix(" %");
-        line_of(&spec, base.is_some())
-    })
-    .collect()
-}
-
-/// The table-up group: the trial's Scintillation against `base`'s.
-fn scintillation_group(now: f32, base: Option<f32>) -> FigureGroup {
-    let spec = FigureSpec::new(
-        "Scintillation",
-        f64::from(base.unwrap_or(now)),
-        f64::from(now),
-        Direction::HigherBetter,
-        NOISE_SCINTILLATION_POINTS,
-    )
-    .with_suffix(" %");
-    FigureGroup {
-        title: TABLE_UP_CAPTION.to_owned(),
-        rows: vec![line_of(&spec, base.is_some())],
-    }
-}
-
-fn group(title: &str, rows: Vec<FigureLine>) -> FigureGroup {
-    FigureGroup {
-        title: title.to_owned(),
-        rows,
-    }
-}
-
-/// The figures a trial scored by the optimizer or the sweep carries: Scintillation and, when it
-/// has them, the tilt averages over every tilt to 90 degrees, read against the Baseline's.
-fn scored_groups(metrics: &RowMetrics, baseline: Option<&RowMetrics>) -> Vec<FigureGroup> {
-    let mut groups = vec![scintillation_group(
-        metrics.scintillation_pct,
-        baseline.map(|base| base.scintillation_pct),
-    )];
-    if let Some(tilt) = &metrics.tilt {
-        let base = baseline
-            .and_then(|base| base.tilt.as_ref())
-            .map(|base| [base.brilliance_pct, base.windowing_pct, base.extinction_pct]);
-        groups.push(group(
-            SCORED_TILT_CAPTION,
-            tilt_rows(
-                base,
-                [tilt.brilliance_pct, tilt.windowing_pct, tilt.extinction_pct],
-            ),
-        ));
-    }
-    groups
-}
-
-/// The groups of a trial that comes from a Paths run: its figures against the run's base design,
-/// the tilt group captioned with the run's own rating range.
-fn run_groups(run: &RunFigures) -> Vec<FigureGroup> {
-    let (path, base) = (&run.path, &run.base);
-    let mut groups = Vec::new();
-    if path.table_up.fire_and_scintillation_measured {
-        let was = base
-            .table_up
-            .fire_and_scintillation_measured
-            .then_some(base.table_up.scintillation_pct);
-        groups.push(scintillation_group(path.table_up.scintillation_pct, was));
-    }
-    let means = |figures: &PathFigures| {
-        [
-            figures.tilt_means.brilliance,
-            figures.tilt_means.windowing,
-            figures.tilt_means.extinction,
-        ]
-    };
-    groups.push(group(
-        &rated_tilt_caption(path.tilt_rating_range_deg),
-        tilt_rows(Some(means(base)), means(path)),
-    ));
-    groups.push(group(
-        PATTERN_CAPTION,
-        pattern_rows(
-            &path.pattern,
-            Some(&base.pattern),
-            (base.table_up.contrast(), path.table_up.contrast()),
-        ),
-    ));
-    groups
-}
-
-/// The figures block of `trial`'s detail, read against `baseline` (or the run's base for a trial
-/// of a Paths run).
-///
-/// A trial without pattern figures has no pattern group and `pattern_missing` set: the detail
-/// says "Pattern not measured." and offers "Measure the Pattern".
-#[must_use]
-pub(super) fn figures_block(trial: &Trial, baseline: Option<&RowMetrics>) -> FiguresBlock {
-    match &trial.pattern {
-        Some(TrialPattern::Run(run)) => FiguresBlock {
-            groups: run_groups(run),
-            pattern_missing: false,
-        },
-        other => {
-            let mut groups = trial
-                .metrics
-                .as_ref()
-                .map_or_default(|metrics| scored_groups(metrics, baseline));
-            if let Some(TrialPattern::Measured(measured)) = other {
-                let contrast = |metrics: Option<&RowMetrics>| {
-                    metrics
-                        .and_then(|metrics| metrics.aset.as_ref())
-                        .map(|aset| aset.contrast)
-                };
-                groups.push(group(
-                    PATTERN_CAPTION,
-                    pattern_rows(
-                        &measured.trial,
-                        measured.baseline.as_ref(),
-                        (contrast(baseline), contrast(trial.metrics.as_ref())),
-                    ),
-                ));
-            }
-            FiguresBlock {
-                groups,
-                pattern_missing: other.is_none(),
-            }
-        }
-    }
-}
-
-/// A figure that is not there: a dash, with the reason as its tooltip.
-fn missing_cell(tooltip: &str) -> CellView {
-    CellView {
-        text: DASH.to_owned(),
-        change_text: String::new(),
-        tone: 0,
-        best: false,
-        tooltip: tooltip.to_owned(),
-    }
-}
-
-/// The cell for a figure the trial has. A figure scored in another material shows grey, with no
-/// change and no best mark, until it is re-scored.
-fn cell_of(cell: &TrialCell, elsewhere: bool, other_axis: bool) -> CellView {
-    if elsewhere {
-        return CellView {
-            text: cell.text.clone(),
-            change_text: String::new(),
-            tone: 0,
-            best: false,
-            tooltip: OTHER_MATERIAL.to_owned(),
-        };
-    }
-    let mut tooltip = match (cell.tooltip.is_empty(), cell.best) {
-        (true, true) => "Best of the list.".to_owned(),
-        (false, true) => format!("{} Best of the list.", cell.tooltip),
-        _ => cell.tooltip.clone(),
-    };
-    if other_axis {
-        tooltip = if tooltip.is_empty() {
-            OTHER_AXIS.to_owned()
-        } else {
-            format!("{OTHER_AXIS} {tooltip}")
-        };
-    }
-    CellView {
-        text: cell.text.clone(),
-        change_text: cell.change_text.clone(),
-        tone: cell.tone.code(),
-        best: cell.best,
-        tooltip,
-    }
-}
-
-/// The row for `row`, judged for the design whose trial key is `current_key`: a figure of
-/// another material greys; one of the same material under another Crystal Axis says so.
-#[must_use]
-pub(super) fn row_of(row: &TrialRowView, current_key: &str) -> RowView {
-    let judged = row.has_metrics && !current_key.is_empty();
-    let elsewhere = judged && material_part(&row.material_key) != material_part(current_key);
-    let other_axis = judged && !elsewhere && axis_part(&row.material_key) != axis_part(current_key);
-    let cells = COLUMNS
-        .iter()
-        .map(
-            |&figure| match row.cells.iter().find(|cell| cell.figure == figure) {
-                Some(cell) => cell_of(cell, elsewhere, other_axis),
-                None if row.has_metrics => missing_cell("This figure was not measured."),
-                None => missing_cell(NOT_SCORED),
-            },
-        )
-        .collect();
-    RowView {
-        number: i32::try_from(row.number).unwrap_or(i32::MAX),
-        label: row.label.clone(),
-        note: row.note.clone(),
-        origin: row.origin.to_owned(),
+/// The row of `row` over the model of its cells.
+fn to_slint(row: &RowView, cells: ModelRc<TrialCellItem>) -> TrialRow {
+    TrialRow {
+        number: row.number,
+        label: row.label.as_str().into(),
+        note: row.note.as_str().into(),
+        origin: row.origin.as_str().into(),
         starred: row.starred,
         has_metrics: row.has_metrics,
         cells,
     }
 }
 
-/// The Baseline as the table's first line: its own figures, no change.
-#[must_use]
-pub(super) fn baseline_row_of(label: &str, metrics: Option<&RowMetrics>) -> RowView {
-    let cells = COLUMNS
-        .iter()
-        .map(|&figure| {
-            metrics
-                .and_then(|metrics| figure.value(metrics))
-                .map_or_else(
-                    || missing_cell(NOT_SCORED),
-                    |value| CellView {
-                        text: figure.cell_text(value),
-                        change_text: String::new(),
-                        tone: 0,
-                        best: false,
-                        tooltip: "The Baseline's value.".to_owned(),
-                    },
-                )
-        })
-        .collect();
-    RowView {
-        number: 0,
-        label: label.to_owned(),
-        note: String::new(),
-        origin: DASH.to_owned(),
-        starred: false,
-        has_metrics: metrics.is_some(),
-        cells,
-    }
-}
-
-fn to_slint(row: &RowView) -> TrialRow {
-    let cells: Vec<TrialCellItem> = row
-        .cells
+fn cell_items(row: &RowView) -> Vec<TrialCellItem> {
+    row.cells
         .iter()
         .map(|cell| TrialCellItem {
             text: cell.text.as_str().into(),
@@ -499,16 +37,44 @@ fn to_slint(row: &RowView) -> TrialRow {
             best: cell.best,
             tooltip: cell.tooltip.as_str().into(),
         })
-        .collect();
-    TrialRow {
-        number: row.number,
-        label: row.label.as_str().into(),
-        note: row.note.as_str().into(),
-        origin: row.origin.as_str().into(),
-        starred: row.starred,
-        has_metrics: row.has_metrics,
-        cells: ModelRc::new(VecModel::from(cells)),
-    }
+        .collect()
+}
+
+/// The rows for `views`: a trial that is listed already keeps the model of its cells.
+fn trial_rows(shown: &ModelRc<TrialRow>, views: &[RowView]) -> Vec<TrialRow> {
+    views
+        .iter()
+        .map(|view| {
+            let items = cell_items(view);
+            let kept = shown.iter().find(|row| row.number == view.number);
+            let cells = match kept {
+                Some(row) => {
+                    let mut replaced = None;
+                    push_rows(&row.cells, items, |new| replaced = Some(new));
+                    replaced.unwrap_or(row.cells)
+                }
+                None => ModelRc::new(VecModel::from(items)),
+            };
+            to_slint(view, cells)
+        })
+        .collect()
+}
+
+/// Brings the listed trials to `views`, keeping each row by the trial's number; `set` is
+/// reached only for a list that cannot be changed in place.
+fn sync_trials(
+    shown: &ModelRc<TrialRow>,
+    views: &[RowView],
+    set: impl FnOnce(ModelRc<TrialRow>),
+) -> RowSync {
+    let rows = trial_rows(shown, views);
+    sync_rows(shown, rows, |row| row.number, set)
+}
+
+/// The Baseline's line for `view`, keeping the model of the cells of `shown`.
+fn baseline_row(shown: TrialRow, view: &RowView) -> Option<TrialRow> {
+    let listed = ModelRc::new(VecModel::from(vec![shown]));
+    trial_rows(&listed, std::slice::from_ref(view)).pop()
 }
 
 fn group_to_slint(group: &FigureGroup) -> TrialFigureGroup {
@@ -543,18 +109,39 @@ pub(super) fn push_static(ui: &MainWindow) {
     let model = ui.global::<TrialsModel>();
     model.set_columns(strings(COLUMNS.iter().map(|figure| figure.short_label())));
     model.set_sort_options(strings(SORTS.iter().map(|&(name, _)| name)));
+    model.set_legend_text(LEGEND_TEXT.into());
+    push_preview(ui, PreviewStatus::Off);
+}
+
+/// The card text and the row hint of the picked trial for what the stone shows of it.
+pub(super) const fn preview_texts(status: PreviewStatus) -> (&'static str, &'static str) {
+    match status {
+        PreviewStatus::Shown => (PREVIEW_SHOWN_TEXT, PICKED_SHOWN_HINT),
+        PreviewStatus::Solving => (PREVIEW_SOLVING_TEXT, PICKED_HINT),
+        PreviewStatus::OtherView => (PREVIEW_OTHER_VIEW_TEXT, PICKED_HINT),
+        PreviewStatus::Off => ("", PICKED_HINT),
+    }
+}
+
+/// Puts the two texts of `status` into `TrialsModel.selected_preview` and `selected_hint`.
+pub(super) fn push_preview(ui: &MainWindow, status: PreviewStatus) {
+    let (card, hint) = preview_texts(status);
+    let model = ui.global::<TrialsModel>();
+    model.set_selected_preview(card.into());
+    model.set_selected_hint(hint.into());
 }
 
 /// Puts `view` into `TrialsModel`, setting only what differs from `last` (replacing the rows
 /// would send the list back to the top).
-pub(super) fn push(ui: &MainWindow, view: &View, last: Option<&View>) {
+pub(super) fn push(ui: &MainWindow, view: &TrialsView, last: Option<&TrialsView>) {
     let model = ui.global::<TrialsModel>();
     if last.is_none_or(|last| last.rows != view.rows) {
-        let rows: Vec<TrialRow> = view.rows.iter().map(to_slint).collect();
-        model.set_rows(ModelRc::new(VecModel::from(rows)));
+        sync_trials(&model.get_rows(), &view.rows, |new| model.set_rows(new));
     }
-    if last.is_none_or(|last| last.baseline != view.baseline) {
-        model.set_baseline_row(to_slint(&view.baseline));
+    if last.is_none_or(|last| last.baseline != view.baseline)
+        && let Some(row) = baseline_row(model.get_baseline_row(), &view.baseline)
+    {
+        model.set_baseline_row(row);
     }
     if last.is_none_or(|last| last.selected != view.selected) {
         model.set_selected(view.selected);
@@ -571,21 +158,197 @@ pub(super) fn push(ui: &MainWindow, view: &View, last: Option<&View>) {
     if last.is_none_or(|last| last.design_open != view.design_open) {
         model.set_design_open(view.design_open);
     }
-    if last.is_none_or(|last| last.rescore_needed != view.rescore_needed) {
-        model.set_rescore_needed(view.rescore_needed);
+    if last.is_none_or(|last| last.rescore.rescore_needed != view.rescore.rescore_needed) {
+        model.set_rescore_needed(view.rescore.rescore_needed);
     }
-    if last.is_none_or(|last| last.rescoring != view.rescoring) {
-        model.set_rescoring(view.rescoring);
+    if last.is_none_or(|last| last.rescore.rescoring != view.rescore.rescoring) {
+        model.set_rescoring(view.rescore.rescoring);
     }
     if last.is_none_or(|last| last.figures != view.figures) {
         model.set_selected_figures(ModelRc::new(VecModel::from(
             view.figures.iter().map(group_to_slint).collect::<Vec<_>>(),
         )));
     }
-    if last.is_none_or(|last| last.pattern_missing != view.pattern_missing) {
-        model.set_pattern_missing(view.pattern_missing);
+    if last.is_none_or(|last| last.against != view.against) {
+        model.set_figures_against(view.against.into());
     }
-    if last.is_none_or(|last| last.pattern_measuring != view.pattern_measuring) {
-        model.set_pattern_measuring(view.pattern_measuring);
+    if last.is_none_or(|last| last.pattern.pattern_missing != view.pattern.pattern_missing) {
+        model.set_pattern_missing(view.pattern.pattern_missing);
+    }
+    if last.is_none_or(|last| last.pattern.pattern_measuring != view.pattern.pattern_measuring) {
+        model.set_pattern_measuring(view.pattern.pattern_measuring);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        PreviewStatus, RowSync, preview_texts, push, push_preview, push_static, sync_trials,
+        trial_rows,
+    };
+    use crate::{MainWindow, TrialRow, TrialsModel};
+    use pleochroma_editor::trials::{
+        CellView, LEGEND_TEXT, RowView, TrialsView, VS_BASELINE, VS_START,
+    };
+    use slint::{ComponentHandle, Model, ModelRc, VecModel};
+    use std::rc::Rc;
+
+    const UNSHOWN_HINT: &str = "Selected. Click it again to clear the selection.";
+    const SHOWN_HINT: &str =
+        "Selected. The stone shows this trial. Click it again to put the design back.";
+
+    /// The row of trial `number` with five cells reading `text`.
+    fn view(number: i32, text: &str) -> RowView {
+        RowView {
+            number,
+            label: format!("Trial {number}"),
+            cells: (0..5)
+                .map(|_| CellView {
+                    text: text.to_owned(),
+                    change_text: String::new(),
+                    tone: 0,
+                    best: false,
+                    tooltip: String::new(),
+                })
+                .collect(),
+            ..RowView::default()
+        }
+    }
+
+    /// The first cell's text of each listed row.
+    fn texts(model: &VecModel<TrialRow>) -> Vec<String> {
+        model
+            .iter()
+            .map(|row| {
+                row.cells
+                    .row_data(0)
+                    .map_or_default(|cell| cell.text.to_string())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn one_changed_trial_writes_one_row() {
+        let mut views = vec![view(1, "a"), view(2, "a"), view(3, "a")];
+        let model = Rc::new(VecModel::<TrialRow>::default());
+        let shown = ModelRc::from(Rc::clone(&model));
+        let sync = |views: &[RowView]| {
+            sync_trials(&shown, views, |_| unreachable!("the model is changed in place"))
+        };
+        sync(&views);
+        let cells_of = |number: i32| {
+            model
+                .iter()
+                .find(|row| row.number == number)
+                .map(|row| row.cells)
+        };
+        let kept = [cells_of(1), cells_of(2), cells_of(3)];
+        let counts = |written: usize, inserted: usize, removed: usize| RowSync {
+            written,
+            inserted,
+            removed,
+            refilled: false,
+        };
+
+        views[1] = view(2, "b");
+        assert_eq!(sync(&views), counts(0, 0, 0));
+        assert_eq!(cells_of(2), kept[1]);
+        assert_eq!(texts(&model), ["a", "b", "a"]);
+
+        views[1].starred = true;
+        assert_eq!(sync(&views), counts(1, 0, 0));
+
+        views = vec![views[2].clone(), views[0].clone(), views[1].clone()];
+        let moved = sync(&views);
+        assert_eq!((moved.written, moved.refilled), (0, false));
+        assert_eq!(moved.inserted, moved.removed);
+        assert_eq!([cells_of(1), cells_of(2), cells_of(3)], kept);
+
+        views.push(view(4, "a"));
+        assert_eq!(sync(&views), counts(0, 1, 0));
+
+        views.retain(|row| row.number != 1);
+        assert_eq!(sync(&views), counts(0, 0, 1));
+        assert_eq!(sync(&views), counts(0, 0, 0));
+
+        views[0].cells.truncate(4);
+        assert_eq!(sync(&views), counts(0, 0, 0));
+        assert_eq!(cells_of(3), kept[2]);
+        assert_eq!(cells_of(3).map(|cells| cells.row_count()), Some(4));
+    }
+
+    #[test]
+    fn the_baselines_line_keeps_its_cells() {
+        let first = trial_rows(&ModelRc::default(), &[view(0, "a")]);
+        let cells = first[0].cells.clone();
+        let listed = ModelRc::new(VecModel::from(first));
+        let second = trial_rows(&listed, &[view(0, "b")]);
+        assert_eq!(second[0].cells, cells);
+        assert_eq!(
+            cells.row_data(0).map(|cell| cell.text.to_string()),
+            Some("b".to_owned())
+        );
+    }
+
+    #[test]
+    fn the_card_names_what_the_stone_shows() {
+        assert_eq!(
+            preview_texts(PreviewStatus::Shown),
+            ("shown on the stone", SHOWN_HINT)
+        );
+        assert_eq!(
+            preview_texts(PreviewStatus::Solving),
+            ("being solved", UNSHOWN_HINT)
+        );
+        assert_eq!(
+            preview_texts(PreviewStatus::OtherView),
+            ("shown in the Solid view and the Diagram", UNSHOWN_HINT)
+        );
+        assert_eq!(preview_texts(PreviewStatus::Off), ("", UNSHOWN_HINT));
+    }
+
+    #[test]
+    fn the_push_sets_the_heading_only_when_it_changed() {
+        pleochroma_cut_ui_units::on_ui_thread(|| {
+            let ui = MainWindow::new().expect("the window is built");
+            let model = ui.global::<TrialsModel>();
+            push_static(&ui);
+            assert_eq!(model.get_legend_text().as_str(), LEGEND_TEXT);
+
+            let of = |against| TrialsView {
+                against,
+                ..TrialsView::default()
+            };
+            let (start, baseline) = (of(VS_START), of(VS_BASELINE));
+            push(&ui, &start, None);
+            assert_eq!(model.get_figures_against().as_str(), "VS START");
+            model.set_figures_against("x".into());
+            push(&ui, &start, Some(&start));
+            assert_eq!(model.get_figures_against().as_str(), "x", "not written again");
+            push(&ui, &baseline, Some(&start));
+            assert_eq!(model.get_figures_against().as_str(), "VS BASELINE");
+        });
+    }
+
+    #[test]
+    fn the_model_gets_the_card_text_and_the_row_hint_of_the_status() {
+        pleochroma_cut_ui_units::on_ui_thread(|| {
+            let ui = MainWindow::new().expect("the window is built");
+            let model = ui.global::<TrialsModel>();
+            let texts = || {
+                (
+                    model.get_selected_preview().to_string(),
+                    model.get_selected_hint().to_string(),
+                )
+            };
+            let pair = |card: &str, hint: &str| (card.to_owned(), hint.to_owned());
+
+            push_static(&ui);
+            assert_eq!(texts(), pair("", UNSHOWN_HINT));
+            push_preview(&ui, PreviewStatus::Shown);
+            assert_eq!(texts(), pair("shown on the stone", SHOWN_HINT));
+            push_preview(&ui, PreviewStatus::Off);
+            assert_eq!(texts(), pair("", UNSHOWN_HINT));
+        });
     }
 }

@@ -4,16 +4,16 @@
 //! The range is `pleochroma_editor::ri_range::compute` over the design's resolved stone, stored
 //! in the vault's `ri_ranges` table (`pleochroma_vault::model::ri_range::StoredRiRange`). It fills
 //! the Material Reference window's list "Designs that work here"
-//! (`gui::material_reference`). A design whose geometry cannot be resolved counts as failed. The
+//! (`gui::material_reference`). A design whose geometry cannot be used is skipped, and the
+//! summary names the reason for every design that failed. The
 //! editor's worker stores the range of the open design the same way, so the batch is only for
 //! designs that were never opened since.
 //!
 //! The range depends on the design's own refractive index, so the batch needs the material the
 //! design is shown in. It takes it as the previews and tilt curves do
-//! (`gui::batch::catalogue_material`): the design file's material, else the index pick among the
-//! built-ins. A catalog design that names no material and has no preview material yet therefore
-//! gets the pick stored as its preview material (`diagram_previews.preview_material`); the pick
-//! traces rays, which the batch does without holding the database lock.
+//! (`gui::batch::catalogue_material`): the named material, else a built-in from a usable index.
+//! The index pick traces rays with the database lock released. The batch skips a design
+//! whose material cannot be resolved and whose index cannot select a built-in.
 //!
 //! The batch follows `gui::batch::tilt`: a confirm step, progress with Cancel, a summary, a
 //! `RenderContext::export_active_count` pause of the live viewport, and one `catch_unwind` per
@@ -37,17 +37,16 @@
 //! `WorkQueue`. A dispatcher sends one `RI_RANGE` request per design
 //! (`pleochroma_net::messages::ri_range`) and stores the reply through the same vault write as a
 //! local range (`put_ri_range`, with the geometry hash, the index and `THRESHOLD_VERSION`).
-//! Anything the remote falls short of (no connection, a refused handshake, an error reply, a
-//! timeout; a build from before the request existed is refused at the handshake by the build-hash
-//! check) returns the design to the local lanes (`WorkQueue::return_to_local`). Only the remote
-//! itself failing counts toward the backoff that parks a failing remote
-//! (`gui::batch::remote_backoff`); an error reply that refuses one design (a busy coordinator, a
-//! refused scene, a panicked trace, other thresholds) does not. An old worker therefore never
-//! breaks a batch. With `RemoteOnly` such a design counts failed instead. "Lanes" in the dialog counts the busy local lanes plus the
+//! What becomes of a design that got no range is decided by `gui::batch::remote_peer`: a busy
+//! coordinator is waited for and costs no design. A design the coordinator refuses, and one the
+//! remote failed on, goes to the local lanes (`WorkQueue::return_to_local`); with `RemoteOnly`
+//! a refused design counts failed, and a remote that keeps failing or is another build is given
+//! up with its reason in the summary. Only the remote itself failing counts toward the backoff
+//! (`gui::batch::remote_backoff`). "Lanes" in the dialog counts the busy local lanes plus the
 //! designs on the remote, out of the local lanes plus the remote dispatchers.
 //!
 //! Split into [`engine`] (per-design resolve, trace and store, and the local lanes), [`remote`]
-//! (the request and the round trip), [`remote_lane`] (the dispatchers and their failure policy)
+//! (the request and the round trip), [`remote_lane`] (the dispatchers)
 //! and [`wiring`] (the `RiBatchModel` callbacks).
 
 mod engine;

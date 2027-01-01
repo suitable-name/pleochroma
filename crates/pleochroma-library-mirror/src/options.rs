@@ -113,6 +113,8 @@ pub struct MirrorProgress {
     pub counts: MirrorCounts,
     /// Title of the design currently being synced.
     pub current_title: String,
+    /// The local entry this design was written to; `None` when nothing was written for it.
+    pub written: Option<i64>,
 }
 
 /// How [`crate::run_mirror_sync`] ended.
@@ -127,14 +129,34 @@ pub enum MirrorOutcome {
     /// Could not even enumerate the remote catalogue (a `SearchPage` request failed,
     /// on the first page or any later one) -- nothing was written locally at all.
     Failed(String),
+    /// The connection to the remote was lost and could not be made again. Everything counted in
+    /// `counts` was finished before; `not_reached` designs were not looked at, and the next sync
+    /// takes them.
+    Interrupted {
+        /// What was done before the connection was lost.
+        counts: MirrorCounts,
+        /// The designs the sync did not get to.
+        not_reached: usize,
+        /// The transport's words for the failure.
+        reason: String,
+    },
 }
 
-/// The cancel flag of one mirror sync. Cancelling is cooperative: the sync stops at its next
+/// The cancel flag of one mirror sync.
+///
+/// Cancelling is cooperative: the sync stops at its next
 /// per-design check. Clones share the flag, so one clone can run the sync while another cancels
-/// it.
+/// it. It also ends a single request of a session that was made with it.
 #[derive(Debug, Clone, Default)]
 pub struct MirrorHandle {
     cancel: Arc<AtomicBool>,
+}
+
+/// The handle over a flag that somebody else raises, for example the turn of a worker.
+impl From<Arc<AtomicBool>> for MirrorHandle {
+    fn from(cancel: Arc<AtomicBool>) -> Self {
+        Self { cancel }
+    }
 }
 
 impl MirrorHandle {
@@ -159,5 +181,23 @@ impl MirrorHandle {
     #[must_use]
     pub fn flag(&self) -> &AtomicBool {
         &self.cancel
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Arc, AtomicBool, MirrorHandle, Ordering};
+
+    #[test]
+    fn a_handle_over_a_flag_follows_it() {
+        let flag = Arc::new(AtomicBool::new(false));
+        let handle = MirrorHandle::from(Arc::clone(&flag));
+        assert!(!handle.is_cancelled());
+        flag.store(true, Ordering::Relaxed);
+        assert!(handle.is_cancelled());
+
+        let other = Arc::new(AtomicBool::new(false));
+        MirrorHandle::from(Arc::clone(&other)).cancel();
+        assert!(other.load(Ordering::Relaxed));
     }
 }

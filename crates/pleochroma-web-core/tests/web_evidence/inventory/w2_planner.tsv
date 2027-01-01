@@ -1,0 +1,125 @@
+72ebc85de1850810	W2.planner	WEB-1	design-measures-shared	required	A design is measured with extents and hull, and one that does not solve names why
+72ebc85de1850810	W2.planner	WEB-1	measure-and-extents-serde	required	Measures and stored extents cross serde unchanged
+72ebc85de1850810	W2.planner	WEB-1	desktop-measure-unchanged	required	The desktop's catalogue planes and scan measure a design by the core rule
+2846e96f7e8d6ca0	W2.planner	WEB-2	lanes-plan-identically	required	One lane and four lanes plan the same layouts
+2846e96f7e8d6ca0	W2.planner	WEB-2	locked-stone-stays	required	A locked stone stays in every layout
+2846e96f7e8d6ca0	W2.planner	WEB-2	stopped-plan-says-so	required	A stopped plan says that it was stopped
+2846e96f7e8d6ca0	W2.planner	WEB-2	layouts-cross-serde	required	Layouts and rough models cross serde exactly
+2846e96f7e8d6ca0	W2.planner	WEB-2	readout-volume	required	The live readout states the volume of a block
+1f7de020f7f788f8	W2.planner	WEB-3	saved-plan-format-shared	required	A desktop plan text parses and writes back identically
+1f7de020f7f788f8	W2.planner	WEB-3	export-name	required	The export file name ends in .psrd and needs no clock
+e6d1c24813b9713e	W2.planner	WEB-4	logic-free-of-clock-and-threads	required	The shared planner logic reads no clock and starts no thread
+e6d1c24813b9713e	W2.planner	WEB-4	progress-and-summary-texts	required	Progress and summary texts take the time passed in
+e6d1c24813b9713e	W2.planner	WEB-4	forms-and-history-shared	required	The model history records a settings edit as one undo step beside the model
+e6d1c24813b9713e	W2.planner	WEB-4	plan-form-shared	required	The typed plan form gives the settings, material and weighed carat
+e6d1c24813b9713e	W2.planner	WEB-4	step-cards-shared	required	The step cards sum up the rough, axis, cuts and settings
+d36e763cb2b1a219	W2.planner	WEB-5	hand-off-one-batch	required	A planned stone is one batch of width, preform, axis and rule
+d36e763cb2b1a219	W2.planner	WEB-5	unknown-axis-writes-none	required	An unknown axis writes no axis edit
+d36e763cb2b1a219	W2.planner	WEB-5	results-and-links-shared	required	The library banners are worded by the shared rule
+d36e763cb2b1a219	W2.planner	WEB-5	opened-message-shared	required	The opened message names the stone, result and width
+d36e763cb2b1a219	W2.planner	WEB-5	result-texts-shared	required	The result texts name the cut order by the shared rule
+63f2b95f0bb80beb	W2.planner	WEB-6	view-draws-on-caller	required	The planner view draws a block on the calling thread
+63f2b95f0bb80beb	W2.planner	WEB-6	view-drag-scale	required	The draw scale halves while dragging
+63f2b95f0bb80beb	W2.planner	WEB-6	picking-names-corner	required	Picking a block corner names it
+5261bb5a9c29a2e3	W2.planner	WEB-7	plan-job-streams-and-answers	required	A plan job measures its files, streams progress and answers layouts on the Worker
+5261bb5a9c29a2e3	W2.planner	WEB-7	cancelled-plan-stops	required	A cancelled plan measures no further file and says it stopped
+5261bb5a9c29a2e3	W2.planner	WEB-7	rough-job-crosses-wire-with-key	required	The rough jobs cross the wire unchanged under their job keys
+26cf4575e27fc70f	W2.planner	WEB-8	measure-cache-and-exclusions	required	The browser keeps measures and measures a replaced design again
+26cf4575e27fc70f	W2.planner	WEB-8	exclusions-kept	required	An excluded design returns only with a committed restore
+26cf4575e27fc70f	W2.planner	WEB-8	library-menu-items	required	The library menu carries the desktop planner items
+26cf4575e27fc70f	W2.planner	WEB-8	library-exclusion-toggle	required	The library menu item excludes and restores the selected design
+26cf4575e27fc70f	W2.planner	WEB-8	planner-filter-and-plan-store	required	The library narrows to the planner's ids under a banner that Clear removes
+26cf4575e27fc70f	W2.planner	WEB-8	plan-store-upgrade	required	An upgraded database gets the store of saved plans
+4200e4176d942f90	W2.planner	WEB-9	planner-screen-mirrors	required	The browser planner screen, step cards and Plan Settings carry the desktop labels
+4200e4176d942f90	W2.planner	WEB-9	plan-run-from-screen	required	Plan on the screen owns the run and shows its layouts
+4200e4176d942f90	W2.planner	WEB-9	plan-progress-shown	required	The screen shows the Worker's progress and a Cancel button
+4200e4176d942f90	W2.planner	WEB-9	current-filter-candidates	required	Current Filter plans the designs of the library query
+4200e4176d942f90	W2.planner	WEB-9	planner-events-raised	required	Opening the planner and finishing a plan are raised for the lessons
+4200e4176d942f90	W2.planner	WEB-9	planner-shortcuts	required	Ctrl+Enter plans, Ctrl+S saves and Ctrl+O shows the saved plans
+9b7e1824d9e29954	W2.planner	WEB-10	rough-card-mirrors	required	The Rough card carries the desktop controls
+9b7e1824d9e29954	W2.planner	WEB-10	obj-rough-imports	required	A 3D scan imports through the Worker
+9b7e1824d9e29954	W2.planner	WEB-10	fit-to-weight	required	Fit to Weight scales the rough to the typed weight as one undo step
+9b7e1824d9e29954	W2.planner	WEB-10	shape-cut-added	required	Shape Cuts adds a cut as one undo step
+9b7e1824d9e29954	W2.planner	WEB-10	inclusion-add-remove	required	A typed inclusion is added and removed
+adfe9d4c8fa4c39c	W2.planner	WEB-11	view-card-mirrors	required	The 3D view carries the desktop controls
+adfe9d4c8fa4c39c	W2.planner	WEB-11	view-interaction	required	A drag, the view buttons and Minus turn the view and a click cuts a picked face
+adfe9d4c8fa4c39c	W2.planner	WEB-11	view-halves-while-dragging	required	A held drag draws the view at half size
+adfe9d4c8fa4c39c	W2.planner	WEB-11	view-events-raised	required	The view's lesson events are raised by the browser
+18288b03cf294c13	W2.planner	WEB-12	results-column-mirrors	required	The results column carries the desktop controls
+18288b03cf294c13	W2.planner	WEB-12	results-actions	required	A save of the starred layouts leaves the results unsaved
+18288b03cf294c13	W2.planner	WEB-12	exclude-from-result-card	required	The design card's menu excludes its design
+18288b03cf294c13	W2.planner	WEB-12	show-in-library	required	Show All in Library lists the designs of the layouts
+18288b03cf294c13	W2.planner	WEB-12	cut-plan-and-figures	required	Cut Plan and All figures unfold
+40a26fd76786fa7a	W2.planner	WEB-13	saved-plans-mirrors	required	The Saved Plans list carries the desktop controls
+40a26fd76786fa7a	W2.planner	WEB-13	desktop-plan-finds-designs	required	A desktop plan finds its designs by number or title
+40a26fd76786fa7a	W2.planner	WEB-13	saved-plans-actions	required	A saved plan opens as one undo step
+40a26fd76786fa7a	W2.planner	WEB-13	saved-plan-export-import	required	A saved plan exports and an imported one stays as it was
+40a26fd76786fa7a	W2.planner	WEB-13	saved-plan-rename-delete	required	A saved plan is renamed, and deleted after a question
+40a26fd76786fa7a	W2.planner	WEB-13	import-refuses-broken-file	required	Import refuses a file that is no rough plan and stores nothing
+0fd26c8a388dee01	W2.planner	WEB-14	axis-card-mirrors	required	The Crystal Axis card carries the desktop controls
+0fd26c8a388dee01	W2.planner	WEB-14	rough-axis-fact	required	Lessons see whether the rough's axis is known
+0fd26c8a388dee01	W2.planner	WEB-14	axis-rule-and-locks	required	A turned, locked stone is kept as it shows by a re-plan
+0fd26c8a388dee01	W2.planner	WEB-14	orientation-rule	required	A design's orientation rule is set as one undo step
+0fd26c8a388dee01	W2.planner	WEB-14	refit-piece	required	A stone of a sawn layout offers Re-Fit, which the planner Worker runs
+bf765761e6713e96	W2.planner	WEB-15	open-in-editor	required	Open in Editor makes the planned stone the design in one undo step
+bf765761e6713e96	W2.planner	WEB-15	open-hides-planner	required	Opening a stone hides the planner, which keeps its layouts
+bf765761e6713e96	W2.planner	WEB-15	open-says-design-deleted	required	A design deleted meanwhile opens nothing and says so
+bf765761e6713e96	W2.planner	WEB-15	open-asks-before-unsaved	required	Unsaved changes are asked about, and a declined question opens nothing
+bf765761e6713e96	W2.planner	WEB-15	open-waits-for-plan	required	Nothing is opened while a plan runs
+ca3dea77a87a4dc7	W2.planner	WEB-16	planner-lesson-offered	required	The Rough Planner lesson is offered with the library and says screen, not window
+ca3dea77a87a4dc7	W2.planner	WEB-16	phrase-matches-whole-shortcut	required	A shortcut phrase matches only the whole shortcut
+21ac132947a4a7af	W2.planner	WEB-17	model-and-results-lessons	required	The model rough lesson is offered in browser words
+21ac132947a4a7af	W2.planner	WEB-17	results-lesson-offered	required	The planner results lesson is offered with the desktop's steps
+21ac132947a4a7af	W2.planner	WEB-17	planner-events-judged	required	The result steps wait for the browser events
+a179f40cf8096c2c	W2.planner	WEB-18	saved-plans-and-open-lessons	required	The saved plans lesson is offered in browser words
+a179f40cf8096c2c	W2.planner	WEB-18	open-in-editor-lesson	required	The open in editor lesson is offered in browser words
+a179f40cf8096c2c	W2.planner	WEB-18	planned-piece-judged	required	The planned piece step waits for the Preform tab
+f2d1e26ab7b37af0	W2.planner	WEB-19	orientation-lesson	required	The orientation lesson is offered with the library
+f2d1e26ab7b37af0	W2.planner	WEB-19	axis-step-completes	required	The axis step completes on entry when the axis is known
+2846e96f7e8d6ca0	W2.planner	WEB-2	over-cap-runs-reduced	required	A search over the design cap with a locked stone is run again with the free slots
+2846e96f7e8d6ca0	W2.planner	WEB-2	unusable-figures-counted	required	Designs that cannot be planned with are counted and do not fail the plan
+2846e96f7e8d6ca0	W2.planner	WEB-2	locked-stone-counted	required	A locked stone counts in the carat and the yield
+1f7de020f7f788f8	W2.planner	WEB-3	oversize-plan-refused	required	A plan text over the byte limit is refused
+e6d1c24813b9713e	W2.planner	WEB-4	undo-is-capped	required	The model history keeps a hundred steps and drops the oldest
+e6d1c24813b9713e	W2.planner	WEB-4	form-errors-named	required	Every invalid field of the plan form is named
+e6d1c24813b9713e	W2.planner	WEB-4	cut-default-rows	required	Each add button makes its default cut
+e6d1c24813b9713e	W2.planner	WEB-4	skipped-design-notes	required	The summary notes each kind of skipped design
+d36e763cb2b1a219	W2.planner	WEB-5	refused-edit-before-design	required	A planned edit that would be refused is known before the design is touched
+63f2b95f0bb80beb	W2.planner	WEB-6	empty-canvas-draws	required	A canvas of size zero draws background and picks nothing
+5261bb5a9c29a2e3	W2.planner	WEB-7	design-meshes-keep-recess	required	The Worker's design meshes keep a carved recess and a cached measurement gives none
+4200e4176d942f90	W2.planner	WEB-9	new-rough-asks	required	New Rough asks before unsaved layouts are replaced
+4200e4176d942f90	W2.planner	WEB-9	close-keeps-rough	required	Close hides the planner, which keeps its rough
+4200e4176d942f90	W2.planner	WEB-9	new-design-hides-planner	required	A new design hides the planner
+4200e4176d942f90	W2.planner	WEB-9	planner-help	required	Help opens the User Guide from the planner
+9b7e1824d9e29954	W2.planner	WEB-10	round-shapes-face-cuts-only	required	A cylinder offers face cuts only
+adfe9d4c8fa4c39c	W2.planner	WEB-11	view-wheel-zoom	required	The mouse wheel zooms the view
+adfe9d4c8fa4c39c	W2.planner	WEB-11	view-double-click-reset	required	A double-click beside the rough resets the view
+adfe9d4c8fa4c39c	W2.planner	WEB-11	view-arrow-keys-home	required	The arrow keys turn the view and Home resets it
+adfe9d4c8fa4c39c	W2.planner	WEB-11	view-hover-rough	required	Hovering the rough says what a click would cut
+adfe9d4c8fa4c39c	W2.planner	WEB-11	view-hover-stone	required	Hovering a stone of a layout shows its weight
+adfe9d4c8fa4c39c	W2.planner	WEB-11	view-escape-disarms	required	Escape ends an armed face pick
+18288b03cf294c13	W2.planner	WEB-12	selection-reported-when-new	required	Picking a result is reported only when the selection moves
+18288b03cf294c13	W2.planner	WEB-12	deleted-design-drawn-grey	required	The stones of a deleted design are drawn gray and said so
+40a26fd76786fa7a	W2.planner	WEB-13	opened-plan-change-asks	required	A change to an opened plan asks before its results are replaced
+40a26fd76786fa7a	W2.planner	WEB-13	late-open-replaces-nothing	required	A saved plan arriving after a change replaces nothing
+40a26fd76786fa7a	W2.planner	WEB-13	other-gravity-noted	required	A saved specific gravity that differs from the material's is noted
+0fd26c8a388dee01	W2.planner	WEB-14	typed-reason-stored	required	A typed reason is stored and counted once
+0fd26c8a388dee01	W2.planner	WEB-14	reason-refused-during-run	required	A reason refused while a plan runs reports nothing
+bf765761e6713e96	W2.planner	WEB-15	open-locked-by-lesson	required	A lesson step that locks file work dims Open in Editor and opens nothing
+bf765761e6713e96	W2.planner	WEB-15	open-refuses-changed-stone	required	A stone changed while its design is read is not opened
+bf765761e6713e96	W2.planner	WEB-15	second-open-retires-first	required	Of two opens the newer one opens the stone once
+21ac132947a4a7af	W2.planner	WEB-17	model-result-events-raised	required	The events the model and results lessons wait for are raised
+f2d1e26ab7b37af0	W2.planner	WEB-19	axis-events-raised	required	The events the orientation lesson waits for are raised
+0fd26c8a388dee01	W2.planner	WEB-14	find-the-axis	required	Find the Axis fits it to the crystal's length or takes it from a clicked face
+18288b03cf294c13	W2.planner	WEB-12	name-shows-in-library	required	A design name on a result shows that design in the library
+4200e4176d942f90	W2.planner	WEB-9	plan-again-more-time	required	Plan Again with More Time doubles the time limit and plans again
+0fd26c8a388dee01	W2.planner	WEB-14	axis-align-edge	required	Align to Edge takes the axis from two clicks on the rough
+0fd26c8a388dee01	W2.planner	WEB-14	axis-drag	required	Dragging the axis handle turns the axis as one undo step
+0fd26c8a388dee01	W2.planner	WEB-14	stone-pose	required	A pose button turns the stone to that box pose
+0fd26c8a388dee01	W2.planner	WEB-14	stone-free-orientation	required	Free Orientation turns the stone by a drag in the view
+adfe9d4c8fa4c39c	W2.planner	WEB-11	view-top-side	required	The Top and Side buttons give their poses
+adfe9d4c8fa4c39c	W2.planner	WEB-11	view-saw-stones	required	The Saw and Stones switches hide and show their layers
+9b7e1824d9e29954	W2.planner	WEB-10	scan-import-report	required	The import report says what was repaired, what fell back to the outline and what was refused
+9b7e1824d9e29954	W2.planner	WEB-10	scan-picker-cancelled	required	A cancelled file picker changes nothing
+5261bb5a9c29a2e3	W2.planner	WEB-7	newer-job-replaces-waiting	required	A newer planner job replaces the waiting one of its key
+26cf4575e27fc70f	W2.planner	WEB-8	delete-removes-side-records	required	Deleting a design removes its stored measure and exclusion

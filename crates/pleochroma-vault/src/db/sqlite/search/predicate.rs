@@ -5,6 +5,7 @@
 
 use super::types::DisplayFilters;
 use crate::{
+    db::sqlite::tilt_curves::CurveStamp,
     local::{
         file_name_key,
         search::{fold, sort_key},
@@ -14,11 +15,12 @@ use crate::{
 use rusqlite::functions::FunctionFlags;
 use std::fmt::Write as _;
 
-/// Registers the `fold(text)`, `sort_key(text)` and `name_key(text)` SQL scalar functions (the
-/// last is the local file name key, see `crate::local::file_name_key`): `fold` is what
-/// [`build_search_predicate`]'s title and designer `LIKE` clauses wrap both sides in (see
+/// Registers the SQL scalar functions `fold(text)`, `sort_key(text)` and `name_key(text)`.
+///
+/// `name_key` is the local file name key, see `crate::local::file_name_key`. `fold` is what
+/// `build_search_predicate`'s title and designer `LIKE` clauses wrap both sides in (see
 /// [`fold`]: none of its substitutions touches `%`, `_` or `\`, which the `LIKE` wildcards and
-/// the `ESCAPE '\'` character of [`escape_like_pattern`] rely on, so it is applied to both the
+/// the `ESCAPE '\'` character of `escape_like_pattern` rely on, so it is applied to both the
 /// column and the bound pattern), and `sort_key` is what the title sort and the tag lists order
 /// by (see [`sort_key`]). Both are the functions of `crate::local::search`, so the SQL search
 /// and the in-memory one fold and order text alike. Called on every connection right after it is opened, read-only ones
@@ -27,12 +29,14 @@ use std::fmt::Write as _;
 /// fails a search with "no such function: fold" rather than silently comparing unfolded
 /// text.
 ///
+/// The library has an index over `name_key`: SQLite refuses a connection without these
+/// functions that writes a design row or copies the file (`VACUUM`). A schema change that
+/// computes no key, such as renaming a table, is not refused.
+///
 /// # Errors
 ///
 /// Returns an error if `rusqlite::Connection::create_scalar_function` fails.
-pub(in crate::db::sqlite) fn register_fold_function(
-    conn: &rusqlite::Connection,
-) -> anyhow::Result<()> {
+pub fn register_sql_functions(conn: &rusqlite::Connection) -> anyhow::Result<()> {
     let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC;
     conn.create_scalar_function("fold", 1, flags, |ctx| {
         // `dd.designer_info`/`dd.designer` are nullable, and the `LEFT JOIN` can yield
@@ -50,8 +54,10 @@ pub(in crate::db::sqlite) fn register_fold_function(
     })
     .map_err(|e| anyhow::anyhow!("Failed to register the sort_key() SQL function: {e}"))?;
     // The key a local file name is looked up by (see
-    // `crate::db::sqlite::Database::local_entry_id_for_file_name`).
-    conn.create_scalar_function("name_key", 1, flags, |ctx| {
+    // `crate::db::sqlite::Database::local_entry_id_for_file_name`). It stands in an index of the
+    // schema, which a connection that does not trust schemas runs only when marked innocuous.
+    let key_flags = flags | FunctionFlags::SQLITE_INNOCUOUS;
+    conn.create_scalar_function("name_key", 1, key_flags, |ctx| {
         let text = ctx.get_raw(0).as_str_or_null()?;
         Ok(text.map(file_name_key))
     })
@@ -81,7 +87,8 @@ pub(in crate::db::sqlite) fn register_fold_function(
 /// predicate only shrinks the candidate set, it is never the source of truth.
 ///
 /// `include_performance` selects whether `range.performance`'s narrowing predicates
-/// are appended at all: `true` for every ordinary search, `false` only for
+/// are appended at all: `Some` for every ordinary search, carrying which stored curves
+/// count ([`CurveStamp`]), `None` only for
 /// `search_diagrams_with_performance_exclusions`'s second query, which counts designs
 /// excluded *for lack of curves* and so must apply every other filter but not these.
 ///
@@ -92,16 +99,42 @@ pub(in crate::db::sqlite) fn register_fold_function(
 ///
 /// The returned `SELECT` always `LEFT JOIN`s `diagram_tilt_curves AS tc` regardless of
 /// `include_performance`: both are 1:1 joins on `diagram_entries.id`, so it is cheap.
-pub(super) fn build_search_predicate(
+pub(in crate::db::sqlite) fn build_search_predicate(
     query: &str,
     shape_filter: Option<&str>,
     gear_filter: Option<&str>,
     range: &RangeFilter,
-    include_performance: bool,
+    include_performance: Option<CurveStamp>,
     filters: DisplayFilters<'_>,
 ) -> (String, SqlParams) {
     build_search_predicate_for(
         LIST_COLUMNS,
+        query,
+        shape_filter,
+        gear_filter,
+        range,
+        include_performance,
+        filters,
+    )
+}
+
+/// The select list of a counting predicate: one constant, because a `COUNT(*)` over the
+/// predicate needs no column of any row.
+pub(super) const COUNT_COLUMNS: &str = "1";
+
+/// [`build_search_predicate`] for a query that only counts the matching rows: the same `WHERE`
+/// clause and parameters, with [`COUNT_COLUMNS`] as the select list instead of the 15 list
+/// columns (which would be read and decoded for nothing).
+pub(super) fn build_count_predicate(
+    query: &str,
+    shape_filter: Option<&str>,
+    gear_filter: Option<&str>,
+    range: &RangeFilter,
+    include_performance: Option<CurveStamp>,
+    filters: DisplayFilters<'_>,
+) -> (String, SqlParams) {
+    build_search_predicate_for(
+        COUNT_COLUMNS,
         query,
         shape_filter,
         gear_filter,
@@ -121,7 +154,7 @@ pub(super) fn build_search_predicate_for(
     shape_filter: Option<&str>,
     gear_filter: Option<&str>,
     range: &RangeFilter,
-    include_performance: bool,
+    include_performance: Option<CurveStamp>,
     filters: DisplayFilters<'_>,
 ) -> (String, SqlParams) {
     let DisplayFilters {
@@ -175,8 +208,8 @@ pub(super) fn build_search_predicate_for(
 
     append_tag_and_id_filters(&mut sql, &mut params, tag_filter, id_filter);
 
-    if include_performance {
-        append_performance_narrowing(&mut sql, &mut params, range);
+    if let Some(stamp) = include_performance {
+        append_performance_narrowing(&mut sql, &mut params, range, stamp);
     }
 
     (sql, params)
@@ -184,11 +217,14 @@ pub(super) fn build_search_predicate_for(
 
 /// The `SELECT` list of a display/count/page query: the fixed column order
 /// [`crate::model::entry::DiagramListItem`]'s decoder reads by position.
-const LIST_COLUMNS: &str = "de.id, de.title, de.url, de.design_id,
+pub(in crate::db::sqlite) const LIST_COLUMNS: &str = "de.id, de.title, de.url, de.design_id,
                 dd.shape, CAST(dd.index_gear AS TEXT), dd.facets_count, dd.designer_info,
                 CAST(dd.lw_ratio AS TEXT), CAST(dd.refractive_index AS TEXT),
                 CAST(dd.volume AS TEXT), dd.competition_diagram,
-                de.ignored";
+                de.ignored, de.updated_at, COALESCE(dd.concave_tiers, 0)";
+
+#[cfg(test)]
+mod tests;
 
 /// The bound parameters of an assembled predicate, in SQL-text order.
 pub(super) type SqlParams = Vec<Box<dyn rusqlite::ToSql>>;
@@ -200,7 +236,7 @@ fn append_text_filter(sql: &mut String, params: &mut SqlParams, query: &str) {
     if trimmed.is_empty() {
         sql.push_str(" AND (1=1 OR ?1 IS NULL) ");
     } else {
-        // Matches title, designer or notes, as the search placeholder promises.
+        // Matches title, designer, design ID or a tier's notes. The search boxes of the apps say so.
         // `angle_settings.notes` is per-tier (one design has many rows), so it needs an
         // `EXISTS` subquery; a joined column would duplicate a design per matching tier.
         // A tier without notes cannot match, so the subquery skips empty ones and a
@@ -279,13 +315,22 @@ fn append_range_filters(sql: &mut String, params: &mut SqlParams, range: &RangeF
 /// Appends the tilt-performance narrowing predicates (see "SQL narrows, Rust decides" on
 /// [`build_search_predicate`]). `sound_sql_narrowing`'s column name only ever comes from
 /// `global_extreme_column_name`, never user-supplied text.
-fn append_performance_narrowing(sql: &mut String, params: &mut SqlParams, range: &RangeFilter) {
+fn append_performance_narrowing(
+    sql: &mut String,
+    params: &mut SqlParams,
+    range: &RangeFilter,
+    stamp: CurveStamp,
+) {
     if range.performance.is_empty() {
         return;
     }
-    // No stored curves can never satisfy any active filter, including a `Mean`
+    // A design without current curves can never satisfy an active filter, including a `Mean`
     // filter whose `sound_sql_narrowing()` is `None`.
-    sql.push_str(" AND tc.generated_at IS NOT NULL ");
+    let _ = write!(
+        sql,
+        " AND tc.generated_at IS NOT NULL AND {} ",
+        stamp.is_current()
+    );
     for filter in &range.performance {
         if let Some((column, comparator, threshold)) = filter.sound_sql_narrowing() {
             let _ = write!(sql, " AND tc.{column} {comparator} ? ");

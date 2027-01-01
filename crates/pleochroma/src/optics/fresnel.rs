@@ -1,9 +1,16 @@
 //! Unpolarised Fresnel reflectance of a dielectric interface in `f64`.
 //!
-//! The tracer's reflectance is a private `f32` helper with its own sampling clamp
-//! (`raytracer::refraction::dispatch::compute_entry_reflect_probability`), so it cannot be
-//! called with plain `(cos_i, n_from, n_to)`. This is a standalone `f64` version of the same
-//! formula, the mean of the s and p power reflectances; the tests compare the two.
+//! The metric paths use the `f64` interface below. The stochastic tracer obtains
+//! `f32` amplitudes from `optics::tables` and applies its own selection or density clamp.
+
+/// The mean power reflectance of two real, signed field amplitudes at an interface.
+///
+/// The result is dimensionless. Physical amplitudes have magnitude at most one. Callers
+/// choose their own clamp for selection probabilities and for tracked path densities.
+#[inline]
+pub(crate) fn unpolarized_reflectance(r_s: f32, r_p: f32) -> f32 {
+    0.5 * r_p.mul_add(r_p, r_s * r_s)
+}
 
 /// Unpolarised Fresnel power reflectance `R` of a smooth dielectric interface.
 ///
@@ -41,17 +48,17 @@ pub fn fresnel_dielectric(cos_i: f64, n_from: f64, n_to: f64) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use super::fresnel_dielectric;
+    use super::{fresnel_dielectric, unpolarized_reflectance};
+    use crate::optics::tables::reflection_amplitudes;
 
-    /// The tracer's own expression (`compute_entry_reflect_probability` in
-    /// `optics/raytracer/refraction/dispatch.rs`, without its sampling clamp), in `f32`.
+    /// Drives the tracer's real closed-form amplitudes and power conversion, before the
+    /// selection clamp. The higher-precision comparison uses separate Fresnel arithmetic.
     fn tracer_reflectance_f32(n1: f32, n2: f32, cos_i: f32) -> f32 {
         let eta = n1 / n2;
         let sin2_t = eta * eta * cos_i.mul_add(-cos_i, 1.0);
         let cos_t = (1.0 - sin2_t).max(0.0).sqrt();
-        let r_s = f32::mul_add(n2, -cos_t, n1 * cos_i) / f32::mul_add(n2, cos_t, n1 * cos_i);
-        let r_p = f32::mul_add(n1, -cos_t, n2 * cos_i) / f32::mul_add(n1, cos_t, n2 * cos_i);
-        0.5 * r_p.mul_add(r_p, r_s * r_s)
+        let (r_s, r_p) = reflection_amplitudes(None, n1, n2, cos_i, cos_t);
+        unpolarized_reflectance(r_s, r_p)
     }
 
     #[test]

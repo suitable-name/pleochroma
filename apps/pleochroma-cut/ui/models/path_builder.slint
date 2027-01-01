@@ -1,0 +1,51 @@
+export global PathBuilderModel {
+    // The manual Design Paths command whose window is open (0: none). The one floating panel
+    // (`FloatingPanels`) is shown while it is not 0.
+    in property <int> builder_kind: 0;
+    // Where the window stands: 0 closed, 1 reading the stone, 2 the stone can be cut (its ghost shows),
+    // 3 it cannot be cut (`builder_refusal` says why), 4 working out new inputs.
+    in property <int> builder_status: 0;
+    // How many times the builder asked to build the stone again (the harness counts them).
+    in-out property <int> builder_updates: 0;
+    in property <string> builder_title: "";
+    // The window's first line.
+    in property <string> builder_intro: "";
+    // The choices: index sets, corners ("Meet At"), merge partners.
+    in property <[string]> builder_index_sets: [];
+    in property <[string]> builder_meets: [];
+    in property <[string]> builder_partners: [];
+    // How far apart in angle two tiers may be to merge, for example "2.5°".
+    in property <string> builder_merge_reach;
+    // Whether "Meet At" can be used, and what it reads when it cannot.
+    in property <bool> builder_meets_enabled: false;
+    in property <string> builder_meets_placeholder: "";
+    // The hint after the angle field, and the line about what the command makes.
+    in property <string> builder_angle_hint: "";
+    in property <string> builder_note: "";
+    // Why the inputs cannot be cut, and whether it is about the angle (the field then turns red).
+    in property <string> builder_refusal: "";
+    in property <bool> builder_refusal_on_angle: false;
+    // The window's inputs. The angle is a number or a calculation, in degrees from the horizontal.
+    in-out property <int> builder_index_set: 0;
+    in-out property <int> builder_meet: 0;
+    in-out property <int> builder_partner: 0;
+    // Break facets: 0 pavilion side, 1 crown side.
+    in-out property <int> builder_side: 0;
+    // Split: the tooth offset, 1 to 3.
+    in-out property <int> builder_teeth: 1;
+    in-out property <string> builder_angle: "";
+    // A row's "Merge with" item: which row was asked (-1 while the answer is on its way) and how many
+    // tiers it can merge with.
+    in property <int> builder_probe_tier: -1;
+    in property <int> builder_probe_partners: 0;
+    // Opens a command's window: the kind (1 to 4) and the tier row (-1 for the Add menu's commands).
+    callback builder_open(int, int);
+    // The inputs changed: builds the stone again and moves the ghost.
+    callback builder_update();
+    // "Add", "Split" or "Merge": cuts the stone as one Undo step.
+    callback builder_apply();
+    // "Cancel": closes the window and takes the ghost off the stone.
+    callback builder_cancel();
+    // Asks whether the tier row can merge with another tier (fills `builder_probe_*`).
+    callback builder_probe(int);
+}

@@ -11,11 +11,10 @@ pub(super) fn absorption_summary(gem: &GemMaterial, wavelength_nm: f32) -> f32 {
             .sum::<f32>()
     };
     let mut principal_sum = sum(&gem.absorption.o_ray) + sum(&gem.absorption.e_ray);
-    let mut principal_count = 2.0;
-    if let Some(beta) = &gem.absorption.beta_ray {
+    let principal_count = gem.absorption.beta_ray.as_ref().map_or(2.0, |beta| {
         principal_sum += sum(beta);
-        principal_count = 3.0;
-    }
+        3.0
+    });
     principal_sum / principal_count
 }
 
@@ -34,7 +33,7 @@ pub(super) fn orbit_harmonics(design: &Design, tier_index: usize) -> (f32, f32, 
         let Some(theta) = index_azimuth(
             index,
             design.meta.gear_teeth,
-            design.meta.gear_reference_angle,
+            design.meta.gear_index_offset,
             cheater,
         ) else {
             return (0.0, 1.0, 0.0, 1.0);
@@ -80,7 +79,7 @@ mod tests {
     fn orbit_uses_reference_teeth_signed_gears_and_implicit_index_zero() {
         let mut design = Design::concave_fixture();
         design.meta.gear_teeth = 96;
-        design.meta.gear_reference_angle = 6.0;
+        design.meta.gear_index_offset = 6.0;
         design.tiers[0].indices = vec![0.0];
         let explicit = orbit_harmonics(&design, 0);
         // Six teeth is 22.5 degrees; its second harmonic is 45 degrees.

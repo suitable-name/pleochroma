@@ -7,7 +7,7 @@ use super::{
 use crate::optics::{
     birefringence::{AbsorptionTensor3, BiaxialIndicatrix},
     materials::GemMaterial,
-    raytracer::{NUM_CHANNELS, absorption::spectral_absorption_x8, zoned::PreparedZoneKernels},
+    raytracer::{NUM_CHANNELS, absorption::spectral_absorption_x8, zoned::PreparedZoneSource},
     tables::OpticsTableSet,
 };
 use glam::Vec3;
@@ -22,25 +22,21 @@ pub(in crate::optics::raytracer) fn build_ray_wavelength_cache(
 }
 
 /// [`build_ray_wavelength_cache`] with the frame's shared zone kernels: `prepared` (built from
-/// `ctx.material`'s zoning, see `zoned::PreparedZoneKernels`) is cloned into the cache instead of
+/// `ctx.material`'s zoning, see `zoned::PreparedZoneSource`) is cloned into the cache instead of
 /// rebuilding the kernels, so only the wavelength-dependent tensors are built per sample. Ignored
 /// by a material without zones.
 pub(in crate::optics::raytracer) fn build_ray_wavelength_cache_prepared(
     ctx: &RayMaterialContext,
-    prepared: Option<&Arc<PreparedZoneKernels>>,
+    prepared: Option<&PreparedZoneSource<'_>>,
 ) -> RayWavelengthCache {
     build_ray_wavelength_cache_tabled(ctx, prepared, None)
 }
 
 /// [`build_ray_wavelength_cache_prepared`] that also carries the render's optics lookup tables
 /// (`optics::tables`) in the cache. With `None` it is that function, bit for bit.
-#[expect(
-    clippy::similar_names,
-    reason = "alpha_o_ch/alpha_e_ch are the established ordinary/extraordinary absorption names"
-)]
 pub(in crate::optics::raytracer) fn build_ray_wavelength_cache_tabled(
     ctx: &RayMaterialContext,
-    prepared: Option<&Arc<PreparedZoneKernels>>,
+    prepared: Option<&PreparedZoneSource<'_>>,
     tables: Option<&Arc<OpticsTableSet>>,
 ) -> RayWavelengthCache {
     let material = ctx.material;
@@ -49,14 +45,14 @@ pub(in crate::optics::raytracer) fn build_ray_wavelength_cache_tabled(
     // `theta_c`-dependent, so it is computed fresh every bounce by
     // `per_channel_effective_extraordinary_indices` from this cached `n_o_ch` and is
     // not evaluated here at all.
-    let n_o_ch = per_channel_ordinary_indices(ctx);
+    let n_ord_ch = per_channel_ordinary_indices(ctx);
     // Per-sample constants, read by every bounce. An isotropic material never reads a slot but
     // the hero's.
-    let n_e_ch: [f32; NUM_CHANNELS] = std::array::from_fn(|k| {
+    let n_ext_ch: [f32; NUM_CHANNELS] = std::array::from_fn(|k| {
         if ctx.is_anisotropic || k == ctx.hero_idx {
-            material.extraordinary_index_at(ctx.lambdas[k], n_o_ch[k])
+            material.extraordinary_index_at(ctx.lambdas[k], n_ord_ch[k])
         } else {
-            n_o_ch[k]
+            n_ord_ch[k]
         }
     });
 
@@ -64,11 +60,11 @@ pub(in crate::optics::raytracer) fn build_ray_wavelength_cache_tabled(
     let hero_indicatrix = biaxial_ch[ctx.hero_idx];
     let is_biaxial = hero_indicatrix.is_some();
 
-    let abs_o = &material.absorption.o_ray;
-    let abs_e = &material.absorption.e_ray;
+    let abs_ord = &material.absorption.o_ray;
+    let abs_ext = &material.absorption.e_ray;
     let abs_beta = material.absorption.beta_ray.as_deref();
-    let alpha_o_ch: [f32; NUM_CHANNELS] = spectral_absorption_x8(abs_o, &ctx.lambdas);
-    let alpha_e_ch: [f32; NUM_CHANNELS] = spectral_absorption_x8(abs_e, &ctx.lambdas);
+    let alpha_ord_ch: [f32; NUM_CHANNELS] = spectral_absorption_x8(abs_ord, &ctx.lambdas);
+    let alpha_ext_ch: [f32; NUM_CHANNELS] = spectral_absorption_x8(abs_ext, &ctx.lambdas);
     let alpha_beta_ch: [Option<f32>; NUM_CHANNELS] = if is_biaxial {
         abs_beta.map_or([None; NUM_CHANNELS], |bands| {
             spectral_absorption_x8(bands, &ctx.lambdas).map(Some)
@@ -77,8 +73,8 @@ pub(in crate::optics::raytracer) fn build_ray_wavelength_cache_tabled(
         [None; NUM_CHANNELS]
     };
     let tensor_ch = channel_tensor_array(
-        &alpha_o_ch,
-        &alpha_e_ch,
+        &alpha_ord_ch,
+        &alpha_ext_ch,
         &alpha_beta_ch,
         ctx.c_axis,
         material.alpha_axis,
@@ -87,8 +83,8 @@ pub(in crate::optics::raytracer) fn build_ray_wavelength_cache_tabled(
     let colorless = tensor_ch.iter().all(|tensor| tensor.alpha == Vec3::ZERO);
 
     RayWavelengthCache {
-        n_o_ch,
-        n_e_ch,
+        n_o_ch: n_ord_ch,
+        n_e_ch: n_ext_ch,
         colorless,
         hero_indicatrix,
         biaxial_ch,
@@ -114,8 +110,8 @@ fn biaxial_indicatrices(
 /// frame, every other the uniaxial one. Each frame is built once and given each channel's
 /// coefficients.
 fn channel_tensor_array(
-    alpha_o: &[f32; NUM_CHANNELS],
-    alpha_e: &[f32; NUM_CHANNELS],
+    alpha_ord: &[f32; NUM_CHANNELS],
+    alpha_ext: &[f32; NUM_CHANNELS],
     alpha_beta: &[Option<f32>; NUM_CHANNELS],
     c_axis: Vec3,
     alpha_axis: Option<Vec3>,
@@ -126,8 +122,8 @@ fn channel_tensor_array(
         .any(Option::is_some)
         .then(|| AbsorptionTensor3::biaxial_oriented(0.0, 0.0, 0.0, c_axis, alpha_axis));
     std::array::from_fn(|k| match (alpha_beta[k], biaxial_frame) {
-        (Some(beta), Some(frame)) => frame.with_alpha(Vec3::new(alpha_o[k], beta, alpha_e[k])),
-        _ => uniaxial_frame.with_alpha(Vec3::new(alpha_o[k], alpha_o[k], alpha_e[k])),
+        (Some(beta), Some(frame)) => frame.with_alpha(Vec3::new(alpha_ord[k], beta, alpha_ext[k])),
+        _ => uniaxial_frame.with_alpha(Vec3::new(alpha_ord[k], alpha_ord[k], alpha_ext[k])),
     })
 }
 

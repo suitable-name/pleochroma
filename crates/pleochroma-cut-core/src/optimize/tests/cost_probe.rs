@@ -108,7 +108,7 @@ fn cost_probe_large_real_meet_derived_design() {
     let Some(text) = test_designs::asc(TestDesign::CrackOttoStep) else {
         return;
     };
-    let design = design_with_real_meet_structure(&text);
+    let design = design_with_real_meet_structure("CrackOtto-Step", &text);
     assert_eq!(
         design.tiers.len(),
         103,

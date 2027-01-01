@@ -60,6 +60,10 @@ pub(crate) const FLUORESCENCE_EMITTER_STREAM: u32 = 0xA54F_F53A;
 pub(crate) const FLUORESCENCE_EXCITATION_STREAM: u32 = 0x510E_527F;
 pub(crate) const FLUORESCENCE_DIR_U_STREAM: u32 = 0x9B05_688C;
 pub(crate) const FLUORESCENCE_DIR_V_STREAM: u32 = 0x1F83_D9AB;
+/// The eigenmode of the path beyond a fluorescence vertex in a birefringent stone: the emitted
+/// light is unpolarized, so each of the two modes of the new wave normal is drawn with
+/// probability one half.
+pub(crate) const FLUORESCENCE_MODE_STREAM: u32 = 0x5BE0_CD19;
 
 /// Fast integer hash for high-quality spatial/temporal PRNG
 #[must_use]
@@ -92,12 +96,39 @@ pub const PIXEL_JITTER_Y_ROTATION_STREAM: u32 = 0x63D8_1B23;
 /// Salt for the per-pixel hero-wavelength rotation.
 pub const HERO_WAVELENGTH_ROTATION_STREAM: u32 = 0x1B87_3593;
 
+/// The largest `f32` below `1.0` (`1 - 2^-24`), the top of every `[0, 1)` draw.
+pub const LARGEST_BELOW_ONE: f32 = f32::from_bits(0x3F7F_FFFF);
+
+/// `x` with a value of `1.0` or more pulled down to [`LARGEST_BELOW_ONE`].
+///
+/// A fraction of `2^32` rounds up to exactly `1.0` in `f32` for the 128 largest `u32` values, so
+/// the half-open `[0, 1)` of a draw needs this clamp. Every other value passes through unchanged,
+/// bit for bit. The WGSL twin is `below_one` in the shader prelude.
+#[must_use]
+#[inline]
+pub const fn below_one(x: f32) -> f32 {
+    if x < LARGEST_BELOW_ONE {
+        x
+    } else {
+        LARGEST_BELOW_ONE
+    }
+}
+
+/// The one `u32` to `[0, 1)` conversion of every random draw.
+///
+/// Computes `h / (2^32 - 1)` in `f32`, clamped by [`below_one`]. Equal to the plain quotient except for the 128 largest `h`, which would round
+/// to exactly `1.0` and now give [`LARGEST_BELOW_ONE`]. The WGSL twin is `unit_from_u32`.
+#[must_use]
+#[inline]
+pub const fn unit_from_u32(h: u32) -> f32 {
+    below_one((h as f32) / 4_294_967_295.0)
+}
+
 /// Base-2 van der Corput radical-inverse sequence: `n` with its bits reversed,
-/// reinterpreted as a fraction of `2^32` in `[0, 1]`.
+/// reinterpreted as a fraction of `2^32` in `[0, 1)`.
 ///
 /// The fraction is below 1 exactly, but the `f32` conversion rounds the 128 largest bit
-/// patterns up to exactly `1.0`. A consumer that needs `[0, 1)` wraps the value, as
-/// [`cranley_patterson_rotate`] does.
+/// patterns up to exactly `1.0`; [`below_one`] pulls those down to [`LARGEST_BELOW_ONE`].
 ///
 /// Used for pixel-jitter-X (the fast bit-reversal path; see [`radical_inverse_base`]
 /// for bases 3 and 5).
@@ -111,13 +142,13 @@ pub const HERO_WAVELENGTH_ROTATION_STREAM: u32 = 0x1B87_3593;
 #[inline]
 pub fn low_discrepancy_base2(n: u32) -> f32 {
     // `2^32`, not `2^32 - 1`: canonical van der Corput normalization (`bits / b^digits`).
-    (n.reverse_bits() as f32) / 4_294_967_296.0
+    below_one((n.reverse_bits() as f32) / 4_294_967_296.0)
 }
 
 /// Radical-inverse (van der Corput) sequence in an arbitrary prime `base`.
 ///
 /// Writes `n` in base `base`, reflects its digits around the "radix point", giving a fraction in
-/// `[0, 1]` (a large `n` can round the `f32` sum up to `1.0`; see [`low_discrepancy_base2`]).
+/// `[0, 1)` (a large `n` can round the `f32` sum up to `1.0`; [`below_one`] pulls that down).
 ///
 /// `base = 2` is handled faster by [`low_discrepancy_base2`]; this general
 /// loop is for `base = 3` (pixel-jitter-Y) and `base = 5` (hero wavelength). A `base`
@@ -129,7 +160,6 @@ pub fn low_discrepancy_base2(n: u32) -> f32 {
 #[must_use]
 #[inline]
 pub fn radical_inverse_base(n: u32, base: u32) -> f32 {
-    debug_assert!(base >= 2, "a radical inverse needs a base of at least 2");
     if base < 2 {
         return 0.0;
     }
@@ -142,7 +172,7 @@ pub fn radical_inverse_base(n: u32, base: u32) -> f32 {
         inv_base /= base as f32;
         remaining /= base;
     }
-    val
+    below_one(val)
 }
 
 /// Cranley-Patterson rotation: shifts a `[0, 1)` low-discrepancy sample `x` by `offset`
@@ -235,16 +265,26 @@ pub(crate) const fn discrete_draw(rng_seed: u32, bounce: u32, stream: u32) -> u3
     hash_u32(rng_seed ^ hash_u32(bounce ^ stream))
 }
 
-/// The unit random of a polished-path stream at `bounce`: [`discrete_draw`] over `4_294_967_295`.
+/// The unit random of a polished-path stream at `bounce`: [`unit_from_u32`] of [`discrete_draw`].
 ///
-/// The result lies in `[0, 1]`, not `[0, 1)`: the `u32` to `f32` conversion rounds the largest
-/// hashes up to `2^32`, so the quotient can be exactly `1.0`. A caller that needs the half-open
-/// interval clamps the value itself. Every polished-path site draws its unit random through this
-/// one function, so the arithmetic cannot drift between them.
+/// The result lies in `[0, 1)`, never exactly `1.0`. Every polished-path site draws its
+/// unit random through this one function, so the arithmetic cannot drift between them.
 #[must_use]
 #[inline]
 pub(crate) const fn unit_draw(rng_seed: u32, bounce: u32, stream: u32) -> f32 {
-    (discrete_draw(rng_seed, bounce, stream) as f32) / 4_294_967_295.0
+    unit_from_u32(discrete_draw(rng_seed, bounce, stream))
+}
+
+/// Whether an anisotropic entry draw selects the extraordinary mode: extraordinary with
+/// probability `1 - p_o`, ordinary with probability `p_o`.
+///
+/// `split_rand` lies in `[0, 1)` (see [`unit_draw`]), so a share of `0` always selects the
+/// extraordinary mode and a share of `1` never does.
+#[must_use]
+#[inline]
+#[cfg(test)]
+pub(crate) fn split_selects_extraordinary(split_rand: f32, p_o: f32) -> bool {
+    split_rand < (1.0 - p_o)
 }
 
 /// Adds one traced sample's XYZ radiance into a pixel's running sum under the ONE
@@ -557,6 +597,21 @@ mod rng_decorrelation_tests {
         );
     }
 
+    /// A base below 2 has no digits to reflect; the public function returns `0.0` for
+    /// base 0 (which would divide by zero) and base 1 (which would never terminate), in debug
+    /// and release alike, and still gives the hand-computed values for the production bases.
+    #[test]
+    fn radical_inverse_of_a_base_below_two_is_zero_and_never_hangs() {
+        for n in [0u32, 1, 2, 7, u32::MAX] {
+            assert_eq!(radical_inverse_base(n, 0).to_bits(), 0.0f32.to_bits());
+            assert_eq!(radical_inverse_base(n, 1).to_bits(), 0.0f32.to_bits());
+        }
+        // 5 = 12 in base 3 -> 2/3 + 1/9 reflected: digits 2, 1 -> 2/3 + 1/9.
+        assert!((radical_inverse_base(5, 3) - (2.0 / 3.0 + 1.0 / 9.0)).abs() < 1e-6);
+        // 7 = 12 in base 5 -> 2/5 + 1/25.
+        assert!((radical_inverse_base(7, 5) - (2.0 / 5.0 + 1.0 / 25.0)).abs() < 1e-6);
+    }
+
     /// `discrete_draw` is the salted hash `hash_u32(seed ^ hash_u32(bounce ^ stream))`, bit for
     /// bit, on the four polished-path streams and on every other stream.
     #[test]
@@ -574,6 +629,7 @@ mod rng_decorrelation_tests {
             NEE_ENV_DIR_U_STREAM,
             FROSTED_NEE_ENV_DIR_V_STREAM,
             FLUORESCENCE_DIR_U_STREAM,
+            FLUORESCENCE_MODE_STREAM,
         ];
         for seed in [0u32, 1, 0xFFFF_FFFF, 123_456_789] {
             for bounce in 0..40u32 {
@@ -586,5 +642,93 @@ mod rng_decorrelation_tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod unit_draw_range_tests {
+    use super::*;
+
+    /// The plain divisor the tests compare `unit_from_u32` against: the one place outside the
+    /// helper that names the quotient, kept as a constant so the source scan in
+    /// `hash_quotients_scan_tests.rs` finds no `/ 4_294_967_295.0` in a draw.
+    const PLAIN_DIVISOR: f32 = 4_294_967_295.0;
+
+    /// No `u32` converts to exactly `1.0`. The plain quotient does for the 128 largest
+    /// values (`u32::MAX as f32` is `2^32`); `unit_from_u32` gives `LARGEST_BELOW_ONE` there and
+    /// the plain quotient bit for bit everywhere else.
+    #[test]
+    fn unit_from_u32_is_below_one_and_equals_the_quotient_elsewhere() {
+        assert_eq!((u32::MAX as f32) / PLAIN_DIVISOR, 1.0, "test premise");
+        for h in (u32::MAX - 300)..=u32::MAX {
+            let got = unit_from_u32(h);
+            assert!(got < 1.0, "{h:#x} gave {got}");
+            let plain = (h as f32) / PLAIN_DIVISOR;
+            if plain < 1.0 {
+                assert_eq!(got.to_bits(), plain.to_bits(), "{h:#x}");
+            } else {
+                assert_eq!(got.to_bits(), LARGEST_BELOW_ONE.to_bits(), "{h:#x}");
+            }
+        }
+        for h in [0u32, 1, 0x1234_5678, 0x8000_0000, 0xFFFF_FF00] {
+            let plain = (h as f32) / PLAIN_DIVISOR;
+            assert_eq!(unit_from_u32(h).to_bits(), plain.to_bits(), "{h:#x}");
+        }
+        assert_eq!(LARGEST_BELOW_ONE, 1.0 - f32::EPSILON / 2.0);
+    }
+
+    /// The bit-reversal radical inverse keeps its documented `[0, 1)` for the 128 bit
+    /// patterns whose `f32` conversion rounds up to `1.0`, and so does the general loop.
+    #[test]
+    fn radical_inverses_stay_below_one_for_the_top_bit_patterns() {
+        // The 128 largest fractions `0xFFFF_FF80..=0xFFFF_FFFF` are the bit reversal of `n`.
+        for fraction in 0xFFFF_FF80_u32..=u32::MAX {
+            let n = fraction.reverse_bits();
+            assert_eq!((fraction as f32) / 4_294_967_296.0, 1.0, "test premise");
+            let v = low_discrepancy_base2(n);
+            assert!(v < 1.0, "{n:#x} gave {v}");
+        }
+        assert!(low_discrepancy_base2(u32::MAX) < 1.0);
+        for n in [u32::MAX, u32::MAX - 1, 0x00FF_FFFF] {
+            assert!(radical_inverse_base(n, 3) < 1.0);
+            assert!(radical_inverse_base(n, 5) < 1.0);
+        }
+    }
+
+    /// CPU/WGSL twin: every shader converts a hash through the one `unit_from_u32`
+    /// helper (`self_determinism.wgsl` included). No shader keeps its own
+    /// `f32(hash) / 4294967295.0` quotient; the only quotients left are the helper bodies.
+    #[test]
+    fn no_shader_divides_a_hash_by_u32_max_outside_the_helper() {
+        fn walk(dir: &std::path::Path, hits: &mut Vec<String>) {
+            for entry in std::fs::read_dir(dir).expect("shader directory") {
+                let path = entry.expect("directory entry").path();
+                if path.is_dir() {
+                    walk(&path, hits);
+                } else if path.extension().is_some_and(|e| e == "wgsl") {
+                    let text = std::fs::read_to_string(&path).expect("shader source");
+                    for (i, line) in text.lines().enumerate() {
+                        if line.replace(' ', "").contains("/4294967295.0")
+                            && !line.contains("let q = f32(h)")
+                            && !line.contains("return below_one(f32(h)")
+                        {
+                            hits.push(format!("{}:{}", path.display(), i + 1));
+                        }
+                    }
+                }
+            }
+        }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/renderer/shaders");
+        let mut hits = Vec::new();
+        walk(&root, &mut hits);
+        assert!(hits.is_empty(), "raw hash quotients left: {hits:?}");
+        let prelude =
+            std::fs::read_to_string(root.join("transport_physics/01_prelude_polarization.wgsl"))
+                .expect("prelude");
+        assert!(prelude.contains("fn unit_from_u32(h: u32) -> f32"));
+        assert!(prelude.contains("const LARGEST_BELOW_ONE: f32 = 0.99999994;"));
+        let probe = std::fs::read_to_string(root.join("self_determinism.wgsl")).expect("probe");
+        assert!(probe.contains("fn unit_from_u32(h: u32) -> f32"));
+        assert!(probe.contains("unit_from_u32(hash_u32(seed))"));
     }
 }

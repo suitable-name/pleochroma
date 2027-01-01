@@ -13,18 +13,24 @@
 //!   [`DRAG_INTERVAL`] through `EditorSession::{set_tier_angle, pin_tier_mast,
 //!   rotate_tier_indices}`; the live raster follows from the new generation, and the
 //!   tiers whose solved mast moved because of the drag are outlined;
-//! - the release flushes the newest value and asks for the after-edit path; a cancel
-//!   undoes the gesture's one step.
+//! - the release flushes the newest value and asks for the after-edit path; a gesture
+//!   that came back to its start is reverted without a toast; a cancel undoes the
+//!   gesture's one step;
+//! - a design that changed under the gesture (`DesignChange::Replaced` or
+//!   `DesignChange::Edited`) stops it.
 //!
 //! On a provisional Slice tier the same drag edits the Slice tool's design clone, with
-//! no history and no after-edit path.
+//! no history and no after-edit path. The rules of the gesture are
+//! `pleochroma_editor::manipulate`'s, shared with the desktop and the web app.
 
 use std::{collections::BTreeSet, time::Duration};
 
+use pleochroma::geometry::meet_solver::SolvedTier;
 use pleochroma_editor::manipulate::{
-    ActiveDrag, DragValue, GestureInputs, HandleKind, SnapMode, drag_value,
-    gesture::{apply_step, drain_value},
-    target::masts_aligned,
+    ActiveDrag, DesignChange, DragValue, GestureAnchor, GestureEnd, GestureInputs, GestureUndo,
+    HandleKind, SnapMode, TOUCH_DEAD_ZONE_PX, cancel_gesture_edit,
+    gesture::apply_step,
+    target::masts_of_generation,
     text,
 };
 use pleochroma_solid::preview::view::facets_of_tiers;
@@ -35,6 +41,13 @@ use super::{Env, HANDLE_GRAB_RADIUS_DP, Outcome, ViewportState};
 pub const DRAG_INTERVAL: Duration = Duration::from_millis(16);
 
 impl ViewportState {
+    /// The committed masts and the generation they were solved for.
+    pub(super) fn committed_solve(&self) -> Option<(u64, &[SolvedTier])> {
+        self.committed_masts
+            .as_ref()
+            .map(|(generation, masts)| (*generation, masts.as_slice()))
+    }
+
     /// The handle under the view position `(x, y)`, if handles are on show.
     #[must_use]
     pub fn hit_handle(&self, x: f32, y: f32, selected_tier: Option<usize>) -> Option<HandleKind> {
@@ -70,11 +83,15 @@ impl ViewportState {
         if kind == HandleKind::Index && target.frame.is_indexless() {
             return Outcome::default();
         }
+        // The phone is touched: the gesture starts moving after a finger's travel.
+        let dead_zone_px = self.image_fit().map_or(TOUCH_DEAD_ZONE_PX, |fit| {
+            fit.length_to_image(TOUCH_DEAD_ZONE_PX)
+        });
         let inputs = if target.provisional {
             self.slice
                 .session
                 .as_ref()
-                .and_then(pleochroma_editor::manipulate::ProvisionalSlice::gesture_inputs)
+                .and_then(|session| session.gesture_inputs(self.design_epoch, dead_zone_px))
         } else {
             let tier_count = env.session.design.tiers.len();
             let Some(start_angle_deg) = env
@@ -87,15 +104,16 @@ impl ViewportState {
                 return Outcome::default();
             };
             // The gesture must not be absorbed by (or leak into) a neighbouring edit.
-            env.session.history.end_coalesce_run();
-            let masts = self
-                .committed_masts
-                .clone()
-                .filter(|masts| masts_aligned(tier_count, masts.len()));
+            env.session.end_coalesce_run();
+            let anchor = GestureAnchor::new(self.design_epoch, env.session.current_generation());
+            let masts = masts_of_generation(self.committed_solve(), tier_count, anchor.generation)
+                .map(<[_]>::to_vec);
             Some(GestureInputs {
                 start_angle_deg,
                 masts,
+                anchor,
                 restore: None,
+                dead_zone_px,
             })
         };
         let Some(inputs) = inputs else {
@@ -126,8 +144,7 @@ impl ViewportState {
         let Some(drag) = self.drag.as_mut() else {
             return Outcome::default();
         };
-        let value = drag_value(&drag.start, point, snap);
-        drag.requested = Some(value);
+        drag.request(point, snap);
         if env.now.saturating_sub(self.drag_applied_at) < DRAG_INTERVAL {
             return Outcome::default();
         }
@@ -136,39 +153,61 @@ impl ViewportState {
     }
 
     /// Applies the newest requested value to the design (or the provisional tier) when
-    /// it differs from the last one, then refreshes the live feedback.
+    /// it differs from the last one, then refreshes the live feedback. A design that
+    /// changed under the gesture stops it instead.
     pub fn apply_drag(&mut self, env: &mut Env<'_>) -> Outcome {
         let Some(mut drag) = self.drag.take() else {
             return Outcome::default();
         };
+        if let Some(change) = drag.change(self.design_epoch, env.session.current_generation()) {
+            return self.stop_moved_drag(&drag, change, env);
+        }
         let mut out = Outcome::redraw();
         if let Some(value) = drag.requested {
             if drag.provisional {
                 let applied = self.slice.session.as_mut().is_some_and(|session| {
-                    drain_value(&mut drag.progress, value, |step| session.apply_step(step))
+                    drag.drain(value, |step| Ok(session.apply_step(step)))
                 });
                 if applied {
                     self.touch();
                 }
             } else {
                 let (tier, now) = (drag.tier, drag.gesture_now);
-                let mut failure: Option<String> = None;
-                let applied = drain_value(&mut drag.progress, value, |step| {
-                    match apply_step(env.session, tier, step, now) {
-                        Ok(edit) => edit,
-                        Err(error) => {
-                            failure = Some(error.to_string());
-                            None
-                        }
-                    }
+                // A refusal shows in the hint line and is told once, at the release.
+                out.live_edit = drag.drain(value, |step| {
+                    apply_step(env.session, tier, step, now).map_err(|error| error.to_string())
                 });
-                out.live_edit = applied;
-                out.toast = failure;
             }
         }
         self.drag_feedback(&mut drag);
         self.drag = Some(drag);
         out
+    }
+
+    /// Ends a gesture whose design changed underneath it: it is not put back, and the
+    /// cutter is told.
+    fn stop_moved_drag(
+        &mut self,
+        drag: &ActiveDrag,
+        change: DesignChange,
+        env: &mut Env<'_>,
+    ) -> Outcome {
+        if !drag.provisional {
+            env.session.end_coalesce_run();
+        }
+        self.clear_drag_feedback(drag);
+        let mut out = Outcome::redraw();
+        out.toast = Some(change.stopped_toast().to_owned());
+        out
+    }
+
+    /// Clears what a gesture that is over showed: the outline and the hint.
+    fn clear_drag_feedback(&mut self, drag: &ActiveDrag) {
+        if !drag.outlined.is_empty() {
+            self.moved_facets.clear();
+        }
+        self.hint.clear();
+        self.touch();
     }
 
     /// The hint line and the outline of the tiers that follow the drag.
@@ -178,17 +217,18 @@ impl ViewportState {
             return;
         }
         let now = self
-            .committed_masts
-            .as_deref()
+            .committed_solve()
+            .map(|(_, masts)| masts)
             .filter(|masts| masts.len() == drag.start_masts.len());
         let (hint, moved) = drag.live_feedback(now);
         self.hint = hint;
         if moved != drag.outlined {
             let tiers: BTreeSet<usize> = moved.iter().copied().collect();
-            self.moved_facets = self
-                .frame
-                .as_ref()
-                .map_or_else(Vec::new, |frame| facets_of_tiers(&frame.facet_tier, &tiers));
+            // The drag moves flat tiers; the masts are aligned with the design's tiers.
+            let flat_tiers = drag.start_masts.len();
+            self.moved_facets = self.frame.as_ref().map_or_else(Vec::new, |frame| {
+                facets_of_tiers(&frame.tables, flat_tiers, &tiers)
+            });
             drag.outlined = moved;
             self.touch();
         }
@@ -203,28 +243,42 @@ impl ViewportState {
     }
 
     /// The release: flushes the newest value, keeps the gesture as one undo step and
-    /// says what it did.
+    /// says what it did. A gesture that came back to its start is reverted without a
+    /// toast.
     pub(super) fn handle_end(&mut self, env: &mut Env<'_>) -> Outcome {
         if self.drag.is_none() {
             return Outcome::default();
         }
         let mut out = self.apply_drag(env);
+        // Gone when the flush found the design changed and stopped the gesture.
         let Some(drag) = self.drag.take() else {
             return out;
         };
-        if !drag.provisional {
-            env.session.history.end_coalesce_run();
-        }
-        if !drag.outlined.is_empty() {
-            self.moved_facets.clear();
-        }
-        self.hint.clear();
-        self.touch();
-        out.toast = out.toast.or_else(|| drag.done_toast());
-        out.edited = drag.progress.applied_any && !drag.provisional;
-        out.refresh = out.edited;
+        self.clear_drag_feedback(&drag);
         out.live_edit = false;
         out.redraw = true;
+        // One message per outcome: a release on a refused value tells the reason.
+        let refusal = drag.refusal_to_tell(false).map(str::to_owned);
+        match drag.finish(env.session, self.design_epoch) {
+            Ok(GestureEnd::Kept { toast }) => {
+                out.toast = refusal.or(Some(toast));
+                out.edited = true;
+            }
+            // The design is back: the picture and the table follow, as after an undo.
+            Ok(GestureEnd::Reverted) => {
+                out.toast = refusal;
+                out.edited = true;
+            }
+            Ok(GestureEnd::DesignMoved(change)) => {
+                out.toast = Some(change.stopped_toast().to_owned());
+            }
+            Ok(GestureEnd::Unchanged) => out.toast = refusal,
+            Err(error) => {
+                out.toast = Some(text::drag_cancel_failed_toast(&error.to_string()));
+                out.edited = true;
+            }
+        }
+        out.refresh = out.edited;
         out
     }
 
@@ -243,30 +297,19 @@ impl ViewportState {
                 self.touch();
             }
         } else {
-            env.session.history.end_coalesce_run();
-            if drag.progress.applied_any {
-                if Some(env.session.current_generation()) == drag.progress.applied_generation {
-                    match env.session.undo() {
-                        Ok(Some(_)) => {
-                            out.edited = true;
-                            out.refresh = true;
-                            out.toast = Some(text::DRAG_CANCELLED_TOAST.to_owned());
-                        }
-                        Ok(None) => {}
-                        Err(error) => {
-                            out.toast = Some(text::drag_cancel_failed_toast(&error.to_string()));
-                        }
-                    }
-                } else {
-                    out.toast = Some(text::DRAG_CANCEL_SKIPPED_TOAST.to_owned());
-                }
+            let outcome = cancel_gesture_edit(
+                env.session,
+                drag.anchor,
+                drag.progress.applied_generation,
+                self.design_epoch,
+            );
+            if outcome == GestureUndo::Restored {
+                out.edited = true;
+                out.refresh = true;
             }
+            out.toast = outcome.toast();
         }
-        if !drag.outlined.is_empty() {
-            self.moved_facets.clear();
-        }
-        self.hint.clear();
-        self.touch();
+        self.clear_drag_feedback(&drag);
         out
     }
 

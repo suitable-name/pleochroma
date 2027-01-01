@@ -1,18 +1,18 @@
-//! M3, table size (blueprint 3.5): a smaller or a larger table that stays on a real corner.
+//! M3, table size: a smaller or a larger table that stays on a real corner.
 //!
 //! Three ways, tried in this order for each target width. `TurnCrown` turns one crown tier about its
 //! girdle hinge (`mast_through`) and searches its angle until the table has the target width: the
-//! pinned tiers cut after it first become picked meets (H2), so they follow the turn. `Repick` cuts
-//! the table to another corner of the crown (H1) whose table is nearest the target. `SetSize` is the
-//! blueprint's one exception to "no free depths": the table is pinned (`ScaleReference`) at the depth
+//! pinned tiers cut after it first become picked meets, so they follow the turn. `Repick` cuts
+//! the table to another corner of the crown whose table is nearest the target. `SetSize` is the
+//! one exception to "no free depths": the table is pinned (`ScaleReference`) at the depth
 //! that gives the width, which the gate reports as `table_set_by_size` when the stone has no crown
 //! vertex a table could meet, and as a floating table otherwise.
 
 use super::{Applicability, BuildRefusal, Move, Seed, SeedLimits};
 use crate::{
     design::{
-        CutMeet, Design, PickCorner, TierHinge, TierRef, is_girdle_angle, mast_through,
-        tier_plane_ranges,
+        AlignedMasts, CutMeet, Design, PickCorner, TierHinge, TierRef, is_girdle_angle,
+        mast_through, tier_plane_ranges_aligned,
     },
     edit::Edit,
     explore::{
@@ -70,7 +70,7 @@ const SAME_MAST: f64 = 1e-6;
 /// The smallest mast a hinge may give; a hinge behind the plane (or on the axis) gives less.
 const MIN_MAST: f64 = 1e-9;
 
-/// The weaknesses M3 is tried for (blueprint 3.6): viewer's reflection, contrast, fire, depth.
+/// The weaknesses M3 is tried for: viewer's reflection, contrast, fire, depth.
 const ADDRESSED: [WeaknessKind; 4] = [
     WeaknessKind::ViewerReflection,
     WeaknessKind::LowContrast,
@@ -89,7 +89,7 @@ pub enum TableMethod {
     TurnCrown,
     /// Cut the table to another corner of the crown.
     Repick,
-    /// Pin the table to the depth that gives the width: "Table set by size" (blueprint 3.5, 5.6).
+    /// Pin the table to the depth that gives the width: "Table set by size".
     SetSize,
 }
 
@@ -171,7 +171,8 @@ fn solve_design(design: &Design) -> Result<Vec<SolvedTier>, BuildRefusal> {
 fn table_width_pct(design: &Design) -> Option<f64> {
     let solved = solve_design(design).ok()?;
     let reading = read_stone(design, &solved)?;
-    let ranges = tier_plane_ranges(design, &solved);
+    let masts = AlignedMasts::new(design, &solved)?;
+    let ranges = tier_plane_ranges_aligned(design, &masts);
     measure_shape(design, &reading, &ranges, None).table_width_pct
 }
 
@@ -283,7 +284,7 @@ fn turn_candidates(base: &BaseAnalysis, table: usize) -> Vec<usize> {
     tiers
 }
 
-/// H2: the base with every pinned tier cut after `turned` adopted as a picked meet where it can be,
+/// The base with every pinned tier cut after `turned` adopted as a picked meet where it can be,
 /// and the positions that were adopted, ascending. `None` when an adoption does not apply.
 fn adopt_dependants(base: &BaseAnalysis, turned: usize) -> Option<(Design, Vec<usize>)> {
     let order = flat_order(base);

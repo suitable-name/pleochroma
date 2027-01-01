@@ -2,62 +2,56 @@
 //! it is closed so its results and model survive, and destroyed together with the main
 //! window.
 
+use self::fit::fit_on_first_show;
 use super::{
     axis,
     counts::{is_remote, refresh_counts, refresh_counts_if_filter_changed, sync_remote_message},
-    cut_faces::{corner_names, edge_names, options_model},
     editing, editor_link,
     exclusions::{self, ExclusionWorker},
     format::to_i32,
-    inputs::{built_in_choices, material_choices},
+    inputs::material_choices,
     legend, library_link, run, saved,
-    session::{DEFAULT_MATERIAL, MaterialChoice, Session},
+    session::Session,
+    settle,
     shape_worker::ShapeWorker,
     steps, view,
 };
 use crate::{
-    MainWindow, RoughPlanModel, RoughPlannerWindow,
+    MainWindow, RoughPlanModel, RoughPlanResult, RoughPlannerWindow, RoughStoneRow,
     bridge::library::source::LibrarySource,
-    gui::{show_toast, tutorial_events::raise},
+    gui::{
+        long_jobs::JobTicket,
+        messages::{self, MessageKind},
+        show_toast,
+        tutorial_events::raise,
+        window_close::Risk,
+        window_front,
+    },
 };
-use pleochroma_editor::guide::viewing_events::ROUGH_PLANNER_OPENED;
+use pleochroma_cut_core::crystal_axis::ColorPresetMemo;
+use pleochroma_editor::{
+    guide::viewing_events::ROUGH_PLANNER_OPENED,
+    rough_planner::{
+        cut_faces::{corner_names, edge_names},
+        inputs::{DEFAULT_MATERIAL, MaterialChoice, built_in_choices},
+    },
+};
 use pleochroma_vault::db::sqlite::Database;
-use slint::{
-    CloseRequestResponse, ComponentHandle, ModelRc, SharedString, Timer, TimerMode, VecModel, Weak,
-    winit_030::WinitWindowAccessor,
-};
+use slint::{CloseRequestResponse, ComponentHandle, ModelRc, SharedString, VecModel, Weak};
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
     sync::{Arc, Mutex, atomic::Ordering},
-    time::Duration,
 };
 use tracing::warn;
 
-/// How often the library filter is compared with the one the design counts were asked
-/// for, while the window is open.
-const FILTER_POLL: Duration = Duration::from_secs(1);
-
-/// The share of the monitor's width the window may take when it is first shown.
-const MAX_WIDTH_FRACTION: f32 = 0.94;
-
-/// The share of the monitor's height the window may take when it is first shown. Lower
-/// than the width's because the task bar and the title bar take height, and `winit` has
-/// no cross-platform work-area query.
-const MAX_HEIGHT_FRACTION: f32 = 0.88;
-
-/// How often the open window refreshes its step lines and legend.
-const TICK: Duration = Duration::from_millis(250);
+mod fit;
 
 /// Everything the planner window's callbacks reach on the UI thread.
 pub(super) struct Host {
     /// The window itself.
     pub(super) window: RoughPlannerWindow,
-    /// Notices a change of the library filter while the window is open and asks for fresh
-    /// design counts (they are a display hint; a plan resolves its candidates itself).
-    filter_watch: Timer,
-    /// Keeps the step lines and the legend's pick up to date while the window is open.
-    size_watch: Timer,
+    pub(super) owner: Arc<()>,
     /// Whether the window was fitted to its monitor, which happens once, on the first show.
     size_fitted: Cell<bool>,
     /// The main window (library links and the filter snapshot need it).
@@ -72,18 +66,37 @@ pub(super) struct Host {
     pub(super) shape: ShapeWorker,
     /// The reads and writes of the designs excluded from the planner, off the UI thread.
     pub(super) exclusions: ExclusionWorker,
+    /// The stone rows of the selected result, updated in place: a refresh must not replace the
+    /// model while the cutter is typing a Reason in one of its rows.
+    pub(super) stone_rows: Rc<VecModel<RoughStoneRow>>,
+    /// The result rows, updated in place for the same reason: replacing the model would rebuild
+    /// every result card and drop the focus and draft of the stone Reason field.
+    pub(super) result_rows: Rc<VecModel<RoughPlanResult>>,
+    /// The color-named presets the rule editor and the stone rows share.
+    pub(super) color_presets: ColorPresetMemo,
+    /// The running plan in the main window's list of long jobs.
+    pub(super) plan_ticket: RefCell<Option<JobTicket>>,
 }
 
-thread_local! {
+crate::gui::window_local::window_local! {
     /// The one planner window of the app session, once it was opened.
-    static PLANNER: RefCell<Option<Rc<Host>>> = const { RefCell::new(None) };
+    static PLANNER: Option<Rc<Host>>, holds: Option::is_some;
+}
+
+/// Deliver an asynchronous result only to the host that started the work.
+pub(super) fn on_owner(owner: &Arc<()>, finish: impl FnOnce(&Rc<Host>)) {
+    on_host(|host| {
+        if Arc::ptr_eq(owner, &host.owner) {
+            finish(host);
+        }
+    });
 }
 
 /// Runs `f` with the planner host, or returns `None` when the window does not exist
 /// (never opened, or already closed with the main window). The host is cloned out first,
 /// so `f` may call `with_host` again.
 pub(super) fn with_host<R>(f: impl FnOnce(&Rc<Host>) -> R) -> Option<R> {
-    let host = PLANNER.with(|cell| cell.borrow().clone())?;
+    let host = PLANNER.with(Clone::clone)?;
     Some(f(&host))
 }
 
@@ -109,6 +122,26 @@ pub(super) fn on_idle_host(f: impl FnOnce(&Rc<Host>)) {
     });
 }
 
+/// Answers something the cutter pressed in the planner: in the planner while it is open,
+/// else in the window he works in now.
+pub(super) fn answer(host: &Host, text: &str, kind: MessageKind) {
+    if host.window.window().is_visible() {
+        messages::tell_in(&host.window, text, kind);
+    } else if let Some(main) = host.main.upgrade() {
+        show_toast(&main, text, kind);
+    }
+}
+
+/// The drop-down model of `names`: one `SharedString` per entry.
+fn options_model(names: Vec<String>) -> ModelRc<SharedString> {
+    ModelRc::new(VecModel::from(
+        names
+            .into_iter()
+            .map(SharedString::from)
+            .collect::<Vec<_>>(),
+    ))
+}
+
 /// The index to select in `choices`: the material called `previous` when it is still
 /// listed, else the default material, else the first.
 #[must_use]
@@ -121,7 +154,7 @@ fn selected_material_index(choices: &[MaterialChoice], previous: Option<&str>) -
 
 /// Shows `choices` as the material list, keeping the material picked before when it
 /// still exists.
-fn apply_choices(host: &Rc<Host>, choices: Vec<MaterialChoice>) {
+pub(super) fn apply_choices(host: &Rc<Host>, choices: Vec<MaterialChoice>) {
     let model = host.window.global::<RoughPlanModel>();
     let previous = usize::try_from(model.get_material_index())
         .ok()
@@ -134,34 +167,57 @@ fn apply_choices(host: &Rc<Host>, choices: Vec<MaterialChoice>) {
     model.set_materials(ModelRc::new(VecModel::from(labels)));
     model.set_material_index(to_i32(index));
     host.session.borrow_mut().choices = choices;
+    steps::refresh(host);
 }
 
-/// The catalogue's own materials arrived from the background read: the list is replaced
-/// (and the model re-evaluated for the selected material) unless nothing changed.
+/// Replaces the material list and re-evaluates the model for the selected material.
 fn merge_choices(host: &Rc<Host>, choices: Vec<MaterialChoice>) {
-    if host.session.borrow().choices == choices {
-        return;
-    }
     apply_choices(host, choices);
     editing::readout_inputs_changed(host);
+}
+
+/// The catalogue's own materials arrived from the background read: they are shown now unless
+/// nothing changed, or kept until the running plan ends.
+fn choices_arrived(host: &Rc<Host>, choices: Vec<MaterialChoice>) {
+    let running = host.window.global::<RoughPlanModel>().get_running();
+    let shown = host
+        .session
+        .borrow_mut()
+        .materials_arrived(running, choices);
+    if let Some(choices) = shown {
+        merge_choices(host, choices);
+    }
+}
+
+/// A run ended: takes in the material list that waited for it, and counts a library filter
+/// that changed during the run (no count is asked for while a plan runs).
+pub(super) fn run_over(host: &Rc<Host>) {
+    let waiting = host.session.borrow_mut().take_waiting_choices();
+    if let Some(choices) = waiting {
+        merge_choices(host, choices);
+    }
+    recount_on_filter_change(host);
 }
 
 /// Reads the catalogue materials on a thread of their own (the database lock may be held
 /// by a long search) and merges them into the list when they are in.
 fn load_catalogue_materials(host: &Rc<Host>) {
     let db = Arc::clone(&host.db);
-    let window = host.window.as_weak();
-    let spawned = std::thread::Builder::new()
-        .name("rough-materials".to_string())
-        .spawn(move || {
-            let choices = material_choices(&db);
-            let _ = window.upgrade_in_event_loop(move |_window| {
-                on_host(|host| merge_choices(host, choices));
+    let owner = host.owner.clone();
+    crate::gui::background::run_in_background(
+        "rough-materials",
+        &host.window,
+        move || material_choices(&db),
+        move |_window, answer| {
+            on_owner(&owner, |host| match answer {
+                Ok(choices) => choices_arrived(host, choices),
+                Err(lost) => saved::show_error(
+                    host,
+                    &lost.sentence("The materials of the library could not be read"),
+                ),
             });
-        });
-    if let Err(error) = spawned {
-        warn!("Rough planner: could not start the materials thread: {error}");
-    }
+        },
+    );
 }
 
 /// Fills the material list: the built-in materials at once (on the first open), then the
@@ -188,7 +244,7 @@ fn recount(host: &Rc<Host>) {
         return;
     }
     if let Some(main) = host.main.upgrade() {
-        refresh_counts(&main, &host.window, &host.db, &host.source, &host.session);
+        refresh_counts(&main, host);
     }
 }
 
@@ -202,90 +258,15 @@ pub(in crate::gui) fn refresh_links_enabled() {
     });
 }
 
-/// Timer callback: fresh counts when the library filter changed since they were asked
-/// for, while the window is showing.
-fn recount_on_filter_change(host: &Rc<Host>) {
+/// Fresh counts when the library filter changed since they were asked for, while the window
+/// is showing.
+pub(super) fn recount_on_filter_change(host: &Rc<Host>) {
     if !host.window.window().is_visible() {
         return;
     }
     if let Some(main) = host.main.upgrade() {
-        refresh_counts_if_filter_changed(
-            &main,
-            &host.window,
-            &host.db,
-            &host.source,
-            &host.session,
-        );
+        refresh_counts_if_filter_changed(&main, host);
     }
-}
-
-/// The size a window of `current` logical size is brought to on a monitor of the given
-/// logical size: capped at a share of the monitor, never enlarged. `None` when it fits
-/// already (or the monitor size is unusable).
-fn fitted_size(
-    monitor_width: f32,
-    monitor_height: f32,
-    current: slint::LogicalSize,
-) -> Option<slint::LogicalSize> {
-    if monitor_width <= 0.0 || monitor_height <= 0.0 {
-        return None;
-    }
-    let width = current.width.min(monitor_width * MAX_WIDTH_FRACTION);
-    let height = current.height.min(monitor_height * MAX_HEIGHT_FRACTION);
-    let changed = (width - current.width).abs() > 0.5 || (height - current.height).abs() > 0.5;
-    changed.then(|| slint::LogicalSize::new(width.floor(), height.floor()))
-}
-
-/// Shrinks the shown window to its monitor when its preferred size does not fit. The
-/// window may still be made smaller (down to its content's minimum) or larger by hand.
-/// Needs the window to be shown: its platform window exists from the first event-loop
-/// turn on.
-fn fit_to_monitor(window: &RoughPlannerWindow) {
-    let monitor = window
-        .window()
-        .with_winit_window(|winit_window| {
-            winit_window
-                .current_monitor()
-                .or_else(|| winit_window.primary_monitor())
-                .map(|monitor| {
-                    let physical = monitor.size();
-                    let scale = monitor.scale_factor();
-                    (
-                        f64::from(physical.width) / scale,
-                        f64::from(physical.height) / scale,
-                    )
-                })
-        })
-        .flatten();
-    let Some((monitor_width, monitor_height)) = monitor else {
-        warn!("Rough planner: could not determine the monitor size; keeping the window size.");
-        return;
-    };
-    let current = window
-        .window()
-        .size()
-        .to_logical(window.window().scale_factor());
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "f32 is the Slint logical-size precision; monitor sizes are in the normal float range"
-    )]
-    let (monitor_width, monitor_height) = (monitor_width as f32, monitor_height as f32);
-    if let Some(size) = fitted_size(monitor_width, monitor_height, current) {
-        window.window().set_size(size);
-    }
-}
-
-/// Fits the window to its monitor once, on the first show.
-fn fit_on_first_show(host: &Rc<Host>) {
-    if host.size_fitted.replace(true) {
-        return;
-    }
-    let weak = host.window.as_weak();
-    Timer::single_shot(Duration::ZERO, move || {
-        if let Some(window) = weak.upgrade() {
-            fit_to_monitor(&window);
-        }
-    });
 }
 
 /// What opening (or re-opening) the window refreshes: the library links, and, unless a
@@ -300,7 +281,7 @@ fn refresh_on_open(main: &MainWindow, host: &Rc<Host>) {
     }
     fill_materials(host);
     exclusions::reload(host);
-    refresh_counts(main, &host.window, &host.db, &host.source, &host.session);
+    refresh_counts(main, host);
     editing::readout_inputs_changed(host);
 }
 
@@ -309,6 +290,7 @@ fn create_host(
     main: &MainWindow,
     db: &Arc<Mutex<Database>>,
     source: &Arc<Mutex<LibrarySource>>,
+    color_presets: &ColorPresetMemo,
 ) -> Option<Rc<Host>> {
     let window = match RoughPlannerWindow::new() {
         Ok(window) => window,
@@ -317,31 +299,37 @@ fn create_host(
             return None;
         }
     };
+    crate::gui::keyboard_home::watch(&window);
+    crate::gui::messages::install(&window);
+    crate::gui::help::wire_help_buttons(&window, &main.as_weak());
     // Follows the high-contrast preference, from the first show on.
-    crate::gui::preferences::bind_planner_window_theme(&window);
+    crate::gui::preferences::bind_window_theme(&window);
     let host = Rc::new(Host {
         shape: ShapeWorker::new(window.as_weak()),
         exclusions: ExclusionWorker::new(window.as_weak(), Arc::clone(db)),
         window,
-        filter_watch: Timer::default(),
-        size_watch: Timer::default(),
+        owner: Arc::new(()),
         size_fitted: Cell::new(false),
         main: main.as_weak(),
         db: Arc::clone(db),
         source: Arc::clone(source),
         session: Rc::new(RefCell::new(Session::default())),
+        stone_rows: Rc::new(VecModel::default()),
+        result_rows: Rc::new(VecModel::default()),
+        color_presets: color_presets.clone(),
+        plan_ticket: RefCell::new(None),
     });
     push_links_enabled(&host);
-    // Closing hides the window; the host and the session stay.
-    host.window
-        .window()
-        .on_close_requested(|| CloseRequestResponse::HideWindow);
+    wire_kept_close(&host.window);
     let model = host.window.global::<RoughPlanModel>();
-    model.set_time_limit_secs(crate::plan_limit::stored_limit_secs().to_string().into());
+    model.set_stone_rows(ModelRc::new(Rc::clone(&host.stone_rows)));
+    model.set_results(ModelRc::new(Rc::clone(&host.result_rows)));
+    fill_stored_inputs(&host.window);
     model.set_edge_options(options_model(edge_names()));
     model.set_corner_options(options_model(corner_names()));
     editing::setup_edit_callbacks(&host);
     axis::setup(&host);
+    settle::setup(&host);
     super::colour_link::setup(&host);
     view::setup_view_callbacks(&host);
     view::wire_scan_and_view(&host);
@@ -351,25 +339,28 @@ fn create_host(
     library_link::setup_link_callbacks(&host);
     editor_link::setup_editor_link_callbacks(&host);
     exclusions::setup_callbacks(&host);
-    host.filter_watch
-        .start(TimerMode::Repeated, FILTER_POLL, || {
-            on_host(recount_on_filter_change);
-        });
-    host.size_watch
-        .start(TimerMode::Repeated, TICK, || on_host(tick));
-    PLANNER.with(|cell| *cell.borrow_mut() = Some(Rc::clone(&host)));
+    steps::wire(&host);
+    PLANNER.set(Some(Rc::clone(&host)));
     Some(host)
 }
 
-/// The window watches itself: the step lines and the legend's pick follow the session. Does
-/// nothing while the window is hidden. (The `narrow` flag follows the window's width in the
-/// window's own markup, not here.)
-fn tick(host: &Rc<Host>) {
-    if !host.window.window().is_visible() {
-        return;
-    }
-    steps::refresh(host);
-    legend::sync(host);
+/// The one input of the window that is stored; the others start with the defaults of the model.
+fn fill_stored_inputs(window: &RoughPlannerWindow) {
+    window
+        .global::<RoughPlanModel>()
+        .set_time_limit_secs(crate::plan_limit::stored_limit_secs().to_string().into());
+}
+
+/// The planner over `db` with every callback registered and its window not shown, for unit tests.
+/// Call it inside `on_ui_thread` and keep the main window: the host holds it weakly.
+#[cfg(test)]
+pub(super) fn host_for_test(db: &Arc<Mutex<Database>>) -> (MainWindow, Rc<Host>) {
+    let main = MainWindow::new().expect("the main window is built");
+    messages::install(&main);
+    let source = Arc::new(Mutex::new(LibrarySource::Local));
+    let host =
+        create_host(&main, db, &source, &ColorPresetMemo::default()).expect("the planner is built");
+    (main, host)
 }
 
 /// Opens the planner window: creates it on the first call, otherwise shows and raises
@@ -378,20 +369,29 @@ pub(in crate::gui) fn open_planner(
     main: &MainWindow,
     db: &Arc<Mutex<Database>>,
     source: &Arc<Mutex<LibrarySource>>,
+    color_presets: &ColorPresetMemo,
 ) {
-    let Some(host) = with_host(Rc::clone).or_else(|| create_host(main, db, source)) else {
-        show_toast(main, "Could not open the Rough Planner window.", "error");
+    let held = with_host(Rc::clone);
+    let Some(host) = held.or_else(|| create_host(main, db, source, color_presets)) else {
+        show_toast(
+            main,
+            "Could not open the Rough Planner window.",
+            MessageKind::Error,
+        );
         return;
     };
     refresh_on_open(main, &host);
-    if let Err(error) = host.window.show() {
+    if let Err(error) = window_front::show_in_front(&host.window) {
         warn!("Could not show the rough planner window: {error}");
-        show_toast(main, "Could not open the Rough Planner window.", "error");
+        show_toast(
+            main,
+            "Could not open the Rough Planner window.",
+            MessageKind::Error,
+        );
         return;
     }
-    host.window.window().set_minimized(false);
     fit_on_first_show(&host);
-    tick(&host);
+    steps::refresh(&host);
     // The 3D view's size: its own change notifications miss the size of the first layout.
     view::sync_view_size(&host);
     // A tutorial step may wait for the planner to open.
@@ -400,36 +400,37 @@ pub(in crate::gui) fn open_planner(
 
 /// The sentence naming the planner work that closing the application would lose, given
 /// how many results are unsaved (zero when none, or when the shown results are saved)
-/// and whether a plan is running. `None` when nothing would be lost.
-fn risk_message(unsaved_results: usize, plan_running: bool) -> Option<String> {
-    let mut parts = Vec::new();
+/// and whether a plan is running. Empty when nothing would be lost.
+fn risk_message(unsaved_results: usize, plan_running: bool) -> Vec<Risk> {
+    let mut risks = Vec::new();
     if unsaved_results > 0 {
         let noun = if unsaved_results == 1 {
-            "result"
+            "layout"
         } else {
-            "results"
+            "layouts"
         };
-        parts.push(format!(
+        risks.push(Risk::Unsaved(format!(
             "The Rough Planner has {unsaved_results} unsaved {noun}."
-        ));
+        )));
     }
     if plan_running {
-        parts.push("A rough plan is still running.".to_string());
+        risks.push(Risk::Running("A rough plan is still running.".to_owned()));
     }
-    (!parts.is_empty()).then(|| parts.join(" "))
+    risks
 }
 
-/// What closing the main window would lose in the planner: a message when the results on
-/// screen were never saved or a plan is still running, `None` when nothing is at risk or
-/// the planner window was never opened. Closing the planner window itself only hides it,
-/// so this is only asked when the whole application closes.
-pub(in crate::gui) fn planner_work_at_risk() -> Option<String> {
-    let planner = with_host(|host| {
+/// What closing the main window would lose in the planner: an entry when the results on
+/// screen were never saved, a plan is still running, the color wizard holds a fit that was not
+/// accepted or the camera rig window has unsaved changes. Empty when nothing is at risk.
+/// Closing the planner window itself only hides it, so this is only asked when the whole
+/// application closes.
+pub(in crate::gui) fn planner_work_at_risk() -> Vec<Risk> {
+    let mut risks = with_host(|host| {
         // A session that is being written to right now cannot be read; it then counts as
         // holding no results, and a running plan is still reported.
         let unsaved = host.session.try_borrow().map_or(0, |session| {
             if session.run.results_unsaved {
-                session.run.layouts.len()
+                session.run.shown.layouts.len()
             } else {
                 0
             }
@@ -437,110 +438,73 @@ pub(in crate::gui) fn planner_work_at_risk() -> Option<String> {
         let running = host.window.global::<RoughPlanModel>().get_running();
         risk_message(unsaved, running)
     })
-    .flatten();
-    // The colour wizard belongs to the planner: a fit that was not accepted is lost with it.
-    let wizard = crate::gui::rough_colour::wizard::host::work_at_risk();
-    match (planner, wizard) {
-        (Some(planner), Some(wizard)) => Some(format!("{planner} {wizard}")),
-        (planner, wizard) => planner.or(wizard),
-    }
+    .unwrap_or_default();
+    // The color wizard belongs to the planner: a fit that was not accepted is lost with it.
+    risks.extend(crate::gui::rough_colour::wizard::host::work_at_risk());
+    risks.extend(super::locate::rig_work_at_risk().map(Risk::Unsaved));
+    risks
+}
+
+/// Whether the Rough Planner's rough has a Crystal Axis: `None` until the planner was opened
+/// in this session, else whether its orientation is set.
+pub(in crate::gui) fn rough_axis_known() -> Option<bool> {
+    with_host(|host| {
+        host.session
+            .try_borrow()
+            .ok()
+            .map(|session| session.history.model.orientation.is_some())
+    })
+    .flatten()
+}
+
+/// Settles typed fields before a kept close. Refused text stays marked for the next open.
+fn settle_before_hide() {
+    on_host(|host| {
+        let _ = settle::settle_typed(host);
+    });
+}
+
+/// Escape and the title bar hide the window while retaining the host and session.
+fn wire_kept_close(window: &RoughPlannerWindow) {
+    let weak = window.as_weak();
+    window.on_close_window(move || {
+        settle_before_hide();
+        if let Some(window) = weak.upgrade() {
+            window_front::hide_kept(&window);
+        }
+    });
+    let weak = window.as_weak();
+    window.window().on_close_requested(move || {
+        settle_before_hide();
+        if let Some(window) = weak.upgrade() {
+            crate::gui::keyboard_home::hidden(&window);
+        }
+        CloseRequestResponse::HideWindow
+    });
 }
 
 /// Closes the planner window for good: asks a running plan to stop and drops the host.
-/// Called wherever the main window hides, so the planner never outlives it.
+/// Called wherever the main window hides, so the planner never outlives it. The locate and
+/// rig windows and the color wizard go with it, also when the planner host was already
+/// released: each holds its own library handle and window.
 pub(in crate::gui) fn close_planner_window() {
     // The registration holds the library handle, also when the host is already gone.
     view::release_meshes();
-    let Some(host) = PLANNER.with(|cell| cell.borrow_mut().take()) else {
-        return;
-    };
-    if let Some(flag) = &host.session.borrow().cancel {
-        flag.store(true, Ordering::Relaxed);
+    let host = PLANNER.take();
+    if let Some(host) = &host {
+        if let Some(flag) = &host.session.borrow().cancel {
+            flag.store(true, Ordering::Relaxed);
+        }
+        let _ = host.window.hide();
     }
-    let _ = host.window.hide();
     // The locate and rig windows belong to the planner and go with it.
     super::locate::close_windows();
     super::colour_link::close();
+    drop(host);
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
+mod keyboard_tests;
 
-    fn choice(name: &str) -> MaterialChoice {
-        MaterialChoice {
-            name: name.to_string(),
-            specific_gravity: 3.0,
-        }
-    }
-
-    #[test]
-    fn the_material_picked_before_stays_selected_when_it_is_still_listed() {
-        let choices = [choice("Corundum"), choice("Quartz"), choice("Beryl")];
-        assert_eq!(selected_material_index(&choices, Some("Beryl")), 2);
-        assert_eq!(selected_material_index(&choices, Some("Corundum")), 0);
-    }
-
-    #[test]
-    fn a_missing_material_falls_back_to_the_default_then_to_the_first() {
-        let choices = [choice("Corundum"), choice("Quartz"), choice("Beryl")];
-        assert_eq!(selected_material_index(&choices, Some("Gone")), 1);
-        assert_eq!(selected_material_index(&choices, None), 1);
-        let without_default = [choice("Corundum"), choice("Beryl")];
-        assert_eq!(selected_material_index(&without_default, None), 0);
-        assert_eq!(selected_material_index(&[], Some("Quartz")), 0);
-    }
-
-    #[test]
-    fn a_window_is_shrunk_to_a_share_of_a_small_monitor_and_never_enlarged() {
-        // 1280 x 820 on a 1536 x 864 monitor: the width fits (0.94 x 1536 = 1443.84 >
-        // 1280) and the height is capped at 0.88 x 864 = 760.32, floored to 760.
-        let current = slint::LogicalSize::new(1280.0, 820.0);
-        let size = fitted_size(1536.0, 864.0, current).expect("the height must shrink");
-        assert_eq!(size.width, 1280.0);
-        assert_eq!(size.height, (864.0_f32 * MAX_HEIGHT_FRACTION).floor());
-        // A monitor with room changes nothing, however large it is.
-        assert!(fitted_size(2560.0, 1440.0, current).is_none());
-        assert!(fitted_size(7680.0, 4320.0, current).is_none());
-        // A window the platform already made smaller than the cap is left as it is.
-        let small = slint::LogicalSize::new(900.0, 600.0);
-        assert!(fitted_size(1536.0, 864.0, small).is_none());
-        // A degenerate monitor size is ignored.
-        assert!(fitted_size(0.0, 864.0, current).is_none());
-        assert!(fitted_size(1536.0, -1.0, current).is_none());
-    }
-
-    #[test]
-    fn closing_warns_about_unsaved_results_and_a_running_plan() {
-        assert_eq!(risk_message(0, false), None);
-        assert_eq!(
-            risk_message(3, false).as_deref(),
-            Some("The Rough Planner has 3 unsaved results.")
-        );
-        assert_eq!(
-            risk_message(1, false).as_deref(),
-            Some("The Rough Planner has 1 unsaved result.")
-        );
-        assert_eq!(
-            risk_message(0, true).as_deref(),
-            Some("A rough plan is still running.")
-        );
-        assert_eq!(
-            risk_message(10, true).as_deref(),
-            Some("The Rough Planner has 10 unsaved results. A rough plan is still running.")
-        );
-    }
-
-    #[test]
-    fn the_planner_host_does_not_exist_before_the_window_is_opened() {
-        // No window in a unit test: the callbacks that reach for the host do nothing.
-        assert!(with_host(|_| ()).is_none());
-        assert_eq!(planner_work_at_risk(), None);
-        let mut ran = false;
-        on_host(|_| ran = true);
-        on_idle_host(|_| ran = true);
-        assert!(!ran);
-        // A change of the exclusions made in the library window reaches no planner.
-        crate::gui::rough_plan::exclusions_changed();
-    }
-}
+#[cfg(test)]
+mod tests;

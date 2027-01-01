@@ -6,7 +6,7 @@ use crate::{
     design::{ConstraintTier, Design, DesignSolveError},
     preform::{PreformShape, PreformSpec},
 };
-use pleochroma::geometry::meet_solver::{Block, MeetConstraint};
+use pleochroma::geometry::meet_solver::{Block, MeetConstraint, SolvedTier};
 
 /// A fresh design (preform, no tiers) is already a closed, positive-volume solid.
 /// With no tiers there is no block, so `solve` has no anchor to miss.
@@ -14,11 +14,9 @@ use pleochroma::geometry::meet_solver::{Block, MeetConstraint};
 fn fresh_design_alone_is_closed() {
     let design = Design::fresh(PreformSpec::cylinder(96, 1.0, 1.0, 0.8), 96, 8, 1.54);
     assert_eq!(design.tiers.len(), 0);
-    assert!(
-        design
-            .solve()
-            .expect("no blocks, nothing to anchor")
-            .is_empty()
+    assert_eq!(
+        design.solve().expect("no blocks, nothing to anchor"),
+        [] as [SolvedTier; 0]
     );
     assert!(design.is_closed());
     let metrics = design

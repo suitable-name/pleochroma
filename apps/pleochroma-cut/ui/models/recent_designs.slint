@@ -1,0 +1,9 @@
+// The files of the start card "Open Recent" (`components/empty_state.slint`). Rust:
+// `gui::recent_designs`, which also writes the File menu's own, longer list.
+
+export struct RecentDesign { path: string, name: string, folder: string }
+
+export global RecentDesignsModel {
+    // The files of the start card "Open Recent": the newest, at most four.
+    in property <[RecentDesign]> shown: [];
+}

@@ -6,12 +6,13 @@
 //!
 //! # How an accept loop is stopped
 //!
-//! A loop blocked in `TcpListener::accept` cannot be told anything. [`ListenerStop::stop`]
-//! therefore does two things in order: it raises the shared flag, then it connects to the
-//! listener's own address once. That connection makes `accept` return, the loop looks at
-//! [`ListenerStop::is_stopped`] right after every accept (before it touches the new
-//! stream), sees the flag and returns, which drops the listener and frees the port. Every
-//! accept loop in the worker (viewer, worker port, enrollment) stops this way.
+//! [`ListenerStop::stop`] raises a shared flag and nothing else. Every accept loop polls a
+//! non-blocking listener (see `blocks::accept_loop`) and reads [`ListenerStop::is_stopped`]
+//! between two tries, so stopping does not depend on the network: no wake-up connection that
+//! a vanished interface or a firewall rule could swallow. The thread then drops the listener,
+//! which frees the port, before its exit [`Latch`] is raised: whoever saw the latch may reuse
+//! the port at once. Every accept loop in the worker (viewer, worker port, enrollment) stops
+//! this way.
 //!
 //! # Closing connections
 //!
@@ -23,39 +24,29 @@
 
 use std::{
     collections::HashMap,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpStream},
+    net::{Shutdown, TcpStream},
     sync::{
-        Arc, Condvar, Mutex, MutexGuard, PoisonError,
+        Arc, Condvar, Mutex, MutexGuard,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, Instant},
+    time::Instant,
 };
 
-/// How long the wake-up connection of [`ListenerStop::stop`] may take to connect.
-const WAKE_TIMEOUT: Duration = Duration::from_millis(500);
-
-/// Stops one accept loop: a shared flag the loop checks after every accept, and the address
-/// [`Self::stop`] connects to so a blocked `accept` returns.
+/// Stops one accept loop: a shared flag the loop reads between two accepts.
 ///
 /// Clones share the flag. The loop owner keeps one clone and reads
 /// [`Self::is_stopped`]; whoever stops the listener keeps another and calls [`Self::stop`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ListenerStop {
     /// Raised by [`Self::stop`]; the accept loop returns when it sees it set.
-    pub flag: Arc<AtomicBool>,
-    /// The listener's own bound address. An unspecified address (`0.0.0.0`, `::`) is
-    /// reached through loopback.
-    pub wake_addr: SocketAddr,
+    flag: Arc<AtomicBool>,
 }
 
 impl ListenerStop {
-    /// A new, not yet raised stop for the listener bound at `wake_addr`.
+    /// A new, not yet raised stop.
     #[must_use]
-    pub fn new(wake_addr: SocketAddr) -> Self {
-        Self {
-            flag: Arc::new(AtomicBool::new(false)),
-            wake_addr,
-        }
+    pub fn new() -> Self {
+        Self::default()
     }
 
     /// Whether [`Self::stop`] has been called on this stop or any clone of it.
@@ -64,27 +55,10 @@ impl ListenerStop {
         self.flag.load(Ordering::Acquire)
     }
 
-    /// Raises the flag, then connects once to [`Self::wake_addr`] (short timeout, every
-    /// error ignored) so a blocking `accept` returns and the loop sees the flag.
-    ///
-    /// Safe to call more than once and when the listener is already gone: the connect
-    /// then simply fails.
+    /// Raises the flag; the loop sees it within one poll of its listener. Safe to call more
+    /// than once and when the loop is gone already.
     pub fn stop(&self) {
         self.flag.store(true, Ordering::Release);
-        let _ = TcpStream::connect_timeout(&reachable(self.wake_addr), WAKE_TIMEOUT);
-    }
-}
-
-/// `addr`, with an unspecified host replaced by the loopback address of the same family.
-const fn reachable(addr: SocketAddr) -> SocketAddr {
-    match addr.ip() {
-        IpAddr::V4(ip) if ip.is_unspecified() => {
-            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), addr.port())
-        }
-        IpAddr::V6(ip) if ip.is_unspecified() => {
-            SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), addr.port())
-        }
-        _ => addr,
     }
 }
 
@@ -109,7 +83,7 @@ struct SetShared {
 
 impl SetShared {
     fn lock(&self) -> MutexGuard<'_, SetState> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+        crate::blocks::lock::lock(&self.state)
     }
 }
 
@@ -128,7 +102,7 @@ pub struct ConnectionSet {
 #[must_use = "dropping the guard removes the connection from its set at once"]
 pub struct ConnectionGuard {
     shared: Arc<SetShared>,
-    id: Option<u64>,
+    id: u64,
 }
 
 impl ConnectionSet {
@@ -140,34 +114,42 @@ impl ConnectionSet {
 
     /// Adds `stream` and returns the guard that removes it again.
     ///
-    /// A stream whose handle cannot be duplicated is simply not tracked. A stream
-    /// registered after [`Self::close_all`] is shut down at once.
-    pub fn register(&self, stream: &TcpStream) -> ConnectionGuard {
-        let id = stream.try_clone().ok().and_then(|extra| {
-            let mut state = self.shared.lock();
-            if state.closed {
-                let _ = extra.shutdown(Shutdown::Both);
-                return None;
-            }
-            let id = state.next;
-            state.next += 1;
-            state.streams.insert(id, extra);
-            drop(state);
-            Some(id)
-        });
-        ConnectionGuard {
+    /// `None` means the connection must not be served: its handle cannot be duplicated (the
+    /// system is out of handles), so shutdown could not close it and would report the set empty
+    /// while its thread still runs; or the set was closed by [`Self::close_all`] already, and
+    /// the stream is shut down here at once. The caller drops the connection.
+    #[must_use]
+    pub fn register(&self, stream: &TcpStream) -> Option<ConnectionGuard> {
+        self.track(stream.try_clone().ok())
+    }
+
+    /// [`Self::register`] with the second handle already made (`None` when it could not be).
+    fn track(&self, extra: Option<TcpStream>) -> Option<ConnectionGuard> {
+        let extra = extra?;
+        let mut state = self.shared.lock();
+        if state.closed {
+            let _ = extra.shutdown(Shutdown::Both);
+            return None;
+        }
+        let id = state.next;
+        state.next += 1;
+        state.streams.insert(id, extra);
+        drop(state);
+        Some(ConnectionGuard {
             shared: Arc::clone(&self.shared),
             id,
-        }
+        })
     }
 
     /// How many connections are live.
+    #[cfg(test)]
     #[must_use]
     pub fn len(&self) -> usize {
         self.shared.lock().streams.len()
     }
 
     /// Whether no connection is live.
+    #[cfg(test)]
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
@@ -195,24 +177,16 @@ impl ConnectionSet {
             if left.is_zero() {
                 return false;
             }
-            state = self
-                .shared
-                .emptied
-                .wait_timeout(state, left)
-                .unwrap_or_else(PoisonError::into_inner)
-                .0;
+            state = crate::blocks::lock::wait_timeout(&self.shared.emptied, state, left).0;
         }
     }
 }
 
 impl Drop for ConnectionGuard {
     fn drop(&mut self) {
-        let Some(id) = self.id else {
-            return;
-        };
         let now_empty = {
             let mut state = self.shared.lock();
-            state.streams.remove(&id);
+            state.streams.remove(&self.id);
             state.streams.is_empty()
         };
         if now_empty {
@@ -249,7 +223,7 @@ impl Latch {
     }
 
     fn lock(&self) -> MutexGuard<'_, LatchState> {
-        self.inner.0.lock().unwrap_or_else(PoisonError::into_inner)
+        crate::blocks::lock::lock(&self.inner.0)
     }
 
     /// Raises the latch and wakes every waiter.
@@ -259,6 +233,7 @@ impl Latch {
     }
 
     /// Whether the latch has been raised.
+    #[cfg(test)]
     #[must_use]
     pub fn is_set(&self) -> bool {
         self.lock().set
@@ -268,11 +243,7 @@ impl Latch {
     pub fn wait(&self) {
         let mut state = self.lock();
         while !state.set {
-            state = self
-                .inner
-                .1
-                .wait(state)
-                .unwrap_or_else(PoisonError::into_inner);
+            state = crate::blocks::lock::wait(&self.inner.1, state);
         }
         drop(state);
     }
@@ -289,12 +260,7 @@ impl Latch {
             if left.is_zero() {
                 return false;
             }
-            state = self
-                .inner
-                .1
-                .wait_timeout(state, left)
-                .unwrap_or_else(PoisonError::into_inner)
-                .0;
+            state = crate::blocks::lock::wait_timeout(&self.inner.1, state, left).0;
         }
     }
 
@@ -319,38 +285,48 @@ impl Drop for LatchGuard {
 #[cfg(test)]
 mod tests {
     use super::{ConnectionSet, Latch, ListenerStop};
+    use crate::blocks::{
+        accept_loop::{AcceptEnv, AcceptTiming, run_accept_loop},
+        thread_start::spawn_named,
+    };
     use std::{
         io::Read,
         net::{TcpListener, TcpStream},
-        thread,
         time::{Duration, Instant},
     };
 
-    /// Runs an accept loop shaped like the real ones; ends when the stop is raised.
+    /// Runs the real accept loop on `listener`: it ends when the stop is raised and closes the
+    /// listener before its latch is raised.
     fn spawn_loop(listener: TcpListener, stop: &ListenerStop) -> Latch {
         let ended = Latch::new();
         let guard = ended.exit_guard();
         let stop = stop.clone();
-        thread::spawn(move || {
+        spawn_named("test-accept-loop", move || {
             let _guard = guard;
-            for incoming in listener.incoming() {
-                if stop.is_stopped() {
-                    return;
-                }
-                drop(incoming);
-            }
-        });
+            run_accept_loop(
+                "test listener",
+                &listener,
+                &|| stop.is_stopped(),
+                &AcceptTiming::default(),
+                &AcceptEnv::system(),
+                drop,
+            );
+            drop(listener);
+        })
+        .expect("the test thread starts");
         ended
     }
 
+    /// The stop reaches no network at all: no connection arrives, and the loop still ends. A
+    /// listener on an address that cannot be reached any more is stopped the same way.
     #[test]
-    fn stop_unblocks_a_blocking_accept_and_frees_the_port() {
+    fn stop_ends_an_accept_loop_without_any_connection_and_frees_the_port() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        let stop = ListenerStop::new(addr);
+        let stop = ListenerStop::new();
         let ended = spawn_loop(listener, &stop);
         assert!(!stop.is_stopped());
-        assert!(!ended.is_set(), "the loop blocks in accept until stopped");
+        assert!(!ended.is_set(), "the loop runs until stopped");
 
         stop.stop();
         assert!(stop.is_stopped());
@@ -364,8 +340,7 @@ mod tests {
     #[test]
     fn stop_reaches_a_listener_bound_to_the_unspecified_address() {
         let listener = TcpListener::bind("0.0.0.0:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let stop = ListenerStop::new(addr);
+        let stop = ListenerStop::new();
         let ended = spawn_loop(listener, &stop);
         stop.stop();
         assert!(ended.wait_until(Instant::now() + Duration::from_secs(5)));
@@ -374,14 +349,35 @@ mod tests {
     #[test]
     fn a_clone_shares_the_flag_and_a_second_stop_is_harmless() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let stop = ListenerStop::new(listener.local_addr().unwrap());
+        let stop = ListenerStop::new();
         let other = stop.clone();
         let ended = spawn_loop(listener, &stop);
         other.stop();
         assert!(stop.is_stopped());
         assert!(ended.wait_until(Instant::now() + Duration::from_secs(5)));
-        // The listener is gone; the wake-up connect fails and is ignored.
+        // The loop is gone; a second stop changes nothing.
         stop.stop();
+        assert!(stop.is_stopped());
+    }
+
+    /// The stop flag is raised and read through the methods only: no field of [`ListenerStop`]
+    /// is visible outside this module. Fails when one is made `pub` or `pub(crate)`.
+    #[test]
+    fn the_stop_flag_is_reachable_only_through_its_methods() {
+        let source = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/control/shutdown.rs"
+        ))
+        .expect("this module's source");
+        let fields = source
+            .split_once("pub struct ListenerStop {")
+            .and_then(|(_, rest)| rest.split_once('}'))
+            .expect("the struct")
+            .0;
+        assert!(
+            fields.contains("flag:") && !fields.contains("pub ") && !fields.contains("pub("),
+            "{fields}"
+        );
     }
 
     #[test]
@@ -391,18 +387,22 @@ mod tests {
         let (server, _) = listener.accept().unwrap();
 
         let set = ConnectionSet::new();
-        let guard = set.register(&server);
+        let guard = set.register(&server).expect("a live stream is tracked");
         assert_eq!(set.len(), 1);
 
-        let reader = thread::spawn(move || {
+        let (started, reading) = std::sync::mpsc::channel();
+        let reader = spawn_named("test-reader", move || {
             let mut server = server;
             let mut byte = [0_u8; 1];
+            started.send(()).expect("the test listens");
             // Blocks: the client never writes.
             let result = server.read(&mut byte);
             drop(guard);
             result
-        });
-        thread::sleep(Duration::from_millis(100));
+        })
+        .expect("the test thread starts");
+        // `close_all` also ends a read that has not begun yet, so no wait is needed beyond this.
+        reading.recv().expect("the reader starts");
         set.close_all();
         let outcome = reader.join().unwrap();
         assert!(
@@ -422,7 +422,10 @@ mod tests {
 
         let set = ConnectionSet::new();
         set.close_all();
-        let _guard = set.register(&server);
+        assert!(
+            set.register(&server).is_none(),
+            "a late registration is refused"
+        );
         assert!(set.is_empty(), "a late registration is not kept");
         client
             .set_read_timeout(Some(Duration::from_secs(5)))
@@ -437,19 +440,30 @@ mod tests {
         let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (server, _) = listener.accept().unwrap();
         let set = ConnectionSet::new();
-        let _guard = set.register(&server);
+        let _guard = set.register(&server).expect("a live stream is tracked");
         assert!(!set.wait_empty(Instant::now() + Duration::from_millis(50)));
+    }
+
+    /// A socket whose handle cannot be duplicated is not tracked, so it must not be
+    /// served: shutdown could neither close it nor see its thread.
+    #[test]
+    fn a_stream_that_cannot_be_duplicated_is_refused_not_served_untracked() {
+        let set = ConnectionSet::new();
+        assert!(set.track(None).is_none());
+        assert!(set.is_empty());
+        assert!(set.wait_empty(Instant::now()));
     }
 
     #[test]
     fn a_latch_guard_raises_the_latch_even_when_the_thread_panics() {
         let latch = Latch::new();
         let guard = latch.exit_guard();
-        let worker = thread::spawn(move || {
+        let worker = spawn_named("test-panicking", move || {
             let _guard = guard;
             // Panics on purpose: the guard must still raise the latch.
             panic!("test panic inside a guarded thread");
-        });
+        })
+        .expect("the test thread starts");
         assert!(worker.join().is_err());
         assert!(latch.is_set());
         latch.wait();

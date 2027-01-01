@@ -20,23 +20,23 @@
 //! - [`Design::pick_corners_by_tier`]: the same for every tier at once, in one walk over the
 //!   stone.
 //! - [`Design::meet_pick_edit`]: the one undoable edit that cuts a tier to a corner.
+//! - [`Design::meet_pick_state_of_design`]: what the stored references and depth rule decide.
 //! - [`Design::meet_pick_states`]: how every stored pick stands after a solve ([`MeetPickState`]).
 //! - [`Design::meet_pick_blocked`]: why a tier cannot take a pick at all ([`MeetPickBlock`]).
 //! - `Design::solver_pick`: the pick the solver receives, only when it is usable.
 
 use super::{
-    CutWalk, Target,
+    CutWalk, StoneWalk, Target,
     reanchor::{independent_triple, meeting_point},
 };
 use crate::{
-    design::{ConstraintTier, Design, TierId, frosting::same_wheel_position},
+    design::{Design, TierId, frosting::same_wheel_position, is_horizontal_angle},
     edit::Edit,
     manufacturability::facet_plane_boundaries,
 };
 use glam::DVec3;
-use pleochroma::geometry::{
-    cuts::StandardGemCuts,
-    meet_solver::{Block, MeetConstraint, MeetPick, MeetPickPlane, SolvedTier, classify_blocks},
+use pleochroma::geometry::meet_solver::{
+    Block, MeetConstraint, MeetPick, MeetPickPlane, SolvedTier, classify_blocks,
 };
 use std::collections::BTreeMap;
 
@@ -48,7 +48,7 @@ const MIN_MAST: f64 = 1e-9;
 pub struct PickedFacet {
     /// The tier the facet belongs to.
     pub tier: TierId,
-    /// The facet's index-wheel position. `0.0` for a tier without indices (table, culet).
+    /// The facet's index-wheel position. A pick on a tier without indices stores `0.0`.
     pub index: f64,
 }
 
@@ -58,6 +58,30 @@ pub struct PickedFacet {
 pub struct TierMeetPick {
     /// The three facets, independent of each other, none of them a facet of the picking tier.
     pub facets: [PickedFacet; 3],
+}
+
+impl TierMeetPick {
+    /// The same three distinct facets, in any order, with positions modulo this wheel.
+    /// A duplicate cannot stand in for a missing facet, even in a malformed stored pick.
+    #[must_use]
+    pub fn same_corner(&self, other: &Self, gear_teeth: u32) -> bool {
+        let gear = f64::from(gear_teeth.max(1));
+        let same = |a: &PickedFacet, b: &PickedFacet| {
+            a.tier == b.tier && same_wheel_position(a.index, b.index, gear)
+        };
+        let distinct = |[a, b, c]: &[PickedFacet; 3]| !same(a, b) && !same(a, c) && !same(b, c);
+        if !distinct(&self.facets) || !distinct(&other.facets) {
+            return false;
+        }
+        let [first, second, third] = &self.facets;
+        let [left, middle, right] = &other.facets;
+        let pair = |one, two| {
+            (same(second, one) && same(third, two)) || (same(second, two) && same(third, one))
+        };
+        (same(first, left) && pair(middle, right))
+            || (same(first, middle) && pair(left, right))
+            || (same(first, right) && pair(left, middle))
+    }
 }
 
 /// Every pick of a design, keyed by the picking tier's [`TierId`].
@@ -85,8 +109,8 @@ pub enum MeetPickState {
     /// The tier's facets pass through the picked corner, and the corner is on the stone cut
     /// before the tier.
     Met,
-    /// The pick is stored but not in use: the tier's constraint is not `MeetNamed`, or its names
-    /// do not cover the three picked tiers.
+    /// The picked facets exist, but a target overrides the meet or the tier's named meets
+    /// do not cover all three facets.
     Dormant,
     /// The planes still meet, but that point is not a corner of the stone when the tier is cut,
     /// or the tier's facets do not pass through it.
@@ -100,7 +124,7 @@ pub enum MeetPickState {
 pub enum MeetPickLoss {
     /// A tier of the pick is no longer in the design.
     TierRemoved,
-    /// A tier of the pick has no facet at the picked index any more.
+    /// A facet is missing at the picked position or belongs to the picking tier itself.
     FacetRemoved,
     /// The three planes no longer meet in one point.
     PlanesParallel,
@@ -132,11 +156,11 @@ struct PickGeometry<'a> {
 
 impl<'a> PickGeometry<'a> {
     /// The geometry of the stone `walk` was built for, from the schedule the walk holds.
-    fn new(walk: &'a CutWalk) -> Self {
+    fn new(design: &Design, walk: &'a CutWalk) -> Self {
         Self {
             walk,
-            provenance: StandardGemCuts::asc_plane_provenance(&walk.schedule),
-            ends: facet_plane_boundaries(&walk.schedule),
+            provenance: design.turned_asc_planes(&walk.schedule).provenance,
+            ends: facet_plane_boundaries(design, &walk.schedule),
         }
     }
 
@@ -186,20 +210,6 @@ impl<'a> PickGeometry<'a> {
     }
 }
 
-/// The authored instance of `tier` at index-wheel position `index` (modulo `gear`). A tier
-/// without indices has the single instance `0`.
-fn facet_slot(tier: &ConstraintTier, gear: f64, index: f64) -> Option<usize> {
-    if tier.indices.is_empty() {
-        return Some(0);
-    }
-    if !index.is_finite() {
-        return None;
-    }
-    tier.indices
-        .iter()
-        .position(|&candidate| same_wheel_position(candidate, index, gear))
-}
-
 /// The corner `target` of the stone cut before a tier, as an offer for that tier: `None` when
 /// three independent facets do not form it or the tier's mast through it is not a depth.
 /// `instances` are the unit normals of the picking tier's facets.
@@ -240,6 +250,63 @@ fn corner_of(
     })
 }
 
+impl StoneWalk<'_> {
+    /// [`Design::pick_corners`] on this walk.
+    #[must_use]
+    pub fn pick_corners(&self, tier: usize) -> Option<Vec<PickCorner>> {
+        let (design, walk) = (self.design, &self.walk);
+        let position = walk.cutting_position(tier);
+        if position == usize::MAX {
+            return None;
+        }
+        let geometry = PickGeometry::new(design, walk);
+        let instances = geometry.instance_normals(design, tier)?;
+        Some(
+            walk.targets(position)
+                .iter()
+                .filter_map(|target| corner_of(design, walk, &geometry, &instances, target))
+                .collect(),
+        )
+    }
+
+    /// [`Design::pick_corners_by_tier`] on this walk.
+    #[must_use]
+    pub fn pick_corners_by_tier(&self) -> Vec<Vec<PickCorner>> {
+        let (design, walk) = (self.design, &self.walk);
+        let geometry = PickGeometry::new(design, walk);
+        let mut corners = vec![Vec::new(); design.tiers.len()];
+        for (position, &tier) in walk.order.iter().enumerate() {
+            let Some(instances) = geometry.instance_normals(design, tier) else {
+                continue;
+            };
+            if let Some(slot) = corners.get_mut(tier) {
+                *slot = walk
+                    .targets(position)
+                    .iter()
+                    .filter_map(|target| corner_of(design, walk, &geometry, &instances, target))
+                    .collect();
+            }
+        }
+        corners
+    }
+
+    /// [`Design::meet_pick_states`] on this walk: empty when no tier has a pick.
+    #[must_use]
+    pub fn meet_pick_states(&self) -> Vec<(usize, MeetPickState)> {
+        let (design, walk) = (self.design, &self.walk);
+        if design.tier_meet_picks.is_empty() {
+            return Vec::new();
+        }
+        let geometry = PickGeometry::new(design, walk);
+        (0..design.tiers.len())
+            .filter_map(|index| {
+                let pick = design.tier_meet_pick(index)?;
+                Some((index, design.pick_state(index, pick, walk, &geometry)))
+            })
+            .collect()
+    }
+}
+
 impl Design {
     /// The pick of the tier CURRENTLY at `index`, `None` when it has none.
     #[must_use]
@@ -252,12 +319,11 @@ impl Design {
     /// [`PartialEq`]'s check for the picks: equal by tier position, so two designs that pick
     /// the same corners compare equal whatever their id numbers.
     pub(in crate::design) fn tier_meet_picks_eq(&self, other: &Self) -> bool {
-        if self.tier_meet_picks.is_empty() && other.tier_meet_picks.is_empty() {
-            return true;
-        }
-        self.tiers.len() == other.tiers.len()
-            && (0..self.tiers.len())
-                .all(|index| self.pick_by_position(index) == other.pick_by_position(index))
+        self.positions_eq(
+            other,
+            self.tier_meet_picks.is_empty() && other.tier_meet_picks.is_empty(),
+            Self::pick_by_position,
+        )
     }
 
     /// The pick of the tier at `index` with its facets' tiers as positions.
@@ -280,23 +346,12 @@ impl Design {
     /// the preform is no point of the design), three of its facets are independent, and the mast
     /// that puts the tier through it is positive. `None` when `solved` is not aligned with the
     /// tiers, the stone does not close, or `tier` is not a flat tier of the design; empty when
-    /// nothing is cut before the tier. Builds one solid, so a caller with a large design runs
-    /// it off the UI thread.
+    /// nothing is cut before the tier. Builds the finished stone's solid first (the walk's
+    /// mesh) and then the solid of the stone cut before the tier, so a caller with a large
+    /// design runs it off the UI thread.
     #[must_use]
     pub fn pick_corners(&self, solved: &[SolvedTier], tier: usize) -> Option<Vec<PickCorner>> {
-        let walk = CutWalk::new(self, solved)?;
-        let position = walk.cutting_position(tier);
-        if position == usize::MAX {
-            return None;
-        }
-        let geometry = PickGeometry::new(&walk);
-        let instances = geometry.instance_normals(self, tier)?;
-        Some(
-            walk.targets(position)
-                .iter()
-                .filter_map(|target| corner_of(self, &walk, &geometry, &instances, target))
-                .collect(),
-        )
+        self.stone_walk(solved)?.pick_corners(tier)
     }
 
     /// [`Self::pick_corners`] for every flat tier at once.
@@ -304,26 +359,54 @@ impl Design {
     /// One entry per `Design::tiers` tier, by tier index: the corners that tier can be cut to on
     /// the stone cut before it (none for the first tier cut). `None` when `solved` is not aligned
     /// with the tiers or the stone does not close. One walk over the stone instead of one per
-    /// tier; it builds one solid per tier, so a caller with a large design runs it off the UI
-    /// thread.
+    /// tier; it builds the finished stone's solid first and then one solid per tier, so a caller
+    /// with a large design runs it off the UI thread.
     #[must_use]
     pub fn pick_corners_by_tier(&self, solved: &[SolvedTier]) -> Option<Vec<Vec<PickCorner>>> {
-        let walk = CutWalk::new(self, solved)?;
-        let geometry = PickGeometry::new(&walk);
-        let mut corners = vec![Vec::new(); self.tiers.len()];
-        for (position, &tier) in walk.order.iter().enumerate() {
-            let Some(instances) = geometry.instance_normals(self, tier) else {
-                continue;
-            };
-            if let Some(slot) = corners.get_mut(tier) {
-                *slot = walk
-                    .targets(position)
-                    .iter()
-                    .filter_map(|target| corner_of(self, &walk, &geometry, &instances, target))
-                    .collect();
-            }
+        self.stone_walk(solved)
+            .map(|walk| walk.pick_corners_by_tier())
+    }
+
+    /// Which pick to mark as current in the viewport. A dormant pick must be selectable
+    /// again to restore its meets. If a picked facet has lost its name, keep the marker
+    /// visible because that corner cannot be selected anew.
+    #[must_use]
+    pub fn current_ring_pick(&self, tier: usize) -> Option<&TierMeetPick> {
+        let pick = self.tier_meet_pick(tier)?;
+        if self.tier_target(tier).is_some() {
+            return None;
         }
-        Some(corners)
+        let active = self.pick_slots(tier, pick).is_ok();
+        let unnamed = || {
+            pick.facets.iter().any(|facet| {
+                self.index_of_tier_id(facet.tier)
+                    .and_then(|index| self.tiers.get(index))
+                    .is_some_and(|flat| flat.names().is_empty())
+            })
+        };
+        (active || unnamed()).then_some(pick)
+    }
+
+    /// Whether applying this pick would leave both the depth rule and the corner unchanged.
+    #[must_use]
+    pub fn meet_pick_is_current(&self, tier: usize, corner: &PickCorner) -> bool {
+        let Some(flat) = self.tiers.get(tier) else {
+            return false;
+        };
+        let MeetConstraint::MeetNamed(names) = &flat.constraint else {
+            return false;
+        };
+        corner.unnamed_tier.is_none()
+            && self.tier_target(tier).is_none()
+            && self
+                .tier_meet_pick(tier)
+                .is_some_and(|stored| stored.same_corner(&corner.pick, self.meta.gear_teeth_abs()))
+            && names.len() == corner.tiers.len()
+            && names.iter().zip(&corner.tiers).all(|(name, &index)| {
+                self.tiers
+                    .get(index)
+                    .is_some_and(|owner| owner.names().first().copied() == Some(name.as_str()))
+            })
     }
 
     /// The one edit that cuts `tier` to `corner`: a batch of clearing the tier's target (only
@@ -406,22 +489,70 @@ impl Design {
     /// How every stored pick stands, by tier index, in tier order.
     ///
     /// Empty when no tier has a pick, when `solved` is not aligned with the tiers or when the
-    /// stone does not close. Builds one solid per picked tier.
+    /// stone does not close. Builds the finished stone's solid first (the walk over the stone,
+    /// once), then the solid of the stone cut so far for each picked tier: `k` picked tiers
+    /// build `k + 1` solids in all.
     #[must_use]
     pub fn meet_pick_states(&self, solved: &[SolvedTier]) -> Vec<(usize, MeetPickState)> {
         if self.tier_meet_picks.is_empty() {
             return Vec::new();
         }
-        let Some(walk) = CutWalk::new(self, solved) else {
-            return Vec::new();
+        self.stone_walk(solved)
+            .map_or_else(Vec::new, |walk| walk.meet_pick_states())
+    }
+
+    /// The authored facet slot for a pick on `tier` at wheel position `index`.
+    /// With no explicit indices a pick stores zero for the single instance. Horizontal
+    /// planes (table and culet) have no azimuth, so any finite position names that plane.
+    #[must_use]
+    pub fn picked_facet_slot(&self, tier: usize, index: f64) -> Option<usize> {
+        if !index.is_finite() {
+            return None;
+        }
+        let flat = self.tiers.get(tier)?;
+        let gear = self.pick_gear();
+        if flat.indices.is_empty() {
+            return (is_horizontal_angle(flat.angle_deg) || same_wheel_position(0.0, index, gear))
+                .then_some(0);
+        }
+        flat.indices
+            .iter()
+            .position(|&candidate| same_wheel_position(candidate, index, gear))
+    }
+
+    /// How the stored pick of tier `index` stands as far as the design alone decides it.
+    /// Returns `None` when there is no pick or only the solved stone can tell.
+    #[must_use]
+    pub fn meet_pick_state_of_design(&self, index: usize) -> Option<MeetPickState> {
+        self.pick_slots(index, self.tier_meet_pick(index)?).err()
+    }
+
+    /// Resolve the three (tier, authored instance) pairs for both the solver and the walk.
+    /// Check every tier before individual facets so a removed tier always wins. Only an
+    /// intact pick can be dormant and restored by changing the tier's depth rule.
+    fn pick_slots(
+        &self,
+        index: usize,
+        pick: &TierMeetPick,
+    ) -> Result<[(usize, usize); 3], MeetPickState> {
+        let tiers = pick.facets.map(|facet| self.index_of_tier_id(facet.tier));
+        let [Some(a), Some(b), Some(c)] = tiers else {
+            return Err(MeetPickState::Lost(MeetPickLoss::TierRemoved));
         };
-        let geometry = PickGeometry::new(&walk);
-        (0..self.tiers.len())
-            .filter_map(|index| {
-                let pick = self.tier_meet_pick(index)?;
-                Some((index, self.pick_state(index, pick, &walk, &geometry)))
-            })
-            .collect()
+        let mut slots = [(0, 0); 3];
+        for ((entry, tier), facet) in slots.iter_mut().zip([a, b, c]).zip(&pick.facets) {
+            let slot = self
+                .picked_facet_slot(tier, facet.index)
+                .filter(|_| tier != index)
+                .ok_or(MeetPickState::Lost(MeetPickLoss::FacetRemoved))?;
+            *entry = (tier, slot);
+        }
+        let flat = self.tiers.get(index).ok_or(MeetPickState::Dormant)?;
+        let named = flat.meet_target_indices(&self.tiers);
+        if self.tier_target(index).is_some() || [a, b, c].iter().any(|tier| !named.contains(tier)) {
+            return Err(MeetPickState::Dormant);
+        }
+        Ok(slots)
     }
 
     /// The state of the pick of the tier at `index`.
@@ -432,40 +563,17 @@ impl Design {
         walk: &CutWalk,
         geometry: &PickGeometry<'_>,
     ) -> MeetPickState {
-        if !self
-            .tiers
-            .get(index)
-            .is_some_and(|flat| matches!(flat.constraint, MeetConstraint::MeetNamed(_)))
-        {
-            return MeetPickState::Dormant;
-        }
-        let tiers = pick.facets.map(|facet| self.index_of_tier_id(facet.tier));
-        let [Some(a), Some(b), Some(c)] = tiers else {
-            return MeetPickState::Lost(MeetPickLoss::TierRemoved);
+        let slots = match self.pick_slots(index, pick) {
+            Ok(slots) => slots,
+            Err(state) => return state,
         };
-        let gear = self.pick_gear();
-        let mut planes = Vec::with_capacity(3);
-        for (&tier, facet) in [a, b, c].iter().zip(&pick.facets) {
-            let plane = (tier != index)
-                .then(|| self.tiers.get(tier))
-                .flatten()
-                .and_then(|flat| facet_slot(flat, gear, facet.index))
-                .and_then(|slot| geometry.plane_of_slot(tier, slot));
-            let Some(plane) = plane else {
-                return MeetPickState::Lost(MeetPickLoss::FacetRemoved);
-            };
-            planes.push(plane);
-        }
-        let Ok(planes) = <[(DVec3, f64); 3]>::try_from(planes) else {
+        let planes = slots.map(|(tier, slot)| geometry.plane_of_slot(tier, slot));
+        let [Some(a), Some(b), Some(c)] = planes else {
             return MeetPickState::Lost(MeetPickLoss::FacetRemoved);
         };
-        let Some(point) = meeting_point(planes) else {
+        let Some(point) = meeting_point([a, b, c]) else {
             return MeetPickState::Lost(MeetPickLoss::PlanesParallel);
         };
-        let named = self.tiers[index].meet_target_indices(&self.tiers);
-        if ![a, b, c].iter().all(|tier| named.contains(tier)) {
-            return MeetPickState::Dormant;
-        }
         let tolerance = walk.tolerance();
         let on_stone = walk
             .targets(walk.cutting_position(index))
@@ -483,33 +591,18 @@ impl Design {
         }
     }
 
-    /// The pick the solver receives for the tier at `index`: `Some` only when it is usable, that
-    /// is when the tier's constraint is `MeetNamed`, its names cover the three picked tiers,
-    /// those tiers are other tiers of the design and each has a facet at the picked index. The
-    /// solver then checks the planes' independence itself.
+    /// The solver receives an intact pick only while the names cover its tiers and no
+    /// target overrides the meet. It checks the planes' independence itself.
     pub(crate) fn solver_pick(&self, index: usize) -> Option<MeetPick> {
         let pick = self.tier_meet_pick(index)?;
-        let flat = self.tiers.get(index)?;
-        if !matches!(flat.constraint, MeetConstraint::MeetNamed(_)) {
-            return None;
-        }
-        let named = flat.meet_target_indices(&self.tiers);
-        let gear = self.pick_gear();
-        let mut planes = [MeetPickPlane {
-            tier: 0,
-            index: 0.0,
-        }; 3];
-        for (plane, facet) in planes.iter_mut().zip(&pick.facets) {
-            let tier = self.index_of_tier_id(facet.tier)?;
-            if tier == index || !named.contains(&tier) {
-                return None;
-            }
-            facet_slot(self.tiers.get(tier)?, gear, facet.index)?;
-            *plane = MeetPickPlane {
+        let slots = self.pick_slots(index, pick).ok()?;
+        let planes = std::array::from_fn(|i| {
+            let (tier, _) = slots[i];
+            MeetPickPlane {
                 tier,
-                index: self.solver_index(tier, facet.index),
-            };
-        }
+                index: self.solver_index(tier, pick.facets[i].index),
+            }
+        });
         Some(MeetPick { planes })
     }
 
@@ -529,5 +622,4 @@ impl Design {
 }
 
 #[cfg(test)]
-#[path = "pick_tests.rs"]
 mod tests;

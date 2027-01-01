@@ -3,11 +3,10 @@
 //! points of the pose metrics, the profiles and the cache are tested in `finished_api_tests`.
 
 use super::{
-    FinishedStone,
-    evaluate::{MetricsWanted, evaluate_pose},
-    evaluate_all_axes_profiles_finished_threaded, evaluate_all_axes_profiles_geom_threaded,
+    FinishedStone, evaluate_all_axes_profiles_finished_threaded,
+    evaluate_all_axes_profiles_geom_threaded,
     evaluate_full_axis_profile_at_azimuth_finished_threaded,
-    evaluate_full_axis_profile_at_azimuth_geom_threaded,
+    evaluate_full_axis_profile_at_azimuth_geom_threaded, evaluate_gem_optical_metrics_finished,
     prepared::PreparedEval,
 };
 use crate::{
@@ -20,7 +19,7 @@ use crate::{
 
 type Curves = ([f32; 181], [f32; 181], [f32; 181]);
 
-/// The light pose the finish tests run under.
+/// The light pose the pose figures of the finish tests are read under; a sweep takes none.
 const fn studio() -> EnvironmentSource<'static> {
     LightingPreset::RingLights.studio(1.0, 0.85, 0.95)
 }
@@ -45,7 +44,6 @@ fn axis(
         stone,
         material,
         azimuth_deg,
-        studio(),
         Some(threads),
     )
 }
@@ -58,13 +56,7 @@ fn an_empty_or_all_polished_finish_list_is_the_polished_sweep() {
     let planes = StandardGemCuts::standard_round_brilliant();
     let material = GemMaterial::diamond();
     let geom = StoneGeometry::planes_only(&planes);
-    let plain = evaluate_full_axis_profile_at_azimuth_geom_threaded(
-        geom,
-        &material,
-        45.0,
-        studio(),
-        Some(1),
-    );
+    let plain = evaluate_full_axis_profile_at_azimuth_geom_threaded(geom, &material, 45.0, Some(1));
     let empty: &[FacetFinish] = &[];
     let all_polished = vec![FacetFinish::Polished; planes.len()];
     for finishes in [empty, all_polished.as_slice()] {
@@ -75,7 +67,7 @@ fn an_empty_or_all_polished_finish_list_is_the_polished_sweep() {
         bits(&axis(FinishedStone::polished(geom), &material, 45.0, 1)),
         bits(&plain)
     );
-    let prepared = PreparedEval::new_finished(geom, &all_polished, &material, studio())
+    let prepared = PreparedEval::new_finished(FinishedStone::new(geom, &all_polished), &material)
         .expect("a stone with planes prepares");
     assert_eq!(prepared.stone().finishes.len(), 0);
 }
@@ -117,8 +109,8 @@ fn frosting_every_facet_moves_the_curves_and_the_all_axes_sweep_agrees() {
     let everything = vec![FacetFinish::Frosted; planes.len()];
     let stone = FinishedStone::new(geom, &everything);
 
-    let polished = evaluate_all_axes_profiles_geom_threaded(geom, &material, studio(), Some(2));
-    let frosted = evaluate_all_axes_profiles_finished_threaded(stone, &material, studio(), Some(2));
+    let polished = evaluate_all_axes_profiles_geom_threaded(geom, &material, Some(2));
+    let frosted = evaluate_all_axes_profiles_finished_threaded(stone, &material, Some(2));
     assert_eq!(polished.len(), frosted.len());
     assert!(
         polished.iter().zip(&frosted).all(|(p, f)| p != f),
@@ -141,10 +133,8 @@ fn the_full_metrics_pass_sees_frosted_facets() {
     let material = GemMaterial::diamond();
     let geom = StoneGeometry::planes_only(&planes);
     let finishes = vec![FacetFinish::Frosted; planes.len()];
-    let polished = PreparedEval::new(geom, &material, studio()).expect("planes");
-    let frosted = PreparedEval::new_finished(geom, &finishes, &material, studio()).expect("planes");
-    let metrics = |prepared: &PreparedEval<'_>| {
-        let m = evaluate_pose(prepared, 0.6, 0.45, MetricsWanted::ALL, None);
+    let metrics = |stone| {
+        let m = evaluate_gem_optical_metrics_finished(stone, &material, 0.6, 0.45, studio());
         [
             m.brilliance_pct,
             m.fire_index,
@@ -153,33 +143,33 @@ fn the_full_metrics_pass_sees_frosted_facets() {
             m.extinction_pct,
         ]
     };
-    let (p, f) = (metrics(&polished), metrics(&frosted));
+    let p = metrics(FinishedStone::polished(geom));
+    let f = metrics(FinishedStone::new(geom, &finishes));
     assert!(f.iter().all(|v| v.is_finite()), "{f:?}");
     assert_ne!(p.map(f32::to_bits), f.map(f32::to_bits));
 }
 
-/// A frosted stone's zone shares are reproducible (two runs, same bits), the Leak share keeps the
-/// bits of Windowing, and they differ from the polished stone's.
+/// A frosted stone's zone shares are reproducible (two runs, same bits) and differ from the
+/// polished stone's.
 #[test]
 fn a_frosted_stones_zone_shares_are_reproducible_and_differ_from_polished() {
     let planes = StandardGemCuts::standard_round_brilliant();
     let material = GemMaterial::diamond();
     let geom = StoneGeometry::planes_only(&planes);
     let finishes = vec![FacetFinish::Frosted; planes.len()];
-    let frosted = PreparedEval::new_finished(geom, &finishes, &material, studio()).expect("planes");
-    let polished = PreparedEval::new(geom, &material, studio()).expect("planes");
-    let run = |prepared: &PreparedEval<'_>| {
-        evaluate_pose(
-            prepared,
+    let run = |stone| {
+        evaluate_gem_optical_metrics_finished(
+            stone,
+            &material,
             0.0,
             std::f32::consts::FRAC_PI_2,
-            MetricsWanted::ALL,
-            None,
+            studio(),
         )
+        .aset
+        .expect("zone shares")
     };
-    let (a, b) = (run(&frosted), run(&frosted));
-    let (a_aset, b_aset) = (a.aset.expect("zone shares"), b.aset.expect("zone shares"));
-    assert_eq!(a_aset, b_aset);
-    assert_eq!(a_aset.leak_pct.to_bits(), a.windowing_pct.to_bits());
-    assert_ne!(Some(a_aset), run(&polished).aset);
+    let frosted = FinishedStone::new(geom, &finishes);
+    let shares = run(frosted);
+    assert_eq!(shares, run(frosted));
+    assert_ne!(shares, run(FinishedStone::polished(geom)));
 }

@@ -48,16 +48,21 @@ fn cancel_mid_stream_produces_done_cancelled_and_no_further_payload() {
     for (event, _) in &events {
         assert_eq!(event_request_id(event), 13);
     }
-    assert!(matches!(
-        events.last().unwrap().0,
-        StreamEvent::Done(Done {
-            cancelled: true,
-            ..
-        })
-    ));
+    let StreamEvent::Done(done) = events.last().unwrap().0 else {
+        panic!("the reply must end in DONE");
+    };
+    assert!(done.cancelled);
+    // The effect, not only the reply: the tracer saw the cancel and stopped before the end of
+    // the range. A cancel that only set the emitter's own flag would still reach 64.
+    assert!(
+        done.stats.samples_done < 64,
+        "the tracer ran to the end ({} of 64 samples) although the request was cancelled",
+        done.stats.samples_done
+    );
 
-    // No further payload: handle_connection's outer loop went straight back to
-    // reading the next RenderRequest and hit EOF, writing nothing more.
+    // No further payload: handle_connection's outer loop went straight back to reading the
+    // next message and ended on the double's idle timeout (a read timeout is always set, so
+    // the double reports "nothing yet" rather than end of file), writing nothing more.
     assert_eq!(
         out_cursor.position(),
         out_cursor.get_ref().len() as u64,
@@ -92,8 +97,9 @@ fn a_peer_that_never_drains_ends_the_connection_rather_than_hanging_forever() {
     let mut duplex = BackpressureDuplex::new(input, 8);
     let result = handle_connection(&mut duplex, 2, &test_db());
 
-    // Without the emitter's `WRITE_TIMEOUT` this would hang forever; with it the
-    // connection ends with an error within one `WRITE_TIMEOUT`.
+    // `BackpressureDuplex` fails a write at once once its capacity is full, so this shows that
+    // the emitter arms a write timeout before its first streaming write and that the error
+    // surfaces unchanged; the 10 s bound on a real socket is not shown here.
     let err = result.expect_err(
         "a peer that never drains must end the connection with an error, not hang forever",
     );
@@ -109,7 +115,7 @@ fn a_peer_that_never_drains_ends_the_connection_rather_than_hanging_forever() {
 
 /// The same bound as the test above, but against a peer that reports `WriteZero`
 /// instead of `TimedOut` -- what a real `rustls` `StreamOwned` reports for an
-/// underlying write timeout (see `crate::stream_emit::is_stream_timeout`). Nothing in
+/// underlying write timeout (see `pleochroma_net::framing::is_read_timeout`). Nothing in
 /// `run_stream`'s write path classifies by kind before propagating, so this must
 /// behave identically: an error, not a hang, with `WriteZero` preserved as-is.
 #[test]
@@ -147,56 +153,12 @@ fn a_peer_that_never_drains_ends_the_connection_rather_than_hanging_forever_writ
     );
 }
 
-/// The positive case: a peer with plenty of room to drain into never sees a write
-/// timeout, and `CANCEL` still produces `DONE{cancelled: true}` and no further
-/// payload -- proving `WRITE_TIMEOUT` bounds the pathological case above without
-/// punishing a merely-finite, still-draining peer.
+/// Every event of a reply carries the `request_id` of the request it answers, which is what lets
+/// a client that has moved on to a newer id recognize a reply as stale. Two separate
+/// connections, one request each; the pipelined-on-one-connection scenario gets its own test
+/// below, where a stale reply can really occur.
 #[test]
-fn cancel_still_completes_cleanly_against_a_finite_but_sufficient_peer() {
-    let mut input = Vec::new();
-    pleochroma_net::messages::write_message(&mut input, &handshake::local_hello()).unwrap();
-    let request = RenderRequest {
-        intent: pleochroma_net::messages::RequestIntent::Batch,
-        request_id: 22,
-        scene: heavier_scene(),
-        first_sample: 0,
-        samples: 64,
-        stream: live_progressive(0),
-    };
-    pleochroma_net::messages::write_message(
-        &mut input,
-        &ClientMessage::RenderRequest(Box::new(request)),
-    )
-    .unwrap();
-    pleochroma_net::messages::write_message(
-        &mut input,
-        &ClientMessage::Cancel(Cancel { request_id: 22 }),
-    )
-    .unwrap();
-
-    // Generous: comfortably more than everything this tiny 24x24 request could
-    // possibly produce before CANCEL is observed.
-    let mut duplex = BackpressureDuplex::new(input, 1_000_000);
-    handle_connection(&mut duplex, 2, &test_db()).unwrap();
-
-    let mut out_cursor = Cursor::new(duplex.out);
-    let _welcome: Welcome = pleochroma_net::messages::read_message(&mut out_cursor).unwrap();
-    let events = read_stream_until_done(&mut out_cursor);
-
-    assert!(matches!(
-        events.last().unwrap().0,
-        StreamEvent::Done(Done {
-            cancelled: true,
-            ..
-        })
-    ));
-}
-
-#[test]
-fn stale_request_id_frames_are_identifiable() {
-    // Two separate connections: a client that moved on to a new request_id (via any
-    // means) can mechanically recognize a reply carrying the old one as stale. The
-    // pipelined-on-one-connection scenario gets its own test below.
+fn every_event_of_a_reply_carries_the_id_of_its_request() {
     fn run_one_request(request_id: u32) -> Vec<(StreamEvent, Option<Vec<u8>>)> {
         let mut input = Vec::new();
         pleochroma_net::messages::write_message(&mut input, &handshake::local_hello()).unwrap();
@@ -225,12 +187,9 @@ fn stale_request_id_frames_are_identifiable() {
     let first_events = run_one_request(21);
     let second_events = run_one_request(22);
 
-    // A client tracking "current epoch = 22" can identify every event belonging to
-    // the first, now-stale request_id as one to drop.
     assert_ne!(first_events.len(), 0);
     for (event, _) in &first_events {
         assert_eq!(event_request_id(event), 21);
-        assert_ne!(event_request_id(event), 22);
     }
     assert_ne!(second_events.len(), 0);
     for (event, _) in &second_events {

@@ -1,10 +1,11 @@
-//! The link between the Rough Planner and the Rough colour wizard.
+//! The link between the Rough Planner and the Rough color wizard.
 //!
 //! The planner's host and the locate window's state are private to this module, so everything
 //! the wizard needs from them is handed over as plain data and closures
 //! ([`PlannerLink`](crate::gui::rough_colour::wizard::context::PlannerLink)). The wizard and its
-//! tests are in `gui::rough_colour::wizard`; the only planner-side logic here is remembering
-//! which saved plan the shown results were saved as ([`plan_saved`]) and telling an open wizard.
+//! tests are in `gui::rough_colour::wizard`; the only planner-side logic here is saying which
+//! saved plan the shown results are ([`saved_plan`], and [`shown_plan`] for the wizard) and
+//! telling an open wizard of changes to it ([`source_changed`]), to rigs and to alignments.
 
 use super::{
     host::{Host, with_host},
@@ -14,9 +15,13 @@ use super::{
 };
 use crate::{
     RoughPlanModel, Zoning,
-    gui::rough_colour::wizard::{
-        self,
-        context::{AxisLine, PlannerContext, PlannerLink},
+    gui::{
+        messages::{self, MessageKind},
+        rough_colour::wizard::{
+            self,
+            context::{AxisLine, PlannerContext, PlannerLink},
+        },
+        vault_desk::{self, Vault},
     },
 };
 use glam::DVec3;
@@ -37,14 +42,26 @@ pub(super) fn setup(host: &Rc<Host>) {
 
 /// Closes the wizard with the planner.
 pub(super) fn close() {
-    SAVED_HERE.with(|cell| *cell.borrow_mut() = None);
+    // The saved-plan pairing lives in the planner's session, which goes with the host.
     wizard::close();
 }
 
+/// The library the wizard works with, or the sentence that says why there is none.
+fn library() -> Result<Vault, &'static str> {
+    vault_desk::vault().ok_or("The library is not open yet.")
+}
+
 fn open(host: &Rc<Host>) {
+    let vault = match library() {
+        Ok(vault) => vault,
+        Err(message) => {
+            messages::tell_in(&host.window, message, MessageKind::Warning);
+            return;
+        }
+    };
     let link = PlannerLink {
         main: host.main.clone(),
-        db: Arc::clone(&host.db),
+        vault,
         context: Rc::new(|| with_host(|h| context_of(h)).flatten()),
         alignment: Rc::new(locate::alignment_snapshot),
         open_locate: Rc::new(|| {
@@ -56,18 +73,14 @@ fn open(host: &Rc<Host>) {
 
 fn context_of(host: &Host) -> Option<PlannerContext> {
     let session = host.session.borrow();
-    let RoughBase::Hull { id, .. } = session.model.base else {
+    let RoughBase::Hull { id, .. } = session.history.model.base else {
         return None;
     };
     let mesh = hull::mesh(id)?;
-    let (plan_id, rough_name) = match &session.run.source {
-        ResultsSource::Loaded { plan_id, name, .. } => (Some(*plan_id), name.clone()),
-        // Results that were planned here and then saved: the plan saved from them.
-        ResultsSource::Planned => saved_here(&session).map_or_else(
-            || (None, "Rough".to_owned()),
-            |saved| (Some(saved.plan_id), saved.name),
-        ),
-    };
+    let (plan_id, rough_name) = shown_plan(&session).map_or_else(
+        || (None, "Rough".to_owned()),
+        |(plan_id, name)| (Some(plan_id), name),
+    );
     let material = usize::try_from(host.window.global::<RoughPlanModel>().get_material_index())
         .ok()
         .and_then(|i| session.choices.get(i).map(|c| c.name.clone()))
@@ -85,8 +98,8 @@ fn context_of(host: &Host) -> Option<PlannerContext> {
 /// The rough's Crystal Axis as a line through the rough's centre, long enough to cross it (the
 /// locate window draws the same line), or `None` for a rough without an axis.
 fn axis_line_of(session: &Session) -> Option<AxisLine> {
-    let orientation = session.model.orientation?;
-    let base = session.model.base;
+    let orientation = session.history.model.orientation?;
+    let base = session.history.model.base;
     let diagonal = DVec3::from_array(base.bounding_box_extents()).length();
     Some(AxisLine {
         centre: base.bounding_box_centre(),
@@ -95,72 +108,83 @@ fn axis_line_of(session: &Session) -> Option<AxisLine> {
     })
 }
 
-use std::{
-    cell::RefCell,
-    collections::hash_map::DefaultHasher,
-    hash::{Hash, Hasher},
-    sync::Arc,
-};
-
-/// The plan the shown, freshly planned results were saved as.
-///
-/// Saving does not turn planned results into a "loaded" plan (the source stays
-/// [`ResultsSource::Planned`]), yet the wizard's Accept needs the saved plan's id. The record is
-/// valid for exactly the results it was saved from: [`results_fingerprint`] changes as soon as
-/// other results are on screen.
-#[derive(Debug, Clone)]
-struct SavedHere {
-    plan_id: i64,
-    name: String,
-    fingerprint: u64,
+/// A rig or the alignment of the Locate window changed: an open wizard is told.
+pub(super) fn locate_changed() {
+    wizard::locate_changed();
 }
 
-thread_local! {
-    /// The last save of planned results, see [`SavedHere`].
-    static SAVED_HERE: RefCell<Option<SavedHere>> = const { RefCell::new(None) };
+/// Whether the results on screen were planned for the rough the editable model holds now. The
+/// base is the rough's geometry (a hull is registered under its content id), so replacing the
+/// scan A by B, or any other base change, ends the pairing of the results with the rough.
+pub(super) fn results_fit_rough(session: &Session) -> bool {
+    session
+        .run
+        .shown
+        .plan_model
+        .as_ref()
+        .is_some_and(|planned| planned.base == session.history.model.base)
 }
 
-/// A hash of the results on screen (the layouts' totals and stones), to recognise them again.
-pub(super) fn results_fingerprint(session: &Session) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    session.run.layouts.len().hash(&mut hasher);
-    for layout in &session.run.layouts {
-        layout.total_carat.to_bits().hash(&mut hasher);
-        layout.total_volume_mm3.to_bits().hash(&mut hasher);
-        for stone in &layout.stones {
-            stone.entry_id.hash(&mut hasher);
-            stone.carat.to_bits().hash(&mut hasher);
-            stone.volume_mm3.to_bits().hash(&mut hasher);
-        }
+/// The saved plan the layouts on screen are, with its name: opened from the library, or planned
+/// here and saved since. The rough being edited does not matter (see [`shown_plan`]).
+pub(super) fn saved_plan(session: &Session) -> Option<(i64, String)> {
+    match &session.run.shown.source {
+        ResultsSource::Loaded { plan_id, name, .. } => Some((*plan_id, name.clone())),
+        ResultsSource::Planned if !session.run.shown.layouts.is_empty() => session
+            .saved
+            .source_plan()
+            .map(|(plan_id, name)| (plan_id, name.to_owned())),
+        ResultsSource::Planned | ResultsSource::Detached => None,
     }
-    hasher.finish()
 }
 
-/// The save of the planned results on screen, if there is one and they are still on screen.
-fn saved_here(session: &Session) -> Option<SavedHere> {
-    let saved = SAVED_HERE.with(|cell| cell.borrow().clone())?;
-    (saved.fingerprint == results_fingerprint(session)).then_some(saved)
+/// [`saved_plan`] for the Rough Color wizard: `None` also for results of another rough than the
+/// one now edited, because a color is stored only for the rough the plan was made for.
+pub(super) fn shown_plan(session: &Session) -> Option<(i64, String)> {
+    saved_plan(session).filter(|_| results_fit_rough(session))
 }
 
-/// The planner stored the results that had `fingerprint` when the save started, as saved plan
-/// `plan_id` called `name`. When they are still the results on screen, an open wizard learns the
-/// plan id at once (Accept becomes available); other results, or a plan that was loaded, change
-/// nothing.
-pub(super) fn plan_saved(host: &Rc<Host>, plan_id: i64, name: &str, fingerprint: u64) {
-    let current = {
-        let session = host.session.borrow();
-        let planned = matches!(session.run.source, ResultsSource::Planned);
-        (planned && results_fingerprint(&session) == fingerprint).then_some(fingerprint)
-    };
-    let Some(fingerprint) = current else {
-        return;
-    };
-    SAVED_HERE.with(|cell| {
-        *cell.borrow_mut() = Some(SavedHere {
-            plan_id,
-            name: name.to_owned(),
-            fingerprint,
-        });
-    });
+/// The saved plan of the shown results was saved, renamed or lost: the color options and
+/// stone orientation choices that apply are read again, and an open wizard is told.
+pub(super) fn source_changed(host: &Rc<Host>) {
+    super::zoning_hooks::refresh(host);
     wizard::plan_saved();
 }
+
+/// What the library holds for a saved plan, as far as the Accept check needs it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::gui) enum StoredPlan {
+    /// The plan is gone.
+    Gone,
+    /// The plan exists, but its base is not an imported mesh.
+    NotMesh,
+    /// The plan was made for the imported mesh with this registry id.
+    Mesh(u64),
+}
+
+/// The registry id of the mesh a saved plan was made for, read from its stored model.
+///
+/// `payload` is the plan's text as Accept read it together with the plan's color
+/// (`ColourRevision::plan`), or `None` when the plan is gone. No library is read here, and the
+/// whole plan is parsed, so the caller holds no lock. The wizard checks the answer against the
+/// mesh it fitted, so a color is never stored against another rough's plan.
+///
+/// It is [`StoredPlan::Gone`] without a text and [`StoredPlan::NotMesh`] when the plan's base is
+/// not an imported mesh.
+///
+/// # Errors
+///
+/// The text does not parse as a plan.
+pub(in crate::gui) fn stored_plan_mesh_id(payload: Option<&str>) -> Result<StoredPlan, String> {
+    let Some(payload) = payload else {
+        return Ok(StoredPlan::Gone);
+    };
+    let plan = super::saved::format::parse_and_validate_plan(payload)?;
+    Ok(match plan.model.base {
+        RoughBase::Hull { id, .. } => StoredPlan::Mesh(id),
+        _ => StoredPlan::NotMesh,
+    })
+}
+
+#[cfg(test)]
+mod tests;

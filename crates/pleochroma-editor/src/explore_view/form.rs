@@ -6,11 +6,21 @@
 //! card's steps (how many moves one path may hold) are part of the budget and of the estimate.
 
 use super::text::upper_first;
-use crate::optimize_view::format_duration;
-use pleochroma::{color::metrics::PATHS_TILT_RATING_DEFAULT_DEG, geometry::meet_solver::Block};
-use pleochroma_cut_core::explore::{
-    BudgetPreset, DEFAULT_MAX_PATHS, ExploreBudget, ExploreConfig, ExploreOptions, MAX_PATHS,
-    MAX_STEPS, MoveFamily, TILT_RATING_WIDE_DEG,
+use crate::{
+    material_lookup::{EditorMaterialLookup, resolve_stone_material},
+    optimize_view::format_duration,
+    rating::PreparedStone,
+};
+use pleochroma::{
+    color::metrics::PATHS_TILT_RATING_DEFAULT_DEG, geometry::meet_solver::Block,
+    optics::materials::GemMaterial,
+};
+use pleochroma_cut_core::{
+    Design, MaterialSelection,
+    explore::{
+        BudgetPreset, DEFAULT_MAX_PATHS, ExploreBudget, ExploreConfig, ExploreOptions, MAX_PATHS,
+        MAX_STEPS, MoveFamily, TILT_RATING_WIDE_DEG,
+    },
 };
 
 /// The fewest paths the Advanced run card lets the user ask for.
@@ -89,6 +99,32 @@ impl RunSize {
     pub fn detail_line(self) -> String {
         format!("About {} designs", designs_about(&self.budget()))
     }
+
+    /// The tile's tooltip: what the size does.
+    #[must_use]
+    pub const fn hint(self) -> &'static str {
+        match self {
+            Self::Quick => {
+                "Tries the most promising kinds of change, one change per path, and refines nothing."
+            }
+            Self::Standard => {
+                "Paths of up to three changes. The promising ones are refined a little."
+            }
+            Self::Thorough => "Paths of up to five changes, with more tries and more refinement.",
+        }
+    }
+}
+
+/// The detail lines of the three size tiles, in the order of the tiles.
+#[must_use]
+pub fn size_details() -> [String; 3] {
+    RunSize::ALL.map(RunSize::detail_line)
+}
+
+/// The tooltips of the three size tiles, in the order of the tiles.
+#[must_use]
+pub fn size_hints() -> [&'static str; 3] {
+    RunSize::ALL.map(RunSize::hint)
 }
 
 /// The designs a run tries, about, rounded to ten (48 reads 50): the gate checks of the first step
@@ -167,30 +203,20 @@ impl BlockChoice {
     }
 }
 
-/// What the user set on screen A (blueprint 6.2): one value per control.
+pub use pleochroma_cut_core::explore::{Switch, Switches};
+
+/// What the user set on screen A: one value per control.
 ///
 /// The Simple interface shows only the size; the rest keep their defaults there. The numbers of the
 /// Advanced run card start at the size's own and are reset by [`RunForm::with_size`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "the five switches of \"What may change\", one per row the user sees"
-)]
 pub struct RunForm {
     /// The size tile.
     pub size: RunSize,
     /// "Rate Tilt Over".
     pub tilt_rating: TiltRating,
-    /// "Add Facets".
-    pub add_facets: bool,
-    /// "Remove or Merge Tiers".
-    pub remove_or_merge: bool,
-    /// "Change the Table and Crown".
-    pub change_table_and_crown: bool,
-    /// "Keep the Outline".
-    pub keep_outline: bool,
-    /// "Keep Meet Points".
-    pub keep_meet_points: bool,
+    /// The five switches of "What may change".
+    pub switches: Switches,
     /// "Only the Pavilion" and "Only the Crown".
     pub block: BlockChoice,
     /// The run card's "paths to show", 3 to 10.
@@ -229,11 +255,7 @@ impl RunForm {
         Self {
             size,
             tilt_rating: TiltRating::default(),
-            add_facets: true,
-            remove_or_merge: true,
-            change_table_and_crown: true,
-            keep_outline: true,
-            keep_meet_points: true,
+            switches: Switches::ALL_ON,
             block: BlockChoice::default(),
             max_paths: narrow(DEFAULT_MAX_PATHS),
             seeds_per_family: narrow(budget.seeds_per_family),
@@ -286,11 +308,7 @@ impl RunForm {
     #[must_use]
     pub const fn options(&self) -> ExploreOptions {
         ExploreOptions {
-            add_facets: self.add_facets,
-            remove_or_merge: self.remove_or_merge,
-            change_table_and_crown: self.change_table_and_crown,
-            keep_outline: self.keep_outline,
-            keep_meet_points: self.keep_meet_points,
+            switches: self.switches,
             block: self.block.block(),
             families: None,
         }
@@ -307,20 +325,16 @@ impl RunForm {
     #[must_use]
     pub fn changes_summary(&self) -> String {
         let mut parts: Vec<&str> = Vec::new();
-        if !self.add_facets {
-            parts.push("no added facets");
-        }
-        if !self.remove_or_merge {
-            parts.push("no removing or merging");
-        }
-        if !self.change_table_and_crown {
-            parts.push("table and crown kept");
-        }
-        if !self.keep_outline {
-            parts.push("outline may change");
-        }
-        if !self.keep_meet_points {
-            parts.push("meet points optional");
+        for switch in Switch::ALL {
+            if !self.switches.is_on(switch) {
+                parts.push(match switch {
+                    Switch::AddFacets => "no added facets",
+                    Switch::RemoveOrMerge => "no removing or merging",
+                    Switch::ChangeTableAndCrown => "table and crown kept",
+                    Switch::KeepOutline => "outline may change",
+                    Switch::KeepMeetPoints => "meet points optional",
+                });
+            }
         }
         match self.block {
             BlockChoice::Whole => {}
@@ -332,6 +346,20 @@ impl RunForm {
         } else {
             upper_first(&parts.join(", "))
         }
+    }
+
+    /// The summary line of the Advanced run card: the paths to show, seeds per move, refine
+    /// steps, steps and seed.
+    #[must_use]
+    pub fn run_card_summary(&self) -> String {
+        format!(
+            "{} paths \u{b7} {} seeds per move \u{b7} {} refine steps \u{b7} {} steps \u{b7} seed {}",
+            self.max_paths,
+            self.seeds_per_family,
+            self.refine_evaluations,
+            self.steps,
+            self.seed
+        )
     }
 
     /// The one-line summary of the run while its section is folded: "Standard", or
@@ -360,9 +388,9 @@ pub fn estimate_seconds(
     Some(f64::from(budget.total_units_for(tilt_rating_range_deg)) / rate)
 }
 
-/// The estimate line under the tiles (blueprint 4.5 and 6.2).
+/// The estimate line under the tiles.
 ///
-/// "About 240 designs tried, about 2 minutes on this computer", from the optics units of the budget
+/// "About 1250 designs tried, about 5 minutes on this computer", from the optics units of the budget
 /// at the chosen rating range and a rate in units per second that a run measured. With no rate yet
 /// it says so ([`NO_RATE_TEXT`]) after the designs. The steps of the run card are priced (hand over
 /// [`RunForm::priced_budget`]); its other numbers are not: the time is that of the size's own budget.
@@ -393,4 +421,31 @@ pub fn estimate_text(
 pub fn measured_rate(units: u32, elapsed_seconds: f64) -> Option<f64> {
     (elapsed_seconds.is_finite() && elapsed_seconds >= MIN_RATE_SECONDS && units > 0)
         .then(|| f64::from(units) / elapsed_seconds)
+}
+
+/// The material a Paths run rates in.
+///
+/// `selection` resolved against the catalogue and `custom` materials and sized for the starting
+/// stone, as Optimize's run does ([`crate::optimize_view::prepare_optimize_material`]). Solves
+/// the design, so a worker calls it.
+///
+/// # Errors
+///
+/// The sentence for a material that cannot be resolved or a design that does not solve.
+pub fn run_material(
+    design: &Design,
+    selection: &MaterialSelection,
+    custom: &[GemMaterial],
+) -> Result<GemMaterial, String> {
+    let solved = design
+        .solve()
+        .map_err(|_| "The design does not solve yet, so it cannot be rated.".to_owned())?;
+    let material = resolve_stone_material(
+        selection,
+        design.meta.refractive_index,
+        &EditorMaterialLookup::new(custom),
+    )
+    .map_err(|error| error.sentence())?;
+    let stone = PreparedStone::new(design, &solved)?;
+    Ok(material.rated(design, stone.finished().geometry().planes))
 }

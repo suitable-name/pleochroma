@@ -1,6 +1,5 @@
 import { Theme } from "../../theme.slint";
 import { ExportModel } from "../../models/export.slint";
-import { ExportRunModel } from "../../models/export_run.slint";
 import { ViewportModel } from "../../models/viewport.slint";
 import { TiltModel } from "../../models/tilt.slint";
 import { OpticalModel } from "../../models/optical.slint";
@@ -9,9 +8,10 @@ import { HelpTopics } from "../../models/help.slint";
 import { HelpButton } from "../help_button.slint";
 import { KitGlass, KitIcon, KitIconButton, KitIcons } from "../kit/kit.slint";
 import { ToolDivider, ToolToggle } from "view_parts.slint";
+import { KitPress } from "@pleochroma-kit/components/kit/press.slint";
 
-// The one accent button of the toolbar. It opens the Export menu; while an export runs it reads
-// "Exporting..." and brings that export's progress window back instead.
+// The one accent button of the toolbar. It opens the Export menu in every state; only while a still
+// export runs or is prepared it reads "Exporting..." and brings that export's progress window back.
 component ExportButton inherits Rectangle {
     // The word beside the icon; off on a very narrow view (the accessible name stays).
     in property <bool> show_text: true;
@@ -19,42 +19,37 @@ component ExportButton inherits Rectangle {
     in property <bool> open: false;
     callback clicked();
 
-    property <bool> enabled: !ExportRunModel.running || ExportModel.is_exporting;
-    property <string> text: ExportModel.is_exporting ? "Exporting..." : "Export";
-    property <string> hint: ExportModel.is_exporting
+    property <string> text: ExportModel.still_active ? "Exporting..." : "Export";
+    property <string> hint: ExportModel.still_active
         ? "An export is running. Show its progress window again."
-        : (ExportRunModel.running
-            ? ExportRunModel.busy_hint
-            : "Make a file from the picture: a picture at high resolution, a tilt video, the cutting sheet, or a render job. Exports always show the finished stone.");
+        : "Make a file from the picture: a picture at high resolution, a tilt video, the cutting sheet, or a render job. Exports always show the finished stone.";
+    // The keyboard is on the button, or a tutorial step points at it.
+    property <bool> ringed: press.held || GuideModel.highlight_target == "render_export_button";
 
     height: 30px;
     width: ex_lay.preferred-width;
     border-radius: 8px;
-    background: !root.enabled ? Theme.surface-disabled : (ex_touch.has-hover ? Theme.accent-cyan-hover : Theme.accent-cyan);
-    border-width: ex_focus.has-focus || GuideModel.highlight_target == "render_export_button" ? 2px : 0px;
-    border-color: ex_focus.has-focus ? Theme.text-primary : Theme.accent-cyan-hover;
     accessible-role: AccessibleRole.button;
-    accessible-enabled: root.enabled;
+    accessible-enabled: true;
     accessible-label: root.text;
-    accessible-description: root.hint;
+    accessible-description: press.said;
     accessible-checkable: true;
-    accessible-checked: root.open || ExportModel.is_open || ExportModel.is_exporting;
-    accessible-action-default => {
-        if root.enabled {
-            root.clicked();
-        }
-    }
+    accessible-checked: root.open || ExportModel.is_open || ExportModel.still_active;
+    accessible-action-default => { root.clicked(); }
 
-    Tooltip { text: @markdown("\{root.hint}"); }
-    ex_focus := FocusScope {
-        enabled: root.enabled;
-        key-pressed(event) => {
-            if event.text == Key.Space || event.text == Key.Return {
-                root.clicked();
-                return accept;
-            }
-            return reject;
-        }
+    // The fill; drawn smaller while the ring shows, so the ring stands clear of the bright surface.
+    surface := Rectangle {
+        x: root.ringed ? 3px : 0px;
+        y: self.x;
+        width: root.width - 2 * self.x;
+        height: root.height - 2 * self.x;
+        border-radius: 8px;
+        background: press.has_hover ? Theme.accent-cyan-hover : Theme.accent-cyan;
+    }
+    Rectangle {
+        border-radius: 8px;
+        border-width: root.ringed ? 2px : 0px;
+        border-color: Theme.accent-cyan-hover;
     }
     ex_lay := HorizontalLayout {
         padding-left: 12px;
@@ -63,29 +58,30 @@ component ExportButton inherits Rectangle {
         alignment: center;
         VerticalLayout {
             alignment: center;
-            KitIcon { d: KitIcons.export; size: 15px; ink: root.enabled ? Theme.text-on-accent : Theme.text-disabled; }
+            KitIcon { d: KitIcons.export; size: 15px; ink: Theme.text-on-accent; }
         }
         if root.show_text: Text {
             text: root.text;
             font-size: 13px;
             font-weight: 700;
-            color: root.enabled ? Theme.text-on-accent : Theme.text-disabled;
+            color: Theme.text-on-accent;
             vertical-alignment: center;
         }
     }
-    ex_touch := TouchArea {
-        enabled: root.enabled;
-        mouse-cursor: root.enabled ? MouseCursor.pointer : MouseCursor.default;
-        clicked => { root.clicked(); }
+    press := KitPress {
+        hint: root.hint;
+        opens: true;
+        pressed => { root.clicked(); }
     }
 }
 
 // The design viewport's one glass toolbar, top right: the camera buttons (folded into a "View"
-// menu on a narrow picture), Tilt Curve and Optical Diagnostics (their texts dropped on a narrow
+// menu on a narrow picture), Tilt Chart and Optical Diagnostics (their texts dropped on a narrow
 // picture), Export and Help. It never changes shape for a problem: those are in the banner slot.
-// `menu` is which menu `solid_viewport/toolbar.slint` has open (0 none, 1 View, 2 Export).
+// The View and Export menus are popups of `solid_viewport/toolbar.slint`: a button asks for its
+// menu with the place it stands at, and `view_open` / `export_open` light it while the menu shows.
 //
-// Simple mode hides the Tilt Curve button (`GuideModel.shows_advanced()`). The Diagnostics button
+// Simple mode hides the Tilt Chart button (`GuideModel.shows_advanced()`). The Diagnostics button
 // shows in both interfaces, while `path` says a Path-Traced picture is on screen.
 //
 // A picture too narrow for all of it (`solid_viewport/toolbar.slint` decides) sets `tight`, which
@@ -95,7 +91,12 @@ export component GemViewportToolbarActions inherits KitGlass {
     in property <bool> tight: false;
     // A Path-Traced picture (alone or with the Solid layer) is on screen: the Diagnostics button.
     in property <bool> path: false;
-    in-out property <int> menu: 0;
+    in property <bool> view_open: false;
+    in property <bool> export_open: false;
+    // The View button was pressed; the argument is its left edge in the window.
+    callback open_view(length);
+    // The Export button was pressed; the argument is its right edge in the window.
+    callback open_export(length);
 
     width: tools.preferred-width + 12px;
     height: 36px;
@@ -205,23 +206,23 @@ export component GemViewportToolbarActions inherits KitGlass {
                 name: "View";
                 show_text: !root.tight;
                 hint: "Camera buttons: Reset Camera, Front, Top, Bottom, Left, Right, Fit and Turn 90°.";
-                on: root.menu == 1;
-                clicked => { root.menu = root.menu == 1 ? 0 : 1; }
+                on: root.view_open;
+                clicked => { root.open_view(self.absolute-position.x); }
             }
         }
         VerticalLayout { alignment: center; ToolDivider { } }
 
-        // Analysis. Tilt Curve is an advanced tool: hidden in Simple mode, and locked with the
+        // Analysis. Tilt Chart is an advanced tool: hidden in Simple mode, and locked with the
         // other advanced actions while a guide runs.
         if GuideModel.shows_advanced(): VerticalLayout {
             alignment: center;
             ToolToggle {
                 icon: KitIcons.chart;
-                text: "Tilt Curve";
-                name: "Tilt Curve";
+                text: "Tilt Chart";
+                name: "Tilt Chart";
                 show_text: !root.narrow;
                 // The open/close and stale-cache check live on `TiltModel` (`ui/models/tilt.slint`),
-                // shared with the command bar's Tilt Curve button.
+                // shared with the command bar's Tilt Chart button.
                 hint: GuideModel.allows_advanced()
                     ? "Open the tilt-performance chart: brilliance, windowing and extinction as the stone tilts. See the glossary."
                     : GuideModel.locked_hint;
@@ -250,12 +251,12 @@ export component GemViewportToolbarActions inherits KitGlass {
             alignment: center;
             ExportButton {
                 show_text: !root.tight;
-                open: root.menu == 2;
+                open: root.export_open;
                 clicked => {
-                    if ExportModel.is_exporting {
+                    if ExportModel.still_active {
                         ExportModel.is_open = !ExportModel.is_open;
                     } else {
-                        root.menu = root.menu == 2 ? 0 : 2;
+                        root.open_export(self.absolute-position.x + self.width);
                     }
                 }
             }

@@ -1,4 +1,5 @@
-//! Tier 2 check for `nee_contribution_hg_scatter`: the comparison is on the XYZ the
+//! Tier 2 check for the shipped `nee_contribution_hg_scatter` (called through
+//! `shaders/nee_probe.wgsl` on the megakernel's own bindings): the comparison is on the XYZ the
 //! scattering event folds into `nee_xyz`, i.e. the per-channel deposit integrated with the
 //! spectral-MIS family weights of the `path_pdf`/`compat` in force at that event.
 
@@ -7,17 +8,22 @@ use glam::Vec3;
 use crate::{
     geometry::plane::GpuFacetPlane,
     optics::{
+        materials::GemMaterial,
         polarization::StokesVector,
         raytracer::{
             EnvironmentSource, FacetFinish, build_plane_soa, integrate_channels_to_xyz_families,
-            scattering::{NeeContext, ShadowAlphas, nee_contribution_hg_scatter},
+            scattering::{NeeContext, NeeScatterPoint, ShadowAlphas, nee_contribution_hg_scatter},
         },
     },
     renderer::{
+        buffers::{GpuGemMaterial, encode_facet_finishes},
+        env_map::EnvRotation,
         env_map_gpu::HdrEnvGpuData,
         gpu::{
+            cie_tables::CIE_TABLES_BINDING,
             compute,
-            transport_check::{SHADER_SRC, UlpAccumulator, UlpCheckResult},
+            self_check_error::{InCheck, SelfCheck},
+            transport_check::{UlpAccumulator, UlpCheckResult},
         },
     },
 };
@@ -49,13 +55,13 @@ pub struct NeeHgScatterCase {
     _pad0: f32,
     _pad1: f32,
     _pad2: f32,
-    /// `optics::absorption::channel_absorption_alphas_assigned`'s per-channel
+    /// `optics::absorption::channel_absorption_alphas_solved`'s per-channel
     /// output, the same array `maybe_scatter_or_extinguish` reads. The shadow ray pays
     /// exactly this array whatever direction it takes: the CPU driver passes it as
     /// `ShadowAlphas::Fixed` (an isotropic medium's direction-independent coefficients),
     /// the WGSL kernel takes it as its explicit `alphas` input. The anisotropic
     /// re-evaluation at the shadow direction (`ShadowAlphas::AssignedMode`) is the
-    /// megakernel's `scatter_alpha_anisotropic` path, covered by the CPU unit tests and
+    /// megakernel's `segment_alpha_values` path, covered by the CPU unit tests and
     /// the frame-level equivalence harness, not by this per-function check.
     alphas: [f32; 8],
     lambdas: [f32; 8],
@@ -170,18 +176,98 @@ fn build_nee_hg_cases() -> Vec<NeeHgScatterCase> {
     cases
 }
 
+/// What every dispatch of the NEE bank shares: the pipeline, the `params` uniform, the cube's
+/// planes and the HDR map.
+struct ProbeScene<'a> {
+    pipeline: &'a wgpu::ComputePipeline,
+    params_buf: &'a wgpu::Buffer,
+    planes_buf: &'a wgpu::Buffer,
+    gpu_data: &'a HdrEnvGpuData,
+}
+
+impl ProbeScene<'_> {
+    /// Runs `cases`, which share `sigma_s`, `absorption_path_scale` and `frosted_exit`, through
+    /// the shipped `nee_contribution_hg_scatter`: the material holds the first two, the facet
+    /// finishes of the cube's six planes (all frosted, or all polished) the third. Three floats
+    /// per case come back (the XYZ increment).
+    fn dispatch(
+        &self,
+        ctx: &crate::renderer::gpu::GpuContext,
+        cases: &[NeeHgScatterCase],
+    ) -> SelfCheck<Vec<f32>> {
+        let first = cases[0];
+        let mut material = GemMaterial::by_name("Diamond").expect("Diamond is a built-in material");
+        material.scattering_sigma_s = first.sigma_s;
+        material.absorption_path_scale = first.absorption_path_scale;
+        let gpu_material = GpuGemMaterial::encode(&material);
+        let material_buf = compute::upload(
+            &ctx.device,
+            "nee hg material",
+            std::slice::from_ref(&gpu_material),
+            wgpu::BufferUsages::STORAGE,
+        );
+        let finishes: &[FacetFinish] = if first.frosted_exit != 0 {
+            &[FacetFinish::Frosted; 6]
+        } else {
+            &[]
+        };
+        let finishes_buf = compute::upload(
+            &ctx.device,
+            "nee hg facet finishes",
+            &encode_facet_finishes(finishes, 6),
+            wgpu::BufferUsages::STORAGE,
+        );
+        let total = cases.len();
+        let in_buf = compute::upload(&ctx.device, "nee hg in", cases, wgpu::BufferUsages::STORAGE);
+        let out_buf = compute::zeroed_buffer::<f32>(
+            &ctx.device,
+            "nee hg out",
+            total * 3,
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        );
+        let mut bindings = vec![
+            (1, self.params_buf),
+            (2, &material_buf),
+            (3, self.planes_buf),
+            (8, &finishes_buf),
+            (76, &in_buf),
+            (77, &out_buf),
+            (CIE_TABLES_BINDING, &ctx.cie_tables),
+        ];
+        bindings.extend(super::hdr_bindings(self.gpu_data));
+        let bind_group =
+            compute::bind_buffers(&ctx.device, "nee hg bind group", self.pipeline, &bindings);
+        let workgroups = u32::try_from(total)
+            .expect("the case count fits u32")
+            .div_ceil(64);
+        compute::dispatch_and_wait(
+            &ctx.device,
+            &ctx.queue,
+            self.pipeline,
+            &bind_group,
+            (workgroups, 1, 1),
+        )
+        .in_check("nee::hg_scatter")?;
+        ctx.checked_readback(&out_buf, total * 3, "nee::hg_scatter")
+    }
+}
+
 /// Runs the Tier 2 check for [`nee_contribution_hg_scatter`].
+///
+/// # Errors
+///
+/// A [`SelfCheckError`](crate::renderer::gpu::self_check_error::SelfCheckError) naming the check
+/// when a dispatch or a readback fails or the context recorded a GPU failure.
 ///
 /// # Panics
 ///
-/// Panics if the number of cases does not fit in `u32`, which the fixed case table never reaches,
-/// or if no case deposits any light on the CPU side.
-#[must_use]
+/// If the number of cases does not fit in `u32`, which the fixed case table never reaches, or if
+/// no case deposits any light on the CPU side.
 pub fn run_nee_hg_scatter(
     ctx: &crate::renderer::gpu::GpuContext,
-) -> UlpCheckResult<NeeHgScatterCase> {
+) -> SelfCheck<UlpCheckResult<NeeHgScatterCase>> {
     let map = synthetic_test_map();
-    let gpu_data = HdrEnvGpuData::upload(&ctx.device, &map);
+    let gpu_data = HdrEnvGpuData::upload(&ctx.device, &map)?;
     let cases = build_nee_hg_cases();
     let total = cases.len();
 
@@ -195,68 +281,66 @@ pub fn run_nee_hg_scatter(
     ];
     let planes_buf = compute::upload(
         &ctx.device,
-        "tf_planes",
+        "nee hg planes",
         &cube_planes,
         wgpu::BufferUsages::STORAGE,
-    );
-
-    let in_buf = compute::upload(
-        &ctx.device,
-        "nee hg in",
-        &cases,
-        wgpu::BufferUsages::STORAGE,
-    );
-    let out_buf = compute::zeroed_buffer::<f32>(
-        &ctx.device,
-        "nee hg out",
-        total * 3,
-        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
     );
     let pipeline = compute::create_compute_pipeline(
         &ctx.device,
         "nee_hg_scatter_main",
-        SHADER_SRC,
+        &super::probe_source(),
         "nee_hg_scatter_main",
     );
-    let bind_group = compute::bind_buffers(
-        &ctx.device,
-        "nee hg bind group",
-        &pipeline,
-        &[
-            (62, &gpu_data.dist_func),
-            (63, &gpu_data.dist_cdf),
-            (64, &gpu_data.dist_dims),
-            (65, &gpu_data.texels),
-            (66, &gpu_data.dims),
-            (75, &planes_buf),
-            (76, &in_buf),
-            (77, &out_buf),
-        ],
-    );
-    let workgroups = u32::try_from(total)
-        .expect("the case count fits u32")
-        .div_ceil(64);
-    compute::dispatch_and_wait(
-        &ctx.device,
-        &ctx.queue,
-        &pipeline,
-        &bind_group,
-        (workgroups, 1, 1),
-    );
-    let gpu_out: Vec<f32> = compute::readback(&ctx.device, &ctx.queue, &out_buf, total * 3);
+    let params_buf =
+        super::upload_probe_params(&ctx.device, &super::probe_params(EnvRotation::IDENTITY));
+    let scene = ProbeScene {
+        pipeline: &pipeline,
+        params_buf: &params_buf,
+        planes_buf: &planes_buf,
+        gpu_data: &gpu_data,
+    };
+
+    // The shipped function reads `scattering_sigma_s` and `absorption_path_scale` from `material`
+    // and the frosted-exit verdict from `facet_finishes`, so the cases that share a value of the
+    // three are one dispatch, and the results go back to their slots.
+    let mut groups: Vec<((u32, u32, u32), Vec<usize>)> = Vec::new();
+    for (idx, case) in cases.iter().enumerate() {
+        let key = (
+            case.sigma_s.to_bits(),
+            case.absorption_path_scale.to_bits(),
+            case.frosted_exit,
+        );
+        match groups.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, members)) => members.push(idx),
+            None => groups.push((key, vec![idx])),
+        }
+    }
+    let mut gpu_out = vec![0.0f32; total * 3];
+    for (_, members) in &groups {
+        let part: Vec<NeeHgScatterCase> = members.iter().map(|&idx| cases[idx]).collect();
+        let out = scene.dispatch(ctx, &part)?;
+        for (slot, &idx) in members.iter().enumerate() {
+            gpu_out[idx * 3..idx * 3 + 3].copy_from_slice(&out[slot * 3..slot * 3 + 3]);
+        }
+    }
 
     let plane_soa = build_plane_soa(&cube_planes);
     let nee_ctx = NeeContext {
         environment: EnvironmentSource::hdr(&map),
         plane_soa: &plane_soa,
-        tools: &[],
+        tools: crate::geometry::tool::PreparedTools::none(),
         enabled: true,
         edge_band: None,
+        sun_key_dir: None,
+        // Every case of the bank traces the wavelengths the case builder fills in.
+        spectral_bases: std::array::from_fn(|k| {
+            crate::renderer::env_map::SpectralBasis::at((k as f32).mul_add(45.0, 400.0))
+        }),
     };
 
     let mut acc = UlpAccumulator::new("nee_hg_scatter", NEE_HG_ULP_BUDGET, NEE_HG_ABS_FLOOR);
-    accumulate_nee_hg_cpu_results(&cases, nee_ctx, &gpu_out, &mut acc);
-    acc.finish()
+    accumulate_nee_hg_cpu_results(&cases, &nee_ctx, &gpu_out, &mut acc);
+    Ok(acc.finish())
 }
 
 /// Runs the real CPU [`nee_contribution_hg_scatter`] for every case, integrates its
@@ -265,7 +349,7 @@ pub fn run_nee_hg_scatter(
 /// `acc`. Split out of [`run_nee_hg_scatter`] to keep that function short.
 fn accumulate_nee_hg_cpu_results(
     cases: &[NeeHgScatterCase],
-    nee_ctx: NeeContext<'_>,
+    nee_ctx: &NeeContext<'_>,
     gpu_out: &[f32],
     acc: &mut UlpAccumulator<NeeHgScatterCase>,
 ) {
@@ -292,20 +376,22 @@ fn accumulate_nee_hg_cpu_results(
             &[]
         };
         nee_contribution_hg_scatter(
-            nee_ctx,
+            &NeeScatterPoint {
+                nee: *nee_ctx,
+                n_inside_hero: case.n_inside_hero,
+                scatter_point: Vec3::from_array(case.scatter_point),
+                scatter_dir_in: Vec3::from_array(case.scatter_dir_in),
+                rng_seed: case.rng_seed,
+                bounce: case.bounce,
+                shadow_alphas: ShadowAlphas::Fixed(&case.alphas),
+                facet_finishes,
+            },
             &case.lambdas,
-            case.n_inside_hero,
-            Vec3::from_array(case.scatter_point),
-            Vec3::from_array(case.scatter_dir_in),
             case.g,
-            case.rng_seed,
-            case.bounce,
             &stokes_cpu,
             &mut cpu_deposit,
-            ShadowAlphas::Fixed(&case.alphas),
             case.sigma_s,
             case.absorption_path_scale,
-            facet_finishes,
         );
         let compat: [u8; 8] = std::array::from_fn(|k| {
             u8::try_from(case.compat[k]).expect("family masks cover eight channels")

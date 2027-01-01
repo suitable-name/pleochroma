@@ -9,7 +9,7 @@ use pleochroma::{
     optics::{
         materials::GemMaterial,
         raytracer::{
-            Camera, EnvironmentSource, FacetFinish, LightingPreset, Ray, hash_u32,
+            Camera, EnvironmentSource, FacetFinish, LightingPreset, Ray, TraceRay, hash_u32,
             intersect_polyhedron, trace_spectral_ray, trace_spectral_ray_with_finish,
         },
     },
@@ -25,7 +25,11 @@ pub const FROSTED_ISOTROPIC_SAMPLES_PER_PIXEL: u32 = 1024;
 /// Bounce cap of the frosted-girdle isotropic anchor.
 pub const FROSTED_ISOTROPIC_CAP: u32 = 256;
 /// Largest allowed relative error of the frosted-girdle isotropic mean.
-pub const FROSTED_ISOTROPIC_TOLERANCE: f32 = 0.02;
+///
+/// Derivation: hashed hero, 1024 spp, cap 256: bias (-0.0010, -0.0010, -0.0010), noise
+/// (0.0033, 0.0033, 0.0033) over 16 seeds (`furnace_noise_floor`); the largest
+/// |bias| + 4 x noise is 0.0142, rounded up to a step of 0.005: 0.015.
+pub const FROSTED_ISOTROPIC_TOLERANCE: f32 = 0.015;
 
 /// Sapphire's and Ruby's face-up render does not depend on their `e_ray` absorption data.
 /// With `c_axis` = `Vec3::Y` and this straight-down ray (parallel to `c_axis`), the
@@ -49,26 +53,15 @@ fn sapphire_and_ruby_face_up_render_is_bit_identical_to_o_ray_only_material() {
         );
 
         for seed in 0u32..500 {
-            let xyz_real = trace_spectral_ray(
-                ray,
-                &planes,
-                &real,
-                12,
-                LightingPreset::RingLights.studio(1.0, 0.85, 0.95),
-                seed,
-                (hash_u32(seed) as f32) / 4_294_967_295.0,
-                None,
-            );
-            let xyz_o_only = trace_spectral_ray(
-                ray,
-                &planes,
-                &o_ray_only,
-                12,
-                LightingPreset::RingLights.studio(1.0, 0.85, 0.95),
-                seed,
-                (hash_u32(seed) as f32) / 4_294_967_295.0,
-                None,
-            );
+            let trace_ray = TraceRay {
+                initial_ray: ray,
+                max_bounces: 12,
+                environment: LightingPreset::RingLights.studio(1.0, 0.85, 0.95),
+                rng_seed: seed,
+                hero_rand: pleochroma::optics::raytracer::unit_from_u32(hash_u32(seed)),
+            };
+            let xyz_real = trace_spectral_ray(trace_ray, &planes, &real, None);
+            let xyz_o_only = trace_spectral_ray(trace_ray, &planes, &o_ray_only, None);
             assert_eq!(
                 xyz_real, xyz_o_only,
                 "{name}: face-up render (seed={seed}) must be bit-identical to an o-ray-only \
@@ -104,20 +97,32 @@ fn frosted_finish_all_polished_is_bit_identical_to_trace_spectral_ray() {
         let material = GemMaterial::by_name(name).unwrap();
         for ray in rays {
             for seed in [1u32, 42, 9001] {
-                let hero_rand = (hash_u32(seed) as f32) / 4_294_967_295.0;
+                let hero_rand = pleochroma::optics::raytracer::unit_from_u32(hash_u32(seed));
                 let env = LightingPreset::RingLights.studio(1.0, 0.85, 0.95);
-                let baseline =
-                    trace_spectral_ray(ray, &planes, &material, 12, env, seed, hero_rand, None);
+                let baseline = trace_spectral_ray(
+                    TraceRay {
+                        initial_ray: ray,
+                        max_bounces: 12,
+                        environment: env,
+                        rng_seed: seed,
+                        hero_rand,
+                    },
+                    &planes,
+                    &material,
+                    None,
+                );
                 let env2 = LightingPreset::RingLights.studio(1.0, 0.85, 0.95);
                 let with_finish = trace_spectral_ray_with_finish(
-                    ray,
+                    TraceRay {
+                        initial_ray: ray,
+                        max_bounces: 12,
+                        environment: env2,
+                        rng_seed: seed,
+                        hero_rand,
+                    },
                     &planes,
                     &all_polished,
                     &material,
-                    12,
-                    env2,
-                    seed,
-                    hero_rand,
                     None,
                 );
                 assert_eq!(
@@ -147,6 +152,8 @@ fn frosted_finish_all_polished_is_bit_identical_to_trace_spectral_ray() {
 /// reflect/transmit split (the same energy budget as the polished formula, sent diffusely) and
 /// its cosine-weighted direction sampling (whose pdf cancels the Lambertian `albedo = 1.0`; see
 /// that function's doc comment) conserve energy.
+/// The frosted-girdle furnace mean is taken over stone pixels only (see
+/// `furnace_stone_run`), with enough girdle entries to reach the frosted facets.
 #[test]
 fn frosted_girdle_white_furnace_energy_conservation_still_holds() {
     const L0: f32 = 2.5;
@@ -172,14 +179,16 @@ fn frosted_girdle_white_furnace_energy_conservation_still_holds() {
         |ray| intersect_polyhedron(ray, &planes).map(|hit| hit.facet_idx),
         |ray, seed, hero| {
             trace_spectral_ray_with_finish(
-                ray,
+                TraceRay {
+                    initial_ray: ray,
+                    max_bounces: FROSTED_ISOTROPIC_CAP,
+                    environment: EnvironmentSource::hdr(&env_map),
+                    rng_seed: seed,
+                    hero_rand: hero,
+                },
                 &planes,
                 &finishes,
                 &material,
-                FROSTED_ISOTROPIC_CAP,
-                EnvironmentSource::hdr(&env_map),
-                seed,
-                hero,
                 None,
             )
         },
@@ -192,7 +201,7 @@ fn frosted_girdle_white_furnace_energy_conservation_still_holds() {
         run.girdle_pixels
     );
 
-    // Analytic target: EnvironmentMap::uniform's spectral reconstruction of [L0,L0,L0],
+    // Analytic target: EnvironmentMap::uniform's spectral reconstruction of,
     // integrated against the real CIE 1931 CMF over the visible range.
     let target = uniform_furnace_target(L0);
 
@@ -213,8 +222,8 @@ fn frosted_girdle_white_furnace_energy_conservation_still_holds() {
     );
 }
 
-/// A bruted girdle must change the appearance of a near-profile view, not merely run without
-/// crashing.
+/// A bruted girdle must change the appearance of a near-profile view, not merely run
+/// without crashing.
 ///
 /// The effect is a redistribution of light: the girdle feeds a soft bright ring into the
 /// pavilion, where a specular girdle reaches only a narrow delta direction. Total energy is
@@ -236,7 +245,7 @@ fn frosted_girdle_changes_profile_view_appearance_measurably() {
     let polished = vec![FacetFinish::Polished; planes.len()];
     let frosted = bruted_girdle_finishes(planes.len());
     let material = GemMaterial::by_name("Diamond").expect("Diamond must be a built-in material");
-    let camera = Camera::new(0.35, 0.28, 5.0, 18.0);
+    let camera = Camera::new(0.35, 0.28, 5.0, 18.0).expect("a fixed pose is a valid camera");
     let env = || LightingPreset::RingLights.studio(1.0, 0.85, 0.95);
 
     let mut sum_polished = Vec3::ZERO;
@@ -248,29 +257,18 @@ fn frosted_girdle_changes_profile_view_appearance_measurably() {
             for s in 0..SAMPLES_PER_PIXEL {
                 let pixel_id = u32::try_from(iy * GRID + ix).expect("a pixel id fits in u32");
                 let seed = hash_u32(pixel_id ^ hash_u32(s ^ 0x9A7E_C6F1));
-                let hero_rand = (hash_u32(seed) as f32) / 4_294_967_295.0;
-                sum_polished += trace_spectral_ray_with_finish(
-                    ray,
-                    &planes,
-                    &polished,
-                    &material,
-                    12,
-                    env(),
-                    seed,
+                let hero_rand = pleochroma::optics::raytracer::unit_from_u32(hash_u32(seed));
+                let trace_ray = TraceRay {
+                    initial_ray: ray,
+                    max_bounces: 12,
+                    environment: env(),
+                    rng_seed: seed,
                     hero_rand,
-                    None,
-                );
-                sum_frosted += trace_spectral_ray_with_finish(
-                    ray,
-                    &planes,
-                    &frosted,
-                    &material,
-                    12,
-                    env(),
-                    seed,
-                    hero_rand,
-                    None,
-                );
+                };
+                sum_polished +=
+                    trace_spectral_ray_with_finish(trace_ray, &planes, &polished, &material, None);
+                sum_frosted +=
+                    trace_spectral_ray_with_finish(trace_ray, &planes, &frosted, &material, None);
                 count += 1;
             }
         }

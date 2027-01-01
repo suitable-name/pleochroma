@@ -3,22 +3,24 @@
 //! preferences ([`ExportTransfer`], [`LiveTransfer`]) and the one-time migration from
 //! the old multi-worker list ([`migrate_legacy_workers`]).
 
-use super::worker::WorkerSettings;
+use super::{is_default_value, worker::WorkerSettings};
 use serde::{Deserialize, Serialize};
 
 /// How a still export or a tilt video gets its result from the remote.
 ///
 /// `FullData` (the default): the remote streams float radiance, which the viewer merges with
 /// its local lanes and tone-maps. `FinalPicture` asks the remote for the whole job as one
-/// finished 8-bit PNG (`FinalImageRequest`): about a tenth of the bytes over the link, but the
-/// local CPU/GPU take no part. A server that doesn't support it refuses with
-/// `UNSUPPORTED_REQUEST` and the viewer falls back to `FullData` with a note.
+/// finished 8-bit PNG (`FinalImageRequest`): about a tenth of the bytes. This computer
+/// renders a share as well when the compute choice is Local + Remote and
+/// `contribute_to_final_picture` is on; `ComputeTarget::local_part` in
+/// `bridge/export_thread/params.rs` is the rule. A server that doesn't support it refuses
+/// with `UNSUPPORTED_REQUEST` and the viewer falls back to `FullData` with a note.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum ExportTransfer {
     /// Float radiance, merged with the local lanes (the default).
     #[default]
     FullData,
-    /// One finished PNG per image (per frame for a video); local lanes stay idle.
+    /// One finished PNG per image (per frame for a video).
     FinalPicture,
 }
 
@@ -95,30 +97,6 @@ pub enum LiveTransfer {
     FinalPicture,
 }
 
-impl LiveTransfer {
-    /// Index of the Render tab's "Live transfer" pill (0 = Full data, 1 = Final
-    /// picture).
-    #[cfg(test)]
-    #[must_use]
-    pub const fn index(self) -> i32 {
-        match self {
-            Self::FullData => 0,
-            Self::FinalPicture => 1,
-        }
-    }
-
-    /// Inverse of [`Self::index`]; anything but `1` is `FullData`.
-    #[cfg(test)]
-    #[must_use]
-    pub const fn from_index(index: i32) -> Self {
-        if index == 1 {
-            Self::FinalPicture
-        } else {
-            Self::FullData
-        }
-    }
-}
-
 /// The one configured remote: connection details (the same [`WorkerSettings`] shape the
 /// connection code has always taken) plus the "final picture only" transfer preferences.
 ///
@@ -130,35 +108,24 @@ pub struct RemoteEndpoint {
     pub connection: WorkerSettings,
     /// The default "Transfer" choice of the export dialog and the tilt-video section.
     pub export_transfer: ExportTransfer,
-    /// The live view's transfer choice (Render tab, next to "Live Compute").
+    /// How the live view gets its pictures; chosen in the Remote Coordinator dialog, shown in
+    /// the Render tab.
     pub live_transfer: LiveTransfer,
     /// Rendering addresses (`host:port`) tried in order, written by a pairing link and by
-    /// rediscovery. Empty for an endpoint saved by 0.11.1 or entered by hand: read it through
-    /// [`Self::endpoint_addresses`], which then falls back to `connection.address`. When it is
-    /// not empty, `connection.address` repeats its first entry.
+    /// rediscovery. Empty for an endpoint without a saved list, such as one entered by hand:
+    /// read it through [`Self::endpoint_addresses`], which then falls back to
+    /// `connection.address`. When it is not empty, `connection.address` repeats its first entry.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub addresses: Vec<String>,
     /// The coordinator's enrollment port from the pairing link (`0`: not paired through a
     /// link).
-    #[serde(skip_serializing_if = "is_zero_port")]
+    #[serde(skip_serializing_if = "is_default_value")]
     pub enroll_port: u16,
-    /// The endpoint was paired through a link, so the coordinator is verified by its fixed
-    /// certificate name whatever address answers. Off for an endpoint entered by hand, which
-    /// keeps verifying the dialed name.
-    #[serde(skip_serializing_if = "is_false")]
+    /// The endpoint was paired through a link, so its certificate is accepted under the fixed
+    /// coordinator name at any address. Off for an endpoint entered by hand, which keeps
+    /// verifying the dialed name.
+    #[serde(skip_serializing_if = "is_default_value")]
     pub fixed_name: bool,
-}
-
-/// `skip_serializing_if` helper: a zero port is not written.
-#[allow(clippy::trivially_copy_pass_by_ref)] // serde passes a reference
-const fn is_zero_port(port: &u16) -> bool {
-    *port == 0
-}
-
-/// `skip_serializing_if` helper: a false flag is not written.
-#[allow(clippy::trivially_copy_pass_by_ref)] // serde passes a reference
-const fn is_false(flag: &bool) -> bool {
-    !*flag
 }
 
 impl RemoteEndpoint {
@@ -219,6 +186,7 @@ impl RemoteEndpoint {
 
     /// The endpoint after rediscovery found the coordinator at `addresses`: the list and the
     /// primary address are replaced, everything else (certificates, name, preferences) stays.
+    /// The address that answered comes first.
     #[must_use]
     pub fn moved_to(&self, addresses: Vec<String>) -> Self {
         let mut next = self.clone();
@@ -252,11 +220,39 @@ pub struct LegacyWorkerMigration {
     pub dropped: Vec<String>,
 }
 
+impl LegacyWorkerMigration {
+    /// The sentence that names the dropped entries, `None` when nothing was dropped.
+    #[must_use]
+    pub fn notice(&self) -> Option<String> {
+        let (last, others) = self.dropped.split_last()?;
+        let (names, verb) = if others.is_empty() {
+            (last.clone(), "was")
+        } else {
+            (format!("{} and {last}", others.join(", ")), "were")
+        };
+        let opening = self.kept.as_ref().map_or_else(
+            || "The program renders on one coordinator, and one is set up already".to_owned(),
+            |kept| format!("The program renders on one coordinator. It uses {kept}"),
+        );
+        Some(format!("{opening}; {names} {verb} left out."))
+    }
+}
+
+/// What an entry of the old list is called: its address, else its name.
+fn entry_label(worker: &WorkerSettings) -> String {
+    [&worker.address, &worker.name]
+        .into_iter()
+        .map(|text| text.trim())
+        .find(|text| !text.is_empty())
+        .unwrap_or("an entry without an address")
+        .to_owned()
+}
+
 /// Folds an old multi-worker list into the single-endpoint model.
 ///
 /// The FIRST entry becomes
-/// `remote` (unless one is already configured) and every other entry is dropped, logged by
-/// address. `None` when there was nothing to migrate. Only the first entry was ever used for
+/// `remote` (unless one is already configured) and every other entry is dropped, logged and
+/// named by [`LegacyWorkerMigration::notice`]. `None` when there was nothing to migrate. Only the first entry was ever used for
 /// rendering, so it is the one kept.
 pub fn migrate_legacy_workers(
     legacy: &mut Vec<WorkerSettings>,
@@ -267,14 +263,14 @@ pub fn migrate_legacy_workers(
     }
     let mut entries = std::mem::take(legacy).into_iter();
     let first = entries.next()?;
-    let mut dropped: Vec<String> = entries.map(|w| w.address).collect();
+    let mut dropped: Vec<String> = entries.map(|w| entry_label(&w)).collect();
     let kept = if remote.is_some() {
-        dropped.insert(0, first.address);
+        dropped.insert(0, entry_label(&first));
         None
     } else {
-        let address = first.address.clone();
+        let label = entry_label(&first);
         *remote = Some(RemoteEndpoint::new(first));
-        Some(address)
+        Some(label)
     };
     if let Some(address) = &kept {
         tracing::info!(

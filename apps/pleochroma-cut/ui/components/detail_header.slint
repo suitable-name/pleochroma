@@ -1,14 +1,15 @@
-import { LineEdit, ComboBox } from "std-widgets.slint";
+import { InlineEdit } from "@pleochroma-kit/components/kit/inline_edit.slint";
+import { FollowCombo } from "follow_controls.slint";
 import { DiagramDetailData } from "../types.slint";
 import { Theme } from "../theme.slint";
 import { LibraryModel } from "../models/library.slint";
 import { EditorModel } from "../models/editor.slint";
-import { BuildDesignModel } from "../models/build_design.slint";
-import { GuideModel } from "../models/guide.slint";
 import { HelpTopics } from "../models/help.slint";
 import { HelpButton } from "help_button.slint";
-import { TouchButton } from "touch_button.slint";
+import { DetailActions, HeaderAction } from "detail_header_actions.slint";
 import { PlacesSegment } from "app/tab_pill_row.slint";
+import { MetricChip, CompactChip } from "detail_header_chips.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
 
 // Keyboard and screen reader notes for this header: every icon is a button that Tab reaches
 // (focus ring from the theme), Space or Enter presses, and a screen reader hears its name and
@@ -16,395 +17,7 @@ import { PlacesSegment } from "app/tab_pill_row.slint";
 // .asc) stays in view; the other actions are in the "..." menu, where a row keeps the name its icon
 // had. The Simple interface leaves out the Gem Cut Studio export; Advanced shows it.
 
-// A single "label: value" metric chip, 20px tall, for the one-row header. `DesignChipsRow` uses
-// it for every chip except Shape, which has its own edit pencil and combo. `hint` says in plain
-// words what the figure is.
-component MetricChip inherits Rectangle {
-    in property <string> label;
-    in property <string> value;
-    in property <string> hint;
-    in property <color> value_color: Theme.text-primary;
-    height: 20px;
-    background: Theme.bg-input;
-    border-radius: Theme.radius-sm;
-    border-width: 1px;
-    border-color: Theme.border-subtle;
-    // One text item for a screen reader, not a label and a value.
-    accessible-role: AccessibleRole.text;
-    accessible-label: root.label + " " + root.value;
-    accessible-description: root.hint;
-    if root.hint != "": Tooltip { text: @markdown("\{root.hint}"); }
-    HorizontalLayout {
-        padding-left: 6px;
-        padding-right: 6px;
-        spacing: 3px;
-        Text { text: root.label; font-size: 11px; color: Theme.text-muted; vertical-alignment: center; accessible-role: AccessibleRole.none; }
-        Text {
-            max-width: 160px;
-            text: root.value;
-            font-size: 11px;
-            font-weight: 600;
-            color: root.value_color;
-            vertical-alignment: center;
-            overflow: elide;
-            accessible-role: AccessibleRole.none;
-        }
-    }
-}
-
-// The smaller chip of the one-line (compact) header. The chip is 22 px tall and centred in the row;
-// the component itself fills the row's height, so it sits on the row's centre line.
-component CompactChip inherits Rectangle {
-    in property <string> label;
-    in property <string> value;
-    in property <string> hint;
-    in property <color> value_color: Theme.text-primary;
-    in property <bool> italic: false;
-    preferred-width: chip_layout.preferred-width;
-    max-width: chip_layout.preferred-width;
-    horizontal-stretch: 0;
-    accessible-role: AccessibleRole.text;
-    accessible-label: root.label + " " + root.value;
-    accessible-description: root.hint;
-    if root.hint != "": Tooltip { text: @markdown("\{root.hint}"); }
-    Rectangle {
-        y: (parent.height - self.height) / 2;
-        height: 22px;
-        background: Theme.bg-input;
-        border-radius: Theme.radius-sm;
-        border-width: 1px;
-        border-color: Theme.border-subtle;
-        chip_layout := HorizontalLayout {
-            padding-left: 6px; padding-right: 6px; spacing: 3px;
-            Text { text: root.label; font-size: 10px; color: Theme.text-muted; vertical-alignment: center; accessible-role: AccessibleRole.none; }
-            Text {
-                text: root.value;
-                font-size: 10px;
-                font-italic: root.italic;
-                font-weight: 600;
-                color: root.value_color;
-                vertical-alignment: center;
-                overflow: elide;
-                accessible-role: AccessibleRole.none;
-            }
-        }
-    }
-}
-
-// One icon (or short word) button of the header. Square by default; `button_width` widens it
-// for a word ("Yes", "No"). `flat` drops the fill and the border (the chevron and the pencils).
-// Never smaller than 20 px each way.
-component HeaderAction inherits Rectangle {
-    in property <image> icon;
-    // A short word shown instead of the icon ("gcs", "Yes", "No").
-    in property <string> word;
-    // What a screen reader calls it.
-    in property <string> label;
-    // One plain sentence: what pressing it does. Tooltip and screen-reader description.
-    in property <string> hint;
-    in property <bool> enabled: true;
-    in property <bool> flat: false;
-    in property <length> size: 28px;
-    in property <length> button_width: root.size;
-    in property <length> glyph: 12px;
-    in property <color> ink: Theme.text-secondary;
-    in property <color> edge: Theme.border-subtle;
-    // The panel this button opens or closes (the header's collapse chevron).
-    in property <bool> expandable: false;
-    in property <bool> expanded: false;
-    callback clicked();
-
-    width: root.button_width;
-    height: root.size;
-    border-radius: root.flat ? 4px : Theme.radius-sm;
-    opacity: root.enabled ? 1.0 : 0.5;
-    background: root.flat
-        ? (act_touch.has_hover && root.enabled ? Theme.bg-elevated : transparent)
-        : (act_touch.has_hover && root.enabled ? Theme.bg-elevated : Theme.bg-input);
-    border-width: root.flat ? 0px : 1px;
-    border-color: root.edge;
-
-    if root.word == "": Image {
-        source: root.icon;
-        colorize: root.ink;
-        width: root.glyph;
-        height: root.glyph;
-        x: (parent.width - self.width) / 2;
-        y: (parent.height - self.height) / 2;
-        image-fit: contain;
-    }
-    if root.word != "": Text {
-        text: root.word;
-        font-size: root.word == "gcs" ? 9px : 10px;
-        font-weight: root.word == "gcs" ? 700 : 600;
-        color: root.ink;
-        horizontal-alignment: center;
-        vertical-alignment: center;
-        accessible-role: AccessibleRole.none;
-    }
-
-    act_touch := TouchButton {
-        label: root.label;
-        hint: root.hint;
-        enabled: root.enabled;
-        expandable: root.expandable;
-        expanded: root.expanded;
-        ring_radius: root.flat ? 4px : Theme.radius-sm;
-        clicked => { root.clicked(); }
-    }
-}
-
-// One row of the header's "..." menu. Space or Enter runs it; Escape closes the menu (`dismissed`).
-// `danger` colors a destructive row. The name a screen reader hears is `label` (the visible `text`
-// when empty), so a row keeps the name its old icon button had.
-component HeaderMenuItem inherits Rectangle {
-    in property <image> icon;
-    in property <string> text;
-    in property <string> label;
-    in property <string> hint;
-    in property <bool> enabled: true;
-    in property <bool> danger: false;
-    in property <color> ink: Theme.text-secondary;
-    callback activated();
-    callback dismissed();
-
-    public function take_focus() {
-        item_focus.focus();
-    }
-
-    height: 32px;
-    border-radius: 8px;
-    opacity: root.enabled ? 1.0 : 0.45;
-    background: root.enabled && (item_touch.has-hover || item_focus.has-focus) ? (root.danger ? Theme.danger-surface : Theme.bg-card-hover) : transparent;
-    border-width: item_focus.has-focus ? 2px : 0px;
-    border-color: Theme.accent-cyan-hover;
-    accessible-role: AccessibleRole.button;
-    accessible-label: root.label != "" ? root.label : root.text;
-    accessible-description: root.hint;
-    accessible-enabled: root.enabled;
-    accessible-action-default => {
-        if root.enabled {
-            root.activated();
-        }
-    }
-
-    if root.hint != "": Tooltip { text: @markdown("\{root.hint}"); }
-    item_focus := FocusScope {
-        enabled: root.enabled;
-        key-pressed(event) => {
-            if (event.text == Key.Space || event.text == Key.Return) && root.enabled {
-                root.activated();
-                return accept;
-            } else if event.text == Key.Escape {
-                root.dismissed();
-                return accept;
-            }
-            return reject;
-        }
-    }
-    HorizontalLayout {
-        padding-left: 10px;
-        padding-right: 12px;
-        spacing: 10px;
-        VerticalLayout {
-            alignment: center;
-            Image {
-                source: root.icon;
-                colorize: root.danger ? Theme.danger : root.ink;
-                width: 14px;
-                height: 14px;
-                image-fit: contain;
-            }
-        }
-        Text {
-            text: root.text;
-            font-size: 12px;
-            color: root.danger ? Theme.danger : Theme.text-primary;
-            vertical-alignment: center;
-            accessible-role: AccessibleRole.none;
-        }
-    }
-    item_touch := TouchArea {
-        enabled: root.enabled;
-        mouse-cursor: root.enabled ? MouseCursor.pointer : MouseCursor.default;
-        clicked => { root.activated(); }
-    }
-}
-
-// The icon actions of the selected design, in the header's right cluster: Save (the original .asc,
-// always in view) and the "..." menu that holds the rest -- Open on the Web, Copy Link, Build This
-// Design, Edit Metadata, the Gem Cut Studio export and, last and apart, Delete. Instantiated TWICE by
-// `DetailHeaderView` (the one-line header and the full header) so the actions are defined once.
-// `with_metadata` adds the metadata editor, a modal of the window (both headers set it).
-//
-// Delete is never next to Save: it sits at the foot of the menu, below a divider, and asks first.
-// Its row turns into "Delete this design? Yes, No" inside the menu. The menu closes on a pick, on
-// Escape and on a click outside it, and any of those ends the question.
-component DetailActions inherits HorizontalLayout {
-    in property <DiagramDetailData> detail;
-    in property <bool> with_metadata: false;
-    in-out property <bool> confirming_delete: false;
-    callback open_url(string);
-    callback copy_url(string);
-    callback export_asc();
-    callback export_gcs();
-    callback edit_metadata();
-    callback delete_diagram();
-
-    spacing: 4px;
-    alignment: end;
-
-    // This exports the ORIGINAL file stored in the catalogue (not the user's in-editor
-    // changes) -- `editor_view.slint`'s "Export Edited .asc" is the other, unrelated ".asc"
-    // export. The hint below is the disambiguator between the two.
-    HeaderAction {
-        icon: @image-url("../icons/save.svg");
-        label: "Export .asc";
-        hint: "Save the original .asc file stored in the catalog. Your own edits are not in it.";
-        clicked => { root.export_asc(); }
-    }
-
-    anchor := Rectangle {
-        property <bool> menu_open: false;
-        width: 28px;
-        height: 28px;
-
-        // Closes the menu, ends a Delete question and returns the focus to the button.
-        function close_menu() {
-            self.menu_open = false;
-            root.confirming_delete = false;
-            more_popup.close();
-        }
-
-        HeaderAction {
-            icon: @image-url("../icons/more.svg");
-            label: "More Actions";
-            hint: "Open on the web, copy the link, build this design as a lesson, edit its details, other exports, and delete.";
-            expandable: true;
-            expanded: anchor.menu_open;
-            clicked => {
-                root.confirming_delete = false;
-                anchor.menu_open = true;
-                more_popup.show();
-            }
-        }
-
-        // The menu is a popup window, so it draws over the tab row and the rows below the header
-        // (a component cannot raise itself above its siblings). It closes on a click outside it, on
-        // Escape and on a pick; any of those ends a Delete question.
-        more_popup := PopupWindow {
-            // Right-aligned under the button: the cluster sits at the header's right end.
-            x: anchor.width - 252px;
-            y: anchor.height + 4px;
-            width: 252px;
-            height: menu_col.preferred-height;
-            close-policy: PopupClosePolicy.close-on-click-outside;
-
-            Rectangle {
-                width: 100%;
-                height: 100%;
-                background: Theme.surface-dialog;
-                border-radius: 12px;
-                border-width: 1px;
-                border-color: Theme.border-dialog;
-                drop-shadow-blur: 24px;
-                drop-shadow-color: Theme.shadow-heavy;
-                accessible-role: AccessibleRole.list;
-                accessible-label: "Design Actions Menu";
-            }
-
-            // Opening from the keyboard leaves the focus in the menu.
-            init => { first_item.take_focus(); }
-
-            menu_col := VerticalLayout {
-                padding: 6px;
-                spacing: 1px;
-                if root.detail.url != "" && !root.detail.is_local: HeaderMenuItem {
-                    icon: @image-url("../icons/globe.svg");
-                    text: "Open on the Web";
-                    hint: "Open this design's page on the web, in your browser.";
-                    activated => { root.open_url(root.detail.url); anchor.close_menu(); }
-                    dismissed => { anchor.close_menu(); }
-                }
-                if root.detail.url != "" && !root.detail.is_local: HeaderMenuItem {
-                    icon: @image-url("../icons/clipboard.svg");
-                    text: "Copy Link";
-                    hint: "Copy the web address of this design to the clipboard.";
-                    activated => { root.copy_url(root.detail.url); anchor.close_menu(); }
-                    dismissed => { anchor.close_menu(); }
-                }
-                // "Build this design": turns this design into a step-by-step lesson that rebuilds it
-                // from an empty design, one tier at a time, and finishes by comparing the rebuild
-                // with the original (`BuildDesignModel`, Rust: `gui::editor::guide::build_design`).
-                // Works for local and remote designs.
-                first_item := HeaderMenuItem {
-                    icon: @image-url("../icons/steps.svg");
-                    text: "Build This Design";
-                    hint: "A step-by-step lesson that rebuilds this design from an empty design, one tier at a time.";
-                    enabled: !BuildDesignModel.busy;
-                    activated => { BuildDesignModel.start_selected(); anchor.close_menu(); }
-                    dismissed => { anchor.close_menu(); }
-                }
-                // Metadata editor: title, designer, shape, refractive index, index gear, facet count,
-                // symmetry order, mirror symmetry and the proportion ratios, everything the inline
-                // pencils do not cover. Local designs only (see `setup_save_metadata_callback` in
-                // `gui::library::detail::metadata`).
-                if root.with_metadata && root.detail.is_local: HeaderMenuItem {
-                    icon: @image-url("../icons/info.svg");
-                    text: "Edit Metadata";
-                    hint: "Edit the title, designer, shape, refractive index, gear, facet count and proportions.";
-                    activated => { root.edit_metadata(); anchor.close_menu(); }
-                    dismissed => { anchor.close_menu(); }
-                }
-                // The catalogue's cutting instructions as a Gem Cut Studio file
-                // (`gui::library::local::export`); experimental, see the hint. Advanced only.
-                if GuideModel.shows_advanced(): HeaderMenuItem {
-                    icon: @image-url("../icons/save.svg");
-                    text: "Export Gem Cut Studio File";
-                    label: "Export as Gem Cut Studio File";
-                    hint: "Save the cutting instructions as a Gem Cut Studio (.gcs) file. Experimental: it follows the published Gem Cut Studio 1.1 file description, and chiral designs are untested.";
-                    activated => { root.export_gcs(); anchor.close_menu(); }
-                    dismissed => { anchor.close_menu(); }
-                }
-                Rectangle { height: 9px; Rectangle { y: 4px; height: 1px; background: Theme.border-subtle; } }
-                if !root.confirming_delete: HeaderMenuItem {
-                    icon: @image-url("../icons/trash.svg");
-                    text: "Delete This Design...";
-                    label: "Delete This Design";
-                    hint: "Delete this design. You are asked to confirm first.";
-                    danger: true;
-                    activated => { root.confirming_delete = true; }
-                    dismissed => { anchor.close_menu(); }
-                }
-                if root.confirming_delete: Text {
-                    text: "Delete this design for good?";
-                    font-size: 11px;
-                    color: Theme.accent-amber;
-                    height: 24px;
-                    vertical-alignment: center;
-                    accessible-role: AccessibleRole.text;
-                }
-                if root.confirming_delete: HeaderMenuItem {
-                    icon: @image-url("../icons/trash.svg");
-                    text: "Yes, Delete This Design";
-                    hint: "Delete this design now.";
-                    danger: true;
-                    activated => { root.delete_diagram(); anchor.close_menu(); }
-                    dismissed => { anchor.close_menu(); }
-                }
-                if root.confirming_delete: HeaderMenuItem {
-                    icon: @image-url("../icons/close.svg");
-                    text: "No, Keep This Design";
-                    hint: "Do not delete. The design stays in the library.";
-                    activated => { anchor.close_menu(); }
-                    dismissed => { anchor.close_menu(); }
-                }
-            }
-        }
-    }
-}
-
-// All metric chips (Shape, Gear, Facets, L/W, H/W, C/W, P/W, Vol/W3, R.I., Material) in one
+// All metric chips (Shape, Gear, Facets, L/W, H/W, C/W, P/W, Vol/W³, R.I., Material) in one
 // row. `DetailHeaderView` instantiates it twice: inline in the main row on a wide window, and on
 // a wrapped line when `narrow` is set. `part` picks which chips a row shows.
 component DesignChipsRow inherits HorizontalLayout {
@@ -416,6 +29,8 @@ component DesignChipsRow inherits HorizontalLayout {
     // 0 = every chip in one row; 1 = Shape to H/W; 2 = C/W to Material. A narrow window shows
     // parts 1 and 2 as two rows, so no chip reaches past the window's edge.
     in property <int> part: 0;
+    // The shape pencil that comes back takes the keyboard.
+    in-out property <bool> shape_pencil_grab;
     callback edit_shape_requested();
     callback shape_selected(string);
     callback shape_edit_cancelled();
@@ -436,7 +51,7 @@ component DesignChipsRow inherits HorizontalLayout {
                 accessible-role: AccessibleRole.text;
                 accessible-label: "Shape " + (root.detail.shape != "" ? root.detail.shape : "not set");
                 accessible-description: "The outline of the stone, for example Round or Oval.";
-                Tooltip { text: @markdown("The outline of the stone, for example Round or Oval."); }
+                Tooltip { TooltipText { text: @markdown("The outline of the stone, for example Round or Oval."); } }
                 HorizontalLayout {
                     spacing: 3px;
                     Text { text: "Shape:"; font-size: 11px; color: Theme.text-muted; vertical-alignment: center; accessible-role: AccessibleRole.none; }
@@ -453,14 +68,27 @@ component DesignChipsRow inherits HorizontalLayout {
             }
             // Local designs only. An import leaves a shape it is not sure of unset (see
             // `classify_shape`), so the user fills it in or corrects it here.
-            if root.is_local: HeaderAction {
+            if root.is_local: shape_pencil := HeaderAction {
                 flat: true;
                 size: 20px;
                 glyph: 10px;
                 icon: @image-url("../icons/pencil.svg");
                 label: "Correct the Shape";
                 hint: "Correct the shape that was detected automatically, or fill it in.";
-                clicked => { root.edit_shape_requested(); }
+                enabled: LibraryModel.edit_reason == "";
+                reason: LibraryModel.edit_reason;
+                grab: root.shape_pencil_grab;
+                // The keyboard moved on; a pencil that is removed keeps the wish.
+                property <bool> had: self.held;
+                changed had => {
+                    if !self.had {
+                        root.shape_pencil_grab = false;
+                    }
+                }
+                clicked => {
+                    root.shape_pencil_grab = false;
+                    root.edit_shape_requested();
+                }
             }
         }
     }
@@ -471,27 +99,49 @@ component DesignChipsRow inherits HorizontalLayout {
         border-radius: Theme.radius-sm;
         border-width: 1px;
         border-color: Theme.accent-cyan;
-        HorizontalLayout {
-            padding-left: 6px;
-            padding-right: 2px;
-            spacing: 3px;
-            Text { text: "Shape:"; font-size: 11px; color: Theme.text-muted; vertical-alignment: center; }
-            ComboBox {
-                width: 110px;
-                model: root.shape_options;
-                current-index: root.shape_current_index;
-                accessible-label: "Shape";
-                accessible-description: "Pick the shape of this design.";
-                selected(val) => { root.shape_selected(val); }
+        // Escape from the list or the cross leaves the shape as it was.
+        FocusScope {
+            focus-on-click: false;
+            min-width: shape_form.min-width;
+            preferred-width: shape_form.preferred-width;
+            key-pressed(event) => {
+                if event.text == Key.Escape {
+                    root.shape_pencil_grab = true;
+                    root.shape_edit_cancelled();
+                    return accept;
+                }
+                return reject;
             }
-            HeaderAction {
-                flat: true;
-                size: 20px;
-                glyph: 9px;
-                icon: @image-url("../icons/close.svg");
-                label: "Cancel the Shape Change";
-                hint: "Leave the shape as it was.";
-                clicked => { root.shape_edit_cancelled(); }
+            shape_form := HorizontalLayout {
+                padding-left: 6px;
+                padding-right: 2px;
+                spacing: 3px;
+                Text { text: "Shape:"; font-size: 11px; color: Theme.text-muted; vertical-alignment: center; }
+                FollowCombo {
+                    width: 110px;
+                    options: root.shape_options;
+                    index: root.shape_current_index;
+                    label: "Shape";
+                    hint: "Pick the shape of this design.";
+                    init => { self.focus(); }
+                    picked(i) => {
+                        root.shape_pencil_grab = true;
+                        root.shape_selected(root.shape_options[i]);
+                    }
+                }
+                HeaderAction {
+                    flat: true;
+                    size: 20px;
+                    glyph: 9px;
+                    icon: @image-url("../icons/close.svg");
+                    label: "Cancel the Shape Change";
+                    hint: "Leave the shape as it was.";
+                    reachable: false;
+                    clicked => {
+                        root.shape_pencil_grab = false;
+                        root.shape_edit_cancelled();
+                    }
+                }
             }
         }
     }
@@ -577,19 +227,14 @@ export component DetailHeaderView inherits Rectangle {
     // `root.width`: this component's width comes from its content, so reading it back into
     // `narrow` would be a binding loop. See "Sizing notes" in `app.slint`.
     in property <length> window_width: 1600px;
-    // Below this window width, the metadata chips no longer fit on the same row as
-    // the title/designer/action buttons and wrap to their own second line instead
-    // (see `DesignChipsRow`'s two instantiations below) -- never a
-    // permanently-reserved second row, since the `if` below contributes zero height
-    // while wide. The threshold is generous (a window, not this column alone) since
-    // `window_width` still includes the library panel/gaps/padding this column
-    // doesn't get; a bit of early wrapping is preferable to a binding loop.
-    // With the places segment on the row's right end, the chips need a window wider than 2000 px.
+    // Below this window width the chips stand on a line of their own.
+    // (See `DesignChipsRow`'s two instantiations below; the second line costs no height while
+    // wide. The limit is a window width since the column's own width would be a binding loop.)
     property <bool> narrow: root.window_width < 2000px;
     // Below this the chips split over two rows (`DesignChipsRow.part`).
     property <bool> very_narrow: root.window_width < 1100px;
-    // Below 800px the one-line header also leaves out L/W (the Shape chip says nearly as much),
-    // so R.I. still fits at the 720 px minimum window width.
+    // Below this the full header leaves out its collapse chevron: the row has no room for it
+    // beside the places segment.
     property <bool> tiny: root.window_width < 800px;
     // The column this header gets: the window less its padding and the library (open, or on its
     // rail). Computed from the window, like the thresholds above, never from `root.width`.
@@ -608,7 +253,7 @@ export component DetailHeaderView inherits Rectangle {
     // right end. `active_tab` is two-way bound to `MainWindow`'s own property of the same name (see
     // `app.slint`); the `active_tab_changed` callback is forwarded.
     in-out property <int> active_tab: 0;
-    callback active_tab_changed(int);
+    callback active_tab_changed();
 
     callback open_url(string);
     open_url(url) => { LibraryModel.open_diagram_url(url); }
@@ -616,11 +261,9 @@ export component DetailHeaderView inherits Rectangle {
     copy_url(url) => { LibraryModel.copy_text(url); }
     callback copy_title(string);
     copy_title(title) => { LibraryModel.copy_text(title); }
-    // Organize: rename/delete the selected diagram, export a reconstructed `.asc`
+    // Organize: rename/delete the selected design, export a reconstructed `.asc`
     // when it has no original file attached (see `apps/pleochroma-cut`'s
     // `gui::library` module).
-    callback rename_diagram(string);
-    rename_diagram(name) => { LibraryModel.rename_diagram(name); }
     callback set_shape(string);
     set_shape(shape) => { LibraryModel.set_shape(shape); }
     callback delete_diagram();
@@ -633,18 +276,24 @@ export component DetailHeaderView inherits Rectangle {
     // `app.slint`'s root because a modal backdrop needs the full window, not this content-sized
     // component. Local designs only; see "Edit Metadata" in `DetailActions`.
     callback edit_metadata();
-    edit_metadata => { LibraryModel.metadata_editor_open = true; }
+    edit_metadata => { LibraryModel.open_metadata_editor(); }
 
-    // Local, transient UI state for the inline rename/delete-confirm/shape-edit
-    // affordances below -- reset whenever the selected diagram changes.
-    property <bool> renaming: false;
-    property <string> rename_draft: "";
-    property <bool> confirming_delete: false;
+    // The title prompt lives in `LibraryModel`, bound to the design that is asked for, so it
+    // stays while the same design is read again.
+    property <int> asked: LibraryModel.requested_entry_id;
+    property <bool> renaming: LibraryModel.renaming_id >= 0 && LibraryModel.renaming_id == root.asked;
+    // The pencil that comes back takes the keyboard: the prompt was ended with a key.
+    property <bool> pencil_grab;
+    property <bool> shape_pencil_grab;
     property <bool> editing_shape: false;
-    changed detail => {
-        root.renaming = false;
-        root.confirming_delete = false;
+    changed asked => {
         root.editing_shape = false;
+        root.pencil_grab = false;
+        root.shape_pencil_grab = false;
+    }
+    function drop_rename() {
+        LibraryModel.renaming_id = -1;
+        LibraryModel.rename_text = "";
     }
 
     background: Theme.bg-card;
@@ -661,10 +310,15 @@ export component DetailHeaderView inherits Rectangle {
     // add no layout constraints, so the header would get no height. A `VerticalLayout` takes
     // them from whichever branch is shown.
     VerticalLayout {
-        // Design-place-forced (or user-collapsed) one-line form: title + up to five
-        // chips + the icon action cluster, 40px tall. The catalogue tab pills live
-        // in `app.slint`'s own shared tab/view-pill row -- this header does not
-        // drive `active_tab` at all.
+        if LibraryModel.detail_geometry_status != "" && root.detail.title != "" : Text {
+            text: LibraryModel.detail_geometry_status;
+            color: Theme.text-secondary;
+            font-size: 11px;
+            wrap: word-wrap;
+        }
+        // The one-line form: for the open design, and for a library design while the header is
+        // collapsed (the default in a window under 900 px height). Its row holds the title, up
+        // to six chips, the places segment and the actions, 40px tall.
         if root.effective_compact: HorizontalLayout {
             padding-left: 16px;
             padding-right: 16px;
@@ -700,16 +354,12 @@ export component DetailHeaderView inherits Rectangle {
                 vertical-alignment: center;
                 overflow: elide;
             }
-            // Compact mode only ever runs while the editor's design is on the picture (see
-            // `app.slint`'s `compact: ViewportModel.shows_editor_design && EditorModel.enabled`
-            // binding), so an empty catalogue title here means "an unsaved or
-            // not-yet-catalogued design", not "nothing selected" -- the editor's own
-            // label (falling back to its own "Untitled design" default) is the
-            // accurate wording, not the catalogue's browsing prompt.
+            // No library design is selected: the open design has no row of its own yet, or
+            // nothing is open. The first shows its own name.
             if root.detail.title == "": Text {
                 horizontal-stretch: 1;
                 min-width: 0px;
-                text: EditorModel.enabled ? EditorModel.design_label : "Select a diagram from catalog";
+                text: EditorModel.enabled ? EditorModel.design_label : "Select a design in the library";
                 font-size: 14px;
                 font-weight: 700;
                 color: Theme.text-primary;
@@ -719,8 +369,8 @@ export component DetailHeaderView inherits Rectangle {
 
             // Condensed metric chips: the same data as `DesignChipsRow` below, in a smaller font
             // so the row fits 40px. Only a subset, since this branch cannot wrap.
-            // The chips leave as the window narrows, so the places segment stays whole and the title
-            // elides first (about 1000, 1100 and 1500 px).
+            // They leave as the window narrows, so the places segment stays whole: Shape under
+            // 1000px, Gear, Facets and R.I. under 1100px, L/W and Material under 1500px.
             if root.detail.shape != "" && root.window_width >= 1000px: CompactChip {
                 label: "Shape:";
                 value: root.detail.shape;
@@ -750,9 +400,7 @@ export component DetailHeaderView inherits Rectangle {
                 hint: "Refractive index: how strongly the material bends light. See the glossary.";
                 value_color: Theme.accent-emerald;
             }
-            // A guess, not a fact (see `DiagramDetailData.material_guess`). Left out below
-            // ~1100 px (`very_narrow`): this one-line header cannot wrap, and the full header
-            // shows the chip in its own row there.
+            // A guess, not a fact (see `DiagramDetailData.material_guess`).
             if root.detail.material_guess != "" && root.window_width >= 1500px: CompactChip {
                 label: "Material:";
                 value: root.detail.material_guess;
@@ -769,7 +417,7 @@ export component DetailHeaderView inherits Rectangle {
                     compact: root.window_width < 1200px;
                     tight: root.window_width < 800px;
                     active_tab <=> root.active_tab;
-                    active_tab_changed(v) => { root.active_tab_changed(v); }
+                    active_tab_changed => { root.active_tab_changed(); }
                 }
             }
 
@@ -783,7 +431,6 @@ export component DetailHeaderView inherits Rectangle {
                     // a selected design usually shows: without the item here the metadata editor
                     // could only be reached while a row is held back view-only.
                     with_metadata: true;
-                    confirming_delete <=> root.confirming_delete;
                     open_url(url) => { root.open_url(url); }
                     copy_url(url) => { root.copy_url(url); }
                     export_asc => { root.export_asc(); }
@@ -805,14 +452,14 @@ export component DetailHeaderView inherits Rectangle {
                     compact: true;
                     tight: true;
                     active_tab <=> root.active_tab;
-                    active_tab_changed(v) => { root.active_tab_changed(v); }
+                    active_tab_changed => { root.active_tab_changed(); }
                 }
             }
         }
 
         // DEFAULT layout: one row (title, designer, chips, action buttons), independent of
-        // `user_collapsed`. Chips wrap to their own line only below `root.narrow` (1300 px
-        // window width); see `DesignChipsRow` above.
+        // `user_collapsed`. Chips wrap to their own line only while `root.narrow` is set; see
+        // `DesignChipsRow` above.
         if !root.effective_compact: VerticalLayout {
             // Never shorter than the 40px one-line form above, so the tab row below does not
             // jump when the editor's design (compact) and a library design (this branch) swap.
@@ -858,10 +505,10 @@ export component DetailHeaderView inherits Rectangle {
 
                     if !root.renaming: Text {
                         // A design can be under edit (a library design on the picture, so
-                        // this header still shows) with no catalogue row of its own --
+                        // this header still shows) with no library row of its own --
                         // show the editor's own label rather than a "go pick
                         // something" prompt that doesn't apply here.
-                        text: root.detail.title != "" ? root.detail.title : (EditorModel.enabled ? EditorModel.design_label : "Select a diagram from catalog");
+                        text: root.detail.title != "" ? root.detail.title : (EditorModel.enabled ? EditorModel.design_label : "Select a design in the library");
                         min-width: 0px;
                         font-size: 14px;
                         font-weight: 700;
@@ -870,29 +517,47 @@ export component DetailHeaderView inherits Rectangle {
                         overflow: elide;
                     }
 
-                    if root.renaming: LineEdit {
+                    if root.renaming: InlineEdit {
                         width: 200px;
-                        text <=> root.rename_draft;
-                        accessible-label: "Design Title";
-                        accessible-description: "Type the new title, then press Enter to save it.";
-                        accepted => {
-                            root.rename_diagram(root.rename_draft);
-                            root.renaming = false;
+                        initial: root.detail.title;
+                        draft: LibraryModel.rename_text;
+                        label: "Design Title";
+                        hint: "Enter saves the title, Escape keeps the old one.";
+                        edited(text) => { LibraryModel.rename_text = text; }
+                        committed(text) => {
+                            root.pencil_grab = self.has_focus;
+                            LibraryModel.rename_text = text;
+                            LibraryModel.finish_rename();
+                        }
+                        cancelled => {
+                            root.pencil_grab = self.has_focus;
+                            root.drop_rename();
                         }
                     }
 
                     if root.detail.title != "" && !root.renaming: VerticalLayout {
                         alignment: center;
-                        HeaderAction {
+                        rename_pencil := HeaderAction {
                             flat: true;
                             size: 20px;
                             glyph: 11px;
                             icon: @image-url("../icons/pencil.svg");
                             label: "Rename This Design";
                             hint: "Change the title of this design.";
+                            enabled: LibraryModel.edit_reason == "";
+                            reason: LibraryModel.edit_reason;
+                            grab: root.pencil_grab;
+                            // The keyboard moved on; a pencil that is removed keeps the wish.
+                            property <bool> had: self.held;
+                            changed had => {
+                                if !self.had {
+                                    root.pencil_grab = false;
+                                }
+                            }
                             clicked => {
-                                root.rename_draft = root.detail.title;
-                                root.renaming = true;
+                                root.pencil_grab = false;
+                                LibraryModel.rename_text = root.detail.title;
+                                LibraryModel.renaming_id = root.detail.id;
                             }
                         }
                     }
@@ -901,7 +566,7 @@ export component DetailHeaderView inherits Rectangle {
                         spacing: 4px;
                         VerticalLayout {
                             alignment: center;
-                            HeaderAction {
+                            rename_save := HeaderAction {
                                 flat: true;
                                 size: 20px;
                                 glyph: 11px;
@@ -909,22 +574,27 @@ export component DetailHeaderView inherits Rectangle {
                                 ink: Theme.accent-emerald;
                                 label: "Save the New Title";
                                 hint: "Save the new title.";
+                                reachable: false;
                                 clicked => {
-                                    root.rename_diagram(root.rename_draft);
-                                    root.renaming = false;
+                                    root.pencil_grab = false;
+                                    LibraryModel.finish_rename();
                                 }
                             }
                         }
                         VerticalLayout {
                             alignment: center;
-                            HeaderAction {
+                            rename_cancel := HeaderAction {
                                 flat: true;
                                 size: 20px;
                                 glyph: 11px;
                                 icon: @image-url("../icons/close.svg");
                                 label: "Cancel the Rename";
                                 hint: "Keep the old title.";
-                                clicked => { root.renaming = false; }
+                                reachable: false;
+                                clicked => {
+                                    root.pencil_grab = false;
+                                    root.drop_rename();
+                                }
                             }
                         }
                     }
@@ -945,8 +615,8 @@ export component DetailHeaderView inherits Rectangle {
                         height: 18px;
                         accessible-role: AccessibleRole.text;
                         accessible-label: "Competition Design";
-                        accessible-description: "The catalog marks this design as a competition design.";
-                        Tooltip { text: @markdown("The catalog marks this design as a competition design."); }
+                        accessible-description: "This design is marked as a competition design in the library.";
+                        Tooltip { TooltipText { text: @markdown("This design is marked as a competition design in the library."); } }
                         HorizontalLayout {
                             padding-left: 6px; padding-right: 6px; spacing: 4px;
                             // Centred by a layout of its own: a fixed-size Image in the row sits at
@@ -965,6 +635,7 @@ export component DetailHeaderView inherits Rectangle {
                         editing_shape: root.editing_shape;
                         shape_options: root.shape_options;
                         shape_current_index: root.shape_current_index;
+                        shape_pencil_grab <=> root.shape_pencil_grab;
                         edit_shape_requested => { root.editing_shape = true; }
                         shape_selected(val) => { root.set_shape(val); root.editing_shape = false; }
                         shape_edit_cancelled => { root.editing_shape = false; }
@@ -983,15 +654,14 @@ export component DetailHeaderView inherits Rectangle {
                             compact: root.window_width < 1200px;
                             tight: root.window_width < 800px;
                             active_tab <=> root.active_tab;
-                            active_tab_changed(v) => { root.active_tab_changed(v); }
+                            active_tab_changed => { root.active_tab_changed(); }
                         }
                     }
 
                     if root.detail.title != "": DetailActions {
                         detail: root.detail;
                         with_metadata: true;
-                        confirming_delete <=> root.confirming_delete;
-                        open_url(url) => { root.open_url(url); }
+                            open_url(url) => { root.open_url(url); }
                         copy_url(url) => { root.copy_url(url); }
                         export_asc => { root.export_asc(); }
                         export_gcs => { root.export_gcs(); }
@@ -1016,12 +686,12 @@ export component DetailHeaderView inherits Rectangle {
                     compact: true;
                     tight: true;
                     active_tab <=> root.active_tab;
-                    active_tab_changed(v) => { root.active_tab_changed(v); }
+                    active_tab_changed => { root.active_tab_changed(); }
                 }
             }
 
-            // Wrapped chips -- only rendered (and only then costing any height) below
-            // `root.narrow`; see `DesignChipsRow`'s own doc comment.
+            // Wrapped chips -- only rendered (and only then costing any height) while
+            // `root.narrow` is set; see `DesignChipsRow`'s own doc comment.
             if root.narrow && root.detail.title != "": DesignChipsRow {
                 detail: root.detail;
                 is_local: root.detail.is_local;
@@ -1029,11 +699,13 @@ export component DetailHeaderView inherits Rectangle {
                 shape_options: root.shape_options;
                 shape_current_index: root.shape_current_index;
                 part: root.very_narrow ? 1 : 0;
+                shape_pencil_grab <=> root.shape_pencil_grab;
                 edit_shape_requested => { root.editing_shape = true; }
                 shape_selected(val) => { root.set_shape(val); root.editing_shape = false; }
                 shape_edit_cancelled => { root.editing_shape = false; }
             }
-            // Below ~1100 px the nine chips no longer fit one row: the rest go on a third line.
+            // While `root.very_narrow` is set the chips no longer fit one row: the rest go on a
+            // third line.
             if root.very_narrow && root.detail.title != "": DesignChipsRow {
                 detail: root.detail;
                 is_local: root.detail.is_local;

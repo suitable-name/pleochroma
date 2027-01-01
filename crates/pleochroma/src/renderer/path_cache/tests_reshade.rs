@@ -3,23 +3,18 @@
 
 use std::sync::atomic::AtomicBool;
 
-use glam::{Mat4, Vec3};
-
 use super::{
     BuildSettings, COMBS, CacheKey, CacheOptions, PathCacheFrame, ReshadeError, Reshaded,
-    comb_hero_rand, reshade,
+    comb_hero_rand, reshade as reshade_with,
     tests_support::{MAX_BOUNCES, Rig, SIZE, STONE_PIXELS, glass, uniaxial_glass},
 };
 use crate::{
-    optics::{
-        fluorescence::Fluorescence,
-        raytracer::{
-            BACKDROP_GREY, EnvironmentSource, LightingPreset, pixel_rotations,
-            surface::SurfaceScene,
-        },
+    optics::raytracer::{
+        BACKDROP_GREY, EnvironmentSource, LightingPreset, pixel_rotations,
+        transport::PreparedMaterial,
     },
     renderer::{
-        frame_scene::FrameScene,
+        frame_scene::{FrameScene, StoneExtras},
         test_stats::{assert_z_stats, smooth_environment},
     },
 };
@@ -37,7 +32,7 @@ fn cache_of<'s, 'a>(scene: &'s FrameScene<'a>, rig: &'s Rig) -> PathCacheFrame<'
     PathCacheFrame::new(
         scene,
         &rig.soa,
-        (&[], Fluorescence::none(), SurfaceScene::IDEAL),
+        StoneExtras::plain(),
         CacheOptions::default(),
     )
     .expect("a plain glass stone may use the cache")
@@ -59,11 +54,21 @@ fn never() -> AtomicBool {
     AtomicBool::new(false)
 }
 
-fn bits(image: &Reshaded) -> Vec<[u32; 3]> {
+/// [`reshade_with`] for a plain stone (no tools, no fluorescence, the ideal surface).
+fn reshade(
+    frame: &PathCacheFrame<'_, '_>,
+    scene: &FrameScene<'_>,
+    threads: usize,
+    cancel: &AtomicBool,
+) -> Result<Reshaded, ReshadeError> {
+    reshade_with(frame, scene, StoneExtras::plain(), threads, cancel)
+}
+
+fn bits(image: &Reshaded) -> Vec<Option<[u32; 3]>> {
     image
-        .xyz
+        .pixels
         .iter()
-        .map(|value| value.to_array().map(f32::to_bits))
+        .map(|value| value.map(|value| value.to_array().map(f32::to_bits)))
         .collect()
 }
 
@@ -93,12 +98,28 @@ fn reshade_is_deterministic_whatever_the_thread_count() {
         bits(&threaded),
         "the thread count is invisible"
     );
-    assert_eq!(first.covered, threaded.covered);
     assert_eq!(
         first.mean_residual.to_bits(),
         threaded.mean_residual.to_bits()
     );
-    assert_eq!(first.xyz.len(), (SIZE * SIZE) as usize);
+    assert_eq!(first.pixels.len(), (SIZE * SIZE) as usize);
+}
+
+#[test]
+fn a_refused_helper_changes_no_result() {
+    let rig = Rig::brilliant(glass());
+    let build = scene_under(&rig, light_tent(1.0));
+    let frame = cache_of(&build, &rig);
+    let scene = scene_under(&rig, daylight(1.0));
+    let expected = reshade(&frame, &scene, 3, &never()).expect("a re-shade");
+    let refused = crate::share_out::refuse_helpers(0);
+    let alone = reshade(&frame, &scene, 3, &never()).expect("a re-shade without helpers");
+    assert_eq!(bits(&alone), bits(&expected));
+    assert_eq!(
+        alone.mean_residual.to_bits(),
+        expected.mean_residual.to_bits()
+    );
+    assert_eq!(refused.refused(), 1);
 }
 
 #[test]
@@ -108,14 +129,15 @@ fn the_stone_is_covered_and_the_background_is_not() {
     let frame = cache_of(&build, &rig);
     let image = reshade(&frame, &build, 2, &never()).expect("a re-shade");
     let at = |x: u32, y: u32| (y * SIZE + x) as usize;
-    assert!(image.covered[at(8, 8)], "the middle is stone");
-    assert!(image.xyz[at(8, 8)].y > 0.0, "and it has light");
-    assert!(
-        !image.covered[at(0, 0)],
+    assert_eq!(image.pixels.len(), (SIZE * SIZE) as usize);
+    let value = image.pixels[at(8, 8)].expect("the middle is stone");
+    assert!(value.y > 0.0, "and it has light");
+    assert_eq!(
+        image.pixels[at(0, 0)],
+        None,
         "the corner sees only the background"
     );
-    assert_eq!(image.xyz[at(0, 0)], Vec3::ZERO);
-    assert!(image.xyz.iter().all(|value| value.is_finite()));
+    assert!(image.pixels.iter().flatten().all(|value| value.is_finite()));
     // What the build dropped is a fraction of the light, not most of it.
     assert!(image.mean_residual >= 0.0 && image.mean_residual < 0.25);
 }
@@ -128,19 +150,27 @@ fn reshade_equals_the_mean_of_phase_b_under_the_same_lighting() {
     let scene = scene_under(&rig, smooth_environment());
     let frame = cache_of(&scene, &rig);
     let image = reshade(&frame, &scene, 2, &never()).expect("a re-shade");
+    let shader = frame
+        .current_shader(
+            &scene,
+            &rig.soa,
+            StoneExtras::plain(),
+            &PreparedMaterial::new(&rig.material),
+        )
+        .expect("the cache serves its own scene");
     let samples = 3000_u32;
     let mut zs = Vec::new();
     for (x, y) in STONE_PIXELS {
         let index = (y * SIZE + x) as usize;
-        if !image.covered[index] {
+        let Some(value) = image.pixels[index] else {
             continue;
-        }
+        };
         let rot = pixel_rotations(y * SIZE + x);
         let mut sum = [0.0_f64; 3];
         let mut squares = [0.0_f64; 3];
         for sample in 0..samples {
             let kept = frame
-                .shade_sample((x, y), sample, &rot)
+                .shade_sample(&shader, (x, y), sample, &rot)
                 .expect("a covered pixel shades")
                 .kept;
             for (i, v) in kept.to_array().into_iter().enumerate() {
@@ -150,7 +180,7 @@ fn reshade_equals_the_mean_of_phase_b_under_the_same_lighting() {
             }
         }
         let n = f64::from(samples);
-        let reshaded = image.xyz[index].to_array();
+        let reshaded = value.to_array();
         for ((total, square), value) in sum.iter().zip(&squares).zip(reshaded) {
             let mean = total / n;
             let mean_of_squares = square / n;
@@ -172,12 +202,9 @@ fn changing_the_lighting_keeps_the_cache_key_and_changes_the_image() {
     let day = scene_under(&rig, daylight(1.0));
     let bright = scene_under(&rig, light_tent(2.0));
     let settings = BuildSettings::default();
-    let key = CacheKey::from_scene(&tent, Mat4::IDENTITY, &settings);
-    assert_eq!(key, CacheKey::from_scene(&day, Mat4::IDENTITY, &settings));
-    assert_eq!(
-        key,
-        CacheKey::from_scene(&bright, Mat4::IDENTITY, &settings)
-    );
+    let key = CacheKey::from_scene(&tent, &settings);
+    assert_eq!(key, CacheKey::from_scene(&day, &settings));
+    assert_eq!(key, CacheKey::from_scene(&bright, &settings));
 
     let frame = cache_of(&tent, &rig);
     let under_tent = reshade(&frame, &tent, 2, &never()).expect("a re-shade");
@@ -192,17 +219,20 @@ fn changing_the_lighting_keeps_the_cache_key_and_changes_the_image() {
     );
 
     let changed = |a: &Reshaded, b: &Reshaded| {
-        a.xyz
+        a.pixels
             .iter()
-            .zip(&b.xyz)
-            .filter(|(p, q)| (p.y - q.y).abs() > 1.0e-3 * p.y.max(1.0e-6))
+            .zip(&b.pixels)
+            .filter(|pair| {
+                matches!(pair, (Some(p), Some(q)) if (p.y - q.y).abs() > 1.0e-3 * p.y.max(1.0e-6))
+            })
             .count()
     };
     assert!(changed(&under_tent, &under_day) > 10, "another preset");
     assert!(changed(&under_tent, &under_bright) > 10, "another exposure");
     let centre = (8 * SIZE + 8) as usize;
+    let brightness = |image: &Reshaded| image.pixels[centre].expect("the middle is stone").y;
     assert!(
-        under_bright.xyz[centre].y > under_tent.xyz[centre].y,
+        brightness(&under_bright) > brightness(&under_tent),
         "twice the exposure is brighter"
     );
 }
@@ -243,4 +273,169 @@ fn a_cache_of_another_material_is_refused_and_a_relit_scene_is_not() {
     // The lighting and the exposure are not in the key: only the geometry is compared.
     let relit = scene_under(&rig, light_tent(2.0));
     assert!(reshade(&frame, &relit, 2, &never()).is_ok());
+}
+
+#[test]
+fn shared_tiles_follow_equal_size_scene_changes_and_allow_relighting() {
+    use crate::optics::{
+        dispersion::DispersionModel,
+        raytracer::{Camera, build_plane_soa},
+    };
+
+    let rig = Rig::brilliant(glass());
+    let a = scene_under(&rig, daylight(1.0));
+    let options = CacheOptions {
+        settings: BuildSettings {
+            tile: 8,
+            k0: 1,
+            k_max: 1,
+            ..BuildSettings::default()
+        },
+        ..CacheOptions::default()
+    };
+    let original = PathCacheFrame::new(&a, &rig.soa, StoneExtras::plain(), options).expect("A");
+    let a_image = reshade(&original, &a, 1, &never()).expect("A renders");
+    assert!(a_image.pixels.iter().any(Option::is_some));
+    assert_eq!(original.builds(), original.tile_count());
+
+    let saved = original.shared_tiles();
+    let equivalent_material = rig.material.clone();
+    let restored = FrameScene {
+        material: &equivalent_material,
+        ..a
+    };
+    let mut planes = rig.planes.clone();
+    planes[0].d -= 0.1;
+    let mut material = rig.material.clone();
+    material.dispersion = DispersionModel::Cauchy {
+        a: 2.2,
+        b: 0.003,
+        c: 0.0,
+    };
+    let camera = Camera::new(0.9, 0.28, 5.0, 18.0).expect("valid camera");
+    let replacements = [
+        FrameScene {
+            planes: &planes,
+            ..a
+        },
+        FrameScene {
+            material: &material,
+            ..a
+        },
+        FrameScene {
+            camera: &camera,
+            ..a
+        },
+        FrameScene {
+            max_bounces: 2,
+            ..a
+        },
+    ];
+    for replacement in replacements {
+        let soa = build_plane_soa(replacement.planes);
+        let b = PathCacheFrame::new(&replacement, &soa, StoneExtras::plain(), options).expect("B");
+        assert_ne!(b.source(), original.source());
+        assert_eq!(b.preload(&saved), Err(super::PathCacheOff::SourceMismatch));
+        assert_eq!(b.built_tiles(), 0);
+        let cold_b = PathCacheFrame::new(&replacement, &soa, StoneExtras::plain(), options)
+            .expect("fresh B");
+        assert_eq!(
+            reshade(&b, &replacement, 1, &never()).expect("B renders"),
+            reshade(&cold_b, &replacement, 1, &never()).expect("cold B renders")
+        );
+        assert_eq!(b.builds(), b.tile_count());
+
+        let a_again = PathCacheFrame::new(&restored, &rig.soa, StoneExtras::plain(), options)
+            .expect("A prepares again");
+        assert_eq!(a_again.source(), original.source());
+        assert_eq!(a_again.preload(&saved), Ok(original.tile_count()));
+        assert!(std::ptr::eq(
+            a_again.tile(0).expect("shared tile"),
+            original.tile(0).expect("original tile"),
+        ));
+        assert_eq!(
+            reshade(&a_again, &restored, 1, &never()).expect("A renders again"),
+            a_image
+        );
+        assert_eq!(a_again.builds(), 0);
+    }
+
+    let more_positions = CacheOptions {
+        settings: BuildSettings {
+            k_max: 2,
+            ..options.settings
+        },
+        ..options
+    };
+    let changed_settings = PathCacheFrame::new(&a, &rig.soa, StoneExtras::plain(), more_positions)
+        .expect("A with different phase A settings");
+    assert_eq!(
+        changed_settings.preload(&saved),
+        Err(super::PathCacheOff::SourceMismatch)
+    );
+
+    assert_relight_reuses_the_source(&rig, &original, &a_image, options);
+}
+
+/// Relighting `rig` keeps the cache source of `original`, changes the image against
+/// `a_image` and equals a cold build under the new lighting.
+fn assert_relight_reuses_the_source(
+    rig: &Rig,
+    original: &PathCacheFrame<'_, '_>,
+    a_image: &Reshaded,
+    options: CacheOptions,
+) {
+    let relit = scene_under(rig, light_tent(0.5));
+    let cold = PathCacheFrame::new(&relit, &rig.soa, StoneExtras::plain(), options)
+        .expect("fresh relit frame");
+    assert_eq!(cold.source(), original.source());
+    let relit_image = reshade(original, &relit, 1, &never()).expect("original source relights");
+    assert_ne!(bits(&relit_image), bits(a_image));
+    assert_eq!(
+        relit_image,
+        reshade(&cold, &relit, 1, &never()).expect("cold relight")
+    );
+    assert_eq!(original.builds(), original.tile_count());
+}
+
+#[test]
+fn a_shader_refuses_a_prepared_material_from_another_borrow() {
+    use crate::optics::raytracer::transport::PreparedMaterial;
+
+    let rig = Rig::brilliant(glass());
+    let scene = scene_under(&rig, daylight(1.0));
+    let frame = cache_of(&scene, &rig);
+    let cloned = rig.material.clone();
+    assert_eq!(
+        frame
+            .current_shader(
+                &scene,
+                &rig.soa,
+                StoneExtras::plain(),
+                &PreparedMaterial::new(&cloned)
+            )
+            .err(),
+        Some(super::PathCacheOff::SourceMismatch)
+    );
+    let prepared = PreparedMaterial::new(&rig.material);
+    assert!(
+        frame
+            .current_shader(&scene, &rig.soa, StoneExtras::plain(), &prepared.clone())
+            .is_ok()
+    );
+    let mode = match prepared.optics_tables() {
+        crate::optics::tables::OpticsTables::Off => crate::optics::tables::OpticsTables::On,
+        crate::optics::tables::OpticsTables::On => crate::optics::tables::OpticsTables::Off,
+    };
+    assert_eq!(
+        frame
+            .current_shader(
+                &scene,
+                &rig.soa,
+                StoneExtras::plain(),
+                &prepared.with_optics_tables(mode),
+            )
+            .err(),
+        Some(super::PathCacheOff::SourceMismatch)
+    );
 }

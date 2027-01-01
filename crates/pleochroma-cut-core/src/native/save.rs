@@ -6,7 +6,7 @@
 
 use crate::design::{Design, DesignSolveError};
 use pleochroma::{
-    geometry::meet_solver::{MeetConstraint, SolveStrategy, SolvedTier},
+    geometry::meet_solver::{MAX_PLANES, MeetConstraint, SolveStrategy, SolvedTier},
     optics::materials::GemMaterial,
 };
 use pleochroma_formats::asc::{AscSchedule, AscTier};
@@ -66,14 +66,43 @@ pub enum DraftReason {
     TooManyPlanes,
 }
 
+impl DraftReason {
+    /// What a person who has just saved is told: what is missing and what to do.
+    #[must_use]
+    pub fn advice(&self) -> String {
+        match self {
+            Self::Unsolved(e) => as_sentence(&e.to_string()),
+            Self::NoTiers => "It has no tiers yet. Add the first one to go on.".to_owned(),
+            Self::TooManyPlanes => format!(
+                "It has more than {MAX_PLANES} facet planes, which the solver cannot check. \
+                 Remove facets or split the design."
+            ),
+        }
+    }
+}
+
+/// `text` with a capital first letter and one full stop at its end; empty text stays empty.
+fn as_sentence(text: &str) -> String {
+    let text = text.trim_end_matches('.');
+    let mut chars = text.chars();
+    let Some(first) = chars.next() else {
+        return String::new();
+    };
+    let mut sentence: String = first.to_uppercase().collect();
+    sentence.push_str(chars.as_str());
+    sentence.push('.');
+    sentence
+}
+
+/// This text stands in the header of the `.asc`, above the placeholder facets it speaks of.
 impl fmt::Display for DraftReason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Unsolved(e) => write!(f, "unsolved: {e}"),
             Self::NoTiers => write!(
                 f,
-                "no tiers yet -- add at least one (with a scale-reference anchor) before this \
-                 file can be reopened"
+                "no tiers yet -- the one facet below is a placeholder, not a real cutting \
+                 instruction"
             ),
             Self::TooManyPlanes => write!(
                 f,
@@ -285,15 +314,24 @@ fn schedules_equal_ignoring_refractive_index(
         ..current.clone()
     };
     for (tier, orig) in masked_current.tiers.iter_mut().zip(&original.tiers) {
-        let safe = pleochroma_formats::asc::asc_safe_tier_name(&tier.name);
-        if safe != tier.name {
-            tier.name = safe.into_owned();
+        let safe = pleochroma_formats::asc::asc_safe_tier_name(tier.name());
+        if safe != tier.name() {
+            tier.set_name(safe.into_owned());
         }
-        if tier.index_names.is_empty() {
-            tier.index_names.clone_from(&orig.index_names);
+        if tier.index_names().is_empty() {
+            // A placement that does not fold into the sanitised name is refused; the tier
+            // then stays different from the original, as it was.
+            let _ = tier.set_index_names(orig.index_names().to_vec());
         }
     }
     *original == masked_current
+}
+
+/// `text` as one header line: a reason can quote a tier name, and a name read from a file may
+/// hold a line break, which a header line cannot (it would fail the save with
+/// `HeaderContainsNewline`, where a draft is meant to be a draft and not an error).
+pub(super) fn header_note(text: &str) -> String {
+    text.replace(['\r', '\n'], " ")
 }
 
 /// The shared tail of [`catalogue_asc_extended`]'s draft paths (unsolved, tier-less,
@@ -302,9 +340,7 @@ fn schedules_equal_ignoring_refractive_index(
 /// even to software that does not know the design file's `draft` flag.
 fn draft_asc(draft_schedule: &AscSchedule, reason: DraftReason) -> Result<CatalogueAsc, SaveError> {
     let mut schedule = draft_schedule.clone();
-    // The reason can quote a tier name, and a name read from a file may hold a line break, which
-    // a header line cannot.
-    let note = reason.to_string().replace(['\r', '\n'], " ");
+    let note = header_note(&reason.to_string());
     pleochroma_formats::asc::mark_reconstructed(&mut schedule, &note);
     let asc_text =
         pleochroma_formats::asc::to_asc_string(&schedule).map_err(SaveError::AscWrite)?;
@@ -373,23 +409,37 @@ fn draft_asc_schedule_for_no_tiers(design: &Design, custom: &[GemMaterial]) -> A
     let mut schedule = AscSchedule {
         gemcad_version: design.meta.gemcad_version.clone(),
         gear_teeth: design.meta.gear_teeth,
-        gear_reference_angle: design.meta.gear_reference_angle,
+        gear_index_offset: design.meta.gear_index_offset,
         symmetry_order: design.meta.symmetry_order,
         mirror: design.meta.mirror,
         refractive_index: design.effective_refractive_index_with(custom),
         headers: design.meta.headers.clone(),
         footnotes: design.meta.footnotes.clone(),
-        tiers: vec![AscTier {
-            angle_deg: 0.0,
-            mast: DRAFT_PLACEHOLDER_MAST,
-            name: NO_TIERS_PLACEHOLDER_NAME.to_string(),
-            indices: Vec::new(),
-            index_names: Vec::new(),
-            notes: "draft save: design has no tiers yet".to_string(),
-        }],
+        tiers: vec![
+            AscTier::new(
+                0.0,
+                DRAFT_PLACEHOLDER_MAST,
+                NO_TIERS_PLACEHOLDER_NAME,
+                Vec::new(),
+            )
+            .with_notes("draft save: design has no tiers yet"),
+        ],
         warnings: Vec::new(),
         line_ending: pleochroma_formats::asc::AscLineEnding::default(),
     };
     design.append_concave_footnotes(&mut schedule);
     schedule
+}
+
+#[cfg(test)]
+mod tests {
+    use super::as_sentence;
+
+    #[test]
+    fn an_advice_never_ends_in_two_full_stops() {
+        assert_eq!(as_sentence("a target"), "A target.");
+        assert_eq!(as_sentence("A target."), "A target.");
+        assert_eq!(as_sentence("é first"), "É first.");
+        assert_eq!(as_sentence(""), "");
+    }
 }

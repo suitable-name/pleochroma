@@ -44,7 +44,7 @@ fn output(states: &[Vec<f32>], counts: &[usize]) -> HostPolicyBatch {
 fn ready_cases_are_batched_bounded_padded_and_routed_to_their_original_callers() {
     let (send, receive) = mpsc::sync_channel(MAX_QUEUE);
     let mut replies = Vec::new();
-    for i in 0..MAX_BATCH + 1 {
+    for i in 0..=MAX_BATCH {
         let tiers = if i % 2 == 0 { 1 } else { 3 };
         let (request, reply) = request(tiers, i as f32);
         send.send(request).unwrap();
@@ -78,7 +78,7 @@ fn ready_cases_are_batched_bounded_padded_and_routed_to_their_original_callers()
 fn failed_backend_notifies_the_batch_and_disconnects_queued_cases_without_fallback() {
     let (send, receive) = mpsc::sync_channel(MAX_QUEUE);
     let mut replies = Vec::new();
-    for _ in 0..MAX_BATCH + 1 {
+    for _ in 0..=MAX_BATCH {
         let (request, reply) = request(1, 0.0);
         send.send(request).unwrap();
         replies.push(reply);

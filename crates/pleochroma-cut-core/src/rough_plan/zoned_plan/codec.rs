@@ -1,6 +1,6 @@
-//! The text formats of the rough-colour side tables: JSON for the zones and the fit report.
+//! The text formats of the rough-color side tables: JSON for the zones and the fit report.
 //!
-//! The vault stores these as opaque text (`rough_colour.zoned_json`, `.fit_json`,
+//! The vault stores these as opaque text (the zoned and fit columns of the rough-color table,
 //! `material_zoning.zoned_json`, `render_job_zoning.zoned_json`). Everything read back is hostile
 //! input as far as the tracer is concerned (a hand-edited file, a newer build's row), so
 //! [`decode_zoned`] validates what it parsed before returning it.
@@ -14,7 +14,7 @@ use std::fmt;
 pub const ZONING_FORMAT_VERSION: u32 = 1;
 
 /// The longest zones or fit text that is written or read, in bytes. A fit report is stored
-/// without its residual maps (see [`RoughColour::new`]) and stays far below it; this is only a
+/// without its residual maps (see the constructor of the rough-color record) and stays far below it; this is only a
 /// guard against garbage.
 pub(crate) const MAX_TEXT_BYTES: usize = 16 * 1024 * 1024;
 
@@ -89,7 +89,7 @@ pub fn decode_zoned(text: &str) -> Result<ZonedAbsorption, CodecError> {
 }
 
 /// A fit report as JSON text, without its residual maps
-/// ([`ColourFit::without_residual_maps`] says why).
+/// (`without_residual_maps` of the fit says why).
 ///
 /// # Errors
 ///
@@ -105,12 +105,12 @@ pub(crate) fn encode_fit(fit: &ColourFit) -> Result<String, CodecError> {
 }
 
 /// A stored fit report, with the meaning its fields have in this build
-/// ([`ColourFit::upgraded`]). It holds residual maps only when an older build stored them.
+/// (`upgraded` of the fit). It holds residual maps only when an older build stored them.
 ///
 /// # Errors
 ///
 /// [`CodecError::TooLarge`], [`CodecError::Json`], and [`CodecError::Invalid`] for a report
-/// that parses but breaks [`ColourFit::validate`] or has a residual map whose arrays do not
+/// that parses but breaks the validation of the fit or has a residual map whose arrays do not
 /// match its grid.
 pub(crate) fn decode_fit(text: &str) -> Result<ColourFit, CodecError> {
     if text.len() > MAX_TEXT_BYTES {
@@ -118,7 +118,7 @@ pub(crate) fn decode_fit(text: &str) -> Result<ColourFit, CodecError> {
     }
     let fit: ColourFit = serde_json::from_str(text).map_err(|e| CodecError::Json(e.to_string()))?;
     let fit = fit.upgraded();
-    // A report of a newer fit may follow other rules; [`RoughColour::fit`] refuses it by its
+    // A report of a newer fit may follow other rules; the fit accessor of the record refuses it by its
     // version.
     if fit.version <= FIT_VERSION {
         fit.validate().map_err(CodecError::Invalid)?;
@@ -141,7 +141,7 @@ fn check_residual_maps(fit: &ColourFit) -> Result<(), CodecError> {
     Ok(())
 }
 
-/// The rough colour of one saved plan, as the application holds it.
+/// The rough color of one saved plan, as the application holds it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RoughColour {
     /// The zones in the rough frame (mm).
@@ -151,12 +151,12 @@ pub struct RoughColour {
     pub fit_json: String,
     /// The format version of both texts.
     pub version: u32,
-    /// Unix seconds when the colour was stored.
+    /// Unix seconds when the color was stored.
     pub created: i64,
 }
 
 impl RoughColour {
-    /// A rough colour for storing: `zoned` is validated and `fit` serialised without its
+    /// A rough color for storing: `zoned` is validated and `fit` serialised without its
     /// residual maps.
     ///
     /// # Errors
@@ -180,7 +180,7 @@ impl RoughColour {
     ///
     /// [`CodecError::Json`] for a stored text that does not parse,
     /// [`CodecError::UnsupportedFitVersion`] when the report was written by a newer fit, and
-    /// [`CodecError::Invalid`] for a report that breaks [`ColourFit::validate`], has a residual
+    /// [`CodecError::Invalid`] for a report that breaks the validation of the fit, has a residual
     /// map whose arrays do not match its grid, or whose zone count differs from that of
     /// [`Self::zoned`].
     pub fn fit(&self) -> Result<ColourFit, CodecError> {

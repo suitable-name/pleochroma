@@ -1,5 +1,5 @@
-//! Certificate roles: whether a client certificate is for a viewer or a joining render
-//! worker, and the two allowlist files that go with them.
+//! Certificate roles: whether a client certificate is for a viewer, a joining render worker, or a
+//! remote-administration monitor or admin, and the allowlist files that go with them.
 //!
 //! # How a role is recorded
 //!
@@ -13,17 +13,19 @@
 //! - a **viewer** certificate is every other client certificate -- in particular every
 //!   certificate issued before roles existed, whose CN is just the `--name` label.
 //!
-//! `cert issue-client` refuses a viewer `--name` that starts with `worker:`, so the prefix
-//! comes only from an explicit `--role worker`. The CA is private, so a CN prefix is as
-//! trustworthy as a custom extension and is easy to inspect (`openssl x509 -noout -subject`).
+//! Issuing refuses a viewer `--name` that starts with `worker:`, `monitor:` or `admin:`, so a
+//! prefix comes only from the role the certificate is issued for (`--role worker`,
+//! `cert issue-token --role monitor|admin`). The CA is private, so
+//! a CN prefix is as trustworthy as a custom extension and is easy to inspect
+//! (`openssl x509 -noout -subject`).
 //!
-//! # Two allowlists
+//! # One allowlist per role
 //!
-//! [`VIEWER_ALLOWLIST_FILE`] (`allowlist-viewers.txt`) and [`WORKER_ALLOWLIST_FILE`]
-//! (`allowlist-workers.txt`) live next to the CA. A listener checks the presented
-//! certificate's role AND its membership in that listener's own list, so a viewer
-//! certificate is never accepted on the worker port (and vice versa) even if someone
-//! pastes its fingerprint into the wrong file.
+//! [`VIEWER_ALLOWLIST_FILE`] (`allowlist-viewers.txt`), [`WORKER_ALLOWLIST_FILE`]
+//! (`allowlist-workers.txt`), [`MONITOR_ALLOWLIST_FILE`] and [`ADMIN_ALLOWLIST_FILE`] live next
+//! to the CA. A listener checks the presented certificate's role AND its membership in that
+//! listener's own list, so a viewer certificate is never accepted on the worker port (and vice
+//! versa) even if someone pastes its fingerprint into the wrong file.
 //!
 //! **Migration:** a PKI directory created before roles existed has `allowlist.txt`
 //! ([`LEGACY_ALLOWLIST_FILE`]). As long as `allowlist-viewers.txt` does not exist, that
@@ -379,6 +381,69 @@ pub fn subject_alt_names(der: &[u8]) -> Result<(Vec<String>, Vec<IpAddr>), &'sta
     Ok((names, addresses))
 }
 
+const TAG_UTC_TIME: u8 = 0x17;
+const TAG_GENERALIZED_TIME: u8 = 0x18;
+
+/// Reads a DER `UTCTime` (`YYMMDDHHMMSSZ`) or `GeneralizedTime` (`YYYYMMDDHHMMSSZ`) value.
+fn parse_der_time(tag: u8, bytes: &[u8]) -> Result<time::OffsetDateTime, &'static str> {
+    let text = std::str::from_utf8(bytes).map_err(|_| "time is not ASCII")?;
+    let text = text.strip_suffix('Z').ok_or("time is not in UTC")?;
+    if !text.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("time holds a character that is not a digit");
+    }
+    let number = |from: usize, to: usize| -> Result<i32, &'static str> {
+        text.get(from..to)
+            .and_then(|digits| digits.parse::<i32>().ok())
+            .ok_or("time is too short")
+    };
+    let (year, rest) = match (tag, text.len()) {
+        (TAG_UTC_TIME, 12) => {
+            let short = number(0, 2)?;
+            (
+                if short < 50 {
+                    2000 + short
+                } else {
+                    1900 + short
+                },
+                2,
+            )
+        }
+        (TAG_GENERALIZED_TIME, 14) => (number(0, 4)?, 4),
+        _ => return Err("unsupported time format"),
+    };
+    let field = |index: usize| -> Result<u8, &'static str> {
+        u8::try_from(number(rest + 2 * index, rest + 2 * index + 2)?).map_err(|_| "time field")
+    };
+    let month = time::Month::try_from(field(0)?).map_err(|_| "month out of range")?;
+    let date =
+        time::Date::from_calendar_date(year, month, field(1)?).map_err(|_| "day out of range")?;
+    let clock = time::Time::from_hms(field(2)?, field(3)?, field(4)?)
+        .map_err(|_| "time of day out of range")?;
+    Ok(time::PrimitiveDateTime::new(date, clock).assume_utc())
+}
+
+/// When the certificate stops being valid (its `notAfter`).
+///
+/// # Errors
+///
+/// A short description of the first structural problem found.
+pub fn certificate_not_after(der: &[u8]) -> Result<time::OffsetDateTime, &'static str> {
+    let (certificate, _) = take_expected(der, TAG_SEQUENCE)?;
+    let (mut tbs, _) = take_expected(certificate, TAG_SEQUENCE)?;
+    if tbs.first() == Some(&TAG_EXPLICIT_VERSION) {
+        tbs = take_tlv(tbs)?.2;
+    }
+    // serialNumber, signature, issuer -- then validity.
+    for _ in 0..3 {
+        tbs = take_tlv(tbs)?.2;
+    }
+    let (validity, _) = take_expected(tbs, TAG_SEQUENCE)?;
+    // notBefore, then notAfter.
+    let after_not_before = take_tlv(validity)?.2;
+    let (tag, bytes, _) = take_tlv(after_not_before)?;
+    parse_der_time(tag, bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -510,16 +575,45 @@ mod tests {
     }
 
     #[test]
+    fn a_bmp_string_common_name_decodes_as_utf16_and_rejects_an_odd_length() {
+        assert_eq!(
+            decode_string(0x1E, &[0x00, b'a', 0x00, 0xE9]).unwrap(),
+            "a\u{e9}"
+        );
+        assert_eq!(
+            decode_string(0x1E, &[0x00, b'a', 0x00]).unwrap_err(),
+            "odd-length BMPString"
+        );
+        assert!(
+            decode_string(0x1E, &[0xD8, 0x00]).is_err(),
+            "a lone surrogate"
+        );
+        assert!(
+            decode_string(0x02, b"x").is_err(),
+            "an unsupported string type"
+        );
+    }
+
+    #[test]
+    fn certificate_not_after_reads_the_end_of_a_real_certificate() {
+        // A year before 2050 is a UTCTime, a later one a GeneralizedTime.
+        for stamp in [1_935_022_089_i64, 2_566_000_089] {
+            let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+            params.not_after = time::OffsetDateTime::from_unix_timestamp(stamp).unwrap();
+            let key = rcgen::KeyPair::generate().unwrap();
+            let der = params.self_signed(&key).unwrap().der().to_vec();
+            let end = certificate_not_after(&der).unwrap();
+            assert_eq!(end.unix_timestamp(), stamp);
+        }
+        assert!(certificate_not_after(&[]).is_err());
+        let der = cert_with_cn(Some("laptop"));
+        assert!(certificate_not_after(&der[..der.len() / 3]).is_err());
+    }
+
+    #[test]
     fn the_legacy_allowlist_serves_viewers_until_the_new_file_exists() {
-        let dir = std::env::temp_dir().join(format!(
-            "pleochroma-worker-role-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let temp = crate::test_support::TempDir::new("role-allowlists");
+        let dir = temp.path().to_path_buf();
         assert_eq!(viewer_allowlist_in(&dir), dir.join(VIEWER_ALLOWLIST_FILE));
         std::fs::write(dir.join(LEGACY_ALLOWLIST_FILE), "").unwrap();
         assert_eq!(viewer_allowlist_in(&dir), dir.join(LEGACY_ALLOWLIST_FILE));
@@ -537,6 +631,5 @@ mod tests {
             allowlist_in(&dir, PeerRole::Admin),
             dir.join(ADMIN_ALLOWLIST_FILE)
         );
-        std::fs::remove_dir_all(&dir).ok();
     }
 }

@@ -21,6 +21,12 @@ pub(super) enum LineSearch {
 /// (`f64::INFINITY` when its rows were unusable).
 pub(super) type DeferredTrial = (Design, f64);
 
+pub(super) enum DeferredOutcome {
+    Accepted(Box<Design>),
+    Completed,
+    Exhausted,
+}
+
 /// At most this many deferred trials are certified per request, smallest residual first.
 ///
 /// Each CPU gate costs tens of milliseconds and nearly all deferred trials are refused, so
@@ -29,18 +35,15 @@ pub(super) type DeferredTrial = (Design, f64);
 /// reports its miss.
 pub(super) const MAX_DEFERRED_CERTIFICATIONS: usize = 4;
 
-/// Safety factor of the residual screen (`may_pass_gate`) over its derived limit.
-///
-/// Every state the original gate accepts has, for each junction, a point `q` within
-/// `bound` (plus rounding) of every support plane and at most `bound` outside every
-/// other plane: the necessary conditions of the outward-rounded prefilter
-/// (`interval.cuh`). The residual rows use the basis point `p` instead. With unit
-/// normals, `|p - q| <= 3 bound / |det|` for the basis determinant `det`, so every
-/// incidence and containment row of an accepted state is at most
-/// `bound (1 + 3/|det|) / scale`. The factor covers rounding, f32 production planes
-/// and the change of `det` over a trust region; a screened trial keeps iterating and
-/// the terminal iterate is still gated, so the screen never returns a design.
-const SCREEN_SAFETY_FACTOR: f64 = 2.0;
+/// Inputs for one bounded backtracking line search.
+#[derive(Clone, Copy)]
+pub(super) struct LineSearchQuery<'a> {
+    pub(super) seed: &'a Design,
+    pub(super) x: &'a [f64],
+    pub(super) correction: &'a [f64],
+    pub(super) before: f64,
+    pub(super) requested_travel: f64,
+}
 
 impl Projection {
     pub(super) fn correct(
@@ -52,7 +55,7 @@ impl Projection {
         requested_travel: f64,
         bounds: &BTreeMap<usize, (f64, f64)>,
     ) -> Result<Design, ProjectionMissReason> {
-        // The probe keeps its rows too: the terminal certification screens them.
+        // Keep the exact residual probe and its proof status for terminal certification.
         let mut current = current_probe
             .rows
             .clone()
@@ -67,8 +70,6 @@ impl Projection {
             .collect();
         let legal = self.parameter_bounds(origin, &limits, bounds);
         let trust = TrustRegion {
-            origin,
-            limits: &limits,
             bounds,
             legal: &legal,
         };
@@ -98,34 +99,40 @@ impl Projection {
             super::super::elapsed(&self.backend.counters.qr_ns, qr_started);
             let correction = match step_result {
                 Ok(correction) => correction,
-                Err(false) => {
+                Err(failure) => {
+                    let reason = match failure {
+                        projection_step::CorrectionFailure::InvalidInput => {
+                            ProjectionMissReason::InvalidCorrection
+                        }
+                        projection_step::CorrectionFailure::Stationary => {
+                            ProjectionMissReason::StationaryLinearization
+                        }
+                        projection_step::CorrectionFailure::Nonconvergent => {
+                            ProjectionMissReason::CorrectionNonconvergence
+                        }
+                        projection_step::CorrectionFailure::IterationLimit => {
+                            ProjectionMissReason::CorrectionIterationLimit
+                        }
+                    };
                     return self.certify_terminal_or_deferred(
                         &iterate,
                         &current_probe,
                         rejection,
                         requested_travel,
-                        ProjectionMissReason::InvalidCorrection,
-                        &mut deferred,
-                    );
-                }
-                Err(true) => {
-                    return self.certify_terminal_or_deferred(
-                        &iterate,
-                        &current_probe,
-                        rejection,
-                        requested_travel,
-                        ProjectionMissReason::NoFeasibleDirection,
+                        reason,
                         &mut deferred,
                     );
                 }
             };
             let before = current.iter().map(|r| r * r).sum::<f64>();
             let search = self.search_line(
-                &iterate,
-                &x,
-                &correction,
-                before,
-                requested_travel,
+                LineSearchQuery {
+                    seed: &iterate,
+                    x: &x,
+                    correction: &correction,
+                    before,
+                    requested_travel,
+                },
                 trust,
                 &mut deferred,
             );
@@ -153,7 +160,7 @@ impl Projection {
             &current_probe,
             rejection,
             requested_travel,
-            rejection.unwrap_or(ProjectionMissReason::NoResidualProgress),
+            ProjectionMissReason::ProjectionIterationLimit,
             &mut deferred,
         )
     }
@@ -168,7 +175,7 @@ impl Projection {
         deferred: &mut Vec<DeferredTrial>,
     ) -> Result<Design, ProjectionMissReason> {
         self.backend
-            .check()
+            .check_work()
             .map_err(|_| ProjectionMissReason::ExecutionFailure)?;
         // A deferred feasible trial must never mask cancellation or an unknown
         // infrastructure/gate failure from this request.
@@ -180,9 +187,12 @@ impl Projection {
         ) {
             return Err(reason);
         }
-        if let Some(candidate) = self.certify_deferred(deferred, requested_travel)? {
-            return Ok(candidate);
-        }
+        let outcome = self.certify_deferred(deferred, requested_travel)?;
+        let reason = match outcome {
+            DeferredOutcome::Accepted(candidate) => return Ok(*candidate),
+            DeferredOutcome::Exhausted => ProjectionMissReason::DeferredBudgetExhausted,
+            DeferredOutcome::Completed => reason,
+        };
         self.certify_terminal(candidate, probe, rejection, requested_travel, reason)
     }
 
@@ -190,32 +200,43 @@ impl Projection {
         &self,
         deferred: &mut Vec<DeferredTrial>,
         requested_travel: f64,
-    ) -> Result<Option<Design>, ProjectionMissReason> {
-        // All retained trials survived the conservative prefilter; even unusable or
-        // flat numeric rows need the gate. Certify the smallest residuals first (a
-        // stable sort keeps encounter order among equal norms, so the order stays
-        // deterministic) and at most MAX_DEFERRED_CERTIFICATIONS of them.
+    ) -> Result<DeferredOutcome, ProjectionMissReason> {
+        self.certify_deferred_with_limit(deferred, requested_travel, MAX_DEFERRED_CERTIFICATIONS)
+    }
+
+    pub(super) fn certify_deferred_with_limit(
+        &self,
+        deferred: &mut Vec<DeferredTrial>,
+        requested_travel: f64,
+        limit: usize,
+    ) -> Result<DeferredOutcome, ProjectionMissReason> {
+        // Stable ordering preserves encounter order for equal residual norms.
         let mut trials = std::mem::take(deferred);
         trials.sort_by(|a, b| a.1.total_cmp(&b.1));
-        let skipped = trials.len().saturating_sub(MAX_DEFERRED_CERTIFICATIONS);
-        if skipped > 0 {
-            self.backend.uncertified_deferred_trials(skipped as u64);
-        }
-        for (candidate, _) in trials.into_iter().take(MAX_DEFERRED_CERTIFICATIONS) {
-            match self.valid_at(
-                &candidate,
-                requested_travel,
-                super::GatePhase::DeferredTrial,
+        let skipped = trials.len().saturating_sub(limit);
+        for (candidate, _) in trials.into_iter().take(limit) {
+            let unrefuted = super::Probe {
+                rows: None,
+                possible: true,
+            };
+            if matches!(
+                self.gate_probe(
+                    &candidate,
+                    requested_travel,
+                    &unrefuted,
+                    super::GatePhase::DeferredTrial,
+                )?,
+                GateProbe::Accepted
             ) {
-                Ok(()) => return Ok(Some(candidate)),
-                Err(
-                    ProjectionMissReason::OriginalGateRejected
-                    | ProjectionMissReason::RequestedLimitsRejected,
-                ) => {}
-                Err(reason) => return Err(reason),
+                return Ok(DeferredOutcome::Accepted(Box::new(candidate)));
             }
         }
-        Ok(None)
+        if skipped == 0 {
+            Ok(DeferredOutcome::Completed)
+        } else {
+            self.backend.uncertified_deferred_trials(skipped as u64);
+            Ok(DeferredOutcome::Exhausted)
+        }
     }
 
     pub(super) fn defer_line_trial(
@@ -238,47 +259,37 @@ impl Projection {
 
     pub(super) fn certify_terminal(
         &self,
-        candidate: &Design,
-        probe: &super::Probe,
+        _candidate: &Design,
+        _probe: &super::Probe,
         rejection: Option<ProjectionMissReason>,
-        requested_travel: f64,
+        _requested_travel: f64,
         reason: ProjectionMissReason,
     ) -> Result<Design, ProjectionMissReason> {
         self.backend
-            .check()
+            .check_work()
             .map_err(|_| ProjectionMissReason::ExecutionFailure)?;
-        if rejection.is_some() {
-            return Err(reason);
-        }
-        if probe
-            .rows
-            .as_deref()
-            .is_some_and(|rows| !self.may_pass_gate(rows))
-        {
-            self.backend.screened_gate();
-            return Err(reason);
-        }
-        match self.gate_probe(
-            candidate,
-            requested_travel,
-            probe,
-            super::GatePhase::FinalIterate,
-        )? {
-            GateProbe::Accepted => Ok(candidate.clone()),
-            GateProbe::Rejected(_) | GateProbe::Impossible => Err(reason),
-        }
+        // Every iterate is gated when it becomes current; terminal certification
+        // only reports the refusal recorded for this exact state.
+        debug_assert!(
+            rejection.is_some(),
+            "terminal certification requires an already gated iterate"
+        );
+        Err(reason)
     }
 
     pub(super) fn search_line(
         &self,
-        seed: &Design,
-        x: &[f64],
-        correction: &[f64],
-        before: f64,
-        requested_travel: f64,
+        query: LineSearchQuery<'_>,
         trust: TrustRegion<'_>,
         deferred: &mut Vec<DeferredTrial>,
     ) -> Result<LineSearch, ProjectionMissReason> {
+        let LineSearchQuery {
+            seed,
+            x,
+            correction,
+            before,
+            requested_travel,
+        } = query;
         let mut saw_candidate = false;
         for start in (0..projection_step::BACKTRACK_STEPS).step_by(4) {
             let (probes, values) = self.line_candidates(seed, x, correction, trust, start);
@@ -303,26 +314,6 @@ impl Projection {
                     }
                     continue;
                 }
-                if residual_probe
-                    .rows
-                    .as_deref()
-                    .is_some_and(|rows| !self.may_pass_gate(rows))
-                {
-                    // Progress, but still too far from every junction to pass: iterate on
-                    // without a gate. Not a rejection, so the terminal iterate is checked.
-                    self.backend.screened_gate();
-                    let r = residual_probe
-                        .rows
-                        .clone()
-                        .expect("improving trial has rows");
-                    return Ok(LineSearch::Improved(
-                        Box::new(probe),
-                        next,
-                        r,
-                        residual_probe,
-                        None,
-                    ));
-                }
                 let rejection = match self.gate_probe(
                     &probe,
                     requested_travel,
@@ -333,7 +324,7 @@ impl Projection {
                     GateProbe::Rejected(reason) => Some(reason),
                     GateProbe::Impossible => {
                         self.backend.skipped_line_trial_gates(1);
-                        None
+                        Some(ProjectionMissReason::IntervalRefuted)
                     }
                 };
                 let r = residual_probe
@@ -349,40 +340,14 @@ impl Projection {
                 ));
             }
         }
-        if let Some(candidate) = self.certify_deferred(deferred, requested_travel)? {
-            return Ok(LineSearch::Certified(Box::new(candidate)));
-        }
-        Err(if saw_candidate {
-            ProjectionMissReason::NoResidualProgress
-        } else {
-            ProjectionMissReason::NoFeasibleCandidate
-        })
-    }
-
-    /// Whether a state with these residual `rows` can still pass the original gate:
-    /// false only when some junction's incidence or containment row exceeds the limit
-    /// derived at [`SCREEN_SAFETY_FACTOR`]. Rows of another shape are never screened.
-    pub(super) fn may_pass_gate(&self, rows: &[f64]) -> bool {
-        if rows.len() != self.network.rows {
-            return true;
-        }
-        let mut at = 0;
-        for junction in &self.network.junctions {
-            let transfer = 1.0 + 3.0 / junction.basis_det.abs().max(1e-8);
-            let limit = SCREEN_SAFETY_FACTOR * junction.bound / self.network.scale * transfer;
-            let incidence = &rows[at..at + junction.targets.len()];
-            // A row is the scaled residual minus the original's own miss.
-            if incidence
-                .iter()
-                .zip(&junction.targets)
-                .any(|(row, target)| (row + target).abs() > limit)
-                || rows[at + junction.targets.len()] > limit
-            {
-                return false;
+        match self.certify_deferred(deferred, requested_travel)? {
+            DeferredOutcome::Accepted(candidate) => Ok(LineSearch::Certified(candidate)),
+            DeferredOutcome::Exhausted => Err(ProjectionMissReason::DeferredBudgetExhausted),
+            DeferredOutcome::Completed if saw_candidate => {
+                Err(ProjectionMissReason::NoResidualProgress)
             }
-            at += junction.targets.len() + 1;
+            DeferredOutcome::Completed => Err(ProjectionMissReason::NoFeasibleCandidate),
         }
-        true
     }
 
     pub(super) fn parameter_bounds(
@@ -470,10 +435,10 @@ impl Projection {
         let mut probes = Vec::new();
         let mut variables = Vec::new();
         let mut columns = vec![vec![0.0; current.len()]; x.len()];
-        for variable in 0..x.len() {
+        for (variable, &legal_bounds) in legal.iter().enumerate() {
             for h in [nominal(variable), -nominal(variable)] {
                 if let Some((probe, represented)) =
-                    self.difference_probe(seed, x, variable, h, bounds, legal[variable])
+                    self.difference_probe(seed, x, variable, h, bounds, legal_bounds)
                 {
                     probes.push(probe);
                     variables.push((variable, represented));
@@ -483,11 +448,13 @@ impl Projection {
         }
         let mut inward = Vec::new();
         let mut inward_variables = Vec::new();
+        let mut unusable = vec![false; x.len()];
         for (offset, chunk) in probes.chunks(32).enumerate() {
             for (&(variable, step), probe) in variables[offset * 32..]
                 .iter()
                 .zip(self.batch(chunk, None)?)
             {
+                unusable[variable] = probe.rows.is_none();
                 if let Some(rows) = probe.rows {
                     if rows.len() != current.len() {
                         return Err(ProjectionMissReason::InvalidLinearization);
@@ -523,6 +490,7 @@ impl Projection {
             inward_variables.into_iter().zip(self.batch(&inward, None)?)
         {
             if let Some(rows) = probe.rows {
+                unusable[variable] = false;
                 if rows.len() != current.len() {
                     return Err(ProjectionMissReason::InvalidLinearization);
                 }
@@ -533,7 +501,9 @@ impl Projection {
                     .collect();
             }
         }
-        if columns.iter().flatten().any(|value| !value.is_finite()) {
+        if unusable.into_iter().any(|missing| missing)
+            || columns.iter().flatten().any(|value| !value.is_finite())
+        {
             return Err(ProjectionMissReason::InvalidLinearization);
         }
         Ok(columns)
@@ -558,12 +528,8 @@ impl Projection {
                 .collect();
             if next
                 .iter()
-                .zip(trust.origin)
-                .zip(trust.limits)
                 .zip(trust.legal)
-                .any(|(((a, b), limit), (lo, hi))| {
-                    !a.is_finite() || (a - b).abs() > *limit || a < lo || a > hi
-                })
+                .any(|(value, &(lo, hi))| !(lo..=hi).contains(value))
             {
                 continue;
             }
@@ -579,12 +545,8 @@ impl Projection {
                     .all(|(a, b)| a.to_bits() == b.to_bits())
                     || represented
                         .iter()
-                        .zip(trust.origin)
-                        .zip(trust.limits)
                         .zip(trust.legal)
-                        .any(|(((a, b), limit), (lo, hi))| {
-                            !a.is_finite() || (a - b).abs() > *limit || a < lo || a > hi
-                        })
+                        .any(|(value, &(lo, hi))| !(lo..=hi).contains(value))
                     || values.iter().any(|old| {
                         old.iter()
                             .zip(&represented)

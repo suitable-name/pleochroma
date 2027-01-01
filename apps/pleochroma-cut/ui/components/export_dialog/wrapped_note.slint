@@ -1,17 +1,15 @@
-// A wrapped paragraph whose height is STATED from its own text and width.
+// A wrapped paragraph whose height is the MEASURED height of its own wrapped text at the width
+// the layout gives it (`self.preferred-height` of a word-wrapped Text follows its `width`), as
+// `gem_viewport/figures_help.slint`'s `FitNote` does. The note therefore takes exactly the lines
+// it needs: no dead gap under a short note, and no last line cut off under a long one or a
+// wide-character message, so the export dialog's scrolling body always reaches its last row.
 //
-// Slint measures a `wrap: word-wrap` Text's preferred height as one unwrapped line, so inside the
-// export dialog's scrolling body every multi-line note made the scroll range too short and cut the
-// last rows (the samples-per-pixel slider) off below the buttons. This estimate (an average glyph of
-// 0.55 em, a line of 1.4 em) errs on the generous side: a little spare space below a note, never a
-// row that cannot be reached.
+// Lines estimated from a character count (an average glyph width) would leave spare space under
+// some notes and clip others whose glyphs are wider than the average.
 //
-// A wrapped note loses part of every line to the word breaks, and a long unbroken token (a file
-// name) breaks inside itself and takes one more line than the glyph count says: the estimate uses
-// a wider glyph (bold text too) and gives a note of two or more lines one spare line, so the last
-// line is never cut off.
+// An empty note takes no height (the preferred height of an empty Text is still one line). A layout
+// that must not reserve its spacing for an empty note wraps it in `if text != "":`.
 export component WrappedNote inherits Text {
-    property <float> estimated_lines: max(1, Math.ceil(self.text.character-count * self.font-size * 0.62 / max(self.width, 1px)));
     wrap: word-wrap;
-    height: (root.estimated_lines > 1 ? root.estimated_lines + 1 : 1) * self.font-size * 1.4;
+    height: self.text == "" ? 0px : self.preferred-height;
 }

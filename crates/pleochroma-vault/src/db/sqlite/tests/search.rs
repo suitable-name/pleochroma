@@ -37,7 +37,7 @@ fn seeded_db(rows: &[(&str, &str, &str, &str, &str, &str)]) -> Database {
     db
 }
 
-/// The search scope is "title, designer or notes". This pins down the notes part: a term
+/// The search scope is title, designer, design ID and tier notes. This pins down the notes part: a term
 /// found only in a tier's `angle_settings.notes` (not in the title or `designer_info`) must
 /// surface the design, and a design without such a note must not match.
 #[test]
@@ -92,8 +92,88 @@ fn search_diagrams_matches_a_term_found_only_in_tier_notes() {
         vec!["Noted Design"],
         "a term found only in a tier's notes must match, and only that design"
     );
+}
 
-    let _ = std::fs::remove_file(&path);
+/// Saves a design called `title` with the given design id and details.
+fn save_design(db: &Database, title: &str, design_id: &str, detail: &FacetingDiagramDetail) {
+    let id = db
+        .save_diagram_entry(
+            &FacetingDiagramEntry {
+                title: title.to_string(),
+                url: format!("local://{title}.asc"),
+                design_id: design_id.to_string(),
+            },
+            LEGACY_SOURCE_ID,
+        )
+        .expect("save entry");
+    db.save_diagram_detail(detail, id).expect("save detail");
+}
+
+/// The search boxes of the apps name the title, the designer, the design ID and the notes of
+/// the tiers.
+#[test]
+fn a_search_finds_title_designer_design_id_and_tier_notes() {
+    let db = Database::new(Some(":memory:")).expect("create in-memory db");
+    let noted = |order_index, notes: &str| crate::model::angle::AngleSetting {
+        order_index,
+        facet: format!("P{}", order_index + 1),
+        angle: "41".to_string(),
+        index: "0".to_string(),
+        notes: notes.to_string(),
+        ..Default::default()
+    };
+    save_design(&db, "Heirloom Oval", "", &FacetingDiagramDetail::default());
+    save_design(
+        &db,
+        "By Designer",
+        "",
+        &FacetingDiagramDetail {
+            designer: Some("Heirloom Smith".to_string()),
+            ..Default::default()
+        },
+    );
+    save_design(
+        &db,
+        "By Credit",
+        "",
+        &FacetingDiagramDetail {
+            designer_info: Some("by Heirloom".to_string()),
+            ..Default::default()
+        },
+    );
+    save_design(&db, "By Id", "HEIRLOOM-7", &FacetingDiagramDetail::default());
+    save_design(
+        &db,
+        "By Notes",
+        "",
+        &FacetingDiagramDetail {
+            angle_settings_table: vec![
+                noted(0, "cut to a client's heirloom spec"),
+                noted(1, "heirloom girdle"),
+            ],
+            ..Default::default()
+        },
+    );
+    save_design(&db, "Plain", "", &FacetingDiagramDetail::default());
+
+    let titles = |query: &str| -> Vec<String> {
+        db.search_diagrams(query, None, None, &RangeFilter::default())
+            .expect("search must succeed")
+            .into_iter()
+            .map(|item| item.title)
+            .collect()
+    };
+    let found = [
+        "Heirloom Oval",
+        "By Designer",
+        "By Credit",
+        "By Id",
+        "By Notes",
+    ];
+    assert_eq!(titles("heirloom"), found);
+    for blank in ["", "  "] {
+        assert_eq!(titles(blank).len(), 6, "{blank:?}");
+    }
 }
 
 /// `_` and `%` in the search box are SQL `LIKE` wildcards unless escaped. An unescaped
@@ -539,8 +619,6 @@ fn search_excludes_ignored_designs_by_default_and_includes_them_when_opted_in() 
         "include_ignored: true must bring the ignored design back"
     );
     assert!(with_ignored.iter().any(|r| r.id == visible_id));
-
-    let _ = std::fs::remove_file(&path);
 }
 
 #[test]

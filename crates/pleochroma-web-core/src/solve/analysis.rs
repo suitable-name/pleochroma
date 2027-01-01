@@ -6,7 +6,8 @@
 //!
 //! [`run_optimize`] shares material defaulting and the constrained search with the
 //! desktop. Selection restricts independent angle variables without replacing authored
-//! meet constraints.
+//! meet constraints, and Vary Anchored Tiers turns pinned tiers about the edge each keeps
+//! on the girdle.
 //!
 //! Retarget Shift runs the desktop's own check (`retarget::check`). The plan's angles are
 //! projected onto the original meet network, so designs with pinned facets work. The answer
@@ -15,33 +16,37 @@
 //! state again. A change the check refuses comes back as [`RetargetResultData::solve_error`],
 //! never as rows.
 //!
-//! Retarget Optimize searches from the original design under the stricter Retarget
-//! preservation policy and returns no masts. States that need pinned-depth changes are
-//! refused up front.
+//! Retarget Optimize runs the desktop's search (`retarget::search`) from the Shift result:
+//! pinned facets turn about their hinges. Its best option comes back like a checked Shift,
+//! as rows, masts and verdict.
 //!
 //! # Progress and cancel
 //!
-//! `optimize_design_with` reports its evaluation count and stage through
-//! [`SolveHooks::on_progress`]; the Worker turns each report into a `FromWorker::Progress`.
-//! A Worker cannot read a message while it computes, so the page cancels a running search
-//! through the job's cancel URL (`ToWorker::WatchCancel`). The Worker's progress hook, run
-//! between tier decisions, sets [`SolveHooks::cancel`], which the search polls once per tier
-//! decision. The search then returns its best result so far. The page's solve client
-//! (`host::SolveClient`) terminates the Worker only after its `GRACEFUL_CANCEL_MS` (30 s),
-//! because the search scores the start and end designs at full fidelity before it can look
-//! at the flag.
+//! `on_progress` serves the Optimize and Retarget searches, `on_sweep` the tilt sweep, and
+//! `on_job` every other counted job. `optimize_design_with` reports its evaluation count
+//! and stage through [`SolveHooks::on_progress`]; the Worker turns each report into a
+//! `FromWorker::Progress`. A Worker cannot read a message while it computes, so the page
+//! cancels a running job through the job's cancel URL (`ToWorker::WatchCancel`). The
+//! Worker's hook reads the cancel URL and sets [`SolveHooks::cancel`]; the job polls
+//! `cancel` (a search between tier decisions, a sweep before every evaluation). The search
+//! then returns its best result so far. The page's solve client (`host::SolveClient`)
+//! terminates the Worker only after its `GRACEFUL_CANCEL_MS` (30 s), because the search
+//! scores the start and end designs at full fidelity before it can look at the flag.
 
-use pleochroma::optics::raytracer::LightingPreset;
 use std::sync::atomic::AtomicBool;
 
 use pleochroma::{color::metrics::SweepProgress, geometry::meet_solver::Block};
 use pleochroma_cut_core::{
     AngleChange, MaterialSelection, ObjectiveComponents, ObjectiveWeights, OptimizeConfig,
-    OptimizeOutcome, ResolvedMaterial, Risk,
+    OptimizeOutcome, Risk,
     material::VariantChoice,
     optimize::{OptimizeOptions, SearchStage},
 };
-use pleochroma_editor::retarget::{AnchorChange, RetargetProposal, RetargetRow};
+use pleochroma_editor::{
+    material_lookup::StoneMaterial,
+    rating::RATING_LIGHTING,
+    retarget::{AnchorChange, RetargetProposal, RetargetRow},
+};
 use serde::{Deserialize, Serialize};
 
 /// What a running search reports: the stage, and the evaluations spent of the run's
@@ -56,8 +61,23 @@ pub struct ProgressReport {
     pub max_evaluations: usize,
 }
 
-/// What a handler is given besides the design and the request: the cancel flag the
-/// search polls, and where to send progress.
+/// A counted job's report: the status line, the share done (`None`: unknown) and a stage
+/// number.
+///
+/// A report whose `stage` differs from the last one always reaches the page; the others at
+/// most once per `PROGRESS_INTERVAL_MS`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct JobProgress {
+    /// The status line.
+    pub message: String,
+    /// The share done, `None` when unknown.
+    pub fraction: Option<f32>,
+    /// The stage number.
+    pub stage: u32,
+}
+
+/// What a handler is given besides the design and the request: the cancel flag the job
+/// polls, where to send progress, and the Worker's clock.
 pub struct SolveHooks<'a> {
     /// Polled once per tier decision; a set flag ends the search with its partial result.
     pub cancel: &'a AtomicBool,
@@ -67,10 +87,36 @@ pub struct SolveHooks<'a> {
     /// at the job's cancel URL from here and sets [`Self::cancel`], which the sweep
     /// checks right after.
     pub on_sweep: &'a dyn Fn(SweepProgress),
+    /// Called by every counted job other than the Optimize and Retarget searches and the
+    /// tilt sweep (angle sweeps, Design Paths, the rough planner, ...) after each finished
+    /// unit. The Worker throttles it and polls the job's cancel URL from it.
+    pub on_job: &'a dyn Fn(JobProgress),
+    /// The Worker's clock in milliseconds (`performance.now()`), for a job that keeps a
+    /// time budget. The editor crate never reads a clock. Quiet hooks read 0.
+    pub now_ms: &'a dyn Fn() -> f64,
 }
 
-/// Optimize's settings as plain data: the Optimize tab's weight, budget, seed, polish
-/// and "only selected tiers" fields.
+impl<'a> SolveHooks<'a> {
+    /// Quiet hooks: every progress report is ignored, `now_ms` returns 0.0, and only
+    /// `cancel` can stop the job.
+    #[must_use]
+    pub fn quiet(cancel: &'a AtomicBool) -> Self {
+        fn ignore<T>(_: T) {}
+        const fn no_clock() -> f64 {
+            0.0
+        }
+        Self {
+            cancel,
+            on_progress: &ignore,
+            on_sweep: &ignore,
+            on_job: &ignore,
+            now_ms: &no_clock,
+        }
+    }
+}
+
+/// Optimize's settings as plain data: the Optimize tab's weight, budget, seed, polish,
+/// "only selected tiers" and Vary Anchored Tiers fields.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OptimizeParams {
     /// Windowing weight.
@@ -88,17 +134,17 @@ pub struct OptimizeParams {
     /// Whether the Nelder-Mead polish stage runs.
     pub polish: bool,
     /// When `Some`, only these tiers stay free (the multi-selection); every other free
-    /// tier is pinned at its solved mast first.
+    /// tier is pinned at its solved mast first. `Some` of an empty list frees no tier.
     pub only_tiers: Option<Vec<u32>>,
-    /// Index of the `LightingPreset` the objective scores under (the preset the
-    /// viewport shows); decoded with `LightingPreset::from_index`.
-    pub lighting_preset_index: i32,
     /// How many starting arrangements the search tries (1 = the single descent; the web
     /// UI sends 1). The Worker runs them one after the other, on its one thread.
     pub starts: u32,
     /// "Keep the Design's Look": fine-tune angles only (keep-look mode). Appended last, the
     /// wire format is positional.
     pub keep_look: bool,
+    /// Turns anchored tiers about the edge each keeps on the girdle (the desktop's Vary
+    /// Anchored Tiers). Appended last: the wire format is positional.
+    pub vary_anchored: bool,
 }
 
 impl Default for OptimizeParams {
@@ -114,10 +160,10 @@ impl Default for OptimizeParams {
             max_evaluations: u32::try_from(config.max_evaluations).unwrap_or(u32::MAX),
             polish: config.polish_start_step_deg.is_some(),
             only_tiers: None,
-            lighting_preset_index: config.lighting.index(),
             // The web keeps the single descent whatever the core's default is.
             starts: 1,
             keep_look: false,
+            vary_anchored: false,
         }
     }
 }
@@ -138,7 +184,8 @@ impl OptimizeParams {
             },
             seed: self.seed,
             max_evaluations: self.max_evaluations as usize,
-            lighting: LightingPreset::from_index(self.lighting_preset_index),
+            // Optimize always scores under the grading tray, not the viewport's lighting.
+            lighting: RATING_LIGHTING,
             starts: (self.starts as usize).clamp(1, 32),
             // wasm32 runs the starts in order whatever this says; one keeps native
             // test runs of the same request sequential too.
@@ -149,6 +196,47 @@ impl OptimizeParams {
             config.polish_start_step_deg = None;
         }
         config
+    }
+}
+
+/// The Optimize tab's Vary Anchored Tiers tick as it follows the design: whether the cutter
+/// has touched it since the design arrived, and the design epoch it belongs to.
+///
+/// A new, opened or template design (a new design epoch) returns the tick to the design's
+/// default; an edit within one design keeps the cutter's choice.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VaryTick {
+    touched: bool,
+    epoch: Option<u64>,
+}
+
+impl VaryTick {
+    /// Shows design `epoch`: a new epoch forgets the cutter's choice and returns whether it
+    /// did.
+    pub fn enter(&mut self, epoch: u64) -> bool {
+        if self.epoch == Some(epoch) {
+            return false;
+        }
+        self.epoch = Some(epoch);
+        self.touched = false;
+        true
+    }
+
+    /// The cutter ticked or unticked the switch.
+    pub const fn touch(&mut self) {
+        self.touched = true;
+    }
+
+    /// Whether the cutter has touched the tick for the current design.
+    #[must_use]
+    pub const fn touched(self) -> bool {
+        self.touched
+    }
+
+    /// The tick's value: the cutter's `touched_value` once touched, else the design's `default`.
+    #[must_use]
+    pub const fn value(self, default: bool, touched_value: bool) -> bool {
+        if self.touched { touched_value } else { default }
     }
 }
 
@@ -163,10 +251,10 @@ pub struct MaterialSelectionData {
     pub refractive_index_override: Option<f64>,
     /// A body-color absorption triple.
     pub body_color_override: Option<[f32; 3]>,
-    /// The seven-band body colour of the path-aware L*C*h editor
+    /// The seven-band body color of the path-aware L*C*h editor
     /// (`MaterialSelection::body_color_bands_override`), rows
     /// `[centre_nm, width_nm, amplitude_per_mm]`; empty means no bands, and the triple above
-    /// colours the stone.
+    /// colors the stone.
     #[serde(default)]
     pub body_color_bands: Vec<[f32; 3]>,
     /// `MaterialSelection::absorption_path_scale_override` (mm per model unit) for the bands.
@@ -256,8 +344,10 @@ pub struct OptimizeResultData {
     pub polish_evaluations: u32,
     /// Score improvement adopted from the polish stage.
     pub polish_improvement: f32,
-    /// The RI the run scored against when the design named no material.
-    pub defaulted_ri: Option<f64>,
+    /// Where the rated material came from when it was not a named choice: the material
+    /// guessed from the schedule's refractive index, or a typed index (the catalog's
+    /// `StoneMaterial::source_note`).
+    pub material_note: Option<String>,
     /// Whether the run searched in keep-look mode. Appended last with the two fields below,
     /// the wire format is positional.
     pub keep_look: bool,
@@ -283,7 +373,7 @@ const fn components_from_array(a: [f32; 3]) -> ObjectiveComponents {
 impl OptimizeResultData {
     /// The plain-data form of `outcome`.
     #[must_use]
-    pub fn from_outcome(outcome: &OptimizeOutcome, defaulted_ri: Option<f64>) -> Self {
+    pub fn from_outcome(outcome: &OptimizeOutcome, material_note: Option<String>) -> Self {
         Self {
             provenance: outcome.provenance.clone(),
             before: components_array(&outcome.before),
@@ -305,7 +395,7 @@ impl OptimizeResultData {
             cancelled: outcome.cancelled,
             polish_evaluations: u32::try_from(outcome.polish_evaluations).unwrap_or(u32::MAX),
             polish_improvement: outcome.polish_improvement,
-            defaulted_ri,
+            material_note,
             // `search` fills the look fields from the run's result.
             keep_look: false,
             look_label: None,
@@ -347,7 +437,7 @@ impl OptimizeResultData {
 pub enum RetargetModeData {
     /// The deterministic critical-angle shift.
     Shift,
-    /// A meet-preserving search from the original geometry under the target material.
+    /// The desktop's meet-preserving search from the Shift result under the target material.
     Optimize,
 }
 
@@ -492,8 +582,7 @@ impl From<&AnchorChangeData> for AnchorChange {
     }
 }
 
-/// A Retarget answer: exactly one of `rows` (with `notes`), `anchored_errors` or
-/// `solve_error` is populated, like the desktop's `RetargetView`.
+/// A Retarget answer: exactly one of `rows` (with `notes`) or `solve_error` is populated.
 ///
 /// A Shift answer that has rows also carries the masts the check moved (`anchors`) and the
 /// verdict line (`validity_headline`); Apply needs both with the rows
@@ -506,16 +595,14 @@ pub struct RetargetResultData {
     pub rows: Vec<RetargetRowData>,
     /// The proposal's notes (empty on either error).
     pub notes: Vec<String>,
-    /// `#N "name"` per anchored tier when Optimize mode refused.
-    pub anchored_errors: Vec<String>,
-    /// The refusal's text: the solve error when Optimize mode could not solve the design, or
-    /// the check's verdict (headline and reasons) when Shift mode was refused.
+    /// The refusal's text: why Optimize mode's search found nothing to offer, or the check's
+    /// verdict (headline and reasons) when Shift mode was refused.
     pub solve_error: String,
     /// The `ScaleReference` masts the check changed, to apply with the rows (Shift mode;
-    /// empty when nothing is pinned and always empty for Optimize mode and for either error).
+    /// empty when nothing is pinned, and for either error).
     pub anchors: Vec<AnchorChangeData>,
-    /// The check's one-line verdict ("Valid: girdle ...", "Not valid: ..."); empty for
-    /// Optimize mode.
+    /// The one-line verdict ("Valid: girdle ...", "Not valid: ...") of the check (Shift) or
+    /// of the search's best option (Optimize).
     pub validity_headline: String,
 }
 
@@ -523,10 +610,10 @@ impl RetargetResultData {
     /// The proposal these rows make against `target`, `None` for either error (or no
     /// rows).
     #[must_use]
-    pub fn to_proposal(&self, target: ResolvedMaterial) -> Option<RetargetProposal> {
+    pub fn to_proposal(&self, target: StoneMaterial) -> Option<RetargetProposal> {
         (!self.rows.is_empty()).then(|| RetargetProposal {
             rows: self.rows.iter().map(RetargetRow::from).collect(),
-            target,
+            target: target.into(),
             notes: self.notes.clone(),
         })
     }
@@ -538,15 +625,16 @@ impl RetargetResultData {
     }
 }
 
-/// The search options of an Optimize request: the tiers it restricts the search to, and the
-/// keep-look mode.
+/// The search options of an Optimize request: the tiers it restricts the search to, whether
+/// anchored tiers turn, and the keep-look mode.
 fn optimize_options(params: &OptimizeParams) -> OptimizeOptions {
     OptimizeOptions {
+        // An empty list is a restriction to no tier, never the whole design.
         only_tiers: params
             .only_tiers
             .as_ref()
-            .filter(|only| !only.is_empty())
             .map(|only| only.iter().map(|&i| i as usize).collect()),
+        vary_anchored: params.vary_anchored,
         ..Default::default()
     }
     .with_look_mode(params.keep_look)

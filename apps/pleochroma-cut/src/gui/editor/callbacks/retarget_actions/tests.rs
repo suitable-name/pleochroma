@@ -5,44 +5,63 @@
 
 use super::{
     material::{
-        initial_target_index, resolve_target_selection, resolved_material_from_selection,
-        target_display_name, target_material_selection,
+        TargetForm, initial_target_index, resolve_target, resolve_target_selection,
+        target_display_name,
     },
-    proposal_view::{candidate_row_views, plan_view, retarget_view, search_summary_line},
-    snapshot::{diff_row_view, diff_rows_from_deltas},
+    proposal_view::{candidate_row_views, plan_view, search_summary_line},
+    snapshot::compare_row_items,
 };
-use crate::gui::editor::{
-    retarget::{CrownShift, RetargetMode},
-    state::{design_material_index_from_name, design_material_options},
+use crate::{
+    BaselineDiffItem, BaselineDiffStatus,
+    gui::editor::{
+        retarget::{CrownShift, RetargetMode},
+        state::{design_material_index_from_name, design_material_options},
+    },
 };
-use pleochroma::{geometry::meet_solver::MeetConstraint, optics::materials::GemMaterial};
+use pleochroma::{
+    geometry::meet_solver::{MeetConstraint, SolveStrategy, SolvedTier},
+    optics::materials::GemMaterial,
+};
 use pleochroma_cut_core::{
-    ConstraintTier, Design, MaterialSelection, OptimizeConfig, PreformSpec, ResolvedMaterial,
-    ScheduleMeta, diff_tiers,
+    ConstraintTier, Design, MaterialSelection, OptimizeConfig, PreformSpec, ScheduleMeta,
 };
-use pleochroma_editor::retarget::{
-    metrics::RetargetMetrics,
-    search::{
-        CandidateKind, CandidateNumbers, CandidateRole, SearchCandidate, SearchReport, StartPoint,
+use pleochroma_editor::{
+    material_lookup::StoneMaterial,
+    retarget::{
+        metrics::RetargetMetrics,
+        search::{
+            CandidateKind, CandidateNumbers, CandidateRole, Removed, SearchCandidate, SearchReport,
+            StartPoint,
+        },
+        validity::{InvalidReason, RetargetValidity, ValidityStatus},
     },
-    validity::{InvalidReason, RetargetValidity, ValidityStatus},
+    snapshot::{DesignSnapshot, SnapshotOrigin, compare_rows},
 };
+use std::sync::Arc;
 
-/// Test-only composition of [`target_material_selection`] and
-/// [`resolved_material_from_selection`]. The tests check the resolved material.
-/// Production uses the `Result`-returning [`resolve_target_selection`] to surface
-/// errors.
+mod figures;
+mod original;
+
+/// The production resolution ([`resolve_target`]) against the list the dialog shows, with the
+/// error unwrapped. The tests check the resolved material.
 fn resolve_target_material(
     design: &Design,
     custom: &[GemMaterial],
     combo_index: i32,
     ri_override_text: &str,
-) -> ResolvedMaterial {
-    let selection = target_material_selection(design, custom, combo_index, ri_override_text);
-    resolved_material_from_selection(&selection, custom)
+) -> StoneMaterial {
+    let options = design_material_options(custom);
+    let form = TargetForm {
+        options: &options,
+        combo_index,
+        ri_override_text,
+    };
+    resolve_target(design, custom, form)
+        .expect("the fixture target resolves")
+        .1
 }
 
-fn diamond_design() -> Design {
+pub(super) fn diamond_design() -> Design {
     let mut design = Design::new(
         PreformSpec::block(2.0, 1.0, 2.0),
         ScheduleMeta::default(),
@@ -69,6 +88,14 @@ fn diamond_design() -> Design {
     design
 }
 
+/// A design whose only facet has no slope to shift, in the material of [`diamond_design`]:
+/// without a material the dialog would stop at "no target" first.
+pub(super) fn flat_design() -> Design {
+    let mut flat = design_of(&[tier_for_diff("Table", 0.0)]);
+    flat.material = diamond_design().material;
+    flat
+}
+
 // --- resolve_target_material ---
 
 #[test]
@@ -78,8 +105,8 @@ fn resolve_target_material_defaults_to_the_designs_own_current_material() {
     let options = design_material_options(&custom);
     let own_index = design_material_index_from_name(design.material.name.as_deref(), &options);
     let target = resolve_target_material(&design, &custom, own_index, "");
-    assert_eq!(target.gem.name, "Diamond");
-    assert!((target.n_d - design.effective_refractive_index()).abs() < 1e-9);
+    assert_eq!(target.name(), "Diamond");
+    assert!((target.n_d() - design.effective_refractive_index()).abs() < 1e-9);
 }
 
 #[test]
@@ -89,22 +116,46 @@ fn resolve_target_material_resolves_a_different_combo_selection() {
     let options = design_material_options(&custom);
     let quartz_index = design_material_index_from_name(Some("Quartz"), &options);
     let target = resolve_target_material(&design, &custom, quartz_index, "");
-    assert_eq!(target.gem.name, "Quartz");
-    assert!((target.n_d - design.effective_refractive_index()).abs() > 0.1);
+    assert_eq!(target.name(), "Quartz");
+    assert!((target.n_d() - design.effective_refractive_index()).abs() > 0.1);
 }
 
+/// An unparseable index text is refused with the parser's sentence; it never falls back to
+/// the design's own material.
 #[test]
-fn resolve_target_material_falls_back_when_the_ri_override_text_is_invalid() {
+fn resolve_target_refuses_an_invalid_ri_override_text_instead_of_the_designs_material() {
     let design = diamond_design();
     let custom: [GemMaterial; 0] = [];
     let options = design_material_options(&custom);
     let own_index = design_material_index_from_name(design.material.name.as_deref(), &options);
-    let target = resolve_target_material(&design, &custom, own_index, "not-a-number");
-    assert_eq!(target.gem.name, "Diamond");
+    let form = TargetForm {
+        options: &options,
+        combo_index: own_index,
+        ri_override_text: "not-a-number",
+    };
+    let error = resolve_target(&design, &custom, form).expect_err("the text is not a number");
+    assert!(error.contains("not-a-number"), "{error}");
+}
+
+/// A list that changed since the cutter saw it is refused: the index never names another
+/// material.
+#[test]
+fn resolve_target_refuses_a_pick_made_against_a_list_that_changed() {
+    let design = diamond_design();
+    let custom: [GemMaterial; 0] = [];
+    let mut shown = design_material_options(&custom);
+    shown.swap(1, 2);
+    let form = TargetForm {
+        options: &shown,
+        combo_index: 1,
+        ri_override_text: "",
+    };
+    assert!(resolve_target(&design, &custom, form).is_err());
 }
 
 /// The dialog seeds the RI field from the design's own override and the combo's `selected`
-/// handler clears it (`retarget_dialog.slint`): with the field cleared, a different material
+/// handler clears it (`ui/components/retarget_dialog/target_section.slint`): with the field
+/// cleared, a different material
 /// resolves to its own `n_D`; left at the seeded number it would win over the material.
 #[test]
 fn choosing_a_material_changes_the_resolved_target_ri_once_the_seeded_override_is_cleared() {
@@ -116,21 +167,21 @@ fn choosing_a_material_changes_the_resolved_target_ri_once_the_seeded_override_i
 
     let seeded = resolve_target_material(&design, &custom, sapphire, "1.54");
     assert!(
-        (seeded.n_d - 1.54).abs() < 1e-9,
+        (seeded.n_d() - 1.54).abs() < 1e-9,
         "override wins: {}",
-        seeded.n_d
+        seeded.n_d()
     );
 
     let cleared = resolve_target_material(&design, &custom, sapphire, "");
-    assert_eq!(cleared.gem.name, "Sapphire");
+    assert_eq!(cleared.name(), "Sapphire");
     assert!(
-        (cleared.n_d - 1.768).abs() < 0.02,
+        (cleared.n_d() - 1.768).abs() < 0.02,
         "Sapphire n_D expected near 1.768, got {}",
-        cleared.n_d
+        cleared.n_d()
     );
 }
 
-// --- retarget_view routing ---
+// --- the plan's table and the anchored refusal ---
 
 #[test]
 fn shift_plan_view_populates_rows_before_the_geometry_check() {
@@ -140,17 +191,17 @@ fn shift_plan_view_populates_rows_before_the_geometry_check() {
     let quartz_index = design_material_index_from_name(Some("Quartz"), &options);
     let target = resolve_target_material(&design, &custom, quartz_index, "");
     let plan =
-        pleochroma_editor::retarget::build_plan(&design, &target, CrownShift::default(), &[]);
+        pleochroma_editor::retarget::build_plan(&design, &target, CrownShift::default(), &[])
+            .expect("the fixture design names Diamond");
     let view = plan_view(&plan);
     assert!(!view.rows.is_empty(), "the shift plan fills its rows");
-    assert_eq!(view.anchored_errors, Vec::<String>::new());
     assert_eq!(view.solve_error, "");
     // Showing the preferred angles does not depend on permission to apply them;
     // the Apply tests cover the real preservation check.
 }
 
 #[test]
-fn retarget_view_optimize_mode_populates_anchored_errors_not_rows_when_anchored() {
+fn optimize_mode_refuses_the_anchored_tier_by_name() {
     // `diamond_design`'s one tier is a `ScaleReference` -- always anchored, so
     // `RetargetMode::Optimize` must refuse rather than silently seed-and-stop.
     let design = diamond_design();
@@ -162,20 +213,18 @@ fn retarget_view_optimize_mode_populates_anchored_errors_not_rows_when_anchored(
         max_evaluations: 4,
         ..OptimizeConfig::default()
     };
-    let (view, proposal) = retarget_view(
+    let refusal = pleochroma_editor::retarget::build_proposal(
         &design,
         &target,
         CrownShift::default(),
         RetargetMode::Optimize(config),
         &[],
-    );
-    assert!(
-        view.rows.is_empty(),
-        "an anchored optimize view shows errors, not rows"
-    );
-    assert_ne!(view.anchored_errors, Vec::<String>::new());
-    assert!(view.anchored_errors[0].contains("P1"));
-    assert!(proposal.is_none());
+    )
+    .expect_err("a pinned tier is refused");
+    let pleochroma_editor::retarget::RetargetError::AnchoredTiers(tiers) = refusal else {
+        panic!("expected the anchored refusal, got {refusal:?}");
+    };
+    assert!(tiers.iter().any(|(_, name)| name == "P1"), "{tiers:?}");
 }
 
 // --- initial_target_index ---
@@ -195,7 +244,7 @@ fn initial_target_index_finds_the_designs_own_named_material() {
         color_variant_override: None,
     };
     let quartz_index = design_material_index_from_name(Some("Quartz"), &options);
-    assert_eq!(initial_target_index(&material, &options), quartz_index);
+    assert_eq!(initial_target_index(&material, &options), Ok(quartz_index));
 }
 
 #[test]
@@ -214,11 +263,11 @@ fn initial_target_index_seeds_the_custom_ri_sentinel_for_a_nameless_override() {
     };
     assert_eq!(
         initial_target_index(&material, &options),
-        i32::try_from(options.len()).unwrap() - 1
+        Ok(i32::try_from(options.len()).unwrap() - 1)
     );
     assert_eq!(
         options.last().map(String::as_str),
-        Some("Custom RI\u{2026}")
+        Some("Custom RI...")
     );
 }
 
@@ -227,38 +276,42 @@ fn initial_target_index_falls_back_to_none_for_a_plain_nameless_material() {
     let custom: [GemMaterial; 0] = [];
     let options = design_material_options(&custom);
     let material = MaterialSelection::default();
-    assert_eq!(initial_target_index(&material, &options), 0);
-}
-
-// --- target_material_selection ---
-
-#[test]
-fn target_material_selection_falls_back_to_the_current_material_on_unparseable_ri() {
-    let design = diamond_design();
-    let custom: [GemMaterial; 0] = [];
-    let selection = target_material_selection(&design, &custom, 0, "not-a-number");
-    assert_eq!(selection, design.material);
+    assert_eq!(initial_target_index(&material, &options), Ok(0));
 }
 
 // --- resolve_target_selection ---
+
+/// The dialog's own list and a form over it, as the production callers build them.
+fn form_over<'a>(options: &'a [String], text: &'a str) -> TargetForm<'a> {
+    TargetForm {
+        options,
+        combo_index: 0,
+        ri_override_text: text,
+    }
+}
 
 #[test]
 fn resolve_target_selection_reports_an_unparseable_ri_override_instead_of_falling_back() {
     let design = diamond_design();
     let custom: [GemMaterial; 0] = [];
-    let err = resolve_target_selection(&design, &custom, 0, "1,74")
-        .expect_err("a comma-separated RI override must not silently parse");
+    let options = design_material_options(&custom);
+    let err = resolve_target_selection(&design, &custom, form_over(&options, "1,74."))
+        .expect_err("a malformed RI override must be refused");
     assert!(
-        err.contains("1,74"),
+        err.contains("1,74."),
         "error should name the bad text: {err}"
     );
+    let selection = resolve_target_selection(&design, &custom, form_over(&options, "1,74"))
+        .expect("an RI override accepts a decimal comma");
+    assert_eq!(selection.refractive_index_override, Some(1.74));
 }
 
 #[test]
 fn resolve_target_selection_reports_a_non_positive_ri_override() {
     let design = diamond_design();
     let custom: [GemMaterial; 0] = [];
-    let err = resolve_target_selection(&design, &custom, 0, "0.5")
+    let options = design_material_options(&custom);
+    let err = resolve_target_selection(&design, &custom, form_over(&options, "0.5"))
         .expect_err("an RI override of 0.5 is not physically valid");
     assert!(err.contains("greater than 1.0"), "got: {err}");
 }
@@ -267,7 +320,8 @@ fn resolve_target_selection_reports_a_non_positive_ri_override() {
 fn resolve_target_selection_accepts_a_valid_ri_override() {
     let design = diamond_design();
     let custom: [GemMaterial; 0] = [];
-    let selection = resolve_target_selection(&design, &custom, 0, "1.74")
+    let options = design_material_options(&custom);
+    let selection = resolve_target_selection(&design, &custom, form_over(&options, "1.74"))
         .expect("a well-formed RI override must parse");
     assert_eq!(selection.refractive_index_override, Some(1.74));
 }
@@ -310,7 +364,7 @@ fn target_display_name_shows_the_picked_material_name() {
     assert_eq!(target_display_name(&selection), "Quartz");
 }
 
-// --- diff_row_view / diff_rows_from_deltas ---
+// --- The Compare to Baseline rows (`compare_row_items` over `compare_rows`) ---
 
 fn tier_for_diff(name: &str, angle_deg: f64) -> ConstraintTier {
     ConstraintTier {
@@ -324,7 +378,7 @@ fn tier_for_diff(name: &str, angle_deg: f64) -> ConstraintTier {
     }
 }
 
-/// The design that holds exactly `tiers`, for [`diff_tiers`].
+/// The design that holds exactly `tiers`.
 fn design_of(tiers: &[ConstraintTier]) -> Design {
     Design::new(
         PreformSpec::block(2.0, 1.0, 2.0),
@@ -333,76 +387,102 @@ fn design_of(tiers: &[ConstraintTier]) -> Design {
     )
 }
 
-#[test]
-fn diff_row_view_labels_an_unchanged_position_same() {
-    let before = vec![tier_for_diff("Table", 0.0)];
-    let after = before.clone();
-    let deltas = diff_tiers(&design_of(&before), None, &design_of(&after), None);
-    let row = diff_row_view(&deltas[0]);
-    assert_eq!(row.status_label, "Same");
-    assert_eq!(row.mast_delta, "-");
+/// The rows the dialog shows for `before` held as the Baseline against `after`, built by the
+/// production row builder.
+fn baseline_rows(
+    before: &[ConstraintTier],
+    before_solved: Option<Vec<SolvedTier>>,
+    after: &[ConstraintTier],
+    after_solved: Option<&[SolvedTier]>,
+) -> Vec<BaselineDiffItem> {
+    let snapshot = DesignSnapshot {
+        design: design_of(before),
+        solved: before_solved,
+        label: "Baseline".to_owned(),
+        origin: SnapshotOrigin::Taken,
+    };
+    compare_row_items(compare_rows(&snapshot, &design_of(after), after_solved))
 }
 
 #[test]
-fn diff_row_view_labels_a_moved_angle_changed() {
+fn a_compare_row_labels_an_unchanged_position_same() {
+    let before = vec![tier_for_diff("Table", 0.0)];
+    let rows = baseline_rows(&before, None, &before, None);
+    assert_eq!(rows[0].status_label.as_str(), "Same");
+    assert_eq!(rows[0].status, BaselineDiffStatus::Same);
+    assert_eq!(rows[0].mast_change.as_str(), "-");
+}
+
+#[test]
+fn a_compare_row_labels_a_moved_angle_changed() {
     let before = vec![tier_for_diff("Star", 15.0)];
     let mut after = before.clone();
     after[0].angle_deg = 16.0;
-    let deltas = diff_tiers(&design_of(&before), None, &design_of(&after), None);
-    let row = diff_row_view(&deltas[0]);
-    assert_eq!(row.status_label, "Changed");
-    assert_eq!(row.old_angle, "15.00\u{b0}");
-    assert_eq!(row.new_angle, "16.00\u{b0}");
+    let rows = baseline_rows(&before, None, &after, None);
+    assert_eq!(rows[0].status_label.as_str(), "Changed");
+    assert_eq!(rows[0].status, BaselineDiffStatus::Changed);
+    assert_eq!(rows[0].old_angle.as_str(), "15.00\u{b0}");
+    assert_eq!(rows[0].new_angle.as_str(), "16.00\u{b0}");
 }
 
 #[test]
-fn diff_row_view_reports_a_signed_mast_delta_when_both_masts_are_known() {
-    use pleochroma::geometry::meet_solver::{SolveStrategy, SolvedTier};
+fn a_compare_row_reports_a_signed_mast_delta_when_both_masts_are_known() {
+    let solved = |mast| {
+        vec![SolvedTier {
+            mast,
+            strategy: SolveStrategy::ScaleReference,
+            detail: String::new(),
+        }]
+    };
     let before = vec![tier_for_diff("Table", 0.0)];
-    let after = before.clone();
-    let before_solved = vec![SolvedTier {
-        mast: 0.5,
-        strategy: SolveStrategy::ScaleReference,
-        detail: String::new(),
-    }];
-    let after_solved = vec![SolvedTier {
-        mast: 0.55,
-        strategy: SolveStrategy::ScaleReference,
-        detail: String::new(),
-    }];
-    let deltas = diff_tiers(
-        &design_of(&before),
-        Some(&before_solved),
-        &design_of(&after),
-        Some(&after_solved),
-    );
-    let row = diff_row_view(&deltas[0]);
-    assert_eq!(row.mast_delta, "+0.0500");
+    let rows = baseline_rows(&before, Some(solved(0.5)), &before, Some(&solved(0.55)));
+    assert_eq!(rows[0].mast_change.as_str(), "+0.0500");
 }
 
 #[test]
-fn diff_row_view_labels_added_and_removed_positions() {
+fn compare_rows_label_added_and_removed_positions() {
     let before = vec![tier_for_diff("Table", 0.0)];
     let after = vec![tier_for_diff("Table", 0.0), tier_for_diff("Star", 15.0)];
-    let deltas = diff_tiers(&design_of(&before), None, &design_of(&after), None);
-    assert_eq!(diff_row_view(&deltas[0]).status_label, "Same");
-    assert_eq!(diff_row_view(&deltas[1]).status_label, "Added");
+    let rows = baseline_rows(&before, None, &after, None);
+    assert_eq!(rows[0].status_label.as_str(), "Same");
+    assert_eq!(rows[1].status_label.as_str(), "Added");
+    assert_eq!(rows[1].status, BaselineDiffStatus::Added);
 
-    let deltas_reverse = diff_tiers(&design_of(&after), None, &design_of(&before), None);
-    assert_eq!(diff_row_view(&deltas_reverse[1]).status_label, "Removed");
+    let rows_reverse = baseline_rows(&after, None, &before, None);
+    assert_eq!(rows_reverse[1].status_label.as_str(), "Removed");
+    assert_eq!(rows_reverse[1].status, BaselineDiffStatus::Removed);
+    assert!(rows_reverse[1].place.ends_with(" of the Baseline"));
 }
 
 #[test]
-fn diff_rows_from_deltas_carries_the_tier_index_and_name_through() {
+fn compare_rows_carry_the_tier_index_and_name_through() {
     let before = vec![tier_for_diff("Table", 0.0), tier_for_diff("Star", 15.0)];
     let mut after = before.clone();
     after[1].angle_deg = 16.0;
-    let deltas = diff_tiers(&design_of(&before), None, &design_of(&after), None);
-    let rows = diff_rows_from_deltas(&deltas);
+    let rows = baseline_rows(&before, None, &after, None);
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[1].tier_index, 1);
+    assert_eq!(rows[1].place.as_str(), "Tier #2");
     assert_eq!(rows[1].name.as_str(), "Star");
-    assert_eq!(rows[1].risk_label.as_str(), "Changed");
+    assert_eq!(rows[1].status_label.as_str(), "Changed");
+}
+
+/// The Baseline compare rows read the same facets in another order as "Same" (for the
+/// index list and the detached set), and a real index change as "Changed".
+#[test]
+fn compare_rows_read_reordered_indices_same_and_a_real_index_change_changed() {
+    let mut before = vec![tier_for_diff("Table", 0.0), tier_for_diff("Star", 15.0)];
+    before[1].indices = vec![0.0, 24.0, 48.0];
+    before[1].detached = vec![12.0, 36.0];
+    let mut after = before.clone();
+    after[1].indices = vec![48.0, 0.0, 24.0];
+    after[1].detached = vec![36.0, 12.0];
+    let rows = baseline_rows(&before, None, &after, None);
+    assert_eq!(rows[1].status_label.as_str(), "Same");
+
+    after[1].indices = vec![0.0, 24.0, 47.0];
+    let rows = baseline_rows(&before, None, &after, None);
+    assert_eq!(rows[1].status_label.as_str(), "Changed");
 }
 
 // --- The Optimize candidate list ---
@@ -430,25 +510,50 @@ fn candidate_with(kind: CandidateKind, score: f32) -> SearchCandidate {
     }
 }
 
+/// A closed bipyramid: a stone that closes and whose meets can be captured.
+pub(super) fn closed_bipyramid() -> Design {
+    let tiers = [45.0, -45.0]
+        .into_iter()
+        .enumerate()
+        .map(|(index, angle_deg)| ConstraintTier {
+            angle_deg,
+            name: format!("Tier {index}"),
+            indices: vec![0.0, 24.0, 48.0, 72.0],
+            constraint: MeetConstraint::ScaleReference(0.5),
+            imported_meet: None,
+            original_notes: None,
+            detached: Vec::new(),
+        })
+        .collect();
+    let meta = ScheduleMeta {
+        symmetry_order: 4,
+        ..ScheduleMeta::standard_round_brilliant()
+    };
+    let mut design = Design::new(PreformSpec::block(4.0, 4.0, 4.0), meta, tiers);
+    design.ensure_tier_ids();
+    design
+}
+
+/// A closed bipyramid baseline for the candidate-list tests.
+fn report_baseline() -> Arc<pleochroma_cut_core::meet_preservation::MeetPreservationBaseline> {
+    use pleochroma_cut_core::meet_preservation::MeetPreservationBaseline;
+    let design = closed_bipyramid();
+    Arc::new(MeetPreservationBaseline::capture(&design).expect("closed baseline"))
+}
+
 fn report_with(candidates: Vec<SearchCandidate>, evaluations: usize) -> SearchReport {
     SearchReport {
         start: StartPoint::Shift,
         shift_validity: RetargetValidity::unchecked(&InvalidReason::NotClosed),
-        start_numbers: CandidateNumbers {
-            score: 10.0,
-            windowing_pct: 5.0,
-            brilliance_pct: 80.0,
-            extinction_pct: 3.0,
-            yield_loss_pct: 40.0,
-        },
         candidates,
         dropped: Vec::new(),
+        removed: Removed::default(),
         evaluations,
         free_tiers: 4,
         keep_look: false,
         look_fallback: false,
         look_start: false,
-        baseline: None,
+        baseline: report_baseline(),
     }
 }
 
@@ -488,25 +593,7 @@ fn the_candidate_score_is_shown_as_one_hundred_minus_the_loss_and_never_below_ze
 /// Real facts for a candidate: the identity validation of a closed bipyramid.
 fn real_facts() -> pleochroma_cut_core::meet_preservation::PreservationFacts {
     use pleochroma_cut_core::meet_preservation::{MeetPreservationBaseline, PreservationPolicy};
-    let tiers = [45.0, -45.0]
-        .into_iter()
-        .enumerate()
-        .map(|(index, angle_deg)| ConstraintTier {
-            angle_deg,
-            name: format!("Tier {index}"),
-            indices: vec![0.0, 24.0, 48.0, 72.0],
-            constraint: MeetConstraint::ScaleReference(0.5),
-            imported_meet: None,
-            original_notes: None,
-            detached: Vec::new(),
-        })
-        .collect();
-    let meta = ScheduleMeta {
-        symmetry_order: 4,
-        ..ScheduleMeta::standard_round_brilliant()
-    };
-    let mut design = Design::new(PreformSpec::block(4.0, 4.0, 4.0), meta, tiers);
-    design.ensure_tier_ids();
+    let design = closed_bipyramid();
     MeetPreservationBaseline::capture(&design)
         .expect("closed baseline")
         .validate(&design, PreservationPolicy::RETARGET)
@@ -550,15 +637,17 @@ fn an_option_without_preservation_facts_gets_no_role_label() {
 }
 
 #[test]
-fn an_option_that_is_not_valid_is_not_called_valid() {
-    let mut candidate = candidate_with(CandidateKind::Optimized, 8.0);
-    candidate.validity.status = ValidityStatus::Invalid;
-    let rows = candidate_row_views(&[candidate]);
+fn a_candidate_that_failed_the_check_says_not_valid() {
+    let mut invalid = candidate_with(CandidateKind::Optimized, 8.0);
+    invalid.validity.status = ValidityStatus::Invalid;
+    let rows = candidate_row_views(&[invalid, candidate_with(CandidateKind::Shift, 9.5)]);
+    assert_eq!(rows.len(), 2);
     assert_eq!(rows[0].verdict, "Not valid");
+    assert_eq!(rows[1].verdict, "Valid");
 }
 
 #[test]
-fn the_search_summary_counts_the_options_and_the_steps() {
+fn the_search_summary_counts_the_candidates_and_the_steps() {
     let two = report_with(
         vec![
             candidate_with(CandidateKind::Optimized, 8.0),
@@ -568,13 +657,20 @@ fn the_search_summary_counts_the_options_and_the_steps() {
     );
     assert_eq!(
         search_summary_line(&two),
-        "2 valid options, best score first (higher is better). The search used 120 steps."
+        "2 valid candidates, best score first (higher is better). The search used 120 steps."
     );
     let one = report_with(vec![candidate_with(CandidateKind::Shift, 9.5)], 40);
-    assert!(search_summary_line(&one).starts_with("1 valid option, "));
+    assert!(search_summary_line(&one).starts_with("1 valid candidate, "));
     assert_eq!(
         search_summary_line(&report_with(Vec::new(), 40)),
-        "No valid option was found."
+        "No valid candidate was found."
+    );
+    let mut invalid = candidate_with(CandidateKind::Shift, 9.5);
+    invalid.validity.status = ValidityStatus::Invalid;
+    let headline = invalid.validity.headline();
+    assert_eq!(
+        search_summary_line(&report_with(vec![invalid], 40)),
+        format!("No valid candidate was found. The first candidate: {headline}")
     );
 }
 
@@ -609,56 +705,19 @@ fn an_option_that_changes_the_look_is_marked_and_the_summary_says_how_the_list_i
 
     assert_eq!(
         search_summary_line(&report_with(vec![kept(), changed()], 120)),
-        "2 valid options, the ones that keep the design's look first, each group best score first (higher is better). The search used 120 steps."
+        "2 valid candidates, the ones that keep the design's look first, each group best score first (higher is better). The search used 120 steps."
     );
     assert_eq!(
         search_summary_line(&report_with(vec![changed()], 40)),
-        "1 valid option, with a changed look. The search used 40 steps."
+        "1 valid candidate, with a changed look. The search used 40 steps."
     );
     assert_eq!(
         search_summary_line(&report_with(vec![changed(), changed()], 40)),
-        "2 valid options, best score first (higher is better), each with a changed look. The search used 40 steps."
+        "2 valid candidates, best score first (higher is better), each with a changed look. The search used 40 steps."
     );
     assert_eq!(
         search_summary_line(&report_with(vec![kept(), kept()], 40)),
-        "2 valid options, best score first (higher is better). The search used 40 steps."
+        "2 valid candidates, best score first (higher is better). The search used 40 steps."
     );
 }
 
-#[test]
-fn the_original_snapshot_label_names_the_target_and_is_told_from_a_users_own() {
-    use super::snapshot::original_snapshot_label;
-    let label = original_snapshot_label("Sapphire");
-    assert!(label.contains("Sapphire"));
-}
-
-#[test]
-fn the_original_snapshot_solve_prefers_the_cached_one_then_solves_never_a_wrong_length() {
-    use super::apply::original_solve_for_snapshot;
-    let session = pleochroma_editor::EditorSession::from_template(
-        pleochroma_cut_core::FreshDesignSpec {
-            gear_teeth: 96,
-            symmetry_order: 8,
-            mirror: true,
-            material: pleochroma_cut_core::MaterialSelection::none(),
-            preform: pleochroma_cut_core::PreformSpec::cylinder(96, 1.5, 1.0, 1.5),
-        },
-        1,
-    );
-    let design = session.design;
-    let solved = design.solve().expect("the fresh template solves");
-    // A matching cached solve is used as is.
-    let kept = original_solve_for_snapshot(Some(solved.clone()), &design, true).expect("cached");
-    assert_eq!(kept.len(), design.tiers.len());
-    // A cached solve of another design (wrong tier count) is dropped and the design solved.
-    let mut wrong = solved;
-    wrong.pop();
-    let fresh = original_solve_for_snapshot(Some(wrong.clone()), &design, true)
-        .expect("solved on the spot");
-    assert_eq!(fresh.len(), design.tiers.len());
-    // No cache: solved on the spot when the policy allows it ...
-    assert!(original_solve_for_snapshot(None, &design, true).is_some());
-    // ... and never on the UI thread when it does not (the masts are filled in later).
-    assert!(original_solve_for_snapshot(None, &design, false).is_none());
-    assert!(original_solve_for_snapshot(Some(wrong), &design, false).is_none());
-}

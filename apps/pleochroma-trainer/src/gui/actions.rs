@@ -9,18 +9,14 @@ use super::{
     models::{is_known_tier, step_design},
     worker_handle::{ClosePhase, WorkerHandle},
 };
-use crate::trainer_worker::TrainerCommand;
+use crate::{TrainingController, trainer_worker::TrainerCommand};
 
 impl Gui {
     /// A command that needs a loaded data set; says why when there is none.
-    #[expect(
-        clippy::redundant_closure_for_method_calls,
-        reason = "the method path does not satisfy the higher-ranked closure bound of with_c (TrainingController carries a lifetime); the closure does"
-    )]
     fn send_with_data(&self, command: TrainerCommand) {
-        match self.with_c(|c| c.get_db_state()).unwrap_or(0) {
+        match self.with_c(db_state).unwrap_or(0) {
             1 => {
-                self.send(command);
+                self.request_run_control(command);
             }
             0 => self.notify("The data set is still loading.", false),
             _ => self.notify(
@@ -35,11 +31,21 @@ impl Gui {
     }
 
     pub(super) fn pause(&self) {
-        self.send(TrainerCommand::Pause);
+        self.send_with_data(TrainerCommand::Pause);
     }
 
     pub(super) fn step(&self) {
         self.send_with_data(TrainerCommand::StepOnce);
+    }
+
+    fn request_run_control(&self, command: TrainerCommand) {
+        if self.phase.get() != ClosePhase::Open || self.database.get().is_some() {
+            return;
+        }
+        let serial = self.next_serial();
+        if self.send_serial(command, serial) {
+            self.set_run_pending(Some(serial));
+        }
     }
 
     pub(super) fn reset(&self) {
@@ -52,13 +58,19 @@ impl Gui {
             self.notify("The trainer is still running.", false);
             return;
         }
-        let old = std::mem::replace(&mut *self.worker.borrow_mut(), WorkerHandle::spawn());
+        let old = std::mem::replace(
+            &mut *self.worker.borrow_mut(),
+            WorkerHandle::spawn(self.settings.clone()),
+        );
         old.reap();
         self.dead.set(false);
         self.phase.set(ClosePhase::Open);
+        self.database.set(None);
+        self.clear_checkpoint_request();
+        self.set_file_pending(false);
+        self.set_run_pending(None);
         *self.live.borrow_mut() = super::Live::default();
         self.charts.borrow_mut().clear();
-        self.charts_dirty.set(true);
         self.with_c(|c| {
             c.set_worker_alive(true);
             c.set_status("Idle".into());
@@ -111,24 +123,14 @@ impl Gui {
         self.send(TrainerCommand::SetTargetMaterial(name.to_owned()));
     }
 
-    #[expect(
-        clippy::redundant_closure_for_method_calls,
-        reason = "the method path does not satisfy the higher-ranked closure bound of with_c (TrainingController carries a lifetime); the closure does"
-    )]
     pub(super) fn toggle_spectrum(&self) {
-        let now = self
-            .with_c(|c| c.get_is_universal_spectrum())
-            .unwrap_or(true);
+        let now = self.with_c(universal_spectrum).unwrap_or(true);
         self.update_settings(|s| s.universal_spectrum = Some(!now));
         self.send(TrainerCommand::ToggleSpectrumMode);
     }
 
-    #[expect(
-        clippy::redundant_closure_for_method_calls,
-        reason = "the method path does not satisfy the higher-ranked closure bound of with_c (TrainingController carries a lifetime); the closure does"
-    )]
     pub(super) fn toggle_corpus(&self) {
-        let now = self.with_c(|c| c.get_is_corpus_mode()).unwrap_or(true);
+        let now = self.with_c(corpus_mode).unwrap_or(true);
         self.update_settings(|s| s.corpus_mode = Some(!now));
         self.send(TrainerCommand::ToggleCorpusMode);
     }
@@ -144,12 +146,8 @@ impl Gui {
         }
     }
 
-    #[expect(
-        clippy::redundant_closure_for_method_calls,
-        reason = "the method path does not satisfy the higher-ranked closure bound of with_c (TrainingController carries a lifetime); the closure does"
-    )]
     pub(super) fn step_design(&self, forward: bool) {
-        let current = self.with_c(|c| c.get_current_db_index()).unwrap_or(-1);
+        let current = self.with_c(current_db_index).unwrap_or(-1);
         let next = step_design(&self.designs.borrow(), current, forward);
         if let Some(index) = next {
             self.send(TrainerCommand::SelectDbDesign(index));
@@ -232,4 +230,21 @@ impl Gui {
         self.logs.borrow_mut().clear();
         self.logs_dirty.set(true);
     }
+}
+
+// Each adapter accepts the controller borrowed from the current window upgrade.
+fn db_state(controller: &TrainingController<'_>) -> i32 {
+    controller.get_db_state()
+}
+
+fn universal_spectrum(controller: &TrainingController<'_>) -> bool {
+    controller.get_is_universal_spectrum()
+}
+
+fn corpus_mode(controller: &TrainingController<'_>) -> bool {
+    controller.get_is_corpus_mode()
+}
+
+fn current_db_index(controller: &TrainingController<'_>) -> i32 {
+    controller.get_current_db_index()
 }

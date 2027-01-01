@@ -5,10 +5,11 @@
 //! SIGTERM stops both the same way: the stop flag is set and every live socket is shut down,
 //! which ends each slot's blocked read at once.
 
+use crate::blocks::lock::lock;
 use std::{
     net::{Shutdown, TcpStream},
     sync::{
-        Arc, Mutex, MutexGuard, PoisonError,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -64,15 +65,13 @@ pub struct JoinStatus {
     pub error: String,
     /// What each slot is doing, in slot order.
     pub slots: Vec<SlotPhase>,
-    /// The coordinator address a slot is joined to (the first joined slot's), or empty.
+    /// The coordinator address of the longest-joined slot, or empty.
     pub joined_address: String,
     /// How long the longest-joined slot has been joined.
     pub joined_for: Option<Duration>,
-}
-
-/// Locks `mutex`, ignoring poison (a panicking slot must not take the status down with it).
-fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+    /// The graphics card this join renders on ("Radeon 780M"); empty while the engine starts
+    /// or when it renders on the processor only.
+    pub adapter: String,
 }
 
 /// One slot's live state.
@@ -107,16 +106,20 @@ impl Slot {
 
     /// The slot registered with the coordinator at `address`.
     pub(super) fn joined(&self, address: &str) {
-        *locked(&self.joined_since) = Some(Instant::now());
-        address.clone_into(&mut locked(&self.joined_address));
+        // A large write of an earlier connection (or of this one's own certificate flight)
+        // is not rendering on the new one.
+        self.big_write_at.store(0, Ordering::Relaxed);
+        *lock(&self.joined_since) = Some(Instant::now());
+        address.clone_into(&mut lock(&self.joined_address));
         self.state.store(SLOT_JOINED, Ordering::Relaxed);
     }
 
     /// The slot is between connections.
     pub(super) fn waiting(&self) {
+        self.big_write_at.store(0, Ordering::Relaxed);
         self.state.store(SLOT_WAITING, Ordering::Relaxed);
-        *locked(&self.joined_since) = None;
-        *locked(&self.socket) = None;
+        *lock(&self.joined_since) = None;
+        *lock(&self.socket) = None;
     }
 
     /// Notes that `bytes` were written to the coordinator.
@@ -131,7 +134,7 @@ impl Slot {
     /// Keeps a handle on the connection's socket so a stop can shut it down. If the join was
     /// stopped meanwhile, the socket is shut down at once.
     pub(super) fn attach_socket(&self, tcp: &TcpStream) {
-        *locked(&self.socket) = tcp.try_clone().ok();
+        *lock(&self.socket) = tcp.try_clone().ok();
         if self.stopped.load(Ordering::Relaxed) {
             self.shutdown();
         }
@@ -144,7 +147,7 @@ impl Slot {
     }
 
     fn shutdown(&self) {
-        let _ = locked(&self.socket)
+        let _ = lock(&self.socket)
             .as_ref()
             .map(|tcp| tcp.shutdown(Shutdown::Both));
     }
@@ -177,6 +180,7 @@ pub(super) struct Shared {
     pub(super) finished: AtomicBool,
     pub(super) slots: Vec<Arc<Slot>>,
     error: Mutex<String>,
+    adapter: Mutex<String>,
 }
 
 impl Shared {
@@ -187,7 +191,13 @@ impl Shared {
             finished: AtomicBool::new(false),
             slots: (0..slots.max(1)).map(|_| Arc::new(Slot::new())).collect(),
             error: Mutex::new(String::new()),
+            adapter: Mutex::new(String::new()),
         }
+    }
+
+    /// Records the graphics card the join renders on (`None` for the processor only).
+    pub(super) fn set_adapter(&self, label: Option<String>) {
+        *lock(&self.adapter) = label.unwrap_or_default();
     }
 
     /// Asks every slot to end: sets the flag and shuts the sockets down.
@@ -205,7 +215,7 @@ impl Shared {
 
     /// Records the problem the window shows (an empty text clears it).
     pub(super) fn set_error(&self, text: impl Into<String>) {
-        *locked(&self.error) = text.into();
+        *lock(&self.error) = text.into();
     }
 
     /// A snapshot for the window.
@@ -236,8 +246,8 @@ impl Shared {
             .iter()
             .filter(|slot| slot.state.load(Ordering::Relaxed) == SLOT_JOINED)
             .filter_map(|slot| {
-                let since = (*locked(&slot.joined_since))?;
-                Some((since.elapsed(), locked(&slot.joined_address).clone()))
+                let since = (*lock(&slot.joined_since))?;
+                Some((since.elapsed(), lock(&slot.joined_address).clone()))
             })
             .max_by_key(|(elapsed, _)| *elapsed)
             .map_or((None, String::new()), |(elapsed, address)| {
@@ -248,12 +258,35 @@ impl Shared {
             error: if joined > 0 {
                 String::new()
             } else {
-                locked(&self.error).clone()
+                lock(&self.error).clone()
             },
             slots,
             joined_address,
             joined_for,
+            adapter: lock(&self.adapter).clone(),
         }
+    }
+}
+
+/// Sets [`Shared::finished`] when dropped, also while the thread unwinds from a panic, so a
+/// join whose supervisor panicked never reads as running for good. A panic also leaves the
+/// problem in the status.
+pub(super) struct FinishGuard(Arc<Shared>);
+
+impl FinishGuard {
+    pub(super) const fn new(shared: Arc<Shared>) -> Self {
+        Self(shared)
+    }
+}
+
+impl Drop for FinishGuard {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            tracing::error!("pleochroma-worker join: the supervisor thread panicked");
+            self.0
+                .set_error("The helper stopped unexpectedly. Start it again.");
+        }
+        self.0.finished.store(true, Ordering::Relaxed);
     }
 }
 
@@ -277,7 +310,8 @@ impl JoinHandle {
         self.shared.request_stop();
     }
 
-    /// Whether every thread of the join has ended.
+    /// Whether the join's supervisor has ended. After a stop that outlasted the grace time
+    /// (`STOP_GRACE`), slot threads may still be running: the supervisor lets go of them.
     #[must_use]
     pub fn is_finished(&self) -> bool {
         self.shared.finished.load(Ordering::Relaxed)
@@ -293,6 +327,22 @@ impl Drop for JoinHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The card the join renders on is part of its own status, so the page needs no
+    /// coordinator to name it.
+    #[test]
+    fn the_status_names_the_graphics_card_the_join_renders_on() {
+        let shared = Shared::new(1);
+        assert_eq!(shared.status().adapter, "");
+        shared.set_adapter(Some("Radeon 780M".to_owned()));
+        assert_eq!(shared.status().adapter, "Radeon 780M");
+        shared.set_adapter(None);
+        assert_eq!(
+            shared.status().adapter,
+            "",
+            "a processor-only join names none"
+        );
+    }
 
     #[test]
     fn a_new_join_is_connecting_and_a_stop_ends_it() {
@@ -329,6 +379,121 @@ mod tests {
         assert_eq!(status.error, "Can't reach the coordinator.");
         shared.slots[0].joined("10.0.0.5:7880");
         assert_eq!(shared.status().error, "");
+    }
+
+    /// A big write of the last connection does not make the next one read as rendering.
+    #[test]
+    fn a_slot_that_reconnects_is_idle_not_rendering() {
+        let shared = Shared::new(1);
+        shared.slots[0].joined("10.0.0.5:7880");
+        shared.slots[0].note_write(64 * 1024);
+        assert_eq!(shared.status().slots, vec![SlotPhase::Rendering]);
+        shared.slots[0].waiting();
+        shared.slots[0].joined("10.0.0.5:7880");
+        assert_eq!(shared.status().slots, vec![SlotPhase::Idle]);
+        // A big write between the connection and its registration (a certificate flight)
+        // is cleared by the registration.
+        shared.slots[0].connecting();
+        shared.slots[0].note_write(64 * 1024);
+        shared.slots[0].joined("10.0.0.5:7880");
+        assert_eq!(shared.status().slots, vec![SlotPhase::Idle]);
+    }
+
+    /// The finished flag is set when the supervisor thread panics, and the window
+    /// gets a problem text.
+    #[test]
+    fn a_panicking_supervisor_still_finishes_the_join_with_a_problem() {
+        let shared = Arc::new(Shared::new(1));
+        let for_thread = Arc::clone(&shared);
+        let ended = crate::blocks::thread_start::spawn_named("test-join-supervisor", move || {
+            let _finished = FinishGuard::new(for_thread);
+            std::panic::resume_unwind(Box::new("supervisor failed"));
+        })
+        .expect("the system starts the thread")
+        .join();
+        assert!(ended.is_err(), "the thread panicked");
+        assert!(shared.finished.load(Ordering::Relaxed));
+        assert_ne!(shared.status().error, "");
+        assert_eq!(shared.status().phase, JoinPhase::Stopped);
+    }
+
+    /// A supervisor that ends normally finishes the join without a problem text.
+    #[test]
+    fn a_supervisor_that_ends_normally_finishes_the_join_without_a_problem() {
+        let shared = Arc::new(Shared::new(1));
+        drop(FinishGuard::new(Arc::clone(&shared)));
+        assert!(shared.finished.load(Ordering::Relaxed));
+        assert_eq!(shared.status().error, "");
+    }
+
+    /// `joined_address` and `joined_for` are the longest-joined slot's, not the latest one's.
+    #[test]
+    fn the_status_names_the_address_of_the_longest_joined_slot() {
+        let shared = Shared::new(2);
+        shared.slots[0].joined("newer:7880");
+        shared.slots[1].joined("older:7880");
+        let long_ago = Instant::now()
+            .checked_sub(Duration::from_secs(30))
+            .expect("the clock is more than half a minute old");
+        *lock(&shared.slots[1].joined_since) = Some(long_ago);
+        let status = shared.status();
+        assert_eq!(status.joined_address, "older:7880");
+        assert!(
+            status
+                .joined_for
+                .is_some_and(|age| age >= Duration::from_secs(30))
+        );
+    }
+
+    /// After a stop that outlasted the grace time the supervisor lets go of a slot thread that
+    /// still runs, and the handle reads as finished although that thread is not.
+    #[test]
+    fn a_join_whose_supervisor_gave_up_on_a_running_slot_reads_as_finished() {
+        use crate::blocks::thread_start::spawn_named;
+        let shared = Arc::new(Shared::new(1));
+        let release = Arc::new(AtomicBool::new(false));
+        let ended = Arc::new(AtomicBool::new(false));
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+        let start = {
+            let (release, ended) = (Arc::clone(&release), Arc::clone(&ended));
+            move |index: usize| {
+                let (release, ended, started_tx) =
+                    (Arc::clone(&release), Arc::clone(&ended), started_tx.clone());
+                spawn_named(&format!("join-slot-{index}"), move || {
+                    started_tx.send(()).ok();
+                    while !release.load(Ordering::Relaxed) {
+                        std::thread::yield_now();
+                    }
+                    ended.store(true, Ordering::Relaxed);
+                })
+            }
+        };
+        let for_supervisor = Arc::clone(&shared);
+        let supervisor = spawn_named("test-join-supervisor", move || {
+            let _finished = FinishGuard::new(Arc::clone(&for_supervisor));
+            crate::join::supervise_slots(
+                1,
+                start,
+                &for_supervisor,
+                (Duration::ZERO, Duration::ZERO),
+            );
+        })
+        .expect("the system starts the thread");
+        started_rx.recv().expect("the slot thread runs");
+        let handle = JoinHandle {
+            shared: Arc::clone(&shared),
+        };
+        assert!(!handle.is_finished());
+        handle.stop();
+        supervisor
+            .join()
+            .expect("the supervisor gives up after the grace time");
+        assert!(handle.is_finished());
+        assert!(
+            !ended.load(Ordering::Relaxed),
+            "the slot thread was left running"
+        );
+        release.store(true, Ordering::Relaxed);
     }
 
     #[test]

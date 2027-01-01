@@ -15,7 +15,9 @@ use crate::{
 use pleochroma::geometry::stone_metrics::StoneProportions;
 use pleochroma_cut_core::{Design, templates::TEMPLATES};
 
-/// Pentalume, every mast as published, its tiers named `P1` ... `C3`, `T`.
+/// The owner's Pentalume Sapphire in an earlier state whose P2, P3, G2, C3 and T have no
+/// meet point, the girdle-level fixture of `pleochroma-cut-core`; not the published file,
+/// whose tiers all meet a point. Its tiers are named `P1` ... `C3`, `T`.
 const PENTALUME: &str =
     include_str!("../../../../pleochroma-cut-core/src/design/girdle_level/pentalume.asc");
 
@@ -53,11 +55,19 @@ fn reading_of(design: &Design) -> (GirdleReading, StoneProportions) {
 /// The Stone summary's girdle line of `design`.
 fn summary_girdle_row(design: &Design) -> Option<String> {
     let solved = design.solve().expect("every tier is pinned");
-    StoneSummary::build(design, &solved, &SizeData::default(), 1.54, None)
-        .rows()
-        .into_iter()
-        .find(|row| row.label == "Girdle thickness")
-        .map(|row| row.value)
+    StoneSummary::build(
+        design,
+        &solved,
+        &SizeData::default(),
+        None,
+        None,
+        1.54,
+        None,
+    )
+    .rows()
+    .into_iter()
+    .find(|row| row.label == "Girdle thickness")
+    .map(|row| row.value)
 }
 
 #[test]
@@ -129,6 +139,39 @@ fn pentalumes_unlevel_line_reads_as_one_figure_marked_not_level() {
     let (thickness, _, _, of_width) = girdle_and_ratio_texts_from_solved(&design, &solved);
     assert_eq!(thickness, "0.254 mm (not level)");
     assert_eq!(of_width, "2.5%");
+}
+
+/// The unlevel-girdle example the docs print is the figure the code prints
+/// for the Pentalume fixture at 10 mm across, and the old invented range is gone.
+#[test]
+fn the_documented_unlevel_girdle_figure_is_the_one_the_code_prints() {
+    let mut design = opened(PENTALUME);
+    design.girdle_diameter_mm = Some(10.0);
+    let solved = design.solve().expect("every tier is pinned");
+    let (thickness, _, _, _) = girdle_and_ratio_texts_from_solved(&design, &solved);
+    assert!(thickness.ends_with("(not level)"), "{thickness}");
+    let example = format!("`{thickness}`");
+    let stale = format!("0.254{}0.399", '\u{2013}');
+    for (name, source) in [
+        ("girdle_reading.rs", include_str!("../girdle_reading.rs")),
+        ("yield_report.rs", include_str!("../yield_report.rs")),
+    ] {
+        assert!(source.contains(&example), "{name} must show {example}");
+        assert!(!source.contains(&stale), "{name} still shows {stale}");
+    }
+    // The sheet summary documents the width form of the same reading.
+    let (reading, _) = reading_of(&design);
+    let width_example = format!("`{}`", reading.width_text());
+    let stale_width = format!("2.6{}4.0% of width", '\u{2013}');
+    let summary = include_str!("../../cut_sheet/summary.rs");
+    assert!(
+        summary.contains(&width_example),
+        "summary.rs must show {width_example}"
+    );
+    assert!(
+        !summary.contains(&stale_width),
+        "summary.rs still shows {stale_width}"
+    );
 }
 
 #[test]

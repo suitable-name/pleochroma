@@ -3,12 +3,15 @@
 // and it hides after four seconds; a tap or the close button dismisses it earlier.
 import { Theme } from "../theme.slint";
 import { Icons } from "../icons.slint";
+import { ViewportIcons } from "../design/viewport/viewport_icons.slint";
 import { IconButton } from "icon_button.slint";
 
 export component Toast inherits Rectangle {
     in property <string> text: "";
     in property <bool> shown: false;
+    in property <bool> can-undo: false;
     callback dismissed();
+    callback undo();
 
     visible: root.shown;
     // A Rectangle outside a layout fills its parent unless it is given a height.
@@ -43,6 +46,13 @@ export component Toast inherits Rectangle {
             vertical-alignment: center;
             wrap: word-wrap;
             horizontal-stretch: 1;
+        }
+
+        if root.can-undo: IconButton {
+            icon: ViewportIcons.undo;
+            label: "Undo";
+            tint: Theme.accent;
+            clicked => { root.undo(); }
         }
 
         IconButton {

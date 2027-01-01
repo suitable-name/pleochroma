@@ -1,20 +1,14 @@
-//! The "look kept / look changed" badge of a candidate row and the texts around the "Keep the
-//! Design's Look" switch.
+//! The "look kept / look changed" badge of a candidate row.
 //!
 //! A free run (the switch off) asks the optimizer for a [`LookReport`] per candidate; this module
 //! turns a report into a short label and a tooltip that names the largest changes.
 
 use super::ranking::CandidateLine;
+use crate::figure_change::signed;
 use pleochroma_cut_core::{
     Design, LookReport, OptimizeResult, ShapeLimitHit, ShapeLimitKind,
     optimize::look::EQUAL_ANGLE_DEG,
 };
-
-/// The switch's label, on every front end.
-pub const KEEP_LOOK_LABEL: &str = "Keep the Design's Look";
-
-/// The switch's tooltip.
-pub const KEEP_LOOK_TOOLTIP: &str = "Fine-tunes the angles only. Every facet keeps its place and its size within a fifth, the rows keep their order, and the table, crown and pavilion stay close to the design. Turn this off to let Optimize reshape the design.";
 
 /// The badge text of a candidate that keeps the look.
 pub const LOOK_KEPT: &str = "Look kept";
@@ -38,20 +32,6 @@ pub struct LookBadge {
     pub label: String,
     /// [`LOOK_KEPT_TOOLTIP`], or the lines of [`look_lines`] joined with newlines.
     pub tooltip: String,
-}
-
-/// `value` with its sign and `decimals` decimals; a value that rounds to zero reads `+0`.
-fn signed(value: f64, decimals: usize) -> String {
-    let text = format!("{value:+.decimals$}");
-    if text
-        .trim_start_matches(['+', '-'])
-        .chars()
-        .all(|digit| digit == '0' || digit == '.')
-    {
-        text.replacen('-', "+", 1)
-    } else {
-        text
-    }
 }
 
 /// The name of tier `index`, or `tier {n}` when `names` has none.
@@ -154,7 +134,8 @@ pub fn look_badge(report: &LookReport, names: &[String]) -> LookBadge {
 /// Fills [`CandidateLine::look`] of each line from the look report of the candidate at the same
 /// position in `result.candidates`.
 ///
-/// `lines` are the rows of `candidate_lines(result)`, without the starting stone's row. A
+/// `lines` are the rows of `candidate_lines(result, design)`, without the starting stone's
+/// row. A
 /// candidate without a report (a keep-look run, or one that did not ask for badges) leaves its
 /// row's badge `None`. Tier names come from `design`.
 pub fn attach_look_badges(lines: &mut [CandidateLine], result: &OptimizeResult, design: &Design) {
@@ -208,7 +189,10 @@ mod tests {
         assert_eq!(look_lines(&grew, &names()), vec!["C2: share +46 %"]);
         let mut shrank = report();
         shrank.largest_share_change = Some(share(2, 0.10, 0.0786, 1.1));
-        assert_eq!(look_lines(&shrank, &names()), vec!["P1: share -21 %"]);
+        assert_eq!(
+            look_lines(&shrank, &names()),
+            vec!["P1: share \u{2212}21 %"]
+        );
     }
 
     #[test]
@@ -287,7 +271,7 @@ mod tests {
         );
         assert_eq!(
             line(ShapeLimitKind::Pavilion, -0.061, 0.05),
-            vec!["Pavilion depth -6.1 % of width"]
+            vec!["Pavilion depth \u{2212}6.1 % of width"]
         );
         assert_eq!(
             line(ShapeLimitKind::Girdle, 0.023, 0.02),
@@ -300,6 +284,11 @@ mod tests {
         assert_eq!(
             line(ShapeLimitKind::MeetMovement, 0.08, 0.05),
             vec!["Meets moved 8 % of the stone"]
+        );
+        // A value that rounds to zero carries no sign.
+        assert_eq!(
+            line(ShapeLimitKind::Table, 0.4, 0.1),
+            vec!["Table 0 points"]
         );
     }
 

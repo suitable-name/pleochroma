@@ -182,8 +182,7 @@ fn ametrine_halves_are_purple_and_yellow() {
 /// The amethyst half is the Anahi (Bolivia) amethyst of its stones, which reads redder than the
 /// commercial Amethyst built-in (the ametrine photos' purple has a median hue of 337, the
 /// amethyst photos 316). So its hue may differ by up to 25 deg. The Citrine built-in is the pale
-/// 0.53 x strength (L* 92 h 94), the citrine half's recipe the deeper L* 84 h 85 (the 2026-11-04
-/// seeds), so the citrine half may differ by up to 12 in lightness and 15 deg in hue.
+/// 0.53 x strength (L* 92 h 94), the citrine half's recipe the deeper L* 84 h 85, so the citrine half may differ by up to 12 in lightness and 15 deg in hue.
 #[test]
 fn ametrine_halves_match_the_citrine_and_amethyst_built_ins() {
     let mm_per_unit = f64::from(effective_stone_width_mm(0.0)) / ZONE_SWATCH_FALLBACK_MODEL_WIDTH;
@@ -251,20 +250,26 @@ fn a_segment_on_each_side_of_the_boundary_takes_that_halfs_absorption() {
     );
 }
 
-/// The body-color setters drop the zones (a zoned material's color is its zones) and set their
-/// own unit.
+/// The body-color setters, `with_chromophore_absorption` included, drop the zones (a zoned
+/// material's color is its zones) and set their own unit.
 #[test]
-fn a_body_colour_drops_the_zones() {
+fn a_body_color_drops_the_zones() {
     let triple = GemMaterial::ametrine().with_body_color([0.2, 0.3, 0.1]);
-    assert!(triple.zoning.is_none());
+    assert!(triple.zoning.is_none(), "with_body_color keeps the zones");
     assert_eq!(triple.absorption_unit, AbsorptionUnit::ModelUnit);
 
     let banded = GemMaterial::ametrine().with_body_color_bands(&[[550.0, 30.0, 0.2]], 1.0);
-    assert!(banded.zoning.is_none());
+    assert!(
+        banded.zoning.is_none(),
+        "with_body_color_bands keeps the zones"
+    );
     assert_eq!(banded.absorption_unit, AbsorptionUnit::PerMm);
 
     let physics = GemMaterial::ametrine().with_chromophore_absorption(quartz_tensor(40.0, &[]));
-    assert!(physics.zoning.is_none());
+    assert!(
+        physics.zoning.is_none(),
+        "with_chromophore_absorption keeps the zones"
+    );
     assert_eq!(physics.absorption_unit, AbsorptionUnit::PerMm);
 }
 

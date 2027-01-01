@@ -103,6 +103,7 @@ fn to_asc_string_rejects_a_header_containing_a_newline() {
     );
 }
 
+/// A `gemcad_version` holding a line break is rejected like headers and notes.
 #[test]
 fn to_asc_string_rejects_a_version_containing_a_newline() {
     let mut schedule = one_tier_schedule();
@@ -258,14 +259,14 @@ fn to_asc_string_rejects_non_finite_numbers() {
     ));
 
     let mut schedule = one_tier_schedule();
-    schedule.gear_reference_angle = f64::INFINITY;
-    let err = to_asc_string(&schedule).expect_err("an infinite reference angle is rejected");
+    schedule.gear_index_offset = f64::INFINITY;
+    let err = to_asc_string(&schedule).expect_err("an infinite index offset is rejected");
     assert!(
         matches!(
             err,
             AscWriteError::NonFiniteValue {
                 tier_index: None,
-                field: "gear reference angle",
+                field: "gear index offset",
                 ..
             }
         ),

@@ -168,7 +168,7 @@ impl GemMaterial {
                 c: 0.0,
             },
             birefringence_delta: -0.0210,
-            // PLEOCHROISM: uniaxial `o_ray`/`e_ray` split from a measured elbaite. The Fe2+
+            // PLEOCHROISM: uniaxial `o_ray`/`e_ray` bands of a measured elbaite. The Fe2+
             // band near 720nm is NOT strongly dichroic in elbaite: the Caltech spectra of the
             // blue GRR 1935 (o 0.905, e 0.994 per mm), the pure-blue GRR 3770 (1.00 / 0.95)
             // and the green GRR 1935 (0.54 / 0.475) have o:e about 1:1. Strong Fe2+ dichroism
@@ -185,9 +185,9 @@ impl GemMaterial {
             // at 550-750 nm). The UV edge is a stand-in whose visible tail is the measurement.
             // Strength: ONE factor 0.34 x the crystal over every band, the edge included (owner
             // rule: measured values win), stored per model unit (per mm x 0.34 x 9.905, the
-            // face-up path of a 7 mm stone). Restored 2026-11-16: the dealer-photo mix of
-            // 2026-11-03 (3.5 x the elbaite plus 5.5 x the Yellow variant, then 1.45 x / 0.9 x
-            // with 0.7 x the Pink variant's Mn3+; swatch L*52 C*46 h 124) is superseded: an
+            // face-up path of a 7 mm stone). A dealer-photo mix
+            // (3.5 x the elbaite plus 5.5 x the Yellow variant, then 1.45 x / 0.9 x
+            // with 0.7 x the Pink variant's Mn3+; swatch L*52 C*46 h 124) is not used: an
             // external reference render of the same designs sides with the pale green.
             // Calibration record: docs/chromophores/calibration-records.md#tourmaline
             // Calibration record: docs/chromophores/calibration-records.md#loyd-v0111-round-2026-11-16

@@ -14,8 +14,9 @@
 //! and the budget the measurements justify (`|bias| + 4 sigma`). An anchor whose cap is wider
 //! than the default one (the lossless-scattering anchors) is also measured at the default cap,
 //! with the difference of the two sides' biases there. It fails on an energy
-//! error at the high cap beyond four standard errors on either side, or on a justified
-//! budget above the one in force. Without a GPU adapter it prints a note and passes.
+//! error at the high cap beyond four standard errors of the mean of the runs on either side
+//! (the one-run standard error divided by `sqrt(RUNS)`), or on a justified budget above the one
+//! in force. Without a GPU adapter it is skipped, and fails under `PLEOCHROMA_REQUIRE_GPU=1`.
 //!
 //! Ignored by default: a GPU run of minutes. Run it with
 //!
@@ -188,6 +189,7 @@ fn measure(ctx: &GpuContext, anchor: &Anchor, max_bounces: u32) -> Level {
                 max_bounces,
                 run,
             )
+            .expect("the furnace measurement run dispatched")
         })
         .collect();
     let signed = |pick: fn(&FurnaceResult) -> Vec3| -> Vec<[f32; 3]> {
@@ -326,4 +328,84 @@ fn furnace_budgets_from_measured_runs() {
         }
     }
     assert!(findings.is_empty(), "{}", findings.join("\n"));
+}
+
+/// The doc block of the item whose declaration line starts with `declaration` in `source`, as one
+/// line of words (the `///` markers and the line breaks removed).
+fn doc_block_of(source: &str, declaration: &str) -> String {
+    let lines: Vec<&str> = source.lines().collect();
+    let at = lines
+        .iter()
+        .position(|line| line.starts_with(declaration))
+        .unwrap_or_else(|| panic!("no `{declaration}` in the source"));
+    let mut doc: Vec<&str> = lines[..at]
+        .iter()
+        .rev()
+        .take_while(|line| line.trim_start().starts_with("///"))
+        .map(|line| line.trim_start().trim_start_matches("///"))
+        .collect();
+    doc.reverse();
+    doc.join(" ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The budget docs of the four furnace tolerances state the rule `justified_budget`
+/// measures: [`SIGMA`] standard deviations (four) of the noise on top of the bias, rounded up to
+/// a multiple of 0.005; none of them says five.
+#[test]
+fn the_furnace_budget_docs_state_the_rule_of_the_measurement() {
+    assert!((SIGMA - 4.0).abs() < f32::EPSILON);
+    let source = include_str!("furnace.rs");
+    for declaration in [
+        "pub(super) const FURNACE_CONVERGENCE_TOLERANCE",
+        "pub(super) const FROSTED_FURNACE_CONVERGENCE_TOLERANCE",
+        "pub(super) const SCATTERING_FURNACE_CONVERGENCE_TOLERANCE",
+        "pub(super) const EDGE_ROUNDING_FURNACE_CONVERGENCE_TOLERANCE",
+    ] {
+        let doc = doc_block_of(source, declaration);
+        assert!(
+            doc.contains("four standard deviations"),
+            "{declaration}: {doc}"
+        );
+        assert!(!doc.contains("five standard deviations"), "{doc}");
+        assert!(doc.contains("multiple of 0.005"), "{declaration}: {doc}");
+    }
+    let edge = doc_block_of(
+        source,
+        "pub(super) const EDGE_ROUNDING_FURNACE_CONVERGENCE_TOLERANCE",
+    );
+    assert!(
+        edge.contains("the budget is 0.015, the polished anchor's value, for margin"),
+        "{edge}"
+    );
+}
+
+/// The energy-error gate is 4 standard errors of the MEAN of the runs, not of one run: a
+/// bias of 0.06 against a one-run standard error of 0.02 (mean: 0.01) is flagged, where the gate
+/// at 4 one-run standard errors (0.08) let it pass.
+#[test]
+fn the_energy_error_gate_uses_the_standard_error_of_the_mean_of_the_runs() {
+    let anchor = anchors().remove(0);
+    let side = |bias: f32| Side {
+        bias: [bias, 0.0, 0.0],
+        noise: [0.0; 3],
+        standard_error: [0.02; 3],
+    };
+    let level = |bias: f32| Level {
+        max_bounces: HIGH_CAP,
+        cpu: side(bias),
+        gpu: side(0.0),
+    };
+    let gate_findings = |bias: f32| {
+        let mut findings = Vec::new();
+        check(&anchor, &level(0.0), &level(bias), &mut findings);
+        findings
+            .into_iter()
+            .filter(|finding| finding.contains("standard errors of the mean"))
+            .count()
+    };
+    assert_eq!(gate_findings(0.06), 1);
+    assert_eq!(gate_findings(0.03), 0);
 }

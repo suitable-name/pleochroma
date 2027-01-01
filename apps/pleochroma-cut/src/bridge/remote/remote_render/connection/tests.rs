@@ -1,5 +1,8 @@
 use super::{super::types::RemoteUpdate, *};
 
+mod liveness;
+mod worker_error;
+
 // ---- `route_event`: the stale-response filtering a persistent connection needs --
 //
 // No socket involved -- `route_event` only ever touches `Option<CurrentRequest>`
@@ -38,9 +41,142 @@ fn current_request(
             request_id,
             accumulator: Arc::new(Mutex::new(acc)),
             on_update,
+            coordinator_frame: None,
+            cancel_requested: false,
+            asset: AssetAsk::default(),
         },
         updates,
     )
+}
+
+fn coordinator_request() -> (CurrentRequest, Arc<Mutex<Vec<RemoteUpdate>>>) {
+    use pleochroma_net::messages::{Backend, TransferMode};
+
+    let (mut current, updates) = current_request(7, 1, 1);
+    current
+        .accumulator
+        .lock()
+        .unwrap()
+        .begin_request_for_range(7, 33, 8);
+    let mut config = crate::settings::WorkerSettings::default().stream_config(500, 1, 1);
+    current.coordinator_frame = CoordinatorFrame::for_render(
+        &Backend::Coordinator {
+            workers: 2,
+            threads: 2,
+            gpus: 0,
+        },
+        &mut config,
+        33,
+        8,
+    );
+    assert_eq!(config.transfer_mode, TransferMode::FinalOnly);
+    assert!(config.preview.is_none());
+    (current, updates)
+}
+
+fn coordinator_pixels(current: &mut Option<CurrentRequest>, first: u32, samples: u32) {
+    let bytes = radiance::as_bytes(&[Vec3::splat(samples as f32)]).to_vec();
+    let event = StreamEvent::Frame(FrameHeader::for_payload_sized(
+        7,
+        first,
+        samples,
+        (1, 1),
+        &bytes,
+    ));
+    route_event(current, &event, Some(bytes));
+}
+
+fn coordinator_done(cancelled: bool, samples_done: u32) -> StreamEvent {
+    StreamEvent::Done(Done {
+        request_id: 7,
+        cancelled,
+        stats: Stats {
+            samples_done,
+            requested_cadence_ms: 500,
+            effective_cadence_ms: 500,
+            reclaimed_samples: 0,
+        },
+    })
+}
+
+#[test]
+fn coordinator_live_samples_become_visible_only_after_full_acknowledgement() {
+    let (request, updates) = coordinator_request();
+    let accumulator = Arc::clone(&request.accumulator);
+    let mut current = Some(request);
+    coordinator_pixels(&mut current, 33, 8);
+    assert_eq!(accumulator.lock().unwrap().samples_done(), 0);
+    assert!(updates.lock().unwrap().is_empty());
+
+    route_event(&mut current, &coordinator_done(false, 8), None);
+    assert!(current.is_none());
+    let acc = accumulator.lock().unwrap();
+    assert_eq!(acc.samples_done(), 8);
+    assert_eq!(acc.buffer(), &[Vec3::splat(8.0)]);
+    assert!(matches!(
+        updates.lock().unwrap().as_slice(),
+        [
+            RemoteUpdate::Frame {
+                samples_done: 8,
+                ..
+            },
+            RemoteUpdate::Done {
+                cancelled: false,
+                ..
+            }
+        ]
+    ));
+}
+
+#[test]
+fn coordinator_live_rejects_reversed_partial_or_duplicate_deltas() {
+    for frames in [
+        &[(37, 4), (33, 4)][..],
+        &[(33, 4), (33, 4)],
+        &[(33, 8), (33, 8)],
+    ] {
+        let (request, updates) = coordinator_request();
+        let accumulator = Arc::clone(&request.accumulator);
+        let mut current = Some(request);
+        for &(first, count) in frames {
+            coordinator_pixels(&mut current, first, count);
+        }
+        route_event(&mut current, &coordinator_done(false, 8), None);
+        let acc = accumulator.lock().unwrap();
+        assert_eq!(acc.samples_done(), 0);
+        assert_eq!(acc.buffer(), &[Vec3::ZERO]);
+        assert!(matches!(
+            updates.lock().unwrap().as_slice(),
+            [RemoteUpdate::Failed { .. }]
+        ));
+    }
+}
+
+#[test]
+fn coordinator_live_discards_an_unacknowledged_full_frame_on_either_cancel() {
+    for local_cancel in [false, true] {
+        let (mut request, updates) = coordinator_request();
+        request.cancel_requested = local_cancel;
+        let accumulator = Arc::clone(&request.accumulator);
+        let mut current = Some(request);
+        coordinator_pixels(&mut current, 33, 8);
+        route_event(&mut current, &coordinator_done(true, 8), None);
+        assert_eq!(accumulator.lock().unwrap().samples_done(), 0);
+        if local_cancel {
+            assert!(matches!(
+                updates.lock().unwrap().as_slice(),
+                [RemoteUpdate::Done {
+                    cancelled: true,
+                    ..
+                }]
+            ));
+        } else {
+            assert!(matches!(
+                updates.lock().unwrap().as_slice(),
+                [RemoteUpdate::Failed { .. }]
+            ));
+        }
+    }
 }
 
 #[test]
@@ -49,9 +185,32 @@ fn route_event_with_no_current_request_is_a_harmless_no_op() {
     let event = StreamEvent::Progress(Progress {
         request_id: 1,
         samples_done: 5,
+        rows_done: 0,
     });
     route_event(&mut current, &event, None); // must not panic
     assert!(current.is_none());
+}
+
+/// The update of a heartbeat carries the event's image rows.
+#[test]
+fn a_heartbeats_update_carries_its_rows() {
+    let event = StreamEvent::Progress(Progress {
+        request_id: 1,
+        samples_done: 7,
+        rows_done: 3,
+    });
+    let update = to_remote_update(1, &event, ApplyOutcome::Progress { samples_done: 7 });
+    assert!(
+        matches!(
+            update,
+            Some(RemoteUpdate::Progress {
+                request_id: 1,
+                samples_done: 7,
+                rows_done: 3
+            })
+        ),
+        "{update:?}"
+    );
 }
 
 #[test]
@@ -61,7 +220,7 @@ fn route_event_applies_a_matching_frame_and_reports_it() {
     let bytes = radiance::encode(&[Vec3::splat(1.0); 4]);
     let header = FrameHeader::for_payload_sized(1, 0, 3, (2, 2), &bytes);
 
-    route_event(&mut current, &StreamEvent::Frame(header), Some(&bytes));
+    route_event(&mut current, &StreamEvent::Frame(header), Some(bytes));
 
     assert!(current.is_some(), "a FRAME is never terminal");
     assert!(matches!(
@@ -85,11 +244,7 @@ fn route_event_drops_a_stale_frame_for_a_superseded_request() {
     let bytes = radiance::encode(&[Vec3::splat(9.0); 4]);
     let stale_header = FrameHeader::for_payload_sized(1, 0, 3, (2, 2), &bytes); // a leftover from id 1
 
-    route_event(
-        &mut current,
-        &StreamEvent::Frame(stale_header),
-        Some(&bytes),
-    );
+    route_event(&mut current, &StreamEvent::Frame(stale_header), Some(bytes));
 
     assert!(
         current.is_some(),
@@ -182,13 +337,13 @@ fn route_event_worker_error_clears_current_regardless_of_epoch() {
     assert!(current.is_none(), "a WorkerError always ends the request");
     assert!(matches!(
         &updates.lock().unwrap()[..],
-        [RemoteUpdate::Failed { request_id: 3, message }] if message == "boom"
+        [RemoteUpdate::Failed { request_id: 3, message, .. }] if message == "boom"
     ));
 }
 
 // ---- Server errors and picture/capability events ----------------------------------
 
-/// A plain worker refusing a v14 coordinator feature ends the request as `Unsupported`
+/// A plain worker refusing a coordinator feature ends the request as `Unsupported`
 /// (the fallback trigger), never as a generic failure.
 #[test]
 fn route_event_turns_unsupported_request_into_an_unsupported_update() {
@@ -228,7 +383,7 @@ fn route_event_reports_all_workers_lost_as_a_failure_with_a_clear_note() {
     assert!(current.is_none());
     assert!(matches!(
         &updates.lock().unwrap()[..],
-        [RemoteUpdate::Failed { request_id: 4, message }]
+        [RemoteUpdate::Failed { request_id: 4, message, .. }]
             if message == "All remote workers were lost"
     ));
 }
@@ -246,11 +401,22 @@ fn route_event_reports_a_display_frame_and_keeps_the_request_open() {
         height: 1,
         encoding: DisplayEncoding::Rgba8,
         payload_len: u32::try_from(rgba.len()).expect("an 8-byte payload fits u32"),
+        lost: pleochroma_net::messages::LostLight::NONE,
     };
-    route_event(
-        &mut current,
-        &StreamEvent::DisplayFrame(header),
-        Some(&rgba),
+    // The production routing path takes the payload by value, so the accumulator keeps
+    // the very allocation the reader produced instead of a copy.
+    let accumulator = Arc::clone(&current.as_ref().unwrap().accumulator);
+    let pointer = rgba.as_ptr();
+    route_event(&mut current, &StreamEvent::DisplayFrame(header), Some(rgba));
+    assert_eq!(
+        accumulator
+            .lock()
+            .unwrap()
+            .last_display_frame()
+            .unwrap()
+            .bytes
+            .as_ptr(),
+        pointer
     );
     assert!(current.is_some(), "a DISPLAY_FRAME is never terminal");
     assert!(matches!(
@@ -296,173 +462,111 @@ fn live_stream_config_switches_to_display_only_without_a_preview() {
     assert_eq!(display.cadence_ms, full.cadence_ms);
 }
 
-// ---- `check_liveness`: the socket-free liveness decision behind `run_connection`'s idle
-// arm. `RemoteStream` is a concrete TLS stream that tests cannot replace, so the decision
-// is tested on its own.
-
-#[test]
-fn check_liveness_is_a_no_op_when_nothing_is_current() {
-    let mut current: Option<CurrentRequest> = None;
-    let long_ago = Instant::now()
-        .checked_sub(Duration::from_millis(500))
-        .expect("500ms in the past is always representable");
-    assert!(!check_liveness(
-        &mut current,
-        long_ago,
-        Duration::from_millis(10)
-    ));
-    assert!(current.is_none());
-}
-
-#[test]
-fn check_liveness_is_a_no_op_before_the_deadline() {
-    let (cur, updates) = current_request(4, 1, 1);
-    let mut current = Some(cur);
-    // `last_event` is "now" -- nowhere near the deadline yet.
-    assert!(!check_liveness(
-        &mut current,
-        Instant::now(),
-        Duration::from_secs(30)
-    ));
-    assert!(current.is_some());
-    assert!(
-        updates.lock().unwrap().is_empty(),
-        "no update reaches the UI"
-    );
-}
-
-/// The scenario [`super::LIVENESS_TIMEOUT`] exists to catch: a worker that accepted a
-/// request and then never sends another byte -- `try_read_stream_event` keeps cleanly
-/// returning `Ok(None)` ("nothing pending yet", `run_connection`'s own read-timeout
-/// tolerance) forever, with nothing else ever telling this side the worker is gone.
-/// Simulated here by a `last_event` already further in the past than `timeout` --
-/// exactly what `run_connection`'s loop would observe after that many silent polls.
-#[test]
-fn check_liveness_fails_the_current_request_once_the_deadline_has_passed() {
-    let (cur, updates) = current_request(5, 1, 1);
-    let mut current = Some(cur);
-    let timeout = Duration::from_millis(20);
-    // Already well past the deadline.
-    let last_event = Instant::now()
-        .checked_sub(Duration::from_millis(50))
-        .expect("50ms in the past is always representable");
-
-    assert!(check_liveness(&mut current, last_event, timeout));
-
-    assert!(
-        current.is_none(),
-        "a timed-out request must be dropped so the next dispatch reconnects"
-    );
-    assert!(matches!(
-        &updates.lock().unwrap()[..],
-        [RemoteUpdate::Failed { request_id: 5, message }] if message.contains("silent")
-    ));
-}
-
-/// The complementary case: a worker that keeps emitting events (a `PROGRESS` every
-/// tick, say) must never trip the deadline no matter how much WALL-CLOCK time passes,
-/// because `run_connection` resets `last_event` on every one -- modelled here by
-/// resetting `last_event` to "now" before each check, the same way the real loop's
-/// `Ok(Some(..))` arm does right before calling `route_event`.
-#[test]
-fn check_liveness_never_trips_while_last_event_keeps_being_reset() {
-    let (cur, updates) = current_request(6, 1, 1);
-    let mut current = Some(cur);
-    let timeout = Duration::from_millis(30);
-
-    for _ in 0..5 {
-        thread::sleep(Duration::from_millis(10)); // well under `timeout` each time
-        let last_event = Instant::now(); // a fresh event "just arrived"
-        assert!(!check_liveness(&mut current, last_event, timeout));
-    }
-
-    assert!(current.is_some());
-    assert!(
-        updates.lock().unwrap().is_empty(),
-        "no update reaches the UI"
-    );
-}
-
-// ---- `liveness_deadline`: which of `FIRST_EVENT_TIMEOUT` and `liveness_timeout` applies to
-// the current idle wait.
-
-#[test]
-fn liveness_deadline_grants_the_first_event_grace_before_any_event_has_arrived() {
-    let liveness_timeout = Duration::from_secs(8);
-    assert_eq!(
-        liveness_deadline(false, liveness_timeout),
-        FIRST_EVENT_TIMEOUT,
-        "the wait for a request's very first event must use the longer grace, not the \
-         steady-state deadline"
-    );
-}
-
-#[test]
-fn liveness_deadline_switches_to_the_tighter_steady_state_timeout_once_seen() {
-    let liveness_timeout = Duration::from_millis(123); // an arbitrary, distinctive value
-    assert_eq!(
-        liveness_deadline(true, liveness_timeout),
-        liveness_timeout,
-        "once a request has produced at least one event, every wait after it must use \
-         the caller's own (heartbeat-derived) liveness_timeout, not the first-event grace"
-    );
-}
-
-#[test]
-fn first_event_timeout_is_strictly_longer_than_liveness_timeout() {
-    // The whole point of the two-tier deadline: a worker's first tick (calibration,
-    // warm-up, a coarse cadence at a high resolution) is allowed to take longer than
-    // every steady-state heartbeat interval after it.
-    assert!(FIRST_EVENT_TIMEOUT > LIVENESS_TIMEOUT);
-}
-
-// ---- `cancel_ack_overdue`: the pure decision that bounds a one-shot connection after
-// CANCEL, so a coordinator that keeps heartbeating without honouring it cannot park the
-// thread forever. Instants are constructed, never slept for.
-
-#[test]
-fn cancel_ack_overdue_is_false_when_no_cancel_was_sent() {
-    let now = Instant::now();
-    assert!(!cancel_ack_overdue(None, now, Duration::from_secs(10)));
-}
-
-#[test]
-fn cancel_ack_overdue_is_false_inside_the_window() {
-    let sent = Instant::now();
-    let now = sent + Duration::from_secs(9);
-    assert!(!cancel_ack_overdue(
-        Some(sent),
-        now,
-        Duration::from_secs(10)
-    ));
-    // Exactly at the bound is still inside it: the comparison is strict.
-    let at_bound = sent + Duration::from_secs(10);
-    assert!(!cancel_ack_overdue(
-        Some(sent),
-        at_bound,
-        Duration::from_secs(10)
-    ));
-}
-
-#[test]
-fn cancel_ack_overdue_is_true_past_the_window() {
-    let sent = Instant::now();
-    let now = sent + Duration::from_secs(11);
-    assert!(cancel_ack_overdue(Some(sent), now, Duration::from_secs(10)));
-}
-
-#[test]
-fn cancel_ack_timeout_is_ten_seconds() {
-    assert_eq!(CANCEL_ACK_TIMEOUT, Duration::from_secs(10));
-}
-
 #[test]
 fn cancel_unacknowledged_names_the_wait_in_its_message() {
     let message = RemoteError::CancelUnacknowledged(Duration::from_secs(10)).to_string();
-    assert!(
-        message.contains("CANCEL") && message.contains("10s"),
-        "{message}"
+    assert_eq!(
+        message,
+        "the coordinator did not confirm the cancel within 10s"
     );
+}
+
+#[test]
+fn a_cancelled_or_broken_live_request_speaks_of_the_coordinator() {
+    let (request, updates) = coordinator_request();
+    let mut current = Some(request);
+    route_event(&mut current, &coordinator_done(true, 8), None);
+    assert!(matches!(
+        updates.lock().unwrap().as_slice(),
+        [RemoteUpdate::Failed { message, .. }]
+            if message == "The coordinator cancelled the render without being asked."
+    ));
+}
+
+// ---- `check_capability`: what is asked of the `WELCOME` before a request is sent --------
+
+#[test]
+fn a_scene_is_checked_against_everything_the_welcome_says() {
+    use crate::bridge::{
+        export_thread::{SceneSnapshot, scene_state_for_job},
+        remote::scripted_peer::welcome_as,
+        render_thread::RenderContext,
+    };
+    use pleochroma::optics::materials::{GemMaterial, ametrine_zoning};
+    use pleochroma_net::{
+        messages::{Backend, Hello},
+        scene::{HdrEnvironment, SceneEnvironment},
+    };
+
+    let snapshot = SceneSnapshot::capture(&Mutex::new(RenderContext::default())).unwrap();
+    let plain = scene_state_for_job(&snapshot, 10, 10);
+    let sized = |width, height| {
+        let mut scene = plain.clone();
+        scene.width = width;
+        scene.height = height;
+        scene
+    };
+    let with_hdr = |mut scene: SceneState| {
+        scene.environment = SceneEnvironment::Hdr(HdrEnvironment {
+            content_hash: [1; 32],
+            width: 6,
+            height: 4,
+        });
+        scene
+    };
+    let mut zoned = plain.clone();
+    zoned.material = GemMaterial::diamond().with_zoning(ametrine_zoning());
+
+    let hello = Hello::viewer(52, [1; 8], [1; 8]);
+    let welcome = |max_pixels: u32, hdr: bool, zoning: bool| {
+        let mut welcome = welcome_as(&hello, Backend::Cpu { threads: 1 }, hdr);
+        welcome.render.as_mut().expect("it renders").max_pixels = max_pixels;
+        welcome.zoning = zoning;
+        welcome
+    };
+    let allowed = |welcome: &Welcome, scene: &SceneState| {
+        let capability = check_capability(welcome, scene).expect("allowed");
+        assert_eq!(Some(capability), welcome.render.as_ref());
+    };
+
+    let mut silent = welcome(100, false, false);
+    silent.render = None;
+    assert!(matches!(
+        check_capability(&silent, &with_hdr(plain.clone())),
+        Err(RemoteError::NoRenderCapacity)
+    ));
+    allowed(&welcome(100, false, false), &plain);
+    assert!(matches!(
+        check_capability(&welcome(100, false, false), &with_hdr(sized(101, 1))),
+        Err(RemoteError::PictureTooLarge {
+            width: 101,
+            height: 1
+        })
+    ));
+    assert!(matches!(
+        check_capability(&welcome(u32::MAX, false, false), &sized(65_536, 65_536)),
+        Err(RemoteError::PictureTooLarge { .. })
+    ));
+    assert!(matches!(
+        check_capability(&welcome(100, false, false), &with_hdr(plain.clone())),
+        Err(RemoteError::HdrUnsupported)
+    ));
+    allowed(&welcome(100, true, false), &with_hdr(plain.clone()));
+    assert!(matches!(
+        check_capability(&welcome(100, false, false), &zoned),
+        Err(RemoteError::ZoningUnsupported)
+    ));
+    allowed(&welcome(100, false, true), &zoned);
+
+    let refusal = RemoteError::PictureTooLarge {
+        width: 7680,
+        height: 4320,
+    };
+    assert_eq!(
+        refusal.to_string(),
+        "the coordinator does not take a picture of 7680 x 4320 pixels"
+    );
+    assert!(refusal.connection_is_intact());
 }
 
 // ---- `RemoteRenderHandle::contribute`: one-shot only ------------------------------
@@ -473,41 +577,13 @@ fn cancel_unacknowledged_names_the_wait_in_its_message() {
 /// sum and retry.
 #[test]
 fn contribute_is_refused_on_a_persistent_handle() {
-    use super::super::types::{ConnectionCommand, HandleKind, RemoteRenderHandle};
-    let (commands, _rx) = std::sync::mpsc::channel::<ConnectionCommand>();
+    use super::super::{
+        commands::ConnectionCommands,
+        types::{HandleKind, RemoteRenderHandle},
+    };
     let handle = RemoteRenderHandle(HandleKind::Connection {
         request_id: 1,
-        commands,
+        commands: Arc::new(ConnectionCommands::new(|| true)),
     });
     assert!(!handle.contribute(vec![Vec3::ZERO; 4]));
-}
-
-#[test]
-fn check_liveness_ignores_a_long_busy_phase_that_ends_with_a_fresh_event() {
-    let (cur, updates) = current_request(8, 1, 1);
-    let mut current = Some(cur);
-    let timeout = Duration::from_millis(20);
-
-    // `last_event` is five seconds old, as after a long stretch without reading the socket.
-    let stale_last_event = Instant::now()
-        .checked_sub(Duration::from_secs(5))
-        .expect("5s in the past is always representable");
-
-    // A real event resets `last_event` before the check runs, so a fresh timestamp is
-    // what decides here and the stale gap before it has no effect.
-    let fresh_last_event = Instant::now();
-    assert!(!check_liveness(&mut current, fresh_last_event, timeout));
-    assert!(
-        current.is_some(),
-        "an event arriving right after a long busy phase must never be treated as the \
-         worker having gone silent"
-    );
-    assert!(
-        updates.lock().unwrap().is_empty(),
-        "no update reaches the UI"
-    );
-
-    // With no event since then, the stale timestamp trips the deadline: real silence.
-    assert!(check_liveness(&mut current, stale_last_event, timeout));
-    assert!(current.is_none());
 }

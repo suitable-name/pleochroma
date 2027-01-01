@@ -3,6 +3,7 @@ import { Theme } from "../../theme.slint";
 import { RetargetModel } from "../../models/retarget.slint";
 import { ToggleRow } from "../toggle_switch.slint";
 import { TipBox, FieldCaption } from "../tip_box.slint";
+import { KeyboardModel } from "@pleochroma-kit/components/kit/keyboard.slint";
 
 // 5. Crown handling -- Advanced mode only (the dialog mounts it behind
 // `GuideModel.shows_advanced()`).
@@ -44,7 +45,7 @@ export component CrownHandlingSection inherits VerticalLayout {
                 value <=> RetargetModel.crown_fraction;
                 enabled: !RetargetModel.is_busy && !RetargetModel.scale_crown_by_ratio && !RetargetModel.crown_follows_pavilion;
                 accessible-label: "Crown Fraction of the Pavilion Shift";
-                changed(val) => { RetargetModel.proposal_changed(); }
+                changed(val) => { RetargetModel.crown_slider_moved(); }
             }
         }
         // No fixed width: the TipBox's minimum comes from its LineEdit (about 109 px); a narrower
@@ -52,21 +53,26 @@ export component CrownHandlingSection inherits VerticalLayout {
         TipBox {
             preferred-width: 112px;
             horizontal-stretch: 0;
-            hint: "The same fraction as a percentage. Type a number and press Enter.";
+            hint: "The same fraction as a percentage, from 0 to 100. It is used as you type.";
             crown_pct_edit := LineEdit {
                 enabled: !RetargetModel.is_busy && !RetargetModel.scale_crown_by_ratio && !RetargetModel.crown_follows_pavilion;
                 horizontal-alignment: center;
                 accessible-label: "Crown Fraction in Percent";
-                // Bare digits, since `to-float()` needs a plain number. Follows the model except
-                // while typed in: only `accepted` writes the model, so typing is not overwritten.
-                text: Math.round(RetargetModel.crown_fraction * 100);
-                accepted => {
-                    RetargetModel.crown_fraction = max(0.0, min(1.0, self.text.to-float() / 100));
-                    RetargetModel.proposal_changed();
-                }
+                accessible-action-default => { self.focus(); self.select-all(); }
+                text <=> RetargetModel.crown_percent_text;
+                edited => { RetargetModel.crown_percent_edited(); }
+                // Enter ends the typing and applies nothing: the change is checked first.
+                accepted => { KeyboardModel.take_enter(); }
             }
         }
         Text { text: "%"; width: 14px; horizontal-alignment: left; font-size: 11px; font-weight: 700; color: Theme.accent-cyan; vertical-alignment: center; }
+    }
+
+    if RetargetModel.crown_text_blocks: Text {
+        text: RetargetModel.crown_percent_error + " The fraction stays at " + Math.round(RetargetModel.crown_fraction * 100) + " % until this is corrected.";
+        font-size: 10px;
+        color: Theme.danger;
+        wrap: word-wrap;
     }
 
     ToggleRow {

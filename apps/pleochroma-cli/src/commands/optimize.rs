@@ -15,8 +15,9 @@
 //!
 //! The figures are measured the way the tab measures them: the search scores table-up under the
 //! canonical light pose, and the start and every candidate are re-scored at full quality (the
-//! tilt averages over four axes and 181 angles). A design with no material is scored with its
-//! own refractive index as a flat material, and the report says so.
+//! tilt averages over four axes and 181 angles). A design with no material is scored as the
+//! built-in material its refractive index matches, and the report says so; when none matches
+//! the command stops and asks for `--material` or `--ri`.
 //!
 //! A design with concave tiers is searched and reported as the stone with its tools (the
 //! engine places them on every candidate, `Design::tools_for_scoring`), and its yield loss
@@ -37,18 +38,18 @@ use crate::{
     outcome::{CliError, CommandResult, Outcome},
     stone::{Analysis, analyze},
 };
-use pleochroma::color::metrics::FaceUpTone;
+use pleochroma::color::metrics::{FIGURE_MODEL_VERSION, FaceUpTone};
 use pleochroma_cut_core::{
     AngleChange, Design, History, LookReport, ObjectiveComponents, ObjectivePreset,
-    OptimizeCandidate, OptimizeResult, RowSearch, SearchHooks, ShapeLimitKind, ToneGoal,
-    optimize::display_score, optimize_design_with,
+    OptimizeCandidate, OptimizeOptions, OptimizeResult, RowSearch, SearchHooks, ShapeLimitKind,
+    ToneGoal, optimize::display_score, optimize_design_with,
 };
 use pleochroma_editor::{
     EditorSession,
     optimize_view::{
-        CandidateLine, RunForm, RunPlan, apply_candidate, attach_look_badges, baseline_line,
-        build_run_plan, candidate_lines, default_vary_anchored, look_lines, measure_anchor_hinges,
-        optimize_availability, optimize_run_status, tone_lighting_label,
+        CandidateLine, RunForm, RunPlan, Toggle, Toggles, apply_candidate, attach_look_badges,
+        baseline_line, build_run_plan, candidate_lines, default_vary_anchored, look_lines,
+        measure_anchor_hinges, optimize_availability, optimize_run_status, tone_lighting_label,
     },
     retarget::plan::tier_display_names,
     solve_policy::design_to_gpu_planes_from_solved,
@@ -77,7 +78,17 @@ fn plan_for(
     args: &OptimizeArgs,
 ) -> Result<(RunPlan, bool), CliError> {
     let vary_anchored = args.vary_anchored || default_vary_anchored(design);
-    let (available, hint) = optimize_availability(design, args.budget, vary_anchored);
+    let mut scope = OptimizeOptions {
+        vary_anchored,
+        ..OptimizeOptions::default()
+    };
+    if vary_anchored {
+        // A pinned tier is free only with its hinge, so the availability
+        // question needs the measured hinges, as the desktop's Optimize tab has them.
+        let solved = analysis.require_stone(design)?;
+        measure_anchor_hinges(&mut scope, design, solved, None).map_err(CliError::design)?;
+    }
+    let (available, hint) = optimize_availability(design, args.budget, &scope);
     if !available {
         return Err(CliError::design(format!(
             "there is nothing to optimize in this design: {hint}"
@@ -96,23 +107,24 @@ fn plan_for(
         yield_weight: 0.0,
         tone: 0.0,
         weight_lively: 0.0,
-        vary_anchored,
-        keep_girdle: true,
-        keep_look: args.keep_look,
+        toggles: Toggles::NONE
+            .with(Toggle::VaryAnchored, vary_anchored)
+            .with(Toggle::KeepGirdle, true)
+            .with(Toggle::KeepLook, args.keep_look)
+            .with(Toggle::Polish, true),
         budget_text: &budget,
         starts: args.starts,
         seed_text: &seed,
-        polish: true,
         candidates: args.candidates,
         ranges: &[],
     };
-    let mut plan = build_run_plan(design, &form, args.lighting).map_err(CliError::design)?;
+    let mut plan = build_run_plan(design, &form).map_err(CliError::design)?;
     apply_look_overrides(&mut plan, args);
     if plan.options.vary_anchored {
         // The stone is solved already; the hinges are measured exactly as the desktop's
         // Optimize tab measures them (`prepare_anchor_hinges`, which solves for itself).
         let solved = analysis.require_stone(design)?;
-        measure_anchor_hinges(&mut plan.options, design, solved, None);
+        measure_anchor_hinges(&mut plan.options, design, solved, None).map_err(CliError::design)?;
     }
     Ok((plan, vary_anchored))
 }
@@ -241,7 +253,7 @@ fn search_summary(run: &Run<'_>) -> String {
         run.args.seed,
         outcome.evaluations,
         outcome.polish_evaluations,
-        lighting_name(run.args.lighting),
+        lighting_name(run.result.lighting),
         if run.result.starts_run > 1 {
             format!(", best from start {}", run.result.best_start + 1)
         } else {
@@ -285,7 +297,8 @@ fn text_report(run: &Run<'_>) -> String {
         ),
         ("Result", run.status.clone()),
     ]);
-    let mut candidates = candidate_lines(run.result);
+    let _ = writeln!(text, "Figure model {FIGURE_MODEL_VERSION}");
+    let mut candidates = candidate_lines(run.result, &run.loaded.design);
     attach_look_badges(&mut candidates, run.result, &run.loaded.design);
     let mut lines = vec![baseline_line(run.result)];
     lines.extend(candidates.iter().cloned());
@@ -330,7 +343,7 @@ fn text_report(run: &Run<'_>) -> String {
         let _ = write!(
             text,
             "\nTone: the face-up lightness L* of the returned light, table-up, {}{weighted}.\n",
-            tone_lighting_label(run.result.lighting),
+            tone_lighting_label(),
         );
     }
     if let Some(best) = run.result.candidates.first() {
@@ -520,7 +533,8 @@ fn json_report(run: &Run<'_>) -> String {
         "file": run.loaded.file_name,
         "material": run.scoring.label,
         "objective": preset_name(run.args.preset),
-        "lighting": lighting_name(run.args.lighting),
+        "lighting": lighting_name(run.result.lighting),
+        "figure_model": FIGURE_MODEL_VERSION,
         "budget": run.args.budget,
         "starts": run.args.starts,
         "starts_run": run.result.starts_run,
@@ -552,7 +566,7 @@ fn execute(loaded: &Loaded, catalogue: &Catalogue, args: &OptimizeArgs) -> Comma
     let analysis = analyze(design);
     analysis.require_stone(design)?;
     let (plan, vary_anchored) = plan_for(design, &analysis, args)?;
-    // The face-up tone is sized by the design's girdle diameter, like the live render.
+    // The face-up tone is sized by the design's girdle width, like the live render.
     let planes = design_to_gpu_planes_from_solved(design, analysis.require_stone(design)?);
     let gem = scoring.sized_gem(design, &planes);
     let result = optimize_design_with(
@@ -575,7 +589,7 @@ fn execute(loaded: &Loaded, catalogue: &Catalogue, args: &OptimizeArgs) -> Comma
     let status = if best.is_none() && result.outcome.evaluations == 0 {
         "no tier was free to move, so nothing was changed.".to_string()
     } else {
-        optimize_run_status(&result, None)
+        optimize_run_status(&result, design, None)
     };
     let run = Run {
         loaded,
@@ -613,386 +627,8 @@ fn execute(loaded: &Loaded, catalogue: &Catalogue, args: &OptimizeArgs) -> Comma
 /// move, or the search cannot start.
 pub fn run(args: &OptimizeArgs) -> CommandResult {
     let (loaded, catalogue) = open(&args.design, args.db.as_deref())?;
-    execute(&loaded, &catalogue, args)
+    loaded.with_load_notes(execute(&loaded, &catalogue, args))
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{
-        load::from_bytes,
-        outcome::{EXIT_DESIGN, EXIT_OK},
-        testing,
-    };
-    use pleochroma_cut_core::{
-        CANONICAL_LIGHTING_PRESET, LookGuard, PreformSpec, ScheduleMeta, ShareView,
-    };
-    use std::path::PathBuf;
-
-    fn args(budget: usize) -> OptimizeArgs {
-        OptimizeArgs {
-            design: PathBuf::new(),
-            preset: ObjectivePreset::Balanced,
-            budget,
-            starts: 1,
-            seed: 0,
-            vary_anchored: false,
-            candidates: 1,
-            keep_look: false,
-            share_tolerance: None,
-            share_floor: None,
-            share_view: None,
-            row_search: false,
-            row_share: None,
-            lighting: CANONICAL_LIGHTING_PRESET,
-            json: false,
-            out: None,
-            db: None,
-        }
-    }
-
-    fn loaded() -> Loaded {
-        Loaded::in_memory(testing::brilliant_at_172(), "brilliant.psdd")
-    }
-
-    #[test]
-    fn a_pinned_design_is_varied_about_its_girdle_edges_by_default() {
-        let design = testing::brilliant_at_172();
-        let analysis = analyze(&design);
-        let (plan, vary) = plan_for(&design, &analysis, &args(30)).expect("a plan");
-        assert!(vary, "every tier of the brilliant is pinned");
-        assert!(plan.options.vary_anchored);
-        assert!(
-            !plan.options.anchor_hinges.is_empty(),
-            "the hinges are measured"
-        );
-        assert_eq!(plan.config.max_evaluations, 30);
-        assert_eq!(plan.config.seed, 0);
-        assert_eq!(plan.options.keep_candidates, 1);
-        assert!(
-            plan.options.min_girdle_fraction.is_some(),
-            "the girdle is kept"
-        );
-    }
-
-    #[test]
-    fn keep_look_and_its_tuning_reach_the_plan() {
-        let design = testing::brilliant_at_172();
-        let analysis = analyze(&design);
-        let (free, _) = plan_for(&design, &analysis, &args(30)).expect("a plan");
-        assert_eq!(free.options.look_guard, None);
-        assert_eq!(free.options.row_search, None);
-        assert!(free.options.look_badges);
-
-        let mut wanted = args(30);
-        wanted.keep_look = true;
-        let (plain, _) = plan_for(&design, &analysis, &wanted).expect("a plan");
-        assert_eq!(plain.options.look_guard, Some(LookGuard::DEFAULT));
-        assert_eq!(
-            plain.options.row_search, None,
-            "the row search is asked for"
-        );
-        assert!(!plain.options.look_badges);
-
-        wanted.row_search = true;
-        let (rows, _) = plan_for(&design, &analysis, &wanted).expect("a plan");
-        assert_eq!(rows.options.row_search, Some(RowSearch::DEFAULT));
-        assert_eq!(rows.options.look_guard, Some(LookGuard::DEFAULT));
-        wanted.row_search = false;
-
-        wanted.share_tolerance = Some(0.3);
-        wanted.share_floor = Some(0.01);
-        wanted.share_view = Some(ShareView::TrueArea);
-        wanted.row_share = Some(0.25);
-        let (tuned, _) = plan_for(&design, &analysis, &wanted).expect("a plan");
-        assert_eq!(
-            tuned.options.look_guard,
-            Some(LookGuard {
-                share_tolerance: 0.3,
-                share_floor: 0.01,
-                keep_row_order: true,
-                share_view: ShareView::TrueArea,
-            })
-        );
-        assert_eq!(
-            tuned.options.row_search,
-            Some(RowSearch { budget_share: 0.25 }),
-            "a share alone turns the row search on"
-        );
-
-        wanted.keep_look = false;
-        let (free_again, _) = plan_for(&design, &analysis, &wanted).expect("a plan");
-        assert_eq!(
-            free_again.options.row_search, None,
-            "no row search without the look guard, whatever the flags say"
-        );
-    }
-
-    #[test]
-    fn a_free_report_has_a_look_column_and_a_json_look_per_candidate() {
-        let text = execute(&loaded(), &Catalogue::default(), &args(12))
-            .expect("searches")
-            .stdout;
-        let header = text
-            .lines()
-            .find(|line| line.starts_with("Rank"))
-            .expect("the table header");
-        assert!(header.ends_with("Look"), "{header}");
-        let start = text
-            .lines()
-            .find(|line| line.starts_with("Start"))
-            .expect("a Start row");
-        assert!(start.ends_with(" -"), "the start row has no badge: {start}");
-
-        let mut wanted = args(12);
-        wanted.json = true;
-        let json: Value = serde_json::from_str(
-            &execute(&loaded(), &Catalogue::default(), &wanted)
-                .expect("searches")
-                .stdout,
-        )
-        .expect("valid JSON");
-        assert_eq!(json["keep_look"], false);
-        for candidate in json["candidates"].as_array().expect("candidates") {
-            assert!(candidate["look"]["kept"].is_boolean(), "{candidate}");
-            assert!(candidate["look"]["lines"].is_array(), "{candidate}");
-        }
-    }
-
-    #[test]
-    fn the_objective_and_seed_reach_the_search() {
-        let design = testing::brilliant_at_172();
-        let analysis = analyze(&design);
-        let mut wanted = args(10);
-        wanted.preset = ObjectivePreset::LowWindowing;
-        wanted.seed = 7;
-        wanted.candidates = 3;
-        let (plan, _) = plan_for(&design, &analysis, &wanted).expect("a plan");
-        assert_eq!(plan.config.seed, 7);
-        assert_eq!(plan.config.weights, ObjectivePreset::LowWindowing.weights());
-        assert_eq!(plan.options.keep_candidates, 3);
-    }
-
-    #[test]
-    fn a_design_that_does_not_close_is_refused() {
-        let empty = Design::new(
-            PreformSpec::block(2.0, 1.0, 4.0),
-            ScheduleMeta::standard_round_brilliant(),
-            Vec::new(),
-        );
-        let loaded = Loaded::in_memory(empty, "empty.psdd");
-        let error = execute(&loaded, &Catalogue::default(), &args(10)).expect_err("no stone");
-        assert_eq!(error.code, EXIT_DESIGN, "{}", error.message);
-    }
-
-    #[test]
-    fn a_short_search_reports_a_start_row_and_a_status() {
-        let outcome = execute(&loaded(), &Catalogue::default(), &args(12)).expect("searches");
-        assert_eq!(outcome.exit, EXIT_OK);
-        assert_eq!(outcome.files.len(), 0);
-        let text = outcome.stdout;
-        assert!(text.contains("Objective:"), "{text}");
-        // The ranking table: a header line and the unchanged design as its first row.
-        assert!(text.lines().any(|line| line.starts_with("Rank")), "{text}");
-        assert!(text.lines().any(|line| line.starts_with("Start")), "{text}");
-        // The header labels are padded to the longest one ("Objective:"), so the number of
-        // spaces after "Material:" is not part of what the line says.
-        let material = text
-            .lines()
-            .find_map(|line| line.strip_prefix("Material:"))
-            .expect("a Material line");
-        assert_eq!(material.trim(), "refractive index 1.7200", "{text}");
-    }
-
-    #[test]
-    fn the_tone_presets_reach_the_search_and_the_report_names_the_goal() {
-        let design = testing::brilliant_at_172();
-        let analysis = analyze(&design);
-        let mut wanted = args(10);
-        wanted.preset = ObjectivePreset::LightenDark;
-        let (plan, _) = plan_for(&design, &analysis, &wanted).expect("a plan");
-        assert_eq!(plan.config.weights, ObjectivePreset::LightenDark.weights());
-        let outcome = execute(&loaded(), &Catalogue::default(), &wanted).expect("searches");
-        assert!(outcome.stdout.contains("Tone"), "{}", outcome.stdout);
-        assert!(
-            outcome
-                .stdout
-                .contains("the search favored a lighter stone"),
-            "{}",
-            outcome.stdout
-        );
-    }
-
-    #[test]
-    fn the_same_search_gives_the_same_report() {
-        let first = execute(&loaded(), &Catalogue::default(), &args(10)).expect("searches");
-        let second = execute(&loaded(), &Catalogue::default(), &args(10)).expect("searches");
-        assert_eq!(first.stdout, second.stdout);
-    }
-
-    #[test]
-    fn end_to_end_a_file_is_written_exactly_when_a_candidate_was_found() {
-        let design = testing::brilliant_at_172();
-        let input = testing::write_design("optimize-e2e.psdd", &design);
-        let target = testing::temp_path("optimize-e2e-out.psdd")
-            .to_string_lossy()
-            .into_owned();
-        let outcome = testing::run(&[
-            "optimize",
-            &input,
-            "--budget",
-            "20",
-            "--candidates",
-            "1",
-            "--json",
-            "--out",
-            &target,
-        ]);
-        assert_eq!(outcome.exit, EXIT_OK, "{}", outcome.stderr);
-        let value: Value = serde_json::from_str(&outcome.stdout).expect("valid JSON");
-        // The face-up tone is always reported, weighted or not, under the run's own light.
-        assert_eq!(
-            value["tone_lighting"],
-            lighting_name(CANONICAL_LIGHTING_PRESET),
-            "{}",
-            outcome.stdout
-        );
-        assert!(value["tone_goal"].is_null(), "{}", outcome.stdout);
-        assert!(
-            value["start"]["tone"]["l_star"].is_number(),
-            "{}",
-            outcome.stdout
-        );
-        assert_eq!(
-            value["start"]["tone"]["srgb"].as_array().map(Vec::len),
-            Some(3)
-        );
-        let found = !value["candidates"]
-            .as_array()
-            .expect("candidates")
-            .is_empty();
-        assert_eq!(
-            outcome.files.len(),
-            usize::from(found),
-            "{}",
-            outcome.stdout
-        );
-        if found {
-            let saved = testing::file_text(&outcome, &target).expect("the design is saved");
-            let again = from_bytes("saved.psdd", saved.as_bytes()).expect("opens");
-            assert_ne!(testing::shape(&again.design), testing::shape(&design));
-            assert_eq!(value["written"], target.as_str());
-        } else {
-            assert!(
-                outcome.stderr.contains("nothing was written"),
-                "{}",
-                outcome.stderr
-            );
-            assert!(value["written"].is_null());
-        }
-    }
-
-    /// The start row of a short search over `design`, as JSON.
-    fn start_of(design: Design) -> Value {
-        let loaded = Loaded::in_memory(design, "fixture.psdd");
-        let mut wanted = args(10);
-        wanted.json = true;
-        // Every tier of the fixture is a pinned (scale reference) one, as in the brilliant the
-        // other tests use, so nothing is free without turning the anchored tiers about their
-        // girdle edges. The tab does that by default (`default_vary_anchored`); say it here.
-        wanted.vary_anchored = true;
-        let outcome = execute(&loaded, &Catalogue::default(), &wanted).expect("searches");
-        let value: Value = serde_json::from_str(&outcome.stdout).expect("valid JSON");
-        value["start"].clone()
-    }
-
-    /// `--json` keeps `score` as the internal loss and adds `display_score`, `100 - score`
-    /// (higher is better), which is the figure the text table prints.
-    #[test]
-    fn the_json_keeps_the_loss_and_adds_the_display_score() {
-        let start = start_of(testing::brilliant_at_172());
-        let loss = start["score"].as_f64().expect("the loss");
-        let shown = start["display_score"].as_f64().expect("the display score");
-        assert!(
-            (loss + shown - 100.0).abs() < 0.011,
-            "loss {loss} and display score {shown} must add up to 100"
-        );
-        assert!((0.0..=100.0).contains(&shown), "{shown}");
-
-        let text = execute(&loaded(), &Catalogue::default(), &args(10))
-            .expect("searches")
-            .stdout;
-        let row = text
-            .lines()
-            .find(|line| line.starts_with("Start"))
-            .expect("a Start row");
-        assert!(
-            row.contains(&format!("{shown:.2}")),
-            "the table shows the display score {shown:.2}: {row}"
-        );
-    }
-
-    /// The search scores the stone with its concave tools: the start row of the concave
-    /// fixture is not the start row of the same design without its concave tiers, and its
-    /// yield loss (the carved volume against the same rough) is the larger.
-    #[test]
-    fn a_concave_design_is_searched_with_its_tools() {
-        let carved = start_of(testing::concave());
-        let shell = start_of(testing::concave_shell());
-        assert_ne!(carved, shell, "the tools are part of the start row");
-        let loss = |start: &Value| start["yield_loss_pct"].as_f64().expect("a yield loss");
-        assert!(loss(&carved) > loss(&shell), "{carved} against {shell}");
-    }
-
-    #[test]
-    fn the_change_table_reads_magnitudes_and_a_difference_with_its_sign() {
-        let mut design = testing::brilliant_at_172();
-        let tier = design
-            .tier_position_by_name("Pavilion Main")
-            .expect("the standard brilliant has a Pavilion Main");
-        design.tiers[tier].angle_deg = -41.0;
-        let rows = change_rows(
-            &design,
-            &[AngleChange {
-                index: tier,
-                from_deg: -41.0,
-                to_deg: -41.5,
-            }],
-        );
-        // The stored angles are negative; the report shows 41 and 41.5, and half a degree
-        // steeper is +0.5 whichever side of the girdle the tier is on.
-        assert_eq!(
-            rows,
-            vec![vec![
-                (tier + 1).to_string(),
-                "Pavilion Main".to_string(),
-                "41.0000".to_string(),
-                "41.5000".to_string(),
-                "+0.5000".to_string(),
-            ]]
-        );
-    }
-
-    #[test]
-    fn the_change_table_names_an_old_style_tier_by_its_standard_code() {
-        let mut design = testing::brilliant_at_172();
-        let tier = design
-            .tier_position_by_name("Pavilion Main")
-            .expect("the standard brilliant has a Pavilion Main");
-        design.tiers[tier].name = "3".to_string();
-        let code = pleochroma_cut_core::compute_tier_labels(&design.tiers)[tier]
-            .code
-            .clone();
-        let rows = change_rows(
-            &design,
-            &[AngleChange {
-                index: tier,
-                from_deg: -41.0,
-                to_deg: -40.0,
-            }],
-        );
-        assert_eq!(rows[0][1], code);
-        assert_ne!(rows[0][1], "3", "the old-style name is not shown");
-        assert_eq!(rows[0][4], "-1.0000", "one degree flatter");
-    }
-}
+mod tests;

@@ -1,6 +1,10 @@
 //! Two-sided teacher probes with owned optical continuations.
 use super::{ContinuousTierAction, EnvCore, TierProbe, on_pool_worker};
-use crate::env::{OptimizerEnv, RetargetEnv, common::DesignEval, stepping::CandidateWork};
+use crate::env::{
+    OptimizerEnv, RetargetEnv, StagedWorkError,
+    common::{DesignEval, WorkOrigin},
+    stepping::CandidateWork,
+};
 
 /// Prepared positive and negative probes of one unchanged environment state.
 ///
@@ -8,6 +12,7 @@ use crate::env::{OptimizerEnv, RetargetEnv, common::DesignEval, stepping::Candid
 /// work limit, poll outside its CPU pool, then complete against the original environment.
 /// Dropping this value cancels both outstanding optical requests.
 pub struct TierProbeWork {
+    origin: WorkOrigin,
     tier: usize,
     positive: Option<ProbeSide>,
     negative: Option<ProbeSide>,
@@ -33,11 +38,12 @@ impl EnvCore {
     /// says ([`on_pool_worker`]); off a pool only `parallel` shares them.
     fn prepare_tier_probe_with(&self, tier: usize, h_deg: f64, parallel: bool) -> TierProbeWork {
         let mut work = TierProbeWork {
+            origin: self.work_origin(),
             tier,
             positive: None,
             negative: None,
         };
-        if !(h_deg.is_finite() && h_deg > 0.0) || !self.policy_coordinate(tier).mobile {
+        if !h_deg.is_finite() || h_deg <= 0.0 || !self.policy_coordinate(tier).mobile {
             return work;
         }
         if parallel || on_pool_worker() {
@@ -81,16 +87,20 @@ impl EnvCore {
         (side.raw, sample, usize::from(outcome.evaluated))
     }
 
-    fn complete_tier_probe(&self, work: TierProbeWork) -> TierProbe {
+    fn complete_tier_probe(&self, mut work: TierProbeWork) -> Result<TierProbe, StagedWorkError> {
+        self.validate_work_origin(&work.origin)?;
+        if !work.poll() {
+            return Err(StagedWorkError::NotReady);
+        }
         let (positive_raw, positive, positive_count) = self.complete_probe_side(work.positive);
         let (negative_raw, negative, negative_count) = self.complete_probe_side(work.negative);
         let (sensitivity, best_action) =
             self.reduce_tier_samples(work.tier, positive_raw, negative_raw, positive, negative);
-        TierProbe {
+        Ok(TierProbe {
             sensitivity,
             best_action,
             evaluations: positive_count + negative_count,
-        }
+        })
     }
 }
 
@@ -114,8 +124,10 @@ impl OptimizerEnv {
     }
 
     /// Assemble ready sides in positive/negative order against this unchanged state.
-    #[must_use]
-    pub fn complete_tier_probe(&self, work: TierProbeWork) -> TierProbe {
+    ///
+    /// # Errors
+    /// Returns an error when the environment has changed or a side is still pending.
+    pub fn complete_tier_probe(&self, work: TierProbeWork) -> Result<TierProbe, StagedWorkError> {
         self.core.complete_tier_probe(work)
     }
 }
@@ -140,8 +152,10 @@ impl RetargetEnv {
     }
 
     /// Assemble ready sides in positive/negative order against this unchanged state.
-    #[must_use]
-    pub fn complete_tier_probe(&self, work: TierProbeWork) -> TierProbe {
+    ///
+    /// # Errors
+    /// Returns an error when the environment has changed or a side is still pending.
+    pub fn complete_tier_probe(&self, work: TierProbeWork) -> Result<TierProbe, StagedWorkError> {
         self.core.complete_tier_probe(work)
     }
 }

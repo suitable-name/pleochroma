@@ -12,8 +12,9 @@
 //! `DeadlineStream` has a deadline that only a write moves. A held library session moves it
 //! itself, before writing and again before reading, so a request that waits for its answer for up
 //! to `LIBRARY_ANSWER_WAIT` never inherits the 12 seconds the handshake left. A reply is read
-//! with `read_message_bounded` at `MAX_LIBRARY_REPLY`: a computer cannot make the phone
-//! allocate half a gigabyte by sending a long length prefix.
+//! with `pleochroma_net::client::recv_library_response`, bounded by `MAX_LIBRARY_REPLY_LEN` and
+//! checked against the reply limits of `LibraryResponse::validate`: a computer cannot make the
+//! phone allocate half a gigabyte by sending a long length prefix.
 //!
 //! # A lost connection
 //!
@@ -24,7 +25,7 @@
 
 use super::{
     CONNECTION_CANCELLED, DeadlineStream, connect, is_unreachable,
-    rendering::{RunError, client_error, net_error, refusal_message},
+    rendering::{RunError, client_error, refusal_message},
     saved_ca_tags,
 };
 use crate::{
@@ -33,13 +34,12 @@ use crate::{
     settings::{LibrarySort, RemoteSettings},
 };
 use pleochroma_library_mirror::{
-    LibraryTransport,
+    Failure, LibraryTransport,
     browse::{self, BrowseError, SearchSpec},
 };
 use pleochroma_net::{
     client,
     library::{DesignSummary, LibraryRequest, LibraryResponse, RangeFilterWire, SortOrderWire},
-    messages,
 };
 use pleochroma_vault::model::facets::parse_facets_count;
 use std::{
@@ -52,10 +52,6 @@ use std::{
 /// How long one library request waits for its answer. A design list or one design file can take
 /// a while on a slow network, but a computer that says nothing for this long is gone.
 const LIBRARY_ANSWER_WAIT: Duration = Duration::from_secs(60);
-
-/// The largest reply frame the phone reads from the library: 64 MiB, far above one search page
-/// or one design file (the phone itself opens nothing over 16 MiB).
-const MAX_LIBRARY_REPLY: u32 = 64 * 1024 * 1024;
 
 /// The sentence for a sync on a metered network the user has not allowed. Also what
 /// `SyncOutcome::summary` shows for it, word for word.
@@ -441,8 +437,8 @@ fn exchange<S: Read + Write + AnswerDeadline>(
         .flush()
         .map_err(|error| ExchangeError::Lost(error.to_string()))?;
     stream.restart_deadline(LIBRARY_ANSWER_WAIT);
-    let reply: LibraryResponse = messages::read_message_bounded(stream, MAX_LIBRARY_REPLY)
-        .map_err(|error| ExchangeError::from(net_error(&error)))?;
+    let reply = client::recv_library_response(stream)
+        .map_err(|error| ExchangeError::from(client_error(&error)))?;
     match reply {
         LibraryResponse::Error(error) => Err(ExchangeError::Worker(refusal_message(&error))),
         other => Ok(other),
@@ -536,6 +532,17 @@ impl<'a> PhoneLibrarySession<'a> {
 
 impl LibraryTransport for PhoneLibrarySession<'_> {
     type Error = RemoteLibraryError;
+
+    fn failure(error: &RemoteLibraryError) -> Failure {
+        match error {
+            RemoteLibraryError::Unreachable(_)
+            | RemoteLibraryError::NoLibrary
+            | RemoteLibraryError::Refused(_)
+            | RemoteLibraryError::Cancelled => Failure::Unreachable,
+            RemoteLibraryError::Interrupted(_) => Failure::Dropped,
+            RemoteLibraryError::Failed(_) => Failure::Request,
+        }
+    }
 
     fn request(&self, request: &LibraryRequest) -> Result<LibraryResponse, RemoteLibraryError> {
         let result = self.request_held(request);

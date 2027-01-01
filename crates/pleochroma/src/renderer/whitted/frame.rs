@@ -3,15 +3,15 @@
 use glam::Vec3;
 
 use crate::{
-    geometry::tool::ToolPrimitive,
+    geometry::tool::{PreparedTools, ToolPrimitive},
     optics::raytracer::{HitRecord, Ray, add_finite_sample, color::apply_von_kries_white_balance},
-    renderer::frame_scene::FrameScene,
+    renderer::frame_scene::{FrameScene, SampleRange},
     simd::PlanesSoA32,
 };
 
 use super::{
     WhittedPrep, aa_offset,
-    chain::{first_hit, trace_chain_shared_primary},
+    chain::{ChainStart, first_hit, trace_chain_shared_primary},
 };
 
 /// First geometric hit for picking/guide buffers, reusing the scene's plane arena.
@@ -19,7 +19,7 @@ use super::{
 #[must_use]
 pub fn whitted_primary_hit(
     scene: &FrameScene<'_>,
-    tools: &[ToolPrimitive],
+    tools: &PreparedTools,
     plane_soa: &PlanesSoA32,
     ray: Ray,
 ) -> Option<HitRecord> {
@@ -42,13 +42,17 @@ pub fn whitted_primary_hit(
 #[must_use]
 pub fn whitted_tap_xyz(
     scene: &FrameScene<'_>,
-    tools: &[ToolPrimitive],
+    tools: &PreparedTools,
     plane_soa: &PlanesSoA32,
     prep: &WhittedPrep<'_>,
     pixel: u32,
     tap: u32,
     primary_hit_out: Option<&mut Option<HitRecord>>,
 ) -> Vec3 {
+    debug_assert!(
+        prep.is_for(&scene.environment),
+        "the preparation belongs to another sky axis"
+    );
     if scene.width == 0
         || scene.height == 0
         || u64::from(pixel) >= u64::from(scene.width) * u64::from(scene.height)
@@ -86,9 +90,11 @@ pub fn whitted_tap_xyz(
                 tools,
                 plane_soa,
                 prep,
-                ray,
-                chain.n,
-                observer,
+                ChainStart {
+                    camera_ray: ray,
+                    n: chain.n,
+                    observer,
+                },
                 primary_hit_out.take(),
                 primary,
             );
@@ -103,16 +109,35 @@ pub fn whitted_tap_xyz(
     xyz.max(Vec3::ZERO)
 }
 
+/// Where the pixel sums of one partition go.
+///
+/// The partition asks for its buffer once, at its full length, before the first pixel; a test
+/// sink records that request and each visit.
+pub(super) trait PartitionSink {
+    /// An empty buffer with room for `pixels` sums.
+    fn reserved(pixels: usize) -> Self;
+    /// Appends the sum of `pixel`, the next pixel of the partition.
+    fn add(&mut self, pixel: u32, sum: Vec3);
+}
+
+impl PartitionSink for Vec<Vec3> {
+    fn reserved(pixels: usize) -> Self {
+        Self::with_capacity(pixels)
+    }
+
+    fn add(&mut self, _pixel: u32, sum: Vec3) {
+        self.push(sum);
+    }
+}
+
 /// Sum absolute taps `[sample_offset, sample_offset+spp)` for ascending pixels
 /// `first_pixel + k*stride`.
 ///
 /// Disjoint partitions reconstruct the same per-pixel sums bit for bit,
 /// independent of thread/worker count. As in the path tracer, a non-finite
 /// sample is discarded while still counting towards the target.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "scene, prepared state and the pixel/tap partition stay flat, as in the path tracer's twin"
-)]
+///
+/// `samples` is the range of absolute taps (`offset` the first tap, `count` how many).
 #[must_use]
 pub fn whitted_pixels_interleaved_geom(
     scene: &FrameScene<'_>,
@@ -121,14 +146,61 @@ pub fn whitted_pixels_interleaved_geom(
     prep: &WhittedPrep<'_>,
     first_pixel: u32,
     stride: u32,
-    sample_offset: u32,
-    spp: u32,
+    samples: SampleRange,
 ) -> Vec<Vec3> {
+    whitted_pixels_interleaved_prepared(
+        scene,
+        &PreparedTools::new(tools),
+        plane_soa,
+        prep,
+        first_pixel,
+        stride,
+        samples,
+    )
+}
+
+/// [`whitted_pixels_interleaved_geom`] with the tools prepared by the caller, once for all
+/// partitions of a picture.
+#[must_use]
+pub fn whitted_pixels_interleaved_prepared(
+    scene: &FrameScene<'_>,
+    tools: &PreparedTools,
+    plane_soa: &PlanesSoA32,
+    prep: &WhittedPrep<'_>,
+    first_pixel: u32,
+    stride: u32,
+    samples: SampleRange,
+) -> Vec<Vec3> {
+    debug_assert!(
+        prep.is_for(&scene.environment),
+        "the preparation belongs to another sky axis"
+    );
+    partition_sums(scene, tools, plane_soa, prep, first_pixel, stride, samples)
+}
+
+/// [`whitted_pixels_interleaved_geom`] into any [`PartitionSink`].
+pub(super) fn partition_sums<S: PartitionSink>(
+    scene: &FrameScene<'_>,
+    tools: &PreparedTools,
+    plane_soa: &PlanesSoA32,
+    prep: &WhittedPrep<'_>,
+    first_pixel: u32,
+    stride: u32,
+    samples: SampleRange,
+) -> S {
+    let SampleRange {
+        offset: sample_offset,
+        count: spp,
+    } = samples;
     let pixels = u64::from(scene.width) * u64::from(scene.height);
     if stride == 0 || pixels == 0 {
-        return Vec::new();
+        return S::reserved(0);
     }
-    let mut out = Vec::new();
+    // The partition length is known: `first_pixel, first_pixel + stride, ...` below `pixels`.
+    let owned = pixels
+        .saturating_sub(u64::from(first_pixel))
+        .div_ceil(u64::from(stride));
+    let mut out = S::reserved(usize::try_from(owned).unwrap_or(0));
     let mut pixel = u64::from(first_pixel);
     while pixel < pixels
         && let Ok(index) = u32::try_from(pixel)
@@ -148,7 +220,7 @@ pub fn whitted_pixels_interleaved_geom(
                 ),
             );
         }
-        out.push(sum);
+        out.add(index, sum);
         pixel += u64::from(stride);
     }
     out

@@ -9,46 +9,49 @@ use super::{
     guard::ShapeGuard,
     look::{LookBaseline, LookGuard},
     objective::{
-        ObjectiveComponents, ObjectiveFidelity, ObjectiveWeights,
-        evaluate_objective_finished_under, evaluate_objective_with_tone_finished_under_cancellable,
-        evaluate_objective_with_tone_finished_under_threaded,
+        ObjectiveComponents, ObjectiveFidelity, ObjectiveWeights, evaluate_objective_finished,
+        evaluate_objective_with_observed_tone_finished_threaded,
+        evaluate_objective_with_tone_finished_cancellable,
     },
     options::{OptimizeOptions, PatternTerm, ShapeTarget},
     space::SearchSpace,
 };
 use crate::{
-    design::Design,
+    design::{AlignedMasts, Design},
     manufacturability::{
-        DEFAULT_MIN_FACET_AREA_FRACTION_OF_W2, check_manufacturability_flat_with_geometry,
+        DEFAULT_MIN_FACET_AREA_FRACTION_OF_W2, check_manufacturability_flat_with_schedule,
     },
     meet_preservation::telemetry::PhaseSlot,
 };
 use glam::DVec3;
 use pleochroma::{
-    color::metrics::{FaceUpTone, FinishedStone},
+    color::metrics::{FaceUpTone, FinishedStone, WorkerSpawnError},
     geometry::{
-        meet_solver::{MeetConstraint, SolvedTier},
+        meet_solver::SolvedTier,
         stone_metrics::{
             SolidMesh, SolidMetrics, SolidStatus, StoneProportions, build_solid_mesh,
             build_solid_mesh_and_measure, measure_solid,
         },
     },
+    observation::Observation,
     optics::{materials::GemMaterial, raytracer::LightingPreset},
 };
+use pleochroma_formats::asc::AscSchedule;
 use std::borrow::Cow;
 
 pub(super) use super::{pattern_term::pattern_penalty, scored_stone::ScoredStone};
-#[path = "candidate_warnings.rs"]
+
 mod warnings;
+use warnings::quick_measure_within_tone;
 pub(super) use warnings::{BaselineWarningCounts, manufacturability_regressed};
 
 /// A candidate's yield loss, `0.0` to `100.0` (LOWER is better).
 ///
 /// It is `100.0` minus [`crate::yield_metrics::volumetric_yield`]'s percentage, and `0.0`
 /// when no solid was measured or the preform does not measure. A measured finished solid
-/// whose volume is not positive and finite gives NaN, which every scoring path refuses (a
-/// non-finite score is a rejection). A candidate that does not close is rejected before
-/// this runs.
+/// whose volume is not positive and finite gives NaN, whether or not the preform measures,
+/// and every scoring path refuses it (a non-finite score is a rejection). A candidate that
+/// does not close is rejected before this runs.
 ///
 /// Takes the finished solid already measured (`measure_solid` of the finished planes), so a
 /// caller that also needs the stone's shape figures measures once.
@@ -66,20 +69,18 @@ pub(super) fn preform_volume(design: &Design) -> Option<f64> {
 }
 
 /// [`yield_loss_pct`] with the preform's volume ([`preform_volume`]) already measured.
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "a yield loss percentage lies in 0..=100; f32 is the report precision"
-)]
 pub(super) fn yield_loss_pct_with_preform(
     preform_volume: Option<f64>,
     finished: Option<&SolidMetrics>,
 ) -> f32 {
     let yield_fraction = match (finished, preform_volume) {
-        (Some(f), Some(_)) if !(f.volume.is_finite() && f.volume > 0.0) => return f32::NAN,
+        (Some(f), _) if !(f.volume.is_finite() && f.volume > 0.0) => return f32::NAN,
         (Some(f), Some(p)) => crate::yield_metrics::volumetric_yield(f.volume, p),
         _ => None,
     };
-    yield_fraction.map_or(0.0, |y| 100.0_f64.mul_add(-y, 100.0) as f32)
+    yield_fraction.map_or(0.0, |y| {
+        pleochroma::cast::f64_to_f32(100.0_f64.mul_add(-y, 100.0))
+    })
 }
 
 /// A stone's table percent and crown-height-to-pavilion-depth ratio, the two figures a
@@ -142,8 +143,9 @@ pub struct FinishedScore {
     pub score: f32,
     /// The stone's yield loss, `0.0` to `100.0`, lower is better.
     pub yield_loss_pct: f32,
-    /// The face-up tone at the table-up pose: always `Some` at
-    /// [`ObjectiveFidelity::Full`], at `Fast` only when the weights carry a tone term.
+    /// The face-up tone at the table-up pose: measured at [`ObjectiveFidelity::Full`], at `Fast`
+    /// only when the weights carry a tone term. `None` also where the tone could not be taken
+    /// (an unavailable observation); it is then never a black swatch.
     pub tone: Option<FaceUpTone>,
 }
 
@@ -152,74 +154,101 @@ pub struct FinishedScore {
 ///
 /// The tone is measured when `fidelity` is `Full` (always reported) or the weights carry a
 /// tone term; without either it costs nothing and the components are exactly
-/// [`evaluate_objective_finished_under`]'s.
+/// [`evaluate_objective_finished`]'s. The components are rated under the standard;
+/// `tone_lighting` lights the tone alone.
 pub(super) fn measure_with_tone(
     stone: FinishedStone<'_>,
     material: &GemMaterial,
     weights: &ObjectiveWeights,
     fidelity: ObjectiveFidelity,
-    lighting: LightingPreset,
+    tone_lighting: LightingPreset,
 ) -> (ObjectiveComponents, Option<FaceUpTone>, f32) {
     let weighted = weights.tone_weight > 0.0;
     if weighted || fidelity == ObjectiveFidelity::Full {
-        let (components, tone) = evaluate_objective_with_tone_finished_under_threaded(
-            stone, material, fidelity, lighting, None,
+        let (components, tone) = evaluate_objective_with_observed_tone_finished_threaded(
+            stone,
+            material,
+            fidelity,
+            tone_lighting,
+            None,
         );
-        let loss = if weighted {
-            weights.tone_goal.loss_pct(&tone)
-        } else {
-            0.0
-        };
-        (components, Some(tone), loss)
+        let (tone, loss) = tone_and_loss(weights, tone);
+        (components, tone, loss)
     } else {
         (
-            evaluate_objective_finished_under(stone, material, fidelity, lighting),
+            evaluate_objective_finished(stone, material, fidelity),
             None,
             0.0,
         )
     }
 }
 
+/// The tone to report and its loss under `weights`' goal. An unavailable tone is reported as
+/// `None` and, when the weights carry a tone term, scores the worst loss (100), so a stone whose
+/// tone could not be taken never beats one whose tone was measured.
+pub(super) fn tone_and_loss(
+    weights: &ObjectiveWeights,
+    tone: Observation<FaceUpTone>,
+) -> (Option<FaceUpTone>, f32) {
+    let weighted = weights.tone_weight > 0.0;
+    tone.value
+        .map_or((None, if weighted { 100.0 } else { 0.0 }), |tone| {
+            let loss = if weighted {
+                weights.tone_goal.loss_pct(&tone)
+            } else {
+                0.0
+            };
+            (Some(tone), loss)
+        })
+}
+
 /// [`measure_with_tone`] that stops when `cancel` is set.
 ///
-/// It returns `None` when the `Full` sweep was cut short, and its partial work is dropped.
+/// It returns `Ok(None)` when the `Full` sweep was cut short, and its partial work is dropped.
 /// With no flag it is [`measure_with_tone`] bit for bit. `Fast` is one pose and never stops.
+///
+/// # Errors
+///
+/// [`WorkerSpawnError`] when a pose worker thread could not be started: no pose ran.
 pub(super) fn measure_with_tone_cancellable(
     stone: FinishedStone<'_>,
     material: &GemMaterial,
     weights: &ObjectiveWeights,
     fidelity: ObjectiveFidelity,
-    lighting: LightingPreset,
+    tone_lighting: LightingPreset,
     cancel: Option<&std::sync::atomic::AtomicBool>,
-) -> Option<(ObjectiveComponents, Option<FaceUpTone>, f32)> {
+) -> Result<Option<(ObjectiveComponents, Option<FaceUpTone>, f32)>, WorkerSpawnError> {
     // Without a flag nothing can stop the sweep: the plain, ungated path.
     let Some(flag) = cancel else {
-        return Some(measure_with_tone(
-            stone, material, weights, fidelity, lighting,
-        ));
+        return Ok(Some(measure_with_tone(
+            stone,
+            material,
+            weights,
+            fidelity,
+            tone_lighting,
+        )));
     };
     let weighted = weights.tone_weight > 0.0;
     if weighted || fidelity == ObjectiveFidelity::Full {
-        let (components, tone) = evaluate_objective_with_tone_finished_under_cancellable(
+        let Some((components, tone)) = evaluate_objective_with_tone_finished_cancellable(
             stone,
             material,
             fidelity,
-            lighting,
+            tone_lighting,
             None,
             &|| flag.load(std::sync::atomic::Ordering::Relaxed),
-        )?;
-        let loss = if weighted {
-            weights.tone_goal.loss_pct(&tone)
-        } else {
-            0.0
+        )?
+        else {
+            return Ok(None);
         };
-        Some((components, Some(tone), loss))
+        let (tone, loss) = tone_and_loss(weights, tone);
+        Ok(Some((components, tone, loss)))
     } else {
-        Some((
-            evaluate_objective_finished_under(stone, material, fidelity, lighting),
+        Ok(Some((
+            evaluate_objective_finished(stone, material, fidelity),
             None,
             0.0,
-        ))
+        )))
     }
 }
 
@@ -233,7 +262,7 @@ pub struct ScoringSetup<'a> {
     /// How thorough the optical measurement is ([`ObjectiveFidelity::Full`] for the end
     /// points the optimizer reports).
     pub fidelity: ObjectiveFidelity,
-    /// The lighting the stone is measured under.
+    /// The lighting the run toned under. The rating is always under the standard.
     pub lighting: LightingPreset,
 }
 
@@ -283,10 +312,8 @@ pub fn score_finished_design(
 
 /// Every tier index this optimizer may move under the default [`OptimizeOptions`].
 ///
-/// A free tier is not a [`MeetConstraint::ScaleReference`] (see the module doc
-/// comment's "Which tiers are free" section), not horizontal and not vertical.
-/// [`free_tier_indices_with`] is the same question for a request that also varies
-/// anchored tiers.
+/// By default only independent meet-derived angles are free. See
+/// [`free_tier_indices_with`] for requests that also vary anchored tiers.
 ///
 /// **Horizontal tiers** (the table at `+0.0`, the culet at `-0.0`) are never free: a
 /// horizontal facet has no angle to optimize, and a step off zero would move the
@@ -304,30 +331,18 @@ pub fn free_tier_indices(design: &Design) -> Vec<usize> {
 
 /// [`free_tier_indices`] for a request that may also vary anchored tiers.
 ///
-/// With [`OptimizeOptions::vary_anchored`] on, a `ScaleReference` tier that has a hinge
-/// in [`OptimizeOptions::anchor_hinges`] (and no tier target) is free too. The angle
-/// rule is the same for every tier: horizontal and vertical tiers never move.
+/// With [`OptimizeOptions::vary_anchored`] on, a pinned mast needs a finite hinge.
+/// A tier with a target can turn by angle alone. The solver resolves its depth
+/// from the target and leaves its stored mast untouched. [`OptimizeOptions::may_vary`]
+/// also checks the selection, safe angles and fixed bounds.
 ///
 /// A tier whose angle follows a relation ([`Design::is_tier_driven`]) is never free,
 /// whatever its constraint: its angle is the result of other tiers' angles, so the search
 /// moves the tiers it reads and the relation moves it.
 #[must_use]
 pub fn free_tier_indices_with(design: &Design, options: &OptimizeOptions) -> Vec<usize> {
-    design
-        .tiers
-        .iter()
-        .enumerate()
-        .filter(|(index, tier)| {
-            angle_is_variable(tier.angle_deg)
-                && options
-                    .only_tiers
-                    .as_ref()
-                    .is_none_or(|selected| selected.contains(index))
-                && !design.is_tier_driven(*index)
-                && (!matches!(tier.constraint, MeetConstraint::ScaleReference(_))
-                    || options.anchored_hinge(design, *index).is_some())
-        })
-        .map(|(i, _)| i)
+    (0..design.tiers.len())
+        .filter(|&index| options.may_vary(design, index))
         .collect()
 }
 
@@ -384,55 +399,71 @@ pub(super) enum CandidateOutcome {
 /// Scores `design` at [`ObjectiveFidelity::Fast`] if it passes every gate.
 ///
 /// It solves `design`, checks closure, the shape guard and manufacturability against
-/// `baseline_warnings`, and scores under `lighting`. Tests use this form; the search goes
-/// through [`evaluate_in_context`].
+/// `baseline_warnings`, scores under the standard and tones under `lighting`. Tests use this
+/// form; the search goes through [`evaluate_in_context`].
 ///
 /// The plane list, mesh and solid measurement are built once and shared by the guard, the
 /// manufacturability gate, the score and the shape penalty. `preform_volume` is
 /// [`preform_volume`] of `design`, measured once per run by the caller.
-// `cfg(doc)` builds run no clippy, where an unfulfilled `expect` cannot be reported; the
-// lint fires (and the expectation is met) in the `test` build clippy checks.
-#[cfg_attr(
-    test,
-    expect(
-        clippy::too_many_arguments,
-        reason = "every input is a fixed search setting or the candidate; bundling them is SearchContext, which the tests deliberately bypass"
-    )
-)]
 #[cfg(any(test, doc))]
-pub(super) fn evaluate_candidate(
-    design: &Design,
-    material: &GemMaterial,
-    weights: &ObjectiveWeights,
-    baseline_warnings: &BaselineWarningCounts,
-    lighting: LightingPreset,
-    guard: Option<&ShapeGuard>,
-    shape_target: Option<ShapeTarget>,
-    preform_volume: Option<f64>,
-) -> CandidateOutcome {
-    evaluate_candidate_controlled(
-        Cow::Borrowed(design),
-        material,
-        weights,
-        baseline_warnings,
-        lighting,
-        guard,
-        None,
-        shape_target,
-        None,
-        preform_volume,
-        None,
-        None,
-        None,
-    )
+pub(super) fn evaluate_candidate(design: &Design, scoring: &Scoring<'_>) -> CandidateOutcome {
+    evaluate_candidate_controlled(Cow::Borrowed(design), None, scoring)
+}
+
+/// The fixed settings of one candidate evaluation: what the search takes from its
+/// [`SearchContext`] and the tests set by hand.
+pub(super) struct Scoring<'a> {
+    pub(super) material: &'a GemMaterial,
+    pub(super) weights: &'a ObjectiveWeights,
+    pub(super) baseline_warnings: &'a BaselineWarningCounts,
+    pub(super) lighting: LightingPreset,
+    pub(super) guard: Option<&'a ShapeGuard>,
+    pub(super) look: Option<LookGate<'a>>,
+    pub(super) shape_target: Option<ShapeTarget>,
+    pub(super) pattern_term: Option<PatternTerm>,
+    pub(super) preform_volume: Option<f64>,
+    pub(super) cancel: Option<&'a std::sync::atomic::AtomicBool>,
+    pub(super) telemetry: Option<&'a crate::meet_preservation::telemetry::Telemetry>,
+}
+
+#[cfg(any(test, doc))]
+impl<'a> Scoring<'a> {
+    /// The settings a test gives [`evaluate_candidate`]: no look gate, pattern term,
+    /// cancellation or telemetry.
+    pub(super) const fn for_test(
+        material: &'a GemMaterial,
+        weights: &'a ObjectiveWeights,
+        baseline_warnings: &'a BaselineWarningCounts,
+        lighting: LightingPreset,
+        guard: Option<&'a ShapeGuard>,
+        shape_target: Option<ShapeTarget>,
+        preform_volume: Option<f64>,
+    ) -> Self {
+        Self {
+            material,
+            weights,
+            baseline_warnings,
+            lighting,
+            guard,
+            look: None,
+            shape_target,
+            pattern_term: None,
+            preform_volume,
+            cancel: None,
+            telemetry: None,
+        }
+    }
 }
 
 /// The planes, closed mesh and metrics of one arrangement walk of a design, as the gate
-/// that certified it measured them.
+/// that certified it measured them, with the geometry schedule the planes were built from.
 pub(super) struct CertifiedMesh {
     pub(super) planes: Vec<(DVec3, f64)>,
     pub(super) mesh: SolidMesh,
     pub(super) metrics: SolidMetrics,
+    /// The schedule the gate's planes were built from: the flat checks read it instead of
+    /// building the same schedule again.
+    pub(super) schedule: AscSchedule,
 }
 
 /// What certified a candidate: its solve and, when the gate handed it over, the arrangement
@@ -451,25 +482,27 @@ pub(super) struct Certified {
 ///
 /// An accepted candidate carries the design: an owned `design` moves into the outcome, a
 /// borrowed one is cloned there.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the two callers pass the search's fixed settings plus the pre-solve, cancel, telemetry and the look gate; bundling them is SearchContext, which `evaluate_candidate` deliberately bypasses"
-)]
+///
+/// A certified candidate whose gate handed over its geometry is arranged by the gate alone: this
+/// function makes one arrangement walk fewer than for the same design without it.
 pub(super) fn evaluate_candidate_controlled(
     design: Cow<'_, Design>,
-    material: &GemMaterial,
-    weights: &ObjectiveWeights,
-    baseline_warnings: &BaselineWarningCounts,
-    lighting: LightingPreset,
-    guard: Option<&ShapeGuard>,
-    look: Option<LookGate<'_>>,
-    shape_target: Option<ShapeTarget>,
-    pattern_term: Option<PatternTerm>,
-    preform_volume: Option<f64>,
     presolved: Option<Certified>,
-    cancel: Option<&std::sync::atomic::AtomicBool>,
-    telemetry: Option<&crate::meet_preservation::telemetry::Telemetry>,
+    scoring: &Scoring<'_>,
 ) -> CandidateOutcome {
+    let Scoring {
+        material,
+        weights,
+        baseline_warnings,
+        lighting: _,
+        guard,
+        look,
+        shape_target,
+        pattern_term,
+        preform_volume,
+        cancel,
+        telemetry,
+    } = *scoring;
     let solve_timer = telemetry.map(|t| t.phase_slot(PhaseSlot::Solve));
     let (solved, certified_mesh) = if let Some(certified) = presolved {
         (certified.solved, certified.geometry)
@@ -483,15 +516,14 @@ pub(super) fn evaluate_candidate_controlled(
         (solved, None)
     };
     drop(solve_timer);
-    let (planes, mesh, metrics) = if let Some(certified) = certified_mesh {
-        (certified.planes, certified.mesh, Some(certified.metrics))
-    } else {
-        let planes = design.planes_from_solved(&solved);
-        // One arrangement for the mesh and the measures.
-        let (SolidStatus::Closed(mesh), metrics) = build_solid_mesh_and_measure(&planes) else {
-            return CandidateOutcome::Rejected;
-        };
-        (planes, mesh, metrics)
+    let Some(EvaluatedGeometry {
+        planes,
+        mesh,
+        metrics,
+        schedule,
+    }) = evaluated_geometry(&design, &solved, certified_mesh)
+    else {
+        return CandidateOutcome::Rejected;
     };
     if let Some(guard) = guard
         && !guard.admits(&design, &solved, &planes, &mesh, metrics.as_ref())
@@ -508,9 +540,10 @@ pub(super) fn evaluate_candidate_controlled(
     // The flat checks only: the concave tool checks are outside the gate (see
     // `candidate_warnings`), and every candidate is a new stone, so they would never hit the
     // check cache.
-    let warnings = check_manufacturability_flat_with_geometry(
+    let warnings = check_manufacturability_flat_with_schedule(
         &design,
         &solved,
+        &schedule,
         Some(&mesh),
         metrics.as_ref(),
         DEFAULT_MIN_FACET_AREA_FRACTION_OF_W2,
@@ -528,14 +561,11 @@ pub(super) fn evaluate_candidate_controlled(
         return CandidateOutcome::Rejected;
     }
     let _optics = telemetry.map(|t| t.phase_slot(PhaseSlot::FastOptics));
-    let (components, _, tone_loss) = measure_with_tone(
-        stone.finished(),
-        material,
-        weights,
-        ObjectiveFidelity::Fast,
-        lighting,
-    );
-    let mut score = weights.score_with_tone(
+    let Some((components, tone_loss)) = quick_measure_within_tone(stone.finished(), scoring) else {
+        return CandidateOutcome::Rejected;
+    };
+    let mut score = weights.loss_beside_pattern(
+        pattern_term.is_some(),
         &components,
         yield_loss_pct_with_preform(preform_volume, yield_metrics.as_ref()),
         tone_loss,
@@ -545,8 +575,7 @@ pub(super) fn evaluate_candidate_controlled(
     }
     if pattern_term.is_some() {
         // A stopped trace is a cancelled search: the candidate is not scored.
-        let Some(penalty) =
-            pattern_penalty(pattern_term, stone.finished(), material, lighting, cancel)
+        let Some(penalty) = pattern_penalty(pattern_term, stone.finished(), material, cancel)
         else {
             return CandidateOutcome::Rejected;
         };
@@ -561,9 +590,55 @@ pub(super) fn evaluate_candidate_controlled(
     }
 }
 
+/// The arrangement one candidate evaluation reads: the planes, the closed mesh and metrics,
+/// and the geometry schedule the planes were built from.
+struct EvaluatedGeometry {
+    planes: Vec<(DVec3, f64)>,
+    mesh: SolidMesh,
+    metrics: Option<SolidMetrics>,
+    schedule: AscSchedule,
+}
+
+/// [`EvaluatedGeometry`] of one candidate evaluation: the gate's arrangement when it handed one
+/// over with the solve, else built here from `solved` with one schedule for both the planes
+/// and the flat checks' facet boundaries. `None` when `solved` does not fit `design` or
+/// the planes do not close.
+fn evaluated_geometry(
+    design: &Design,
+    solved: &[SolvedTier],
+    certified: Option<CertifiedMesh>,
+) -> Option<EvaluatedGeometry> {
+    if let Some(certified) = certified {
+        return Some(EvaluatedGeometry {
+            planes: certified.planes,
+            mesh: certified.mesh,
+            metrics: Some(certified.metrics),
+            schedule: certified.schedule,
+        });
+    }
+    let masts = AlignedMasts::new(design, solved)?;
+    let schedule = design.geometry_schedule_from_solved(masts.as_slice());
+    let planes = design.planes_from_schedule(&schedule);
+    // One arrangement for the mesh and the measures.
+    let (SolidStatus::Closed(mesh), metrics) = build_solid_mesh_and_measure(&planes) else {
+        return None;
+    };
+    Some(EvaluatedGeometry {
+        planes,
+        mesh,
+        metrics,
+        schedule,
+    })
+}
+
+#[cfg(test)]
+pub(super) mod context_evaluations;
+
 /// [`evaluate_candidate_controlled`] with every fixed input taken from `ctx`. With a
 /// feasible space the design is first projected, and the projection's solve is reused.
 pub(super) fn evaluate_in_context(design: &Design, ctx: &SearchContext) -> CandidateOutcome {
+    #[cfg(test)]
+    context_evaluations::bump();
     let (design, presolved) = if let Some(feasible) = &ctx.space.feasible {
         // The projection's accepting `assess` already solved and arranged this exact design:
         // take its tiers, planes and mesh instead of building them again. The projected
@@ -577,24 +652,24 @@ pub(super) fn evaluate_in_context(design: &Design, ctx: &SearchContext) -> Candi
     } else {
         (Cow::Borrowed(design), None)
     };
-    evaluate_candidate_controlled(
-        design,
-        ctx.material,
-        ctx.weights,
-        ctx.baseline_warnings,
-        ctx.lighting,
-        ctx.guard,
-        ctx.look_gate,
-        ctx.shape_target,
-        ctx.pattern_term,
-        ctx.preform_volume,
-        presolved,
-        ctx.cancel,
-        ctx.space
+    let scoring = Scoring {
+        material: ctx.material,
+        weights: ctx.weights,
+        baseline_warnings: ctx.baseline_warnings,
+        lighting: ctx.lighting,
+        guard: ctx.guard,
+        look: ctx.look_gate,
+        shape_target: ctx.shape_target,
+        pattern_term: ctx.pattern_term,
+        preform_volume: ctx.preform_volume,
+        cancel: ctx.cancel,
+        telemetry: ctx
+            .space
             .feasible
             .as_ref()
             .map(|f| f.baseline.telemetry.as_ref()),
-    )
+    };
+    evaluate_candidate_controlled(design, presolved, &scoring)
 }
 
 /// Builds a candidate [`Design`] from `base` with every tier index in `free` set to
@@ -657,7 +732,7 @@ pub(super) struct SearchContext<'a> {
     pub(super) material: &'a GemMaterial,
     pub(super) weights: &'a ObjectiveWeights,
     pub(super) baseline_warnings: &'a BaselineWarningCounts,
-    /// The lighting preset every candidate is scored under.
+    /// The lighting the run toned under. Every candidate is scored under the standard.
     pub(super) lighting: LightingPreset,
     /// The angle bounds and hinges of this run.
     pub(super) space: &'a SearchSpace,
@@ -692,5 +767,9 @@ pub(super) use pair::{SurvivorEvaluation, evaluate_candidate_pair};
 pub(super) use pair::{evaluate_survivors, select_candidate_directions};
 
 #[cfg(test)]
-#[path = "candidate_solve_tests.rs"]
+mod scoring_tests;
+#[cfg(test)]
 mod solve_tests;
+
+#[cfg(test)]
+mod gate_tests;

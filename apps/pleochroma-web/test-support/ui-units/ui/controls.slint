@@ -1,0 +1,81 @@
+// The small hand-drawn controls of the browser app, one of each kind.
+import { ToolButton } from "../../../ui/editor/tier_table_style.slint";
+import { SolidPill } from "../../../ui/components/solid_pill.slint";
+import { SectionHeader } from "../../../ui/components/section_header.slint";
+import { Pills } from "../../../ui/components/render_settings_panel.slint";
+import { HistoryRowView } from "../../../ui/editor/inspector_history.slint";
+import { Toast } from "../../../ui/components/toast.slint";
+
+export component WebControlsUnit inherits Window {
+    width: 600px;
+    height: 400px;
+    default-font-family: "FixedTestFont";
+    out property <int> solves;
+    out property <int> locked-presses;
+    out property <int> fronts;
+    out property <int> folds;
+    out property <int> fines;
+    out property <int> steps;
+    out property <int> dismisses;
+    in-out property <bool> toast: true;
+
+    ToolButton {
+        x: 10px;
+        y: 10px;
+        width: 80px;
+        text: "Solve";
+        clicked => { root.solves += 1; }
+    }
+    ToolButton {
+        x: 110px;
+        y: 10px;
+        width: 80px;
+        text: "Locked";
+        locked: true;
+        clicked => { root.locked-presses += 1; }
+    }
+    SolidPill {
+        x: 10px;
+        y: 50px;
+        text: "Front";
+        clicked => { root.fronts += 1; }
+    }
+    SectionHeader {
+        x: 10px;
+        y: 90px;
+        width: 200px;
+        title: "MATERIAL";
+        toggled => { root.folds += 1; }
+    }
+    Pills {
+        x: 10px;
+        y: 130px;
+        width: 200px;
+        height: 24px;
+        labels: ["Draft", "Fine"];
+        values: [0, 1];
+        chosen(value) => {
+            if value == 1 {
+                root.fines += 1;
+            }
+        }
+    }
+    HistoryRowView {
+        x: 10px;
+        y: 170px;
+        width: 300px;
+        step-number: 3;
+        step-text: "Angle 41";
+        usable: true;
+        chosen => { root.steps += 1; }
+    }
+    if root.toast: Toast {
+        x: 10px;
+        y: 220px;
+        text: "Saved.";
+        dismiss => {
+            root.dismisses += 1;
+            root.toast = false;
+        }
+    }
+}

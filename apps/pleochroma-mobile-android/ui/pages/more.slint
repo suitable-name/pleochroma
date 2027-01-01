@@ -89,7 +89,7 @@ component MoreMenu inherits Rectangle {
                 ListRow {
                     icon: Icons.licenses;
                     title: "Export .asc";
-                    supporting: "Save the cutting schedule as a GemCAD .asc file";
+                    supporting: "Save the cutting instructions as a GemCAD .asc file";
                     enabled: DocumentModel.has-design;
                     clicked => {
                         DocumentModel.export-asc();
@@ -99,7 +99,7 @@ component MoreMenu inherits Rectangle {
                 ListRow {
                     icon: Icons.share;
                     title: "Share .asc";
-                    supporting: "Send the cutting schedule to another app";
+                    supporting: "Send the cutting instructions to another app";
                     enabled: DocumentModel.has-design;
                     clicked => {
                         DocumentModel.share-asc();
@@ -205,7 +205,7 @@ component MoreMenu inherits Rectangle {
                 if Developer.unlocked: ListRow {
                     icon: Icons.developer;
                     title: "Developer";
-                    supporting: Developer.probe-running ? "GPU probe running…" : "Tracer log, logs and GPU probe · this session only";
+                    supporting: Developer.probe-running ? "GPU probe running..." : "Tracer log, logs and GPU probe · this session only";
                     clicked => {
                         Shell.developer-return = 0;
                         Shell.more-page = 6;

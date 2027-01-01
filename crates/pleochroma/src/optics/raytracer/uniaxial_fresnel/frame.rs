@@ -12,17 +12,17 @@ use glam::Vec3;
 /// own `n_o`/`n_e` solve.
 #[derive(Clone, Copy)]
 pub(crate) struct UniaxialFrame {
+    /// The in-plane propagation axis; read by the reference solves and the GPU twin checks.
+    #[cfg(any(test, feature = "gpu-self-test"))]
     pub that: Vec3,
+    /// The interface normal pointing into the medium; read by the same checks.
+    #[cfg(any(test, feature = "gpu-self-test"))]
     pub zhat: Vec3,
+    /// The incidence-plane normal; read by the same checks.
+    #[cfg(any(test, feature = "gpu-self-test"))]
     pub s_axis: Vec3,
-    /// `k_hat x s_axis`, perpendicular to the incident wave normal only. Transmitted and
-    /// reflected modes need their own transverse axis (Snell's law changes their
-    /// direction), so callers use `p_axis_transmitted` from `apply_uniaxial_entry_bounce`.
-    #[expect(
-        dead_code,
-        reason = "kept for API completeness -- see doc comment above"
-    )]
-    pub p_axis: Vec3,
+    /// The incidence cosine; read by the entry solve and the same checks.
+    #[cfg(any(test, feature = "gpu-self-test"))]
     pub cos_i: f32,
     pub sin_i: f32,
     pub alpha: f32,
@@ -31,33 +31,29 @@ pub(crate) struct UniaxialFrame {
 }
 
 impl UniaxialFrame {
-    /// Builds the frame from the `k_hat`, `normal`, `cos_i` and `sin_i` of the bounce.
+    /// Builds the frame from the wave normal, interface normal and incidence cosine.
     /// `normal` faces the incident ray (`(-k_hat).dot(normal) == cos_i`, as in
     /// `compute_bounce_refraction_geometry`). At normal incidence (`sin_i ~ 0`) the
     /// in-plane axes are only defined up to a rotation about `normal`, so a fixed fallback
     /// axis is used there.
     #[must_use]
-    pub(crate) fn build(k_hat: Vec3, normal: Vec3, c_axis: Vec3, cos_i: f32, sin_i: f32) -> Self {
+    pub(crate) fn build(k_hat: Vec3, normal: Vec3, c_axis: Vec3, cos_i: f32) -> Self {
         let zhat = -normal;
-        let that = if sin_i > 1e-5 {
-            ((k_hat + normal * cos_i) / sin_i).normalize_or_zero()
-        } else {
-            // Arbitrary but stable in-plane axis at normal incidence.
-            let fallback = if zhat.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
-            (fallback - zhat * zhat.dot(fallback)).normalize_or_zero()
-        };
-        let s_axis = k_hat.cross(normal).normalize_or_zero();
-        let s_axis = if s_axis.length_squared() > 1e-8 {
-            s_axis
-        } else {
-            zhat.cross(that).normalize_or_zero()
-        };
-        let p_axis = k_hat.cross(s_axis);
+        let s_cross = incidence_cross(k_hat, normal);
+        let sin_i = s_cross.length();
+        let s_axis = incidence_s_axis(normal, s_cross, sin_i);
+        let that = s_axis.cross(zhat).normalize_or_zero();
+        // Only the entry solve and the checks read the incidence cosine back.
+        #[cfg(not(any(test, feature = "gpu-self-test")))]
+        let _ = cos_i;
         Self {
+            #[cfg(any(test, feature = "gpu-self-test"))]
             that,
+            #[cfg(any(test, feature = "gpu-self-test"))]
             zhat,
+            #[cfg(any(test, feature = "gpu-self-test"))]
             s_axis,
-            p_axis,
+            #[cfg(any(test, feature = "gpu-self-test"))]
             cos_i,
             sin_i,
             alpha: c_axis.dot(that),
@@ -65,6 +61,28 @@ impl UniaxialFrame {
             gamma: c_axis.dot(zhat),
         }
     }
+}
+
+/// Cross the small transverse difference with the normal to avoid cancellation
+/// between nearly equal products at normal incidence.
+pub(crate) fn incidence_cross(k_hat: Vec3, normal: Vec3) -> Vec3 {
+    let aligned = if k_hat.dot(normal) > 0.0 {
+        normal
+    } else {
+        -normal
+    };
+    (k_hat - aligned).cross(normal)
+}
+
+/// Unit S axis from the raw incidence cross product, with a deterministic pole basis.
+pub(crate) fn incidence_s_axis(normal: Vec3, s_cross: Vec3, sin_i: f32) -> Vec3 {
+    if sin_i > 0.0 {
+        let that = (s_cross / sin_i).cross(-normal);
+        return (-normal).cross(that).normalize_or_zero();
+    }
+    let zhat = -normal;
+    let fallback = if zhat.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
+    zhat.cross(fallback).normalize_or_zero()
 }
 
 /// Closed-form normal-component (`q`, along `zhat`) roots of the ordinary and
@@ -83,55 +101,66 @@ pub(crate) struct QRoots {
     pub qe_minus: Cplx,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The calls of [`uniaxial_q_roots`] on this thread, one per closed-form boundary solve
+    /// (entry or internal): the count the solve-sharing tests of the ray tracer read.
+    static Q_ROOT_SOLVES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// How many boundary solves ran on this thread so far.
+#[cfg(test)]
+pub(crate) fn boundary_solves() -> u32 {
+    Q_ROOT_SOLVES.with(std::cell::Cell::get)
+}
+
 #[must_use]
-#[expect(
-    clippy::float_cmp,
-    clippy::similar_names,
-    reason = "n_o == n_e is the exact isotropic limit (a stored zero birefringence); qo/qe and n_o2/n_e2 are the established ordinary/extraordinary names"
-)]
 pub(crate) fn uniaxial_q_roots(
     n_o: f32,
     n_e: f32,
     frame: &UniaxialFrame,
     tangential: f32,
 ) -> QRoots {
-    let n_o2 = n_o * n_o;
+    #[cfg(test)]
+    Q_ROOT_SOLVES.with(|solves| solves.set(solves.get() + 1));
+    let ord_index_sq = n_o * n_o;
     let k2 = tangential * tangential;
 
-    let qo2 = Cplx::re(n_o2 - k2);
-    let qo_plus = qo2.sqrt_forward_branch();
-    let qo_minus = Cplx::ZERO.sub(qo_plus);
+    let ord_qz_sq = Cplx::re(ord_index_sq - k2);
+    let ord_plus = ord_qz_sq.sqrt_forward_branch();
+    let ord_minus = Cplx::ZERO.sub(ord_plus);
 
     // Isotropic limit (`n_o == n_e`, e.g. a zero stored birefringence): the extraordinary
-    // roots equal the ordinary ones, so the extraordinary square root is skipped.
-    if n_o == n_e {
+    // roots equal the ordinary ones, so the extraordinary square root is skipped. The
+    // difference is exactly zero only for equal indices.
+    if n_o - n_e == 0.0 {
         return QRoots {
-            qo_plus,
-            qo_minus,
-            qe_plus: qo_plus,
-            qe_minus: qo_minus,
+            qo_plus: ord_plus,
+            qo_minus: ord_minus,
+            qe_plus: ord_plus,
+            qe_minus: ord_minus,
         };
     }
 
-    let n_e2 = n_e * n_e;
-    let deleps = n_e2 - n_o2;
-    let denom = (frame.gamma * frame.gamma).mul_add(deleps, n_o2);
-    let d_val = n_o2
-        * (frame.beta * frame.beta).mul_add(-deleps, n_e2).mul_add(
+    let ext_n2 = n_e * n_e;
+    let deleps = ext_n2 - ord_index_sq;
+    let denom = (frame.gamma * frame.gamma).mul_add(deleps, ord_index_sq);
+    let d_val = ord_index_sq
+        * (frame.beta * frame.beta).mul_add(-deleps, ext_n2).mul_add(
             -k2,
-            n_e2 * (frame.gamma * frame.gamma).mul_add(deleps, n_o2),
+            ext_n2 * (frame.gamma * frame.gamma).mul_add(deleps, ord_index_sq),
         );
     let sqrt_d = Cplx::re(d_val).sqrt_forward_branch();
     let shift = Cplx::re(frame.alpha * frame.gamma * tangential * deleps);
     let denom_c = Cplx::re(denom.max(1e-12));
-    let qe_plus = sqrt_d.sub(shift).div(denom_c);
-    let qe_minus = Cplx::ZERO.sub(sqrt_d).sub(shift).div(denom_c);
+    let ext_plus = sqrt_d.sub(shift).div(denom_c);
+    let ext_minus = Cplx::ZERO.sub(sqrt_d).sub(shift).div(denom_c);
 
     QRoots {
-        qo_plus,
-        qo_minus,
-        qe_plus,
-        qe_minus,
+        qo_plus: ord_plus,
+        qo_minus: ord_minus,
+        qe_plus: ext_plus,
+        qe_minus: ext_minus,
     }
 }
 
@@ -146,7 +175,8 @@ pub(crate) fn uniaxial_q_roots(
 pub(crate) struct FrameMode {
     /// `[E_that, E_s, H_that, H_s]`, the tangential components that continuity matches.
     pub comps: [Cplx; 4],
-    /// The field `E` in frame coordinates `(that, s_axis, zhat)`.
+    /// The field `E` in frame coordinates `(that, s_axis, zhat)`; read by [`FrameMode::e_world`].
+    #[cfg(any(test, feature = "gpu-self-test"))]
     pub e: [Cplx; 3],
 }
 
@@ -163,6 +193,7 @@ impl FrameMode {
     }
 
     /// The real part of `E` in world space, not normalised.
+    #[cfg(any(test, feature = "gpu-self-test"))]
     #[must_use]
     pub(crate) fn e_world(&self, frame: &UniaxialFrame) -> Vec3 {
         frame.that * self.e[0].re + frame.s_axis * self.e[1].re + frame.zhat * self.e[2].re
@@ -179,7 +210,7 @@ const fn cross_wave(tangential: f32, q: Cplx, v: [Cplx; 3]) -> [Cplx; 3] {
 }
 
 /// `k x c` for `k = (tangential, 0, q)` and a real vector `c`, in frame coordinates.
-fn cross_wave_real(tangential: f32, q: Cplx, c: [f32; 3]) -> [Cplx; 3] {
+const fn cross_wave_real(tangential: f32, q: Cplx, c: [f32; 3]) -> [Cplx; 3] {
     [
         q.scale(-c[1]),
         q.scale(c[0]).sub(Cplx::re(tangential * c[2])),
@@ -213,6 +244,7 @@ const fn frame_mode_from_e(tangential: f32, q: Cplx, efield: [Cplx; 3]) -> Frame
     let hfield = cross_wave(tangential, q, efield);
     FrameMode {
         comps: [efield[0], efield[1], hfield[0], hfield[1]],
+        #[cfg(any(test, feature = "gpu-self-test"))]
         e: efield,
     }
 }
@@ -232,29 +264,26 @@ pub(crate) fn ordinary_frame_mode(
 
 /// The extraordinary mode at normal component `q`.
 #[must_use]
-#[expect(
-    clippy::similar_names,
-    reason = "n_o2/n_e2 are the established ordinary/extraordinary squared-index names"
-)]
 pub(crate) fn extraordinary_frame_mode(
-    n_o: f32,
-    n_e: f32,
+    n_ord: f32,
+    n_ext: f32,
     frame: &UniaxialFrame,
     tangential: f32,
     q: Cplx,
 ) -> FrameMode {
-    let n_o2 = n_o * n_o;
-    let n_e2 = n_e * n_e;
-    let deleps = n_e2 - n_o2;
+    let n_ord2 = n_ord * n_ord;
+    let n_ext2 = n_ext * n_ext;
+    let deleps = n_ext2 - n_ord2;
     let axis = [frame.alpha, frame.beta, frame.gamma];
-    let d_o = ordinary_displacement(frame, tangential, q);
-    let d_e = cross_wave(tangential, q, d_o);
-    let c_dot_d = d_e[0]
+    let disp_ord = ordinary_displacement(frame, tangential, q);
+    let disp_ext = cross_wave(tangential, q, disp_ord);
+    let c_dot_d = disp_ext[0]
         .scale(axis[0])
-        .add(d_e[1].scale(axis[1]))
-        .add(d_e[2].scale(axis[2]));
-    let tilt = c_dot_d.scale(deleps / (n_o2 * n_e2));
-    let inv_n_o2 = 1.0 / n_o2;
-    let efield = std::array::from_fn(|idx| d_e[idx].scale(inv_n_o2).sub(tilt.scale(axis[idx])));
+        .add(disp_ext[1].scale(axis[1]))
+        .add(disp_ext[2].scale(axis[2]));
+    let tilt = c_dot_d.scale(deleps / (n_ord2 * n_ext2));
+    let inv_n_ord2 = 1.0 / n_ord2;
+    let efield =
+        std::array::from_fn(|idx| disp_ext[idx].scale(inv_n_ord2).sub(tilt.scale(axis[idx])));
     frame_mode_from_e(tangential, q, efield)
 }

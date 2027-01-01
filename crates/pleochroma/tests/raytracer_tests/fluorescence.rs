@@ -1,4 +1,4 @@
-//! Fluorescence and UV-lamp tests.
+//! Fluorescence tests, with the lamps that excite it.
 //!
 //! An empty `Fluorescence` traces bit-identically to the plain path, the transport conserves
 //! energy, a ruby glows red under the 365 nm lamp (and not when quenched), the 395 nm lamp
@@ -18,8 +18,8 @@ use pleochroma::{
         fluorescence::{EmissionBand, Fluorescence, FluorescentEmitter},
         materials::GemMaterial,
         raytracer::{
-            Camera, EnvironmentSource, LightingPreset, Ray, cie_1931_cmf, intersect_polyhedron,
-            trace_spectral_ray, trace_spectral_ray_geom,
+            Camera, EnvironmentSource, LightingPreset, Ray, TraceRay, cie_1931_cmf,
+            intersect_polyhedron, trace_spectral_ray, trace_spectral_ray_geom,
         },
     },
     renderer::{
@@ -56,23 +56,19 @@ fn ruby_emitter(phi: f32, peak: f32) -> FluorescentEmitter {
 
 /// CIELAB hue angle (degrees) of an XYZ color, with the color scaled to a relative
 /// luminance of 0.4 first (the image's absolute scale is arbitrary) against the D65 white.
-#[expect(
-    clippy::many_single_char_names,
-    reason = "CIELAB's own X, Y, Z, f, a, b"
-)]
 fn lab_hue_deg(xyz: Vec3) -> f32 {
-    let s = 0.4 / xyz.y;
-    let (x, y, z) = (xyz.x * s / 0.950_47, 0.4, xyz.z * s / 1.088_83);
-    let f = |t: f32| {
-        if t > 216.0 / 24_389.0 {
-            t.cbrt()
+    let scale = 0.4 / xyz.y;
+    let (rel_x, rel_y, rel_z) = (xyz.x * scale / 0.950_47, 0.4, xyz.z * scale / 1.088_83);
+    let lab_f = |ratio: f32| {
+        if ratio > 216.0 / 24_389.0 {
+            ratio.cbrt()
         } else {
-            (24_389.0f32 / 27.0).mul_add(t, 16.0) / 116.0
+            (24_389.0f32 / 27.0).mul_add(ratio, 16.0) / 116.0
         }
     };
-    let a = 500.0 * (f(x) - f(y));
-    let b = 200.0 * (f(y) - f(z));
-    b.atan2(a).to_degrees().rem_euclid(360.0)
+    let a_star = 500.0 * (lab_f(rel_x) - lab_f(rel_y));
+    let b_star = 200.0 * (lab_f(rel_y) - lab_f(rel_z));
+    b_star.atan2(a_star).to_degrees().rem_euclid(360.0)
 }
 
 /// Mean XYZ of the 12 x 12 furnace-camera image of the round brilliant, `spp` samples a
@@ -88,14 +84,16 @@ fn render_mean(
     let environment = lighting.studio(1.0, 0.4, 0.35);
     furnace_mean_xyz(spp, salt, |ray, seed, hero| {
         trace_spectral_ray_geom(
-            ray,
+            TraceRay {
+                initial_ray: ray,
+                max_bounces: 12,
+                environment,
+                rng_seed: seed,
+                hero_rand: hero,
+            },
             StoneGeometry::planes_only(&planes),
             material,
             fluorescence,
-            12,
-            environment,
-            seed,
-            hero,
             None,
         )
     })
@@ -109,7 +107,7 @@ fn render_mean(
 fn empty_fluorescence_is_bit_identical_and_routes_as_before() {
     let planes = StandardGemCuts::standard_round_brilliant();
     let material = GemMaterial::ruby();
-    let camera = Camera::new(0.35, 0.28, 5.0, 18.0);
+    let camera = Camera::new(0.35, 0.28, 5.0, 18.0).expect("a fixed pose is a valid camera");
     let default = Fluorescence::default();
     let none = [
         Fluorescence::none(),
@@ -132,19 +130,23 @@ fn empty_fluorescence_is_bit_identical_and_routes_as_before() {
                 let seed = pleochroma::optics::raytracer::hash_u32(
                     s ^ (u32::try_from(i).expect("a loop index fits in u32") << 8),
                 );
-                let hero = (pleochroma::optics::raytracer::hash_u32(seed) as f32) / 4_294_967_295.0;
-                let plain =
-                    trace_spectral_ray(ray, &planes, &material, 12, environment, seed, hero, None);
+                let hero = pleochroma::optics::raytracer::unit_from_u32(
+                    pleochroma::optics::raytracer::hash_u32(seed),
+                );
+                let trace_ray = TraceRay {
+                    initial_ray: ray,
+                    max_bounces: 12,
+                    environment,
+                    rng_seed: seed,
+                    hero_rand: hero,
+                };
+                let plain = trace_spectral_ray(trace_ray, &planes, &material, None);
                 for fl in none {
                     let with = trace_spectral_ray_geom(
-                        ray,
+                        trace_ray,
                         StoneGeometry::planes_only(&planes),
                         &material,
                         fl,
-                        12,
-                        environment,
-                        seed,
-                        hero,
                         None,
                     );
                     assert_eq!(
@@ -180,6 +182,9 @@ fn empty_fluorescence_is_bit_identical_and_routes_as_before() {
 /// the `lambda_ex / lambda_em` Stokes factor. The measured sum must match that to 12 % (sampling
 /// noise about 4 %, thin-limit bias about 3 %). A transport that doubled the vertex weight would
 /// measure about twice the expectation and fail this test.
+///
+/// The expectation is built from the analytic bands and the environment's spectral
+/// reconstruction, with no crate band table.
 #[test]
 fn furnace_emission_energy_matches_absorbed_energy_times_the_stokes_factor() {
     const ALPHA_PEAK: f32 = 0.02;
@@ -202,7 +207,9 @@ fn furnace_emission_energy_matches_absorbed_energy_times_the_stokes_factor() {
 
     // The central camera ray of the near-profile furnace view (it enters a crown facet near the
     // girdle), and its chord through the stone, from the real intersections.
-    let ray = Camera::new(0.35, 0.28, 5.0, 18.0).generate_ray(6.0, 6.0, 12.0, 12.0, 0.5, 0.5);
+    let ray = Camera::new(0.35, 0.28, 5.0, 18.0)
+        .expect("a fixed pose is a valid camera")
+        .generate_ray(6.0, 6.0, 12.0, 12.0, 0.5, 0.5);
     let entry = intersect_polyhedron(ray, &planes).expect("the central ray hits the stone");
     let inside = Ray {
         origin: ray.origin + (entry.t + 1e-4) * ray.dir,
@@ -231,14 +238,16 @@ fn furnace_emission_energy_matches_absorbed_energy_times_the_stokes_factor() {
             .map(|s| {
                 let seed = pleochroma::optics::raytracer::hash_u32(s ^ 0x464C_5543);
                 let xyz = trace_spectral_ray_geom(
-                    ray,
+                    TraceRay {
+                        initial_ray: ray,
+                        max_bounces: 8,
+                        environment,
+                        rng_seed: seed,
+                        hero_rand: hero,
+                    },
                     geom,
                     &stone,
                     fluorescence,
-                    8,
-                    environment,
-                    seed,
-                    hero,
                     None,
                 );
                 f64::from(xyz.y)
@@ -256,7 +265,8 @@ fn furnace_emission_energy_matches_absorbed_energy_times_the_stokes_factor() {
 
     let mut measured = 0.0f64;
     let mut expected = 0.0f64;
-    for lambda in (400..=520).step_by(10).map(|l| l as f32) {
+    for lambda_nm in (400u16..=520).step_by(10) {
+        let lambda = f32::from(lambda_nm);
         let with_glow = radiance_samples(&glowing, lambda, SAMPLES_PER_WAVELENGTH);
         let baseline = radiance_samples(&dark, lambda, SAMPLES_PER_WAVELENGTH);
         measured += with_glow
@@ -268,15 +278,10 @@ fn furnace_emission_energy_matches_absorbed_energy_times_the_stokes_factor() {
 
         // Independent of the crate's band tables: the analytic bands in 0.1 nm steps, weighted
         // by the environment's own spectral reconstruction (`rgb_to_spectral_radiance`).
-        #[expect(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "lambda is at least 300 nm, so the 0.1 nm step count is a small positive value"
-        )]
-        let steps = ((lambda - 300.0) * 10.0) as usize;
+        let steps = (lambda_nm - 300) * 10;
         let inner: f64 = (0..steps)
             .map(|i| {
-                let l = (i as f32 + 0.5).mul_add(0.1, 300.0);
+                let l = (f32::from(i) + 0.5).mul_add(0.1, 300.0);
                 f64::from(alpha(l))
                     * f64::from(l / lambda)
                     * f64::from(rgb_to_spectral_radiance([1.0, 1.0, 1.0], l))
@@ -455,6 +460,51 @@ fn uv395_lamp_lights_a_non_fluorescent_stone_only_faintly() {
     assert!(uv.z > uv.y && uv.z > uv.x, "violet, not white: {uv:?}");
 }
 
+#[test]
+fn non_zero_fluorescence_changes_the_output() {
+    // The same stone, rays and seeds with the emitter's yield at 0.9 and
+    // at 0. Every path with the yield at 0 equals the plain trace, so any difference is the
+    // emitter; the mean over the paths that differ is positive.
+    let planes = StandardGemCuts::standard_round_brilliant();
+    let stone = ruby_stone(2.0);
+    let glowing = Fluorescence::new(vec![ruby_emitter(0.9, 2.0)]);
+    let dark = Fluorescence::new(vec![ruby_emitter(0.0, 2.0)]);
+    let environment = LightingPreset::UvLamp365.studio(1.0, 0.4, 0.35);
+    let camera = Camera::new(0.35, 0.28, 5.0, 18.0).expect("a fixed pose is a valid camera");
+    let ray = camera.generate_ray(6.0, 6.0, 12.0, 12.0, 0.5, 0.5);
+    let trace = |fl: &Fluorescence, seed: u32, hero: f32| {
+        trace_spectral_ray_geom(
+            TraceRay {
+                initial_ray: ray,
+                max_bounces: 12,
+                environment,
+                rng_seed: seed,
+                hero_rand: hero,
+            },
+            StoneGeometry::planes_only(&planes),
+            &stone,
+            fl,
+            None,
+        )
+    };
+    let mut glow = 0.0f64;
+    let mut changed = 0usize;
+    for s in 0..4000u32 {
+        let seed = pleochroma::optics::raytracer::hash_u32(s);
+        let hero = 0.5 + (s as f32 + 0.5) / 8000.0;
+        let (with, without) = (trace(&glowing, seed, hero), trace(&dark, seed, hero));
+        if with != without {
+            changed += 1;
+            glow += f64::from(with.y - without.y);
+        }
+    }
+    assert!(changed > 0, "a non-zero yield changes no path");
+    assert!(
+        glow > 0.0,
+        "the emitter must add light, not remove it: {glow}"
+    );
+}
+
 /// The same seed gives the same bits, fluorescent or not; another seed does not.
 #[test]
 fn fluorescent_traces_are_deterministic() {
@@ -463,18 +513,20 @@ fn fluorescent_traces_are_deterministic() {
     let fluorescence = Fluorescence::new(vec![ruby_emitter(0.9, 2.0)]);
     let again = fluorescence.clone();
     let environment = LightingPreset::UvLamp365.studio(1.0, 0.4, 0.35);
-    let camera = Camera::new(0.35, 0.28, 5.0, 18.0);
+    let camera = Camera::new(0.35, 0.28, 5.0, 18.0).expect("a fixed pose is a valid camera");
     let ray = camera.generate_ray(6.0, 6.0, 12.0, 12.0, 0.5, 0.5);
     let trace = |fl: &Fluorescence, seed: u32, hero: f32| {
         trace_spectral_ray_geom(
-            ray,
+            TraceRay {
+                initial_ray: ray,
+                max_bounces: 12,
+                environment,
+                rng_seed: seed,
+                hero_rand: hero,
+            },
             StoneGeometry::planes_only(&planes),
             &stone,
             fl,
-            12,
-            environment,
-            seed,
-            hero,
             None,
         )
     };

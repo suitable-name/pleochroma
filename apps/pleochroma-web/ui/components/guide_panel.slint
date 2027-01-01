@@ -1,6 +1,10 @@
 import { ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
+import { AppModel } from "../models/app_model.slint";
+import { KitIconButton, KitIcons } from "@pleochroma-kit/components/kit/kit.slint";
+import { KitPress } from "@pleochroma-kit/components/kit/press.slint";
 import { GuideModel } from "../models/guide_model.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
 
 // The step panel of the running lesson. Mounted two ways, never both at once: as a column
 // beside the main view when the window is wide enough (`app.slint`), and floating over the
@@ -46,6 +50,21 @@ export component GuidePanel inherits Rectangle {
         // not also expand the pill.
         property <bool> drag-moved: false;
         background: pill-touch.has-hover ? Theme.bg-card-hover : Theme.bg-card;
+        border-width: pill-press.held ? 2px : 0px;
+        border-color: Theme.accent-cyan-hover;
+        accessible-role: button;
+        accessible-label: "Expand the Guide";
+        accessible-description: pill-press.said;
+        accessible-action-default => { GuideModel.collapsed = false; }
+
+        // First: the area above it takes the pointer, so a drag stays a drag.
+        pill-press := KitPress {
+            hint: "Expand the guide.";
+            pressed => {
+                if pill-press.held { AppModel.restore-focus-pulse += 1; }
+                GuideModel.collapsed = false;
+            }
+        }
         pill-touch := TouchArea {
             mouse-cursor: pointer;
             pointer-event(event) => {
@@ -77,7 +96,7 @@ export component GuidePanel inherits Rectangle {
             vertical-alignment: center;
             overflow: elide;
         }
-        Tooltip { text: root.draggable ? @markdown("Expand the guide. Drag to move it.") : @markdown("Expand the guide."); }
+        Tooltip { TooltipText { text: root.draggable ? @markdown("Expand the guide. Drag to move it.") : @markdown("Expand the guide."); } }
     }
 
     if !GuideModel.collapsed: VerticalLayout {
@@ -111,7 +130,13 @@ export component GuidePanel inherits Rectangle {
                 width: 18px;
                 height: 18px;
                 border-radius: 3px;
-                background: collapse-touch.has-hover ? Theme.bg-card-hover : transparent;
+                background: collapse-press.has_hover ? Theme.bg-card-hover : transparent;
+                border-width: collapse-press.held ? 2px : 0px;
+                border-color: Theme.accent-cyan-hover;
+                accessible-role: button;
+                accessible-label: "Collapse the Guide";
+                accessible-description: collapse-press.said;
+                accessible-action-default => { GuideModel.collapsed = true; }
                 Text {
                     text: "\u{25BC}";
                     font-size: 11px;
@@ -119,25 +144,26 @@ export component GuidePanel inherits Rectangle {
                     horizontal-alignment: center;
                     vertical-alignment: center;
                 }
-                collapse-touch := TouchArea { clicked => { GuideModel.collapsed = true; } }
-                Tooltip { text: @markdown("Collapse the guide to a small pill; click the pill to expand it again. The guide keeps running."); }
+                collapse-press := KitPress {
+                    hint: "Collapse the guide to a small pill; click the pill to expand it again. The guide keeps running.";
+                    pressed => {
+                        if collapse-press.held { AppModel.restore-focus-pulse += 1; }
+                        GuideModel.collapsed = true;
+                    }
+                }
             }
             // Always enabled: closing the guide lifts every lock it placed.
-            Rectangle {
-                width: 18px;
-                height: 18px;
-                border-radius: 3px;
-                background: close-touch.has-hover ? Theme.bg-card-hover : transparent;
-                Text {
-                    // The web font has no U+2715 cross (it draws blank), so U+00D7 is used.
-                    text: "\u{00D7}";
-                    font-size: 15px;
-                    color: Theme.text-muted;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
+            KitIconButton {
+                d: KitIcons.close;
+                size: 18px;
+                icon-size: 10px;
+                ink: Theme.text-muted;
+                label: "Close the Guide";
+                hint: "Close the guide and unlock every control. Start a lesson again any time from Help > Tutorials.";
+                clicked => {
+                    if self.held { AppModel.restore-focus-pulse += 1; }
+                    GuideModel.close();
                 }
-                close-touch := TouchArea { clicked => { GuideModel.close(); } }
-                Tooltip { text: @markdown("Close the guide and unlock every control. Start a lesson again any time from Help > Tutorials."); }
             }
         }
 
@@ -232,7 +258,7 @@ export component GuidePanel inherits Rectangle {
                     ? "Done \u{2713}"
                     : (GuideModel.current-is-manual
                         ? "Read this step, then click " + (GuideModel.has-next ? "Next." : "Finish.")
-                        : "Waiting for: " + GuideModel.current.waiting + "\u{2026}");
+                        : "Waiting for: " + GuideModel.current.waiting + "...");
                 font-size: 10px;
                 font-weight: GuideModel.step-done ? 700 : 400;
                 color: GuideModel.step-done ? Theme.accent-emerald : Theme.text-secondary;
@@ -245,12 +271,12 @@ export component GuidePanel inherits Rectangle {
         if GuideModel.stage-mismatched: Rectangle {
             height: 26px;
             border-radius: Theme.radius-sm;
-            background: show-touch.has-hover ? Theme.accent-cyan-surface : Theme.bg-elevated;
-            border-width: 1px;
-            border-color: Theme.accent-cyan;
+            background: show-press.has_hover ? Theme.accent-cyan-surface : Theme.bg-elevated;
+            border-width: show-press.held ? 2px : 1px;
+            border-color: show-press.held ? Theme.accent-cyan-hover : Theme.accent-cyan;
             accessible-role: AccessibleRole.button;
             accessible-label: "Show Me Where";
-            accessible-description: GuideModel.stage-hint;
+            accessible-description: show-press.said;
             accessible-action-default => { GuideModel.show-me-where(); }
             Text {
                 x: 8px;
@@ -263,11 +289,14 @@ export component GuidePanel inherits Rectangle {
                 vertical-alignment: center;
                 overflow: elide;
             }
-            show-touch := TouchArea {
-                mouse-cursor: pointer;
-                clicked => { GuideModel.show-me-where(); }
+            show-press := KitPress {
+                hint: GuideModel.stage-hint;
+                pressed => {
+                    // The button goes once the step's place is shown.
+                    if show-press.held { AppModel.restore-focus-pulse += 1; }
+                    GuideModel.show-me-where();
+                }
             }
-            Tooltip { text: @markdown("\{GuideModel.stage-hint}"); }
         }
 
         HorizontalLayout {
@@ -276,7 +305,16 @@ export component GuidePanel inherits Rectangle {
                 width: back-txt.preferred-width + 16px;
                 height: 26px;
                 border-radius: Theme.radius-sm;
-                background: GuideModel.has-back ? (back-touch.has-hover ? Theme.bg-elevated : Theme.bg-input) : Theme.bg-darkest;
+                background: GuideModel.has-back ? (back-press.has_hover ? Theme.bg-elevated : Theme.bg-input) : Theme.bg-darkest;
+                border-width: back-press.held ? 2px : 0px;
+                border-color: Theme.accent-cyan-hover;
+                accessible-role: AccessibleRole.button;
+                accessible-label: back-txt.text;
+                accessible-enabled: GuideModel.has-back;
+                accessible-description: back-press.said;
+                accessible-action-default => {
+                    if GuideModel.has-back { GuideModel.back(); }
+                }
                 back-txt := Text {
                     text: "Back";
                     font-size: 10px;
@@ -284,9 +322,11 @@ export component GuidePanel inherits Rectangle {
                     horizontal-alignment: center;
                     vertical-alignment: center;
                 }
-                back-touch := TouchArea {
+                back-press := KitPress {
                     enabled: GuideModel.has-back;
-                    clicked => { GuideModel.back(); }
+                    hint: "Go back one step.";
+                    reason: "This is the first step.";
+                    pressed => { GuideModel.back(); }
                 }
             }
             Rectangle { horizontal-stretch: 1; }
@@ -299,36 +339,51 @@ export component GuidePanel inherits Rectangle {
                 width: next-txt.preferred-width + 16px;
                 height: 26px;
                 border-radius: Theme.radius-sm;
+                property <bool> ready: (!GuideModel.step-done || GuideModel.revisiting) && !GuideModel.perform-busy;
                 background: (GuideModel.offers-next || GuideModel.offers-perform)
-                    ? (next-touch.has-hover ? #60a5fa : #3b82f6)
-                    : (next-touch.has-hover ? Theme.bg-elevated : Theme.bg-input);
+                    ? (next-press.has_hover ? Theme.primary-hover : Theme.primary)
+                    : (next-press.has_hover ? Theme.bg-elevated : Theme.bg-input);
+                border-width: next-press.held ? 2px : 0px;
+                border-color: Theme.accent-cyan-hover;
+                accessible-role: AccessibleRole.button;
+                accessible-label: next-txt.text;
+                accessible-enabled: self.ready;
+                accessible-description: next-press.said;
+                accessible-action-default => {
+                    if !self.ready { return; }
+                    if GuideModel.offers-next {
+                        GuideModel.next();
+                    } else {
+                        GuideModel.go-on();
+                    }
+                }
                 next-txt := Text {
                     text: GuideModel.offers-next
                         ? (GuideModel.has-next ? "Next" : "Finish")
                         : (GuideModel.offers-perform ? "Next" : "Skip Step");
                     font-size: 10px;
                     font-weight: (GuideModel.offers-next || GuideModel.offers-perform) ? 700 : 400;
-                    color: (GuideModel.offers-next || GuideModel.offers-perform) ? #ffffff : Theme.text-muted;
+                    color: (GuideModel.offers-next || GuideModel.offers-perform) ? Theme.text-on-primary : Theme.text-muted;
                     horizontal-alignment: center;
                     vertical-alignment: center;
                 }
-                next-touch := TouchArea {
-                    enabled: (!GuideModel.step-done || GuideModel.revisiting) && !GuideModel.perform-busy;
-                    mouse-cursor: pointer;
-                    clicked => {
+                next-press := KitPress {
+                    enabled: parent.ready;
+                    hint: GuideModel.offers-next
+                        ? "Go on to the next step."
+                        : (GuideModel.offers-perform
+                            ? "Do this step for me, then go on."
+                            : "Skip this step without doing it.");
+                    reason: "The guide goes on by itself in a moment.";
+                    pressed => {
+                        // "Finish" closes the panel; the window keeps its keys.
+                        if next-press.held && !GuideModel.has-next { AppModel.restore-focus-pulse += 1; }
                         if GuideModel.offers-next {
                             GuideModel.next();
                         } else {
                             GuideModel.go-on();
                         }
                     }
-                }
-                Tooltip {
-                    text: GuideModel.offers-next
-                        ? @markdown("Go on to the next step.")
-                        : (GuideModel.offers-perform
-                            ? @markdown("Do this step for me, then go on.")
-                            : @markdown("Skip this step without doing it."));
                 }
             }
         }
@@ -344,6 +399,10 @@ export component GuideOverlayLayer inherits Rectangle {
     // `true` while the wide layout mounts its own `GuidePanel` column, which then replaces
     // the floating one.
     in property <bool> docked: false;
+    // `true` while a dialog is open over a docked column (Edit as Text, Export PNG, Render
+    // Jobs): the panel is drawn here instead, at the window's top right above the dialog, so a lesson stays
+    // readable and its Back / Next buttons stay usable. It cannot be dragged meanwhile.
+    in property <bool> parked: false;
 
     // The short "Done" moment before the automatic advance. A step being re-read after Back
     // stays where it is: the learner presses Next.
@@ -382,15 +441,21 @@ export component GuideOverlayLayer inherits Rectangle {
     // status strip) and its top well below the header. Once dragged,
     // `GuideModel.float-x` / `float-y` hold the spot; both are clamped here on every read,
     // so the panel always stays fully inside the window.
-    if GuideModel.open && !root.docked: GuidePanel {
-        draggable: true;
-        height: GuideModel.collapsed ? self.collapsed-height : max(180px, min(480px, root.height - 140px));
-        x: GuideModel.float-placed
-            ? clamp(GuideModel.float-x, 0px, max(0px, root.width - self.width))
-            : max(0px, root.width - self.width - 20px);
-        y: GuideModel.float-placed
-            ? clamp(GuideModel.float-y, 0px, max(0px, root.height - self.height))
-            : max(0px, root.height - self.height - 50px);
+    if GuideModel.open && (!root.docked || root.parked): GuidePanel {
+        draggable: !root.parked;
+        height: GuideModel.collapsed
+            ? self.collapsed-height
+            : min(max(180px, min(480px, root.height - 140px)), max(180px, root.height * 0.45));
+        x: root.parked
+            ? max(0px, root.width - self.width - 12px)
+            : (GuideModel.float-placed
+                ? clamp(GuideModel.float-x, 0px, max(0px, root.width - self.width))
+                : max(0px, root.width - self.width - 20px));
+        y: root.parked
+            ? 12px
+            : (GuideModel.float-placed
+                ? clamp(GuideModel.float-y, 0px, max(0px, root.height - self.height))
+                : max(0px, root.height - self.height - 50px));
         dragged(dx, dy) => {
             GuideModel.float-x = clamp(self.x + dx, 0px, max(0px, root.width - self.width));
             GuideModel.float-y = clamp(self.y + dy, 0px, max(0px, root.height - self.height));

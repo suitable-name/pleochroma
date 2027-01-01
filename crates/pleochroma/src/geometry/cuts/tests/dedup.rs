@@ -99,6 +99,51 @@ fn dedup_keeps_planes_one_degree_apart() {
     );
 }
 
+/// The one-pass builder returns exactly `from_asc_schedule`'s planes, in the same order, bit
+/// for bit, and its owners and provenance table describe those planes: a tier that repeats an
+/// earlier one (here tier 2, and tier 1's index 24) owns no plane, a first occurrence owns its
+/// `(tier, slot)`.
+#[test]
+fn asc_planes_with_provenance_are_from_asc_schedule_bit_for_bit() {
+    for reference in ["0.0", "2.5", "-1.25"] {
+        let text = format!(
+            "GemCad 5.0\ng 96 {reference}\ny 1 n\nI 1.54\nH Test\n\
+             a 41.000000 1.0 0 24 48 72\n\
+             a 41.000000 1.0 12.5 24\n\
+             a 41.000000 1.0 0 24 48 72\n\
+             a 90.000000 1.0\n"
+        );
+        let schedule = parse_asc(&text).expect("valid .asc text");
+        let reference_planes = StandardGemCuts::from_asc_schedule(&schedule);
+        let built = StandardGemCuts::asc_planes_with_provenance(&schedule);
+        assert_eq!(built.planes, reference_planes, "reference {reference}");
+        assert_eq!(
+            format!("{:?}", built.planes),
+            format!("{reference_planes:?}"),
+            "reference {reference}: bit for bit (a -0.0 differs in Debug)"
+        );
+        assert_eq!(built.owners.len(), built.planes.len());
+        assert_eq!(
+            built.provenance,
+            StandardGemCuts::asc_plane_provenance(&schedule),
+            "reference {reference}"
+        );
+        // The copy of tier 0 (tier 2) and tier 1's index 24 repeat earlier planes.
+        assert!(built.owners.iter().all(|owner| owner.tier != 2));
+        assert_eq!(
+            built.owners.iter().filter(|owner| owner.tier == 1).count(),
+            1,
+            "only 12.5 is new in tier 1"
+        );
+        for (plane_index, owner) in built.owners.iter().enumerate() {
+            assert_eq!(
+                built.provenance[owner.tier][owner.slot], plane_index,
+                "the owner's own slot names its plane"
+            );
+        }
+    }
+}
+
 /// The first occurrence survives even when a later duplicate has the smaller `|d|`.
 /// Substituting the tighter plane would break per-tier attribution in callers that
 /// walk `from_asc_schedule`'s output positionally (see [`dedup_planes`]).
@@ -219,6 +264,48 @@ fn tier_boundaries_and_provenance_follow_a_repeated_plane_across_tiers() {
 
     let provenance = StandardGemCuts::asc_plane_provenance(&schedule);
     assert_eq!(provenance, vec![vec![0, 1], vec![1, 2]]);
+}
+
+/// The dedup runs on the planes as they will be drawn: a row repeated by a later tier is a
+/// true duplicate (merged) without a turn, and a different plane when the later tier is
+/// turned (a cheater offset), the planes themselves staying the unturned ones.
+///
+/// Fails when the dedup compares the unturned planes only: the second tier then owns nothing
+/// whatever its turn.
+#[test]
+fn a_turned_tier_is_not_a_duplicate_of_the_row_it_repeats_and_an_unturned_one_is() {
+    let text = "GemCad 5.0\ng 96 0.0\ny 1 n\nI 1.54\nH Test\n\
+                a 41.000000 1.0 0 24 48 72\n\
+                a 41.000000 1.0 0 24 48 72\n";
+    let schedule = parse_asc(text).expect("valid .asc text");
+    let plain = StandardGemCuts::asc_planes_with_provenance(&schedule);
+    assert_eq!(plain.planes.len(), 4, "the repeated row is merged");
+    assert!(plain.owners.iter().all(|owner| owner.tier == 0));
+
+    let identity = StandardGemCuts::asc_planes_with_provenance_turned(&schedule, |_, n| n);
+    assert_eq!(identity.planes, plain.planes);
+    assert_eq!(identity.owners, plain.owners);
+    assert_eq!(identity.provenance, plain.provenance);
+
+    let turn = glam::DMat3::from_rotation_y(-1.0_f64.to_radians());
+    let turned = StandardGemCuts::asc_planes_with_provenance_turned(&schedule, |tier, n| {
+        if tier == 1 { turn * n } else { n }
+    });
+    assert_eq!(turned.planes.len(), 8, "the turned tier keeps its planes");
+    for tier in 0..2 {
+        assert_eq!(
+            turned
+                .owners
+                .iter()
+                .filter(|owner| owner.tier == tier)
+                .count(),
+            4,
+            "tier {tier}"
+        );
+    }
+    assert_eq!(turned.planes[..4], plain.planes[..]);
+    assert_eq!(turned.planes[4..], plain.planes[..], "returned unturned");
+    assert_eq!(turned.provenance, vec![vec![0, 1, 2, 3], vec![4, 5, 6, 7]]);
 }
 
 /// The coincidence rule is about direction only: it normalises in `f64`, never

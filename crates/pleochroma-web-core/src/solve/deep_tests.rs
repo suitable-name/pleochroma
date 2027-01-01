@@ -8,12 +8,15 @@ use crate::{
     },
     worker::{CancelProbe, WorkerHandler},
 };
-use pleochroma::geometry::{
-    meet_solver::{
-        MeetConstraint, SolveControl, SolvePhase, SolveProgress, VerifiedSolveReport,
-        solve_meet_points_verified_with,
+use pleochroma::{
+    geometry::{
+        meet_solver::{
+            MeetConstraint, SolveControl, SolvePhase, SolveProgress, VerificationScore,
+            VerificationScores, VerifiedSolveReport, solve_meet_points_verified_with,
+        },
+        stone_metrics::ExternalProportions,
     },
-    stone_metrics::ExternalProportions,
+    observation::{Observation, ObservationCoverage, ObservationStatus},
 };
 use pleochroma_editor::deep_solve::availability;
 use std::cell::{Cell, RefCell};
@@ -24,6 +27,15 @@ fn hex(bytes: &[u8]) -> String {
         .map(|b| format!("{b:02X}"))
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// A fully measured score: one proportion sample and one mast, both complete.
+fn measured_score(value: f64) -> VerificationScore {
+    let measured = ObservationCoverage::new(ObservationStatus::Measured, 1, 1);
+    VerificationScore {
+        proportions: Observation::new(Some(value), measured),
+        masts: measured,
+    }
 }
 
 fn printed() -> PrintedTargetsData {
@@ -80,7 +92,7 @@ fn failure_of(response: SolveResponse) -> (String, bool) {
 
 // --- the wire ---
 
-/// `SolveRequest::DeepSolve` is variant 8, the last: five `Option<f64>` (a tag byte and the
+/// `SolveRequest::DeepSolve` is variant 8: five `Option<f64>` (a tag byte and the
 /// little-endian bits for each one that is present), no framing around the structs.
 #[test]
 fn the_deep_solve_request_bytes_are_pinned() {
@@ -113,9 +125,11 @@ fn the_deep_solve_request_bytes_are_pinned() {
     assert_eq!(decode_to_worker(&bytes).expect("decodes"), message);
 }
 
-/// `SolveResponse::DeepSolved` is variant 9, the last: the solved tiers (a length, then
+/// `SolveResponse::DeepSolved` is variant 9: the solved tiers (a length, then
 /// mast, strategy, detail each), the baseline, then the report -- three `f64`, the accepted
-/// flag and three `u32` varints (300 is `AC 02`).
+/// flag and three `u32` varints (300 is `AC 02`), then the three typed scores (`wire`): an
+/// `Option<f64>` (tag `01`, eight little-endian bytes), then the proportions' and the masts'
+/// coverage, each a status tag (`00` measured) and two `u32` varints (valid, expected).
 #[test]
 fn the_deep_solved_answer_bytes_are_pinned() {
     let response = SolveResponse::DeepSolved(DeepSolveResultData {
@@ -126,6 +140,11 @@ fn the_deep_solved_answer_bytes_are_pinned() {
         }],
         baseline: Vec::new(),
         report: VerifiedReportData {
+            scores: VerificationScoresData {
+                initial: measured_score(0.5),
+                calibrated: measured_score(0.25),
+                final_score: measured_score(0.125),
+            },
             initial_score: 0.5,
             score_after_calibration: 0.25,
             final_score: 0.125,
@@ -136,22 +155,46 @@ fn the_deep_solved_answer_bytes_are_pinned() {
         },
     });
     let bytes = postcard::to_allocvec(&response).expect("encodes");
+    // The report's own fields keep their bytes; the typed scores follow them (the last field).
     assert_eq!(
         hex(&bytes),
         "09 01 00 00 00 00 00 00 F0 3F 00 01 78 00 \
          00 00 00 00 00 00 E0 3F 00 00 00 00 00 00 D0 3F 00 00 00 00 00 00 C0 3F \
-         01 02 01 AC 02"
+         01 02 01 AC 02 \
+         01 00 00 00 00 00 00 E0 3F 00 01 01 00 01 01 \
+         01 00 00 00 00 00 00 D0 3F 00 01 01 00 01 01 \
+         01 00 00 00 00 00 00 C0 3F 00 01 01 00 01 01"
     );
     let back: SolveResponse = postcard::from_bytes(&bytes).expect("decodes");
     assert_eq!(back, response);
 
     let message = FromWorker::SolveResult {
         job_id: 4,
-        response,
+        response: Box::new(response),
         elapsed_ms: 1500.0,
     };
     let bytes = encode_from_worker(&message).expect("encodes");
     assert_eq!(decode_from_worker(&bytes).expect("decodes"), message);
+}
+
+/// A score whose counts contradict its status is refused on decoding, not turned into a
+/// different score (the typed `Observation` refuses it the same way).
+#[test]
+fn a_score_that_contradicts_its_status_is_refused_by_the_decoder() {
+    let scores = VerificationScoresData {
+        initial: measured_score(0.5),
+        calibrated: measured_score(0.25),
+        final_score: measured_score(0.125),
+    };
+    let good = postcard::to_allocvec(&scores).expect("encodes");
+    let back: VerificationScoresData = postcard::from_bytes(&good).expect("decodes");
+    assert_eq!(back, scores);
+    // The first score's proportion counts (valid 1, expected 1) become valid 1, expected 2: a
+    // measured value that does not cover its population.
+    let mut bad = good;
+    assert_eq!(bad[11], 1, "the proportions' expected count");
+    bad[11] = 2;
+    assert!(postcard::from_bytes::<VerificationScoresData>(&bad).is_err());
 }
 
 #[test]
@@ -177,6 +220,11 @@ fn the_wire_mirrors_convert_back_losslessly() {
 
     // An unmeasurable plain solve scores INFINITY; it must survive the wire.
     let report = VerifiedSolveReport {
+        scores: VerificationScores {
+            initial: measured_score(0.9),
+            calibrated: measured_score(0.2),
+            final_score: measured_score(0.004),
+        },
         initial_score: f64::INFINITY,
         score_after_calibration: f64::INFINITY,
         final_score: 0.004,
@@ -191,6 +239,10 @@ fn the_wire_mirrors_convert_back_losslessly() {
     let back = decoded.to_report();
     assert_eq!(back.initial_score.to_bits(), report.initial_score.to_bits());
     assert_eq!(back.final_score.to_bits(), report.final_score.to_bits());
+    // finding: the typed scores cross the worker boundary instead of being invented on return.
+    assert_eq!(back.scores.initial, report.scores.initial);
+    assert_eq!(back.scores.calibrated, report.scores.calibrated);
+    assert_eq!(back.scores.final_score, report.scores.final_score);
     assert_eq!(
         (
             back.accepted,
@@ -377,7 +429,7 @@ fn the_worker_streams_phase_text_without_a_fraction_and_answers_the_result() {
         panic!("expected the Deep Solve result, got {reply:?}");
     };
     assert_eq!(job_id, 1);
-    assert_eq!(deep_solved(response), deep_solved(answer(&flat_design())));
+    assert_eq!(deep_solved(*response), deep_solved(answer(&flat_design())));
 
     let sent = sent.into_inner();
     assert!(!sent.is_empty(), "the search must post progress");
@@ -416,7 +468,7 @@ fn a_revoked_cancel_url_ends_the_worker_run_with_a_cancelled_answer() {
     let Some(FromWorker::SolveResult { response, .. }) = reply else {
         panic!("expected the job's result, got {reply:?}");
     };
-    assert_eq!(response, SolveResponse::Cancelled);
+    assert_eq!(*response, SolveResponse::Cancelled);
 }
 
 #[test]
@@ -428,7 +480,7 @@ fn a_job_cancelled_while_queued_is_skipped() {
     let Some(FromWorker::SolveResult { response, .. }) = reply else {
         panic!("expected the job's result, got {reply:?}");
     };
-    assert_eq!(response, SolveResponse::Cancelled);
+    assert_eq!(*response, SolveResponse::Cancelled);
 }
 
 #[test]

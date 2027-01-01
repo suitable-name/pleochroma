@@ -3,18 +3,9 @@
 //! correctly.
 
 use super::{super::*, fixtures::temp_db_path};
+use crate::db::sqlite::probe::check_can_open_within;
 use crate::model::entry::FacetingDiagramEntry;
-use std::sync::Mutex;
-
-/// Removes `path` plus its `-wal`/`-shm` siblings, if any -- the cleanup a WAL-mode
-/// temp-db test needs beyond the plain `std::fs::remove_file(&path)` every other test
-/// here uses (a non-WAL database never has those siblings, so this is safe to call
-/// unconditionally).
-fn remove_db_and_wal_files(path: &std::path::Path) {
-    let _ = std::fs::remove_file(path);
-    let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
-    let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
-}
+use std::{sync::Mutex, time::Duration};
 
 #[test]
 fn wal_is_enabled_on_a_temp_file_db() {
@@ -40,8 +31,6 @@ fn wal_is_enabled_on_a_temp_file_db() {
         synchronous, 1,
         "Database::new should set synchronous=NORMAL"
     );
-
-    remove_db_and_wal_files(&path);
 }
 
 /// The writer stays open across the read-only open, so the committed row lives in the
@@ -77,7 +66,22 @@ fn open_read_only_succeeds_on_a_wal_db_after_a_write() {
 
     drop(ro);
     drop(db);
-    remove_db_and_wal_files(&path);
+}
+
+#[test]
+fn every_connection_of_the_vault_waits_equally_long() {
+    let path = temp_db_path("busy_timeout");
+    let db = Database::new(Some(path.to_str().unwrap())).expect("create fresh db");
+    let read_only = Database::open_read_only(path.to_str().unwrap()).expect("open read-only");
+    let expected = i64::try_from(BUSY_TIMEOUT.as_millis()).unwrap();
+    assert_eq!(expected, 5000);
+    for handle in [&db, &read_only] {
+        let wait: i64 = handle
+            .conn
+            .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
+            .expect("read busy_timeout");
+        assert_eq!(wait, expected);
+    }
 }
 
 #[test]
@@ -142,8 +146,6 @@ fn has_pending_wal_file_detects_only_a_nonempty_wal_sibling() {
         has_pending_wal_file(base),
         "a nonempty -wal file must count as pending writes"
     );
-
-    let _ = std::fs::remove_file(&wal_path);
 }
 
 /// A design saved through `db`, so a library has something to count.
@@ -160,7 +162,7 @@ fn save_one_entry(db: &Database, name: &str) {
 }
 
 /// Creates a library file holding one design and closes it, so its `-wal` file is gone.
-fn closed_library_with_one_entry(label: &str) -> std::path::PathBuf {
+fn closed_library_with_one_entry(label: &str) -> super::fixtures::TempDbPath {
     let path = temp_db_path(label);
     let db = Database::new(Some(path.to_str().unwrap())).expect("create the library");
     save_one_entry(&db, "Real");
@@ -182,7 +184,6 @@ fn path_is_the_file_the_handle_opened() {
     assert_eq!(Database::new(Some(":memory:")).unwrap().path(), None);
     drop(ro);
     drop(db);
-    remove_db_and_wal_files(&path);
 }
 
 /// The application can hold the path of a library file while its handle is the in-memory
@@ -201,7 +202,8 @@ fn with_read_connection_reads_the_database_the_handle_has_open() {
         db.get_total_count().unwrap()
     });
     assert_eq!(count, 2, "the handle holds two designs, the file one");
-    remove_db_and_wal_files(&path);
+    let file = Database::open_read_only(path.to_str().unwrap()).expect("open the library file");
+    assert_eq!(file.get_total_count().unwrap(), 1);
 }
 
 /// A handle on a file is read through a second connection to that same file, which sees the
@@ -221,7 +223,6 @@ fn with_read_connection_for_reads_the_handles_file_without_its_lock() {
     assert_eq!(count, 1);
     drop(held);
     drop(shared);
-    remove_db_and_wal_files(&path);
 }
 
 /// A file that does not open read-only falls back to the shared handle.
@@ -243,7 +244,6 @@ fn open_read_only_refuses_a_file_that_is_not_a_database() {
     let path = temp_db_path("read_only_garbage");
     std::fs::write(&path, vec![b'x'; 4096]).unwrap();
     assert!(Database::open_read_only(path.to_str().unwrap()).is_err());
-    let _ = std::fs::remove_file(&path);
 }
 
 /// The `immutable=1` fallback opens a cleanly closed WAL library and reads it.
@@ -274,9 +274,22 @@ fn the_immutable_fallback_reads_a_closed_wal_library() {
     let refused = Database::open_immutable(path_text, flags, &cantopen)
         .expect_err("pending -wal writes refuse the fallback");
     assert!(refused.to_string().contains("not attempted"), "{refused}");
+}
 
-    let _ = std::fs::remove_file(&wal_path);
-    remove_db_and_wal_files(&path);
+/// Only the immutable open says it is immutable, so a holder knows which connection
+/// never sees a later commit. Fails when the flag is lost or set on a plain read-only open.
+#[test]
+fn only_the_immutable_open_reports_itself_immutable() {
+    let path = closed_library_with_one_entry("immutable_flag");
+    let path_text = path.to_str().unwrap();
+
+    let immutable = Database::open_read_only_immutable(path_text).expect("immutable open");
+    assert!(immutable.is_immutable());
+    assert_eq!(immutable.get_total_count().unwrap(), 1);
+    drop(immutable);
+
+    let plain = Database::open_read_only(path_text).expect("plain open");
+    assert!(!plain.is_immutable());
 }
 
 /// The URI names the file with `immutable=1`, and the characters SQLite's URI parser treats
@@ -300,21 +313,26 @@ fn the_immutable_uri_encodes_special_characters_and_normalizes_separators() {
 fn open_read_only_reads_a_library_in_a_folder_it_cannot_write() {
     use std::os::unix::fs::PermissionsExt;
 
-    let dir = temp_db_path("read_only_folder").with_extension("d");
-    std::fs::create_dir(&dir).unwrap();
+    let dir = super::fixtures::TempDir::new("read_only_folder");
     let path = dir.join("library.sqlite");
     let db = Database::new(Some(path.to_str().unwrap())).expect("create the library");
     save_one_entry(&db, "Real");
     drop(db);
 
-    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    std::fs::set_permissions(&*dir, std::fs::Permissions::from_mode(0o555)).unwrap();
     let can_still_write = std::fs::File::create(dir.join("probe")).is_ok();
-    if !can_still_write {
+    if can_still_write {
+        // Running as root (or on a file system that ignores the mode bits) keeps the folder
+        // writable, so the plain open works and the fallback is never reached: say so.
+        crate::test_designs::report_skip(
+            "open_read_only_reads_a_library_in_a_folder_it_cannot_write: the folder stays \
+             writable here (running as root?), so the immutable fallback is not exercised",
+        );
+    } else {
         let ro = Database::open_read_only(path.to_str().unwrap()).expect("open read-only");
         assert_eq!(ro.get_total_count().unwrap(), 1);
     }
-    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let _ = std::fs::remove_dir_all(&dir);
+    // The guard makes the folder writable again and removes it, also after a failed assert.
 }
 
 /// Every transaction of the read-write connection takes the write lock when it begins, so a
@@ -345,7 +363,6 @@ fn transactions_of_the_writer_begin_immediate() {
         .expect("the lock is free once the transaction ended");
     drop(other);
     drop(db);
-    remove_db_and_wal_files(&path);
 }
 
 /// The generation a build writes into a library, read back from the file.
@@ -354,6 +371,7 @@ fn stored_generation(path: &std::path::Path) -> Option<i64> {
     Database::stored_writer_generation(&conn).unwrap()
 }
 
+/// A fresh library records the writer generation, and a second open keeps the one row.
 #[test]
 fn a_fresh_library_records_the_writer_generation_and_a_second_open_keeps_it() {
     let path = temp_db_path("writer_generation_fresh");
@@ -368,7 +386,6 @@ fn a_fresh_library_records_the_writer_generation_and_a_second_open_keeps_it() {
         .query_row("SELECT COUNT(*) FROM library_writer", [], |row| row.get(0))
         .unwrap();
     assert_eq!(rows, 1);
-    remove_db_and_wal_files(&path);
 }
 
 /// A library from before the generation existed passes, and gets the current one; so does
@@ -380,7 +397,6 @@ fn a_library_without_a_generation_is_opened_and_stamped() {
     assert_eq!(stored_generation(&path), None, "the old file has no row");
     drop(Database::new(Some(path.to_str().unwrap())).expect("open an old library"));
     assert_eq!(stored_generation(&path), Some(WRITER_GENERATION));
-    remove_db_and_wal_files(&path);
 
     let memory = Database::new(Some(":memory:")).expect("in-memory db");
     assert_eq!(
@@ -400,7 +416,112 @@ fn a_lower_writer_generation_is_raised() {
         .unwrap();
     drop(Database::new(Some(path.to_str().unwrap())).expect("open"));
     assert_eq!(stored_generation(&path), Some(WRITER_GENERATION));
-    remove_db_and_wal_files(&path);
+}
+
+#[test]
+fn a_library_is_tried_for_writing_and_left_as_it_was() {
+    let path = closed_library_with_one_entry("probe_current");
+    let path_text = path.to_str().unwrap();
+    let before = std::fs::read(&path).unwrap();
+    Database::check_can_open(path_text).expect("the library opens");
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let side = format!("{path_text}{suffix}");
+        assert!(!std::path::Path::new(&side).exists(), "{side}");
+    }
+    let probed: i64 = Connection::open(&path)
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_schema WHERE name = 'library_open_probe'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(probed, 0);
+
+    let missing = temp_db_path("probe_missing");
+    assert!(Database::check_can_open(missing.to_str().unwrap()).is_err());
+    assert!(!missing.exists());
+
+    let garbage = temp_db_path("probe_garbage");
+    std::fs::write(&garbage, vec![b'x'; 4096]).unwrap();
+    assert!(Database::check_can_open(garbage.to_str().unwrap()).is_err());
+}
+
+#[test]
+fn a_newer_a_current_and_an_old_library_are_told_apart() {
+    let path = temp_db_path("probe_generation");
+    let path_text = path.to_str().unwrap();
+    drop(Database::new(Some(path_text)).expect("create fresh db"));
+    let set = |generation: i64| {
+        Connection::open(&path)
+            .unwrap()
+            .execute("UPDATE library_writer SET min_generation = ?1", [generation])
+            .unwrap()
+    };
+
+    set(WRITER_GENERATION + 1);
+    let before = std::fs::read(&path).unwrap();
+    let error = Database::check_can_open(path_text).expect_err("a newer library is refused");
+    assert_eq!(
+        error.downcast_ref::<LibraryTooNew>(),
+        Some(&LibraryTooNew {
+            file_generation: WRITER_GENERATION + 1,
+            own_generation: WRITER_GENERATION,
+        })
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+
+    set(WRITER_GENERATION);
+    Database::check_can_open(path_text).expect("the current generation opens");
+
+    let old = temp_db_path("probe_old");
+    super::fixtures::seed_pre_migration_db(&old, &[("A", "url-a", None, None, None, None, None)]);
+    Database::check_can_open(old.to_str().unwrap()).expect("an old library opens");
+    assert_eq!(stored_generation(&old), None);
+    let tables: i64 = Connection::open(&old)
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_schema WHERE name = 'library_writer'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(tables, 0);
+}
+
+#[test]
+fn a_library_that_cannot_be_written_now_is_refused() {
+    let path = closed_library_with_one_entry("probe_blocked");
+    let path_text = path.to_str().unwrap();
+
+    let before = std::fs::metadata(&path).unwrap().permissions();
+    let mut read_only = before.clone();
+    read_only.set_readonly(true);
+    std::fs::set_permissions(&path, read_only).unwrap();
+    if std::fs::OpenOptions::new().write(true).open(&path).is_ok() {
+        crate::test_designs::report_skip(
+            "a_library_that_cannot_be_written_now_is_refused: this user may write every file",
+        );
+    } else {
+        assert!(Database::check_can_open(path_text).is_err());
+    }
+    std::fs::set_permissions(&path, before).unwrap();
+
+    let other = Connection::open(&path).unwrap();
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let error = check_can_open_within(path_text, Duration::from_millis(50))
+        .expect_err("another program holds the library");
+    assert!(
+        error.chain().any(|cause| matches!(
+            cause.downcast_ref::<rusqlite::Error>(),
+            Some(rusqlite::Error::SqliteFailure(failure, _))
+                if failure.code == rusqlite::ErrorCode::DatabaseBusy
+        )),
+        "{error:?}"
+    );
+    other.execute_batch("ROLLBACK").unwrap();
+    check_can_open_within(path_text, Duration::from_millis(50)).expect("the library is free");
 }
 
 /// A library written by a newer build is refused with `LibraryTooNew` and nothing in the file
@@ -440,5 +561,4 @@ fn a_library_from_a_newer_build_is_refused_and_left_untouched() {
         "the file must not change"
     );
     assert_eq!(stored_generation(&path), Some(WRITER_GENERATION + 1));
-    remove_db_and_wal_files(&path);
 }

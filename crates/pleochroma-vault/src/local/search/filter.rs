@@ -8,6 +8,20 @@ use super::{SearchOptions, SearchRecord, fold_into, is_local_url};
 use crate::model::filter::RangeFilter;
 use std::collections::HashSet;
 
+/// Maps a shape or gear choice as a front end holds it to the filter the searches take.
+///
+/// The text is trimmed first. The empty or blank text and the literal `"All"` mean "no filter"
+/// in a front end and give `None`; any other text restricts and gives `Some(trimmed text)`. The one definition of this convention: the
+/// in-memory search resolves its shape and gear text with it (in `Filter::new`), and the SQL
+/// search of the vault's `db` module re-exports it for the callers that hold a front end's text.
+/// Inside the vault `None` is the only way to say "no filter", so a shape that is itself named
+/// "All" is reachable only through a caller that does not use this function.
+#[must_use]
+pub fn filter_text(text: &str) -> Option<&str> {
+    let text = text.trim();
+    (!text.is_empty() && text != "All").then_some(text)
+}
+
 /// The gear filter, resolved once.
 #[derive(Debug, Clone, Copy)]
 enum GearFilter {
@@ -51,14 +65,12 @@ impl<'a> Filter<'a> {
                 ascii_lower: query.to_ascii_lowercase(),
             }
         });
-        let gear = if gear_filter.is_empty() || gear_filter == "All" {
-            GearFilter::Any
-        } else {
-            parse_integer(gear_filter).map_or(GearFilter::Nothing, GearFilter::Exactly)
-        };
+        let gear = filter_text(gear_filter).map_or(GearFilter::Any, |text| {
+            parse_integer(text).map_or(GearFilter::Nothing, GearFilter::Exactly)
+        });
         Self {
             needle,
-            shape: (!shape_filter.is_empty() && shape_filter != "All").then_some(shape_filter),
+            shape: filter_text(shape_filter),
             gear,
             range,
             local_only: options.local_only,

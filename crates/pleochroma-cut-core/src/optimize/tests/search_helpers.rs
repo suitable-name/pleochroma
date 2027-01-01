@@ -4,9 +4,12 @@
 
 use super::super::{
     OptimizeConfig, OptimizeOptions, SearchStage, ShapeTarget, effective_starts,
-    inclusive_max_evaluations, inclusive_max_evaluations_for, provenance::scoring_identity, search,
+    inclusive_max_evaluations, inclusive_max_evaluations_for,
+    options::{PatternGoal, PatternTerm},
+    provenance::{scoring_identity, scoring_identity_in_model},
+    search,
 };
-use pleochroma::optics::materials::GemMaterial;
+use pleochroma::{color::metrics::PatternRequest, optics::materials::GemMaterial};
 
 // --- seeded_permutation ---
 
@@ -162,6 +165,37 @@ fn the_scoring_identity_ignores_execution_knobs_and_an_inactive_shape_target() {
             "a shape target of weight {weight} adds nothing to a score"
         );
     }
+}
+
+/// Two identities that differ only in the figure model differ, without a pattern term and
+/// with one, and the model is named before the term. Fails when only a pattern run is stamped, or
+/// the model is left out.
+#[test]
+fn the_identity_changes_with_the_figure_model() {
+    let material = GemMaterial::diamond();
+    let config = OptimizeConfig::default();
+    let patterned = OptimizeOptions {
+        pattern_term: Some(PatternTerm {
+            goal: PatternGoal::CenterObserver,
+            weight: 10.0,
+            request: PatternRequest::screening(),
+        }),
+        ..OptimizeOptions::default()
+    };
+    for options in [OptimizeOptions::default(), patterned.clone()] {
+        let [one, two] =
+            [1, 2].map(|model| scoring_identity_in_model(model, &material, &config, &options));
+        assert_ne!(one, two);
+        assert!(
+            one.contains("|model:1") && two.contains("|model:2"),
+            "{two}"
+        );
+        assert_eq!(one.replace("|model:1", "|model:2"), two);
+    }
+    let identity = scoring_identity_in_model(2, &material, &config, &patterned);
+    let model = identity.find("|model:2").expect("the model is named");
+    let term = identity.find("|pattern:").expect("the term is named");
+    assert!(model < term, "{identity}");
 }
 
 /// What does change a score or the search is still told apart.

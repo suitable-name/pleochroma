@@ -1,0 +1,252 @@
+// The "Add a render computer" dialog of the Render computers page: a one-time worker link and
+// its QR code, with the steps for the other computer and a countdown. It draws nothing while
+// `RenderState.add-open` is false. `render.slint` places it over the page. The link, the copy
+// button, the countdown and the clipboard sentence are the shared `CodeBlock` of `parts.slint`.
+import { Theme, ShellState, KitIcon, KitIcons, KitButton, StatusDot } from "../frame.slint";
+import { Step, CodeBlock } from "../parts.slint";
+import { Overlay } from "../overlay.slint";
+import { RenderState } from "render_state.slint";
+
+export component AddDialog inherits Rectangle {
+    // The card is as wide as its content wants (640 px with the QR code beside the code block,
+    // the code block alone below that), never wider than the window leaves room for: the block
+    // stacks, so what is inside shrinks with the card instead of pushing past its edge.
+    property <length> card-w: Math.min(640px, root.width - 24px);
+    property <length> card-h: Math.min(480px, root.height - 24px);
+    property <bool> with-qr: root.card-w >= 600px;
+    // A short window drops the subtitle and the steps so the buttons stay inside the card.
+    property <bool> short: root.card-h < 470px;
+    property <int> phase: RenderState.add-phase;
+    property <bool> coded: root.phase == 0 || root.phase == 1 || root.phase == 3;
+    // Counts the coordinator changes; the code on screen belongs to the coordinator that made
+    // it, so a change while the dialog is open closes it (the code is cancelled there).
+    property <int> epoch: ShellState.coordinator-epoch;
+    changed epoch => {
+        if RenderState.add-open {
+            RenderState.add-close();
+        }
+    }
+
+    // The window's `Overlay`, like the other page dialogs: the backdrop covers the whole window
+    // (the sidebar and the top bar too), and the keyboard focus stays inside the card.
+    if RenderState.add-open: Rectangle {
+        fs := Overlay {
+            x: -root.absolute-position.x;
+            y: -root.absolute-position.y;
+            width: ShellState.window-width;
+            height: ShellState.window-height;
+            escaped => { RenderState.add-close(); }
+
+            Rectangle {
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                width: root.card-w;
+                height: root.card-h;
+                border-radius: 16px;
+                background: Theme.surface-dialog;
+                border-width: 1px;
+                border-color: Theme.border-dialog;
+                drop-shadow-blur: 48px;
+                drop-shadow-offset-y: 12px;
+                drop-shadow-color: Theme.modal-shadow;
+                accessible-role: groupbox;
+                accessible-label: "Add a render computer";
+
+                VerticalLayout {
+                    // Header.
+                    VerticalLayout {
+                        padding-left: 24px;
+                        padding-right: 24px;
+                        padding-top: 18px;
+                        padding-bottom: 10px;
+                        spacing: 2px;
+                        Text { text: "Add a render computer"; font-size: 20px; font-weight: 700; color: Theme.text-primary; height: 28px; vertical-alignment: center; }
+                        if !root.short: Text { text: "Another computer lends its graphics card and processor to this coordinator."; font-size: 12px; color: Theme.text-secondary; wrap: word-wrap; }
+                        if root.coded && RenderState.add-name != "": Text { text: "It will be listed as " + RenderState.add-name + "."; font-size: 12px; font-weight: 600; color: Theme.text-secondary; overflow: elide; }
+                    }
+
+                    // Body.
+                    HorizontalLayout {
+                        vertical-stretch: 1;
+                        padding-left: 24px;
+                        padding-right: 24px;
+                        padding-bottom: 8px;
+                        spacing: 24px;
+
+                        if root.with-qr && root.coded: VerticalLayout {
+                            width: 200px;
+                            alignment: start;
+                            Rectangle {
+                                width: 200px;
+                                height: 200px;
+                                border-radius: 12px;
+                                // A QR code is black on white by definition.
+                                background: Theme.swatch-white;
+                                Image {
+                                    x: 10px;
+                                    y: 10px;
+                                    width: parent.width - 20px;
+                                    height: parent.height - 20px;
+                                    source: RenderState.add-qr;
+                                    image-rendering: smooth;
+                                    accessible-role: image;
+                                    accessible-label: "Pairing code for a render computer";
+                                }
+                                if root.phase == 0: Text {
+                                    text: "Making a code…";
+                                    font-size: 13px;
+                                    color: Theme.bg-darkest;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                                if root.phase == 3: Rectangle {
+                                    border-radius: 12px;
+                                    background: Theme.qr-veil;
+                                    Text {
+                                        text: "Code expired";
+                                        font-size: 16px;
+                                        font-weight: 700;
+                                        color: Theme.bg-darkest;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                            }
+                        }
+
+                        // The link, the clock and the steps.
+                        if root.coded: CodeBlock {
+                            horizontal-stretch: 1;
+                            alignment: start;
+                            link-shown: RenderState.add-link-shown;
+                            copied: RenderState.add-copied;
+                            copy-enabled: root.phase == 1;
+                            remaining-text: RenderState.add-remaining;
+                            fraction: RenderState.add-fraction;
+                            expired: root.phase == 3;
+                            validity-text: "Valid for " + RenderState.add-remaining + " · works once.";
+                            clipboard-line: RenderState.add-clipboard-line;
+                            error: RenderState.add-notice;
+                            copy => {
+                                RenderState.add-copy();
+                                fs.focus();
+                            }
+                            new-code => {
+                                RenderState.add-new-code();
+                                fs.focus();
+                            }
+                            if !root.short: Rectangle { height: 1px; background: Theme.border-subtle; }
+                            if !root.short: VerticalLayout {
+                                spacing: 8px;
+                                Text { text: "ON THE OTHER COMPUTER"; font-size: 10px; font-weight: 700; letter-spacing: 0.8px; color: Theme.text-muted; height: 14px; }
+                                Step { n: "1"; text: "Open Pleochroma and choose Help another coordinator"; }
+                                Step { n: "2"; text: "Paste the pairing link"; }
+                                Step { n: "3"; text: "Choose Connect"; }
+                            }
+                        }
+
+                        // A computer connected.
+                        if root.phase == 2: VerticalLayout {
+                            horizontal-stretch: 1;
+                            alignment: center;
+                            spacing: 14px;
+                            HorizontalLayout {
+                                alignment: center;
+                                Rectangle {
+                                    width: 72px;
+                                    height: 72px;
+                                    border-radius: 36px;
+                                    background: Theme.success.with-alpha(0.16);
+                                    border-width: 3px;
+                                    border-color: Theme.success;
+                                    KitIcon { x: 18px; y: 18px; d: KitIcons.check; size: 36px; stroke: 4px; ink: Theme.success; }
+                                }
+                            }
+                            Text {
+                                text: "A render computer connected from " + RenderState.add-from;
+                                font-size: 18px;
+                                font-weight: 700;
+                                color: Theme.text-primary;
+                                horizontal-alignment: center;
+                                wrap: word-wrap;
+                            }
+                            Text {
+                                text: "It shows under Allowed render computers and joins when it starts. Rename it or remove its access there.";
+                                font-size: 13px;
+                                color: Theme.text-secondary;
+                                horizontal-alignment: center;
+                                wrap: word-wrap;
+                            }
+                        }
+
+                        // No code could be made.
+                        if root.phase == 4: VerticalLayout {
+                            horizontal-stretch: 1;
+                            alignment: center;
+                            spacing: 14px;
+                            HorizontalLayout {
+                                alignment: center;
+                                Rectangle {
+                                    width: 72px;
+                                    height: 72px;
+                                    border-radius: 36px;
+                                    background: Theme.accent-amber.with-alpha(0.14);
+                                    border-width: 1px;
+                                    border-color: Theme.accent-amber.with-alpha(0.45);
+                                    KitIcon { x: 20px; y: 20px; d: KitIcons.warn; size: 32px; ink: Theme.accent-amber; }
+                                }
+                            }
+                            Text { text: "Can't make a pairing code"; font-size: 20px; font-weight: 700; color: Theme.text-primary; horizontal-alignment: center; }
+                            Text { text: RenderState.add-notice; font-size: 13px; color: Theme.text-secondary; horizontal-alignment: center; wrap: word-wrap; }
+                            HorizontalLayout {
+                                alignment: center;
+                                KitButton {
+                                    kind: 1;
+                                    text: "Try again";
+                                    h: 34px;
+                                    clicked => {
+                                        RenderState.add-new-code();
+                                        fs.focus();
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Footer.
+                    Rectangle { height: 1px; background: Theme.border-dialog; }
+                    HorizontalLayout {
+                        min-height: 58px;
+                        max-height: 58px;
+                        padding-left: 24px;
+                        padding-right: 24px;
+                        spacing: 10px;
+                        VerticalLayout {
+                            alignment: center;
+                            StatusDot { level: root.phase == 2 ? 0 : (root.phase == 4 ? 2 : 1); text: root.phase == 0 ? "Making a code…" : (root.phase == 1 ? "Waiting for the other computer…" : (root.phase == 2 ? "Connected" : (root.phase == 3 ? "Code expired" : "No code"))); }
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                        if root.phase == 2: VerticalLayout {
+                            alignment: center;
+                            KitButton {
+                                text: "Add another";
+                                clicked => {
+                                    RenderState.add-new-code();
+                                    fs.focus();
+                                }
+                            }
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            KitButton {
+                                kind: root.phase == 2 ? 1 : 0;
+                                text: root.phase == 2 ? "Done" : "Close";
+                                clicked => { RenderState.add-close(); }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

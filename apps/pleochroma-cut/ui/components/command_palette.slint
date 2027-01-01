@@ -1,9 +1,12 @@
+import { KeyboardModel, KeyboardSurface } from "@pleochroma-kit/components/kit/keyboard.slint";
+import { Shield } from "@pleochroma-kit/components/kit/modal.slint";
 import { LineEdit, ScrollView } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { CommandPaletteModel } from "../models/command_palette.slint";
-import { EditorModel } from "../models/editor.slint";
 import { HelpTopics } from "../models/help.slint";
 import { HelpButton } from "help_button.slint";
+import { CompactIcon } from "compact_controls.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
 
 // One line of the palette's result list: the command's title, a dim reason underneath
 // when it cannot run right now, its category, and its key combination.
@@ -29,8 +32,6 @@ component PaletteRowView inherits Rectangle {
     accessible-item-selectable: true;
     accessible-item-selected: root.selected;
     accessible-action-default => { root.chosen(); }
-
-    Tooltip { text: @markdown("\{root.tip}"); }
 
     HorizontalLayout {
         padding-left: 10px;
@@ -103,10 +104,11 @@ component PaletteRowView inherits Rectangle {
         }
         clicked => { root.chosen(); }
     }
+    Tooltip { TooltipText { text: @markdown("\{root.tip}"); } }
 }
 
 // The command palette (Edit > Command Palette..., Ctrl+K, Ctrl+Shift+P): a search box over
-// every command in the app. Mounted by `GlobalDialogsOverlay` while
+// the commands of the page on screen. Mounted by `GlobalDialogsOverlay` while
 // `CommandPaletteModel.open`; the list is filled by `gui::commands`.
 //
 // Keys, handled before the search field sees them: Up and Down move the highlight (and wrap
@@ -115,13 +117,29 @@ component PaletteRowView inherits Rectangle {
 // Every other key goes to the search field; keys the field ignores are swallowed here so the
 // shortcuts of the window underneath cannot fire while the palette is open.
 //
-// The keyboard focus stays in the search field, the way a combo box with a list works: the list
-// is driven by Up and Down, not by Tab, so the list rows take no Tab stop. A screen reader
-// reaches each row through its default action; the "?" in the footer is for the pointer.
-export component CommandPalette inherits Rectangle {
-    background: Theme.overlay-backdrop;
+// The keyboard focus stays in the search field. Up and Down drive the list, and a screen
+// reader reaches each row and the footer buttons through their default actions.
+export component CommandPalette inherits KeyboardSurface {
+    layer: 450;
+    focus-on-click: false;
+    accessible-role: AccessibleRole.groupbox;
+    accessible-label: "Command Palette";
+
+    property <string> search_hint: "Search by command name. Up and Down choose a command, Enter runs it, and Escape closes the palette.";
+
+    function dismiss() {
+        if root.enabled && CommandPaletteModel.open {
+            CommandPaletteModel.close_palette();
+        }
+    }
+
+    // A palette that is closing must not take the keyboard the close calls home.
+    takes_home: CommandPaletteModel.open;
+    came_home => { search.focus(); }
 
     property <length> row_height: 38px;
+    // The space above the first row and below the last.
+    property <length> list_pad: 4px;
     // At most this many rows show at once; the list scrolls beyond it.
     property <int> max_rows: 12;
     property <length> card_top: min(root.height * 0.12, 90px);
@@ -129,16 +147,19 @@ export component CommandPalette inherits Rectangle {
     property <length> chrome_height: 82px;
     property <int> shown_rows: min(max(CommandPaletteModel.rows.length, 1), root.max_rows);
     property <length> list_height: min(
-        root.row_height * root.shown_rows,
-        max(root.row_height, root.height - root.card_top - root.chrome_height - 16px));
+        root.row_height * root.shown_rows + 2 * root.list_pad,
+        max(root.row_height + 2 * root.list_pad, root.height - root.card_top - root.chrome_height - 16px));
 
     // Keeps the highlighted row inside the visible part of the list, and returns to the top
     // when Rust replaces the rows.
+    // Page Up and Page Down move by the rows the list shows, not by the 12-row cap: a short
+    // window shows fewer, and a page would otherwise jump past rows nobody saw.
+    property <int> page_rows: max(1, Math.floor((root.list_height - 2 * root.list_pad) / root.row_height));
     property <int> selected_row: CommandPaletteModel.selected;
     property <int> row_generation: CommandPaletteModel.generation;
     function reveal_selected() {
         let top = root.row_height * CommandPaletteModel.selected;
-        let bottom = top + root.row_height;
+        let bottom = top + root.row_height + 2 * root.list_pad;
         if -list.content-y > top {
             list.content-y = -top;
         } else if -list.content-y + root.list_height < bottom {
@@ -148,146 +169,164 @@ export component CommandPalette inherits Rectangle {
     changed selected_row => { root.reveal_selected(); }
     changed row_generation => { list.content-y = 0px; }
 
-    init => { search.focus(); }
+    // The search field takes the keyboard as the palette opens.
+    init => {
+        search.focus();
+    }
 
-    FocusScope {
-        width: 100%;
-        height: 100%;
+    Rectangle { background: Theme.overlay-backdrop; }
 
-        capture-key-pressed(event) => {
-            if event.text == Key.Escape {
-                CommandPaletteModel.close_palette();
-                return accept;
-            } else if (event.modifiers.control || event.modifiers.meta)
-                    && (event.text == "k" || (event.modifiers.shift && event.text == "P")) {
-                CommandPaletteModel.close_palette();
-                return accept;
-            } else if event.text == Key.DownArrow {
-                CommandPaletteModel.move_by(1, true);
-                return accept;
-            } else if event.text == Key.UpArrow {
-                CommandPaletteModel.move_by(-1, true);
-                return accept;
-            } else if event.text == Key.PageDown {
-                CommandPaletteModel.move_by(root.max_rows - 1, false);
-                return accept;
-            } else if event.text == Key.PageUp {
-                CommandPaletteModel.move_by(1 - root.max_rows, false);
-                return accept;
-            } else if event.text == Key.Home {
-                CommandPaletteModel.selected = 0;
-                return accept;
-            } else if event.text == Key.End {
-                if CommandPaletteModel.rows.length > 0 {
-                    CommandPaletteModel.selected = CommandPaletteModel.rows.length - 1;
-                }
-                return accept;
-            } else if event.text == Key.Return {
-                if CommandPaletteModel.rows.length > 0 {
-                    CommandPaletteModel.activate(CommandPaletteModel.selected);
-                }
-                return accept;
-            } else if event.text == Key.Tab || event.text == Key.Backtab {
-                // Focus stays in the search field.
-                return accept;
+    capture-key-pressed(event) => {
+        if !self.enabled { return reject; }
+        if event.text == Key.Escape {
+            root.dismiss();
+            return accept;
+        } else if KeyboardModel.chord(event, "k", false) || KeyboardModel.chord(event, "p", true) {
+            root.dismiss();
+            return accept;
+        } else if event.text == Key.DownArrow {
+            CommandPaletteModel.move_by(1, true);
+            return accept;
+        } else if event.text == Key.UpArrow {
+            CommandPaletteModel.move_by(-1, true);
+            return accept;
+        } else if event.text == Key.PageDown {
+            CommandPaletteModel.move_by(root.page_rows - 1, false);
+            return accept;
+        } else if event.text == Key.PageUp {
+            CommandPaletteModel.move_by(1 - root.page_rows, false);
+            return accept;
+        } else if event.text == Key.Home {
+            CommandPaletteModel.selected = 0;
+            return accept;
+        } else if event.text == Key.End {
+            if CommandPaletteModel.rows.length > 0 {
+                CommandPaletteModel.selected = CommandPaletteModel.rows.length - 1;
             }
-            return reject;
-        }
-
-        key-pressed(event) => {
+            return accept;
+        } else if event.text == Key.Return {
+            if CommandPaletteModel.rows.length > 0 {
+                CommandPaletteModel.activate(CommandPaletteModel.selected);
+            }
+            return accept;
+        } else if event.text == Key.Tab || event.text == Key.Backtab {
+            // Focus stays in the search field.
             return accept;
         }
+        return reject;
+    }
 
-        // A click outside the card closes the palette.
-        TouchArea {
-            clicked => { CommandPaletteModel.close_palette(); }
-        }
+    key-pressed(event) => {
+        if !self.enabled { return reject; }
+        return accept;
+    }
 
-        Rectangle {
-            x: (root.width - self.width) / 2;
-            y: root.card_top;
-            width: min(560px, root.width - 32px);
-            height: root.list_height + root.chrome_height;
-            background: Theme.surface-dialog;
-            border-radius: Theme.radius-md;
-            border-width: 1px;
-            border-color: Theme.border-dialog;
-            drop-shadow-blur: 24px;
-            drop-shadow-color: Theme.modal-shadow;
-            clip: true;
+    // A click outside the card closes the palette.
+    TouchArea {
+        enabled: root.enabled && CommandPaletteModel.open;
+        clicked => { root.dismiss(); }
+    }
 
-            // Isolates clicks inside the card from the backdrop above.
-            TouchArea {}
+    card := Rectangle {
+        x: (root.width - self.width) / 2;
+        y: root.card_top;
+        width: min(560px, root.width - 32px);
+        height: root.list_height + root.chrome_height;
+        background: Theme.surface-dialog;
+        border-radius: Theme.radius-md;
+        border-width: 1px;
+        border-color: Theme.border-dialog;
+        drop-shadow-blur: 24px;
+        drop-shadow-color: Theme.modal-shadow;
+        clip: true;
 
-            VerticalLayout {
-                Rectangle {
-                    height: 52px;
-                    HorizontalLayout {
-                        padding: 8px;
-                        search := LineEdit {
-                            text <=> CommandPaletteModel.query;
-                            placeholder-text: "Type to search commands";
-                            accessible-label: "Search Commands";
-                            accessible-description: "Up and Down choose a command, Enter runs it, Escape closes the palette.";
-                            font-size: 14px;
-                            changed has-focus => { EditorModel.text_focus = self.has-focus; }
+        Shield {}
+
+        VerticalLayout {
+            Rectangle {
+                height: 52px;
+                HorizontalLayout {
+                    padding: 8px;
+                    search := LineEdit {
+                        text <=> CommandPaletteModel.query;
+                        placeholder-text: "Type to search commands";
+                        accessible-label: "Search Commands";
+                        accessible-description: root.search_hint;
+                        font-size: 14px;
+                    }
+                }
+                Tooltip { TooltipText { text: @markdown("\{root.search_hint}"); } }
+            }
+            Rectangle { height: 1px; background: Theme.border-subtle; }
+
+            Rectangle {
+                height: root.list_height;
+                accessible-role: AccessibleRole.list;
+                accessible-label: "Matching Commands";
+                list := ScrollView {
+                    VerticalLayout {
+                        alignment: start;
+                        padding: root.list_pad;
+                        for row[i] in CommandPaletteModel.rows: PaletteRowView {
+                            title: row.title;
+                            category: row.category;
+                            shortcut: row.shortcut;
+                            reason: row.reason;
+                            selected: CommandPaletteModel.selected == i;
+                            chosen => { CommandPaletteModel.activate(i); }
+                            hovered => { CommandPaletteModel.selected = i; }
                         }
                     }
                 }
-                Rectangle { height: 1px; background: Theme.border-subtle; }
+                if CommandPaletteModel.rows.length == 0: Text {
+                    text: "No commands match \"" + CommandPaletteModel.query + "\".";
+                    font-size: 12px;
+                    color: Theme.text-muted;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
 
-                Rectangle {
-                    height: root.list_height;
-                    accessible-role: AccessibleRole.list;
-                    accessible-label: "Matching Commands";
-                    list := ScrollView {
-                        VerticalLayout {
-                            alignment: start;
-                            padding: 4px;
-                            for row[i] in CommandPaletteModel.rows: PaletteRowView {
-                                title: row.title;
-                                category: row.category;
-                                shortcut: row.shortcut;
-                                reason: row.reason;
-                                selected: CommandPaletteModel.selected == i;
-                                chosen => { CommandPaletteModel.activate(i); }
-                                hovered => { CommandPaletteModel.selected = i; }
-                            }
-                        }
-                    }
-                    if CommandPaletteModel.rows.length == 0: Text {
-                        text: "No commands match \"" + CommandPaletteModel.query + "\".";
-                        font-size: 12px;
+            Rectangle { height: 1px; background: Theme.border-subtle; }
+            footer := Rectangle {
+                width: card.width;
+                height: 28px;
+                // Keep both buttons inside the card even when the text needs more room.
+                HorizontalLayout {
+                    padding-left: 12px;
+                    padding-right: 12px;
+                    spacing: 8px;
+                    Text {
+                        horizontal-stretch: 1;
+                        text: "Enter runs the highlighted command. Esc closes.";
+                        font-size: 10px;
                         color: Theme.text-muted;
-                        horizontal-alignment: center;
                         vertical-alignment: center;
+                        overflow: elide;
                     }
-                }
-
-                Rectangle { height: 1px; background: Theme.border-subtle; }
-                Rectangle {
-                    height: 28px;
-                    HorizontalLayout {
-                        padding-left: 12px;
-                        padding-right: 12px;
-                        Text {
-                            horizontal-stretch: 1;
-                            text: "Enter runs the highlighted command. Esc closes.";
-                            font-size: 10px;
-                            color: Theme.text-muted;
-                            vertical-alignment: center;
-                        }
-                        Text {
-                            text: CommandPaletteModel.rows.length == 1 ? "1 command" : CommandPaletteModel.rows.length + " commands";
-                            font-size: 10px;
-                            color: Theme.text-muted;
-                            horizontal-alignment: right;
-                            vertical-alignment: center;
-                        }
-                        VerticalLayout {
-                            alignment: center;
-                            padding-left: 8px;
-                            HelpButton { topic: HelpTopics.command-palette; hint: "Open the manual page on the command palette and the keyboard"; }
+                    Text {
+                        text: CommandPaletteModel.rows.length == 1 ? "1 command" : CommandPaletteModel.rows.length + " commands";
+                        font-size: 10px;
+                        color: Theme.text-muted;
+                        horizontal-alignment: right;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    VerticalLayout {
+                        width: 20px;
+                        alignment: center;
+                        HelpButton { topic: HelpTopics.command-palette; hint: "Open the manual page on the command palette and the keyboard"; }
+                    }
+                    VerticalLayout {
+                        width: 20px;
+                        alignment: center;
+                        CompactIcon {
+                            icon: @image-url("../icons/close.svg");
+                            reader_label: "Close Command Palette";
+                            hint: "Close the palette without running a command (Escape).";
+                            enabled: root.enabled && CommandPaletteModel.open;
+                            reachable: false;
+                            clicked => { root.dismiss(); }
                         }
                     }
                 }

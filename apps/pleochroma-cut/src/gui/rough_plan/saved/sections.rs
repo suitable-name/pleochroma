@@ -1,18 +1,20 @@
-//! The sections of a plan file that live next to a plan in the library: its rough colour and
-//! the cutter's stone choices (schema versions 4 and 5).
+//! The sections of a plan file that live next to a plan in the library: its rough color, the
+//! orientations chosen with it and the cutter's stone choices (schema versions 4 and 5).
 //!
 //! The library keeps them in side tables keyed by the plan's id (`rough_colour` and
 //! `stone_pose_choice`, see `gui::rough_colour::store` and `stone_choices`), never in the stored
 //! payload. A file carries them as the `[colour]` table, the `[[pose_choices]]` tables (a stone
-//! with only a box pose) and the `[[axis.stones]]` tables (a stone with a free pose, a lock or a
+//! with only a box pose), the `[[wizard_pose_choices]]` tables (the orientations the Rough Color
+//! window chose) and the `[[axis.stones]]` tables (a stone with a free pose, a lock or a
 //! Reason; the rest of the `[axis]` table, the rules, is part of the payload). An export keeps
 //! them and an import brings them back:
 //!
-//! - **load** ([`check_sections`], called by the loader): the sections are checked against the
-//!   plan they are in;
+//! - **load** (the loader in `pleochroma_cut_core::rough_plan::saved::format`): the sections
+//!   are checked against the plan they are in by
+//!   `pleochroma_cut_core::rough_plan::saved::sections::check_sections`;
 //! - **export** (`stored_sections`, `payload_with_sections`): the side tables are read and the
 //!   stored payload is written again with the sections added, at the version its content needs;
-//! - **import** ([`stored_payload`], `restore_sections`): the sections are taken out of the
+//! - **import** ([`stored_payload`], `atomic::import`): the sections are taken out of the
 //!   file's document before it is stored, and written to the new plan's side tables.
 //!
 //! Every document is written by the TOML writer (never by appending text) and read back by the
@@ -20,114 +22,32 @@
 //! stores a payload that would not open.
 
 use super::{
-    axis::{AxisDto, StoneChoiceDto, check_stone_choices, split_stone_choices},
+    axis::{AxisDto, StoneChoiceDto, split_stone_choices},
     dto::{COLOUR_SCHEMA_VERSION, PoseChoiceDto, RoughColourDto, SavedPlanDto},
     format::{LoadedPlan, parse_and_validate_plan},
-    stone_choices::{load_stone_choices, save_rich_stone_choices},
+    stone_choices::load_stone_choices,
 };
-use pleochroma_cut_core::rough_plan::{POSE_COUNT, RoughLayout};
-use std::{borrow::Cow, collections::BTreeSet};
+pub(super) use pleochroma_cut_core::rough_plan::saved::sections::check_poses;
+use std::borrow::Cow;
+use toml_edit::{DocumentMut, Item, value};
 
-use crate::gui::rough_colour::store::{
-    load_rough_colour, save_layout_pose_choices, save_rough_colour,
-};
-use pleochroma_cut_core::rough_plan::zoned_plan::{
-    RoughColour, check_version, decode_zoned, encode_zoned,
-};
+use crate::gui::rough_colour::store::load_rough_colour;
+use pleochroma_cut_core::rough_plan::zoned_plan::{RoughColour, encode_zoned};
 use pleochroma_vault::db::sqlite::Database;
-use std::{
-    collections::BTreeMap,
-    sync::{Mutex, PoisonError},
-};
 
-/// Fails when the sections of a plan document do not belong to it: a colour or pose table in a
-/// version older than 4, a colour this build cannot use (a format version it does not read, or
-/// zones that do not decode and validate), a pose or stone choice that names a layout or stone
-/// the plan does not have, a pose that does not exist, or a stone chosen twice. `layouts` are the
-/// plan's layouts as the loader returns them.
-pub(super) fn check_sections(
-    version: u32,
-    colour: Option<&RoughColourDto>,
-    pose_choices: &[PoseChoiceDto],
-    axis_stones: &[StoneChoiceDto],
-    layouts: &[RoughLayout],
-) -> Result<(), String> {
-    if colour.is_none() && pose_choices.is_empty() && axis_stones.is_empty() {
-        return Ok(());
-    }
-    let has_colour_section = colour.is_some() || !pose_choices.is_empty();
-    if version < COLOUR_SCHEMA_VERSION && has_colour_section {
-        let section = if colour.is_some() {
-            "colour"
-        } else {
-            "pose_choices"
-        };
-        return Err(format!(
-            "{section} needs plan version {COLOUR_SCHEMA_VERSION}; this plan declares version {version}."
-        ));
-    }
-    if let Some(colour) = colour {
-        check_colour(colour)?;
-    }
-    check_poses(pose_choices, layouts)?;
-    check_stone_choices(pose_choices, axis_stones, layouts)
+fn editable(text: &str) -> Result<DocumentMut, String> {
+    text.parse()
+        .map_err(|error| format!("The plan cannot be read: {error}"))
 }
 
-/// Fails when the colour was written in a format this build does not read or its zones do not
-/// decode and validate (`decode_zoned`).
-fn check_colour(colour: &RoughColourDto) -> Result<(), String> {
-    check_version(colour.version).map_err(|e| format!("colour: {e}"))?;
-    decode_zoned(&colour.zoned_json).map_err(|e| format!("colour.zoned_json: {e}"))?;
-    Ok(())
-}
-
-/// Fails when a choice names a layout or stone `layouts` do not have, a pose of `POSE_COUNT`
-/// or more, or a stone a second time.
-fn check_poses(pose_choices: &[PoseChoiceDto], layouts: &[RoughLayout]) -> Result<(), String> {
-    let mut seen = BTreeSet::new();
-    for (i, choice) in pose_choices.iter().enumerate() {
-        let path = format!("pose_choices[{i}]");
-        let Some(layout) = usize::try_from(choice.layout)
-            .ok()
-            .and_then(|index| layouts.get(index))
-        else {
-            return Err(format!(
-                "{path}.layout {} names no layout; the plan has {}",
-                choice.layout,
-                layouts.len()
-            ));
-        };
-        let has_stone =
-            usize::try_from(choice.stone).is_ok_and(|index| index < layout.stones.len());
-        if !has_stone {
-            return Err(format!(
-                "{path}.stone {} names no stone of layouts[{}]; it has {}",
-                choice.stone,
-                choice.layout,
-                layout.stones.len()
-            ));
-        }
-        if choice.pose >= POSE_COUNT {
-            return Err(format!(
-                "{path}.pose {} does not exist; a stone has {POSE_COUNT} poses",
-                choice.pose
-            ));
-        }
-        if !seen.insert((choice.layout, choice.stone)) {
-            return Err(format!(
-                "{path} chooses layouts[{}].stones[{}] a second time",
-                choice.layout, choice.stone
-            ));
-        }
+fn checked_text(mut edited: DocumentMut) -> Result<String, String> {
+    let dto = document_of(&edited.to_string())?;
+    if dto.version != dto.content_version() {
+        edited["version"] = value(i64::from(dto.content_version()));
     }
-    Ok(())
-}
-
-/// `dto` as TOML text, proven to read back with the loader.
-fn write_checked(dto: &SavedPlanDto) -> Result<String, String> {
-    let text = toml::to_string_pretty(dto).map_err(|e| format!("Could not write the plan: {e}"))?;
+    let text = edited.to_string();
     parse_and_validate_plan(&text)
-        .map_err(|e| format!("The written plan would not open again: {e}"))?;
+        .map_err(|error| format!("The written plan would not open again: {error}"))?;
     Ok(text)
 }
 
@@ -136,27 +56,30 @@ fn document_of(text: &str) -> Result<SavedPlanDto, String> {
     toml::from_str(text).map_err(|e| format!("The plan cannot be read: {}", e.message()))
 }
 
-/// `text` without its sections, at the version its remaining content needs.
+/// Remove side sections while retaining every unrecognized item in the document.
 fn payload_without_sections(text: &str) -> Result<String, String> {
-    let mut dto = document_of(text)?;
-    dto.colour = None;
-    dto.pose_choices.clear();
-    // The rules stay in the payload; the stones go to the side table.
-    if let Some(axis) = &mut dto.axis {
-        axis.stones.clear();
+    let mut edited = editable(text)?;
+    edited.remove("colour");
+    edited.remove("pose_choices");
+    edited.remove("wizard_pose_choices");
+    edited.remove("wizard_best_color");
+    if let Some(axis) = edited.get_mut("axis").and_then(Item::as_table_like_mut) {
+        axis.remove("stones");
         if axis.is_empty() {
-            dto.axis = None;
+            edited.remove("axis");
         }
     }
-    dto.version = dto.content_version();
-    write_checked(&dto)
+    checked_text(edited)
 }
 
 /// The text an import stores for the file `text` that loaded as `plan`: the file itself when
 /// it has no sections and predates version 4 (so its unknown keys and comments stay), and
 /// otherwise the document without its sections, written again.
 pub(super) fn stored_payload<'a>(text: &'a str, plan: &LoadedPlan) -> Result<Cow<'a, str>, String> {
-    let has_sections = plan.colour.is_some() || !plan.pose_choices.is_empty();
+    let has_sections = plan.colour.is_some()
+        || !plan.pose_choices.is_empty()
+        || !plan.wizard_pose_choices.is_empty()
+        || plan.wizard_best_color;
     if has_sections || plan.version >= COLOUR_SCHEMA_VERSION {
         payload_without_sections(text).map(Cow::Owned)
     } else {
@@ -164,44 +87,67 @@ pub(super) fn stored_payload<'a>(text: &'a str, plan: &LoadedPlan) -> Result<Cow
     }
 }
 
-/// A plan's colour and orientation choices as the library holds them, ready for a file.
+/// A plan's color and orientation choices as the library holds them, ready for a file.
 pub(super) struct StoredSections {
-    /// The rough colour, if the plan has one.
+    /// The rough color, if the plan has one.
     pub(super) colour: Option<RoughColourDto>,
     /// The stones with only a box pose, ordered by layout and stone.
     pub(super) pose_choices: Vec<PoseChoiceDto>,
+    /// The color wizard's orientations, a slot of their own.
+    pub(super) wizard_pose_choices: Vec<PoseChoiceDto>,
+    /// Whether the Stone Orientation is "Best Color".
+    pub(super) wizard_best_color: bool,
     /// The stones with a free pose, a lock or a Reason, ordered by layout and stone.
     pub(super) stone_choices: Vec<StoneChoiceDto>,
 }
 
-/// The colour and stone choices stored for plan `plan_id`, or `None` when it has neither.
+/// The color and stone choices stored for plan `plan_id`, or `None` when it has neither.
 ///
 /// # Errors
 ///
-/// Returns a message when a side table cannot be read, the stored colour cannot be used, or its
+/// Returns a message when a side table cannot be read, the stored color cannot be used, or its
 /// zones cannot be written.
 pub(super) fn stored_sections(
-    db: &Mutex<Database>,
+    database: &Database,
     plan_id: i64,
 ) -> Result<Option<StoredSections>, String> {
-    let database = db.lock().unwrap_or_else(PoisonError::into_inner);
-    let colour = load_rough_colour(&database, plan_id)
+    let colour = load_rough_colour(database, plan_id)
         .map_err(|e| format!("Could not read the color of plan #{plan_id}: {e:#}"))?;
-    let choices = load_stone_choices(&database, plan_id)?;
-    drop(database);
+    let choices = load_stone_choices(database, plan_id)?;
+    // The color wizard's poses are a slot of their own, written beside the planner's.
+    let wizard_pose_choices: Vec<PoseChoiceDto> = database
+        .stone_pose_choices(plan_id)
+        .map_err(|e| format!("Could not read the stone orientations of plan #{plan_id}: {e:#}"))?
+        .into_iter()
+        .map(|row| PoseChoiceDto {
+            layout: row.layout_index,
+            stone: row.stone_index,
+            pose: row.pose,
+        })
+        .collect();
+    let wizard_best_color = database
+        .plan_best_color(plan_id)
+        .map_err(|e| format!("Could not read the stone orientation of plan #{plan_id}: {e:#}"))?;
     let (pose_choices, stone_choices) = split_stone_choices(&choices);
-    if colour.is_none() && pose_choices.is_empty() && stone_choices.is_empty() {
+    if colour.is_none()
+        && !wizard_best_color
+        && pose_choices.is_empty()
+        && wizard_pose_choices.is_empty()
+        && stone_choices.is_empty()
+    {
         return Ok(None);
     }
     let colour = colour.as_ref().map(colour_dto).transpose()?;
     Ok(Some(StoredSections {
         colour,
         pose_choices,
+        wizard_pose_choices,
+        wizard_best_color,
         stone_choices,
     }))
 }
 
-/// The file section of a stored colour; the zones are written again by `encode_zoned`, the
+/// The file section of a stored color; the zones are written again by `encode_zoned`, the
 /// same encoder the library stored them with.
 fn colour_dto(colour: &RoughColour) -> Result<RoughColourDto, String> {
     let zoned_json = encode_zoned(&colour.zoned)
@@ -226,73 +172,36 @@ pub(super) fn payload_with_sections(
     name: &str,
     sections: StoredSections,
 ) -> Result<String, String> {
-    let mut dto = document_of(payload)?;
-    dto.name = name.to_string();
+    let renamed = super::format::checked_payload_with_name(payload, name)?;
+    let mut edited = editable(&renamed)?;
+    let mut dto = document_of(&renamed)?;
     dto.colour = sections.colour;
     dto.pose_choices = sections.pose_choices;
-    if !sections.stone_choices.is_empty() {
-        dto.axis.get_or_insert_with(AxisDto::default).stones = sections.stone_choices;
-    }
-    dto.version = dto.content_version();
-    write_checked(&dto)
-}
-
-/// The library colour of a file section.
-fn rough_colour_of(dto: &RoughColourDto) -> Result<RoughColour, String> {
-    let zoned = decode_zoned(&dto.zoned_json)
-        .map_err(|e| format!("The color in the file cannot be used: {e}"))?;
-    Ok(RoughColour {
-        zoned,
-        fit_json: dto.fit_json.clone(),
-        version: dto.version,
-        created: dto.created,
-    })
-}
-
-/// The chosen poses of each layout as the stone-indexed lists `save_layout_pose_choices`
-/// takes: pose 0, the planner's own, for every stone without a choice.
-fn poses_by_layout(plan: &LoadedPlan) -> BTreeMap<u32, Vec<u8>> {
-    let mut by_layout: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
-    for choice in &plan.pose_choices {
-        let stones = usize::try_from(choice.layout)
-            .ok()
-            .and_then(|index| plan.layouts.get(index))
-            .map_or(0, |layout| layout.stones.len());
-        let poses = by_layout
-            .entry(choice.layout)
-            .or_insert_with(|| vec![0; stones]);
-        if let Some(slot) = usize::try_from(choice.stone)
-            .ok()
-            .and_then(|index| poses.get_mut(index))
-        {
-            *slot = choice.pose;
+    dto.wizard_pose_choices = sections.wizard_pose_choices;
+    dto.wizard_best_color = sections.wizard_best_color;
+    dto.axis.get_or_insert_with(AxisDto::default).stones = sections.stone_choices;
+    let section_text = toml::to_string(&dto)
+        .map_err(|error| format!("The saved sections could not be written: {error}"))?;
+    let mut sections = editable(&section_text)?;
+    for key in ["colour", "pose_choices", "wizard_pose_choices", "wizard_best_color"] {
+        edited.remove(key);
+        if let Some(section) = sections.remove(key) {
+            edited.insert(key, section);
         }
     }
-    by_layout
-}
-
-/// Writes the colour and the orientation choices of `plan` (a file that passed the loader) to
-/// the side tables of the stored plan `plan_id`.
-///
-/// # Errors
-///
-/// Returns a message when a write fails; what was written before stays, so the caller removes
-/// the plan with `store::delete_saved`, which clears the side tables as well.
-pub(super) fn restore_sections(
-    db: &Mutex<Database>,
-    plan_id: i64,
-    plan: &LoadedPlan,
-) -> Result<(), String> {
-    let colour = plan.colour.as_ref().map(rough_colour_of).transpose()?;
-    let database = db.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(colour) = &colour {
-        save_rough_colour(&database, plan_id, colour)
-            .map_err(|e| format!("The color could not be stored: {e:#}"))?;
+    let stones = sections
+        .get_mut("axis")
+        .and_then(Item::as_table_like_mut)
+        .and_then(|axis| axis.remove("stones"));
+    if let Some(stones) = stones {
+        if !edited.contains_key("axis") {
+            edited.insert("axis", Item::Table(toml_edit::Table::new()));
+        }
+        let axis = edited
+            .get_mut("axis")
+            .and_then(Item::as_table_like_mut)
+            .ok_or("The saved axis section is malformed")?;
+        axis.insert("stones", stones);
     }
-    for (layout, poses) in poses_by_layout(plan) {
-        save_layout_pose_choices(&database, plan_id, layout, &poses)
-            .map_err(|e| format!("The stone orientations could not be stored: {e:#}"))?;
-    }
-    save_rich_stone_choices(&database, plan_id, &plan.overrides.stones)?;
-    Ok(())
+    checked_text(edited)
 }

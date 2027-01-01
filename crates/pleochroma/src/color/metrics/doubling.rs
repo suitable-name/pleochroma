@@ -1,142 +1,123 @@
-//! The weighted grid pass of an anisotropic stone, and the **Doubling** figure.
+//! The **Doubling** figure of a birefringent stone.
 //!
-//! Every camera ray of the grid is traced as both eigenmodes (see [`super::birefringent`]),
-//! each carrying [`MODE_WEIGHT`] of the ray. The brilliance, windowing and extinction shares,
-//! the Fire sum, the tone and the scintillation cell fractions all take the mode weights
-//! instead of the integer counts; an isotropic stone never comes here (it keeps the integer
-//! path of `evaluate::sample_cell`, bit for bit).
+//! **Doubling** is the mean angular separation, in arc-minutes, between the exit directions of
+//! the two modes of a cell that both light the eye and leave through the same facet, weighted by
+//! the product of the two modes' transmitted shares and exit cosines. It is what a cutter looks
+//! for through the table ("how far apart are the two images of a back facet"). It is `0.0` for
+//! an isotropic stone and for an evaluation without a single qualifying pair.
 //!
-//! **Doubling** is the mean angular separation, in arc-minutes, between the o- and e-mode exit
-//! directions of the pairs that both return visibly and leave through the same facet, weighted
-//! like Fire: by the product of the two modes' Fresnel transmittances and exit cosines. It is
-//! what a cutter looks for through the table ("how far apart are the two images of a back
-//! facet"). It is `0.0` for an isotropic stone and for an evaluation without a single
-//! qualifying pair.
+//! [`DoublingSink`] reads the figure from a pose's ledger. A cell's pair there is the largest
+//! transmitted host leaf of each of its two rays, when both leave through the same facet and
+//! both light the eye. Where the largest host of ray 0 left the stone before the cell's light
+//! split, the cell has no pair.
+
+use glam::Vec3;
 
 use super::{
-    accumulate::MetricsAccumulators,
-    birefringent::MODE_WEIGHT,
-    classify::{ApertureSampleContext, RayClassification, aperture_ray, classify_ray_pair},
-    tone::ToneAccumulator,
+    ledger::{
+        Head, Leaf, LeafKind, LeafLight, LeafPaths, LeafSource, LedgerSink, Sky, cell_is_finite,
+        separation_deg,
+    },
+    tone::sink::read_lights,
 };
 
-/// The ray counts of an anisotropic evaluation as mode weights: each camera ray contributes
-/// `MODE_WEIGHT` per mode, so every share is a multiple of one half. The total is
-/// `MetricsAccumulators::total_rays`, which still counts camera rays (the two halves of a ray
-/// always add to one).
-#[derive(Debug, Clone, Copy, Default)]
-pub(super) struct WeightedCounts {
-    pub(super) windowed: f32,
-    pub(super) extinct: f32,
-    pub(super) returned: f32,
+/// The `Refracted` host leaf of ray `ray` with the largest weight, the first one in trace order
+/// on a tie; a guest is none.
+fn strongest_host(leaves: &[Leaf], ray: u8) -> Option<usize> {
+    leaves
+        .iter()
+        .enumerate()
+        .filter(|(_, leaf)| leaf.kind == LeafKind::Refracted && leaf.ray == ray && !leaf.guest)
+        .reduce(|best, next| {
+            if next.1.weight > best.1.weight {
+                next
+            } else {
+                best
+            }
+        })
+        .map(|(at, _)| at)
 }
 
-/// The sums behind the Doubling figure (see the module docs).
-#[derive(Debug, Clone, Copy, Default)]
-pub(super) struct DoublingSums {
+/// The sink of the Doubling figure of a ledger.
+///
+/// The host leaf of each of the two rays of a cell is chosen first ([`strongest_host`]), and
+/// then both have to leave through one facet and light the eye under the sky and the head. A
+/// pair weighs `T1 T2 c1 c2`, its leaves' transmitted shares and exit cosines; the light only
+/// decides whether it counts. A cell without such a pair adds nothing, and so does a cell
+/// that holds a number that is not finite. Where the host of ray 0 is [`Leaf::unsplit`],
+/// there was no ray 1 where it left: the cell has no pair, and no weaker leaf steps in.
+pub(super) struct DoublingSink<S = Sky> {
+    sky: S,
+    head: Head,
+    /// The unit vector from the stone to the eye.
+    eye: Vec3,
     /// `sum w * separation` (arc-minutes).
-    pub(super) angle_weighted: f32,
+    angle_weighted: f64,
     /// `sum w`.
-    pub(super) weight: f32,
+    weight: f64,
+    /// The light of the leaves of the cell in hand, kept to reuse its memory.
+    lights: Vec<LeafLight>,
 }
 
-impl DoublingSums {
-    /// The weighted mean separation in arc-minutes, `0.0` without a qualifying pair.
-    pub(super) fn arcmin(self) -> f32 {
+impl<S: LeafSource> DoublingSink<S> {
+    /// An empty sink of a pose seen from the unit direction `eye`, under `sky` and `head`.
+    pub(super) const fn new(sky: S, head: Head, eye: Vec3) -> Self {
+        Self {
+            sky,
+            head,
+            eye,
+            angle_weighted: 0.0,
+            weight: 0.0,
+            lights: Vec::new(),
+        }
+    }
+
+    /// `doubling_arcmin`: the weighted mean separation of the pairs, `0.0` without a pair.
+    pub(super) fn finish(&self) -> f32 {
         if self.weight > 0.0 {
-            self.angle_weighted / self.weight
+            crate::cast::f64_to_f32(self.angle_weighted / self.weight)
         } else {
             0.0
         }
     }
 }
 
-/// Angular separation of two exit directions in arc-minutes, accurate for the tiny angles a
-/// doubling produces (`atan2` of the cross and dot products, not `acos` of a dot product
-/// rounded to one).
-fn separation_arcmin(a: glam::Vec3, b: glam::Vec3) -> f32 {
-    a.cross(b).length().atan2(a.dot(b)).to_degrees() * 60.0
-}
-
-/// The `(separation_arcmin, weight)` of one camera ray's mode pair: both modes visibly returned
-/// and through the same exit facet, else `None`.
-fn doubling_sample(pair: &[RayClassification; 2]) -> Option<(f32, f32)> {
-    let [
-        RayClassification::Returned(o),
-        RayClassification::Returned(e),
-    ] = pair
-    else {
-        return None;
-    };
-    if o.exit_facet != e.exit_facet {
-        return None;
-    }
-    let weight =
-        o.transmittance * e.transmittance * o.exit_cos_theta.max(0.0) * e.exit_cos_theta.max(0.0);
-    Some((separation_arcmin(o.exit_dir, e.exit_dir), weight))
-}
-
-/// Classifies one aperture sample of the cell `(u, v)` as its two modes and folds both into
-/// `acc` (the weighted counts, the Fire sum, the Doubling sums) and `tone`. Returns the share of
-/// the ray that was visibly returned (`0`, one half or `1`), or `None` when the ray misses the
-/// stone.
-///
-/// Each mode is also folded into the zone sums under the grid spot index `spot`, with
-/// `MODE_WEIGHT`.
-///
-/// `tone` is told about two traced rays per camera ray (one per mode) and offered each returned
-/// mode with half its Fresnel weight, so its returned fraction and its weighted mixture are the
-/// 50/50 split of the two modes.
-pub(super) fn accumulate_sample_pair(
-    ctx: &ApertureSampleContext,
-    acc: &mut MetricsAccumulators,
-    mut tone: Option<&mut ToneAccumulator>,
-    diag_fire_debug: bool,
-    (u, v): (f32, f32),
-    spot: usize,
-    (sub_right, sub_up): (f32, f32),
-) -> Option<f32> {
-    let ray = aperture_ray(ctx, u, v, sub_right, sub_up);
-    // The fan's rays run along the camera axis, so the eye is straight back along it.
-    let pair = classify_ray_pair(ctx, ray, -ctx.cam_forward)?;
-    acc.total_rays += 1;
-
-    let mut returned_share = 0.0f32;
-    for class in &pair {
-        if let Some(t) = tone.as_deref_mut() {
-            t.count_total();
+impl<S: LeafSource> LedgerSink for DoublingSink<S> {
+    fn cell(
+        &mut self,
+        _i: u16,
+        _j: u16,
+        leaves: &[Leaf],
+        _paths: &[LeafPaths],
+        _facets: &[u16],
+        unresolved: f32,
+    ) {
+        if !cell_is_finite(leaves, unresolved)
+            || !read_lights(&self.sky, leaves, self.eye, self.head, &mut self.lights)
+        {
+            return;
         }
-        acc.fold_aset(spot, class, MODE_WEIGHT);
-        let counts = acc.weighted.get_or_insert_default();
-        match class {
-            RayClassification::EntryBlocked | RayClassification::Invalid => {}
-            RayClassification::Windowed => counts.windowed += MODE_WEIGHT,
-            RayClassification::Extinct { .. } => counts.extinct += MODE_WEIGHT,
-            RayClassification::Returned(ray) => {
-                counts.returned += MODE_WEIGHT;
-                returned_share += MODE_WEIGHT;
-                if let Some(t) = tone.as_deref_mut() {
-                    t.offer_principal(
-                        MODE_WEIGHT * ray.transmittance,
-                        ray.path_len,
-                        ray.principal_path,
-                    );
-                }
-                if let Some((angle_deg, weight)) = ray.fire {
-                    let weight = MODE_WEIGHT * weight;
-                    acc.fire_energy_weighted_sum_deg += angle_deg * weight;
-                    if diag_fire_debug {
-                        acc.dbg_fire_qualifying += 1;
-                        acc.dbg_fire_angle_sum_unweighted += angle_deg;
-                        acc.dbg_fire_transmittance_sum += weight;
-                    }
-                }
-            }
+        let (Some(first), Some(second)) = (strongest_host(leaves, 0), strongest_host(leaves, 1))
+        else {
+            return;
+        };
+        let (a, b) = (&leaves[first], &leaves[second]);
+        let lit = self.lights[first].seen > 0.0 && self.lights[second].seen > 0.0;
+        if a.unsplit || a.exit_facet != b.exit_facet || !lit {
+            return;
+        }
+        let transmitted = f64::from(a.weight) * f64::from(b.weight);
+        let cosines = f64::from(a.exit_cos.max(0.0)) * f64::from(b.exit_cos.max(0.0));
+        let weight = transmitted * cosines;
+        if weight > 0.0 && weight.is_finite() {
+            let angle_weighted = separation_deg(a.dir, b.dir) * 60.0 * weight;
+            self.angle_weighted += angle_weighted;
+            self.weight += weight;
         }
     }
-    if let Some((arcmin, weight)) = doubling_sample(&pair) {
-        acc.doubling.angle_weighted += arcmin * weight;
-        acc.doubling.weight += weight;
-    }
-    Some(returned_share)
+
+    fn miss(&mut self, _i: u16, _j: u16) {}
 }
+
+#[cfg(test)]
+mod tests;

@@ -24,7 +24,7 @@ import { PreferencesModel } from "preferences.slint";
 export struct GuideAllow {
     // New Design... (command bar's File menu, File menu, Ctrl+N, the empty-state card).
     new_design: bool,
-    // "+ Add Tier", the inspector's Tier tab pill, New Tier, Add/Save Tier.
+    // "+ Add Tier", the inspector's Tier tab pill, and every field and button of the Tier form.
     tier_form: bool,
     // The tier table's toolbar (Adopt all, Select, Steps / Mirror, quick add, batch
     // actions) and each tier row's Duplicate/Delete/Move buttons.
@@ -35,7 +35,7 @@ export struct GuideAllow {
     solve: bool,
     // The inspector's Preform tab pill, Apply Preform and the yield fields.
     preform_tab: bool,
-    // Deep Solve, Optimize (button and tab), Retarget, Set Baseline/Compare to Baseline, Tilt Curves.
+    // Deep Solve, Optimize (button and tab), Retarget, Set as Baseline/Compare to Baseline, Tilt Batch.
     advanced: bool,
     // The Cutting Instructions/Files places and Ctrl+2/3. The Design place and Ctrl+1 always
     // stay usable.
@@ -44,12 +44,15 @@ export struct GuideAllow {
     file_ops: bool,
     // Undo/Redo and Ctrl+Z/Ctrl+Y.
     history: bool,
-    // Authoring a concave (tool-cut) tier: "+ Add Concave Tier" (tier table, command
-    // bar) and the inspector's concave form. The worked example never teaches
+    // Authoring a concave (tool-cut) tier: "Concave Tier" (the Add Tier menu) and the inspector's concave form. The worked example never teaches
     // concave tiers, so a step leaves this open only when it leaves BOTH the tier form
-    // and the tier table open (derived in `gui::editor::guide::guide_allow`).
+    // and the tier table open (derived in `gui::editor::guide::launch::guide_allow`).
     concave_tier: bool,
 }
+
+// Which pane of the short one-pane layout holds the control of a step: `start` means the start
+// cards while no design is open, else the side panel. `none` comes first: a default step has it.
+export enum GuidePane { none, picture, side-panel, start }
 
 export struct GuideStepData {
     // This step's heading.
@@ -64,10 +67,12 @@ export struct GuideStepData {
     why: string,
     // The status chip's "Waiting for: ..." text while the step is not done yet.
     waiting: string,
-    // Which control draws a 2px accent outline while this step is current:
-    // "new_design_dialog", "inspector_tier", "design_settings", "solve_button",
-    // "tier_table", "preform_tab", or "" for nothing.
+    // Which control draws a 2px accent outline while this step is current, by its name in
+    // `pleochroma_editor::guide::HIGHLIGHT_TARGETS`; "" for none.
     highlight_target: string,
+    // Where the control of `highlight_target` is, and the side panel tab (0 to 3) it is in.
+    target_pane: GuidePane,
+    target_tab: int,
     // The completion key Rust reports through `GuideModel.notify`, or "manual" for a
     // step that only advances on Next.
     completion: string,
@@ -92,21 +97,20 @@ export global GuideModel {
     in property <[GuideStepData]> steps: [];
     /// The id of the guide that is running (or ran last), e.g. "welcome-tour"; progress is
     /// saved under it.
-    in-out property <string> guide_id: "";
+    in property <string> guide_id: "";
     /// That guide's title, shown under the panel's header.
-    in-out property <string> guide_title: "";
-    /// `true` while a guide waits for the design it asked for (a new design, or a library
-    /// design, possibly behind the unsaved-changes question). `GuideOverlayLayer` ticks
-    /// `launch_tick` meanwhile so Rust can start the guide, or give up when the question is
-    /// cancelled.
-    in-out property <bool> launch_pending: false;
+    in property <string> guide_title: "";
+    /// `true` while a guide waits for the new design it asked for, possibly behind the
+    /// unsaved-changes question. `GuideOverlayLayer` ticks `launch_tick` meanwhile so Rust can
+    /// start the guide, or give up when the question is cancelled.
+    in property <bool> launch_pending: false;
     /// `true` for the short "Done" moment between the current step's goal being
     /// reached (`notify`) and the automatic move to the next step, driven by
     /// `GuideAdvanceTimer` (`guide_panel.slint`).
     in-out property <bool> step_done: false;
     // Presentation clients hold automatic progression while demonstrating a full script.
     // This never changes goal evaluation or marks a step complete.
-    in-out property <bool> presentation_hold: false;
+    in property <bool> presentation_hold: false;
     /// `true` after Back, until the user moves forward again: the step is being re-read, so a
     /// goal that is already met shows "Done" and waits for Next instead of moving on by itself
     /// after the short "Done" moment (which would make Back bounce straight forward again).
@@ -124,8 +128,11 @@ export global GuideModel {
     in-out property <bool> collapsed: false;
     /// Whether the current step's target is off-screen or out of stage alignment.
     in-out property <bool> stage_mismatched: false;
+    // What the window shows has changed (place, picture, a panel, a tab): Rust compares the
+    // step's stage with it again.
+    callback shown_changed();
     /// Contextual description of what clicking "Show Me Where" will do.
-    in-out property <string> stage_hint: "Navigate to this step's screen and controls.";
+    in property <string> stage_hint: "Navigate to this step's screen and controls.";
     /// Requests navigation to the step's stage.
     callback show_me_where();
     // What `current` reads while `step_index` is out of range: every field default,
@@ -157,12 +164,18 @@ export global GuideModel {
     out property <bool> offers_perform: !root.offers_next && root.current.performable
         && !root.perform_failed && !root.step_done;
 
-    /// What `editor_tier_table.slint`, `editor_design_settings.slint`,
+    /// What `editor_tier_table.slint`, `editor_design_settings.slint` (the Design row),
     /// `editor_inspector.slint`, `editor_command_bar.slint` and
     /// `new_design_dialog.slint` compare against to decide whether to draw their own
     /// highlight outline -- "" (closed, or a step with nothing to highlight) never
     /// matches a real target name.
     out property <string> highlight_target: root.open ? root.current.highlight_target : "";
+    // The pane of the open step's control: `none`, `picture` or `side-panel`.
+    out property <GuidePane> highlight_pane: !root.open ? GuidePane.none
+        : (root.current.target_pane != GuidePane.start ? root.current.target_pane
+            : (EditorModel.has_design ? GuidePane.side-panel : GuidePane.picture));
+    // The side panel tab (0 to 3) the open step needs, -1 for none.
+    out property <int> highlight_tab: root.highlight_pane == GuidePane.side-panel ? root.current.target_tab : -1;
 
     /// The tooltip every blocked control shows (see `GuideLockTip`).
     out property <string> locked_hint: "Locked while the guide runs \u{2014} close the guide to use this.";
@@ -179,7 +192,7 @@ export global GuideModel {
     public pure function allows_solve() -> bool { return !root.open || root.current.allow.solve; }
     /// Whether the inspector's Preform tab is usable.
     public pure function allows_preform_tab() -> bool { return !root.open || root.current.allow.preform_tab; }
-    /// Whether Deep Solve/Optimize/Retarget/Set Baseline/Tilt Curves are usable.
+    /// Whether Deep Solve/Optimize/Retarget/Set as Baseline/Tilt Batch are usable.
     public pure function allows_advanced() -> bool { return !root.open || root.current.allow.advanced; }
     /// Whether a control that Simple mode hides should be drawn: always in Advanced mode, and
     /// in Simple mode only while an open guide step unlocks the advanced group (a tutorial
@@ -206,7 +219,7 @@ export global GuideModel {
         root.start_guide("new-design-walkthrough");
     }
     /// Starts the guide with this id (Rust: `gui::editor::guide`). It first arranges the
-    /// guide's starting state (a new design, a library design, a design that must be open),
+    /// guide's starting state (a new design, or a design that must be open),
     /// then pushes `steps`, `guide_id` and `guide_title` and calls `begin`. A guide that
     /// cannot start says why in a toast and does not open.
     callback start_guide(string);
@@ -227,7 +240,7 @@ export global GuideModel {
     /// guide's id so Rust can record it as done. Closing a guide midway never fires this.
     callback finished(string);
     /// A UI event happened (e.g. "palette_opened"); a step whose goal waits for it
-    /// completes. Callable from Slint and from Rust (`gui::editor::guide::guide_event`).
+    /// completes. Callable from Slint and from Rust (`gui::editor::guide::progress::guide_event`).
     callback event(string);
     /// Re-check the current step against the design and the UI state now.
     callback poll();

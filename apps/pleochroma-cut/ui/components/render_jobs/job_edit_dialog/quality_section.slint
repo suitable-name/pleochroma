@@ -1,0 +1,144 @@
+// How finely a job is drawn: Anti-Aliasing or the sample count, the bounces and the color space.
+
+import { CheckBox } from "std-widgets.slint";
+import { Theme } from "../../../theme.slint";
+import { JobEditModel } from "../../../models/job_edit.slint";
+import { SettingsModel } from "../../../models/settings.slint";
+import { SegmentPill } from "../../pill_button.slint";
+import { TipBox } from "../../tip_box.slint";
+import { ValueSlider } from "../../value_slider.slint";
+import { EditCaption, EditNote, PillRow } from "../job_edit_controls.slint";
+
+export component JobQualitySection inherits VerticalLayout {
+    // The sample count on screen: the job's own, or the one of the slider's step.
+    property <int> shown_samples: JobEditModel.samples_from_job
+        ? JobEditModel.job_samples : Math.round(Math.pow(2.0, JobEditModel.sample_exponent));
+    // What the slider stood on when the pointer took it.
+    property <int> grabbed_step;
+    property <bool> grabbed_pick;
+    // Picks `step`. On a job whose own count is off the slider every pick counts, also the shown step.
+    function pick_samples(step: int) {
+        if step == JobEditModel.sample_exponent && !JobEditModel.samples_from_job { return; }
+        if JobEditModel.samples_from_job { JobEditModel.samples_picked = true; }
+        JobEditModel.sample_exponent = step;
+        JobEditModel.edited();
+    }
+
+    spacing: 14px;
+
+    // Ray-Traced: taps and Fire; the samples follow the taps.
+    if JobEditModel.is_ray: VerticalLayout {
+        spacing: 6px;
+        EditCaption { text: "Anti-Aliasing"; }
+        PillRow {
+            labels: ["Off", "4×", "8×", "16×"];
+            hints: [SettingsModel.anti_aliasing_hint(1), SettingsModel.anti_aliasing_hint(4), SettingsModel.anti_aliasing_hint(8), SettingsModel.anti_aliasing_hint(16)];
+            selected: JobEditModel.ray_taps_index;
+            picked(idx) => {
+                JobEditModel.ray_taps_index = idx;
+                JobEditModel.edited();
+            }
+        }
+        TipBox {
+            hint: "Trace the colors of the light separately, so that the stone shows its fire.";
+            CheckBox {
+                text: "Fire";
+                accessible-description: "Trace the colors of the light separately, so that the stone shows its fire.";
+                checked <=> JobEditModel.ray_fire;
+                toggled => { JobEditModel.edited(); }
+            }
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            // The caption gives way in a narrow dialog, so the count stays in view.
+            Text { horizontal-stretch: 1; min-width: 0px; wrap: word-wrap; text: "Samples per Pixel (set by Anti-Aliasing):"; font-size: 10px; color: Theme.text-muted; vertical-alignment: center; accessible-role: AccessibleRole.text; }
+            Text { text: JobEditModel.ray_samples; font-size: 12px; font-weight: 700; color: Theme.accent-cyan; accessible-role: AccessibleRole.text; }
+        }
+    }
+
+    // Path-Traced: the sample count.
+    if !JobEditModel.is_ray: VerticalLayout {
+        spacing: 6px;
+        EditCaption { text: "Sample Count (Higher = Slower, Smoother)"; }
+        HorizontalLayout {
+            spacing: 8px;
+            Text { horizontal-stretch: 1; text: "Samples per Pixel:"; font-size: 10px; color: Theme.text-muted; vertical-alignment: center; accessible-role: AccessibleRole.text; }
+            if JobEditModel.samples_from_job: Rectangle {
+                height: 18px;
+                width: from_job_text.preferred-width + 14px;
+                border-radius: 9px;
+                border-width: 1px;
+                border-color: Theme.accent-amber;
+                background: Theme.tint-amber;
+                from_job_text := Text { text: "from job"; font-size: 10px; font-weight: 600; color: Theme.accent-amber; horizontal-alignment: center; vertical-alignment: center; accessible-role: AccessibleRole.text; }
+            }
+            Text {
+                text: root.shown_samples;
+                font-size: 12px;
+                font-weight: 700;
+                color: Theme.accent-cyan;
+                vertical-alignment: center;
+                accessible-role: AccessibleRole.text;
+            }
+        }
+        ValueSlider {
+            value: JobEditModel.sample_exponent;
+            minimum: SettingsModel.export_samples_min_exponent;
+            maximum: SettingsModel.export_samples_max_exponent;
+            step: 1;
+            fine_step: 1;
+            label: "Samples per Pixel";
+            value_text: root.shown_samples + " samples per pixel";
+            hint: "How many light paths are traced for each pixel. Each step doubles the count and the time.";
+            grabbed => {
+                root.grabbed_step = JobEditModel.sample_exponent;
+                root.grabbed_pick = JobEditModel.samples_picked;
+                root.pick_samples(JobEditModel.sample_exponent);
+            }
+            moved(v) => { root.pick_samples(Math.round(v)); }
+            cancelled => {
+                JobEditModel.sample_exponent = root.grabbed_step;
+                JobEditModel.samples_picked = root.grabbed_pick;
+                JobEditModel.edited();
+            }
+        }
+        if JobEditModel.samples_from_job: EditNote { text: "The job has " + JobEditModel.job_samples + " samples per pixel, which is no step of the slider. It keeps them until you move the slider."; }
+    }
+
+    // Max ray bounces.
+    VerticalLayout {
+        spacing: 6px;
+        EditCaption { text: "Max Ray Bounces"; }
+        HorizontalLayout {
+            spacing: 4px;
+            for cap[idx] in SettingsModel.bounce_ladder: SegmentPill {
+                text: "" + cap;
+                hint: "Stop a light path after " + cap + " bounces.";
+                selected: !JobEditModel.bounces_from_job && JobEditModel.bounce_index == idx;
+                picked => {
+                    if JobEditModel.bounces_from_job {
+                        JobEditModel.bounces_picked = true;
+                    }
+                    JobEditModel.bounce_index = idx;
+                    JobEditModel.edited();
+                }
+            }
+        }
+        if JobEditModel.bounces_from_job: EditNote { text: "The job stops after " + JobEditModel.job_bounces + " bounces, which is not on this row. It keeps them until you pick another."; }
+    }
+
+    // Color space.
+    VerticalLayout {
+        spacing: 6px;
+        EditCaption { text: "Color Space"; }
+        PillRow {
+            labels: ["sRGB", "Display P3", "Rec.2020"];
+            hints: ["The standard for screens and the web. Safe everywhere.", "A wider range of colors, for modern phone and laptop screens. The file carries a color profile.", "An even wider range, for HDR screens and video. The file carries a color profile."];
+            selected: JobEditModel.color_space_index;
+            picked(idx) => {
+                JobEditModel.color_space_index = idx;
+                JobEditModel.edited();
+            }
+        }
+    }
+}

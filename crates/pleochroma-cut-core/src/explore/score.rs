@@ -1,13 +1,14 @@
 //! Scoring: the final-scoring seam, the cheap screening score and the robustness test.
 //!
-//! # The final-scoring seam (blueprint 7.4)
+//! # The final-scoring seam
 //!
 //! Only the full measurement of a finalist goes through [`FinalScorer`]. [`LocalScorer`] measures on
-//! this computer with [`measure_stone`]; a remote scorer (the app's render-server lane) sends the
+//! this computer with [`measure_stone_observed`]; a remote scorer (the app's render-server lane) sends the
 //! solved stone to a worker. Screening, refinement and the robustness pair of guard 4 are always
 //! measured here, on this computer. The one-place rule is the search's: the first
 //! [`ScoreFailure::Unavailable`] makes it call [`FinalScorer::gave_up`] once, throw away every
-//! figure that scorer gave and score the whole final stage with [`LocalScorer`].
+//! figure that scorer gave and score the whole final stage with [`LocalScorer`]. A stone that no
+//! scorer can measure ([`ScoreFailure::InvalidStone`]) drops out alone; the scorer stays.
 //!
 //! # The screening score
 //!
@@ -16,12 +17,12 @@
 //! utility come from the same detector code. It traces, under the grading tray:
 //!
 //! - the table-up core pass (1 unit; the full pass, 3 units, when a fire or contrast weakness is in
-//!   play, see [`ScreenKind`]);
+//!   play, see [`ScreenKind`]), on the screening grid;
 //! - the screening stack, grid 40 and five poses (table-up and the 4 degree rock on two axes):
 //!   5 units, giving the pattern figures and the dark pocket;
 //! - eight small-tilt poses, the 10 and 20 degree tilts toward the positive side of the four profile
-//!   axes: 8 units, giving the windowing at those tilts and a tilt mean over those poses and
-//!   table-up;
+//!   axes, on the screening grid: 8 units, giving the windowing at those tilts and a tilt mean over
+//!   those poses and table-up;
 //! - for an absorbing material, when the base's dark center fired, the region lightness (1 unit).
 //!
 //! That is 14 units ([`super::plan::SCREEN_UNITS`]). Its limits are stated where the figures are
@@ -29,6 +30,8 @@
 //! the rock stack's; the small-tilt windowing at 5 and 15 degrees is read from the 10 and 20 degree
 //! poses ([`ScreenFigures::path_figures`]); the tilt means are a mean over nine poses. A screening
 //! score is therefore only compared with the base's screening score, never with a full one.
+//! Every figure that is shown, stored or compared with the base's own figures comes from the full
+//! measurement on the face-up grid.
 //!
 //! # Robustness (guard 4)
 //!
@@ -39,11 +42,19 @@
 use super::{
     base::read_stone,
     helpers::{angle_is_safe, settle_relations},
-    sense::{MeasuredFigures, SensedStone, dark_pocket_min_poses_for, measure_stone, path_figures},
+    observations::{
+        CANCELLED, INVALID_INPUT, finite, observed_table_up, percentages, required,
+        validate_pattern,
+    },
+    sense::{
+        MeasuredFigures, SensedStone, dark_pocket_min_poses_for, measure_stone_observed,
+        path_figures,
+    },
+    sense_measurement::{check_cancel, require_trace, trace_lightness},
     types::{GatedStone, PathFigures, ScoredOn, SenseInputs, ShapeFigures, TableUpFigures},
 };
 use crate::{
-    design::{CutMeets, Design, girdle_level::GirdleLevel},
+    design::{AlignedMasts, CutMeets, Design, girdle_level::GirdleLevel},
     manufacturability::{
         DEFAULT_MIN_FACET_AREA_FRACTION_OF_W2, ManufacturabilityWarning,
         check_manufacturability_flat_with_geometry,
@@ -53,13 +64,17 @@ use crate::{
 };
 use pleochroma::{
     color::metrics::{
-        FinishedStone, PROFILE_AZIMUTHS_DEG, PatternFigures, PatternRequest, TiltMeans, TiltWindow,
-        dark_pocket_pct, evaluate_gem_optical_metrics_finished,
-        evaluate_gem_optical_metrics_finished_core, evaluate_pattern_stack_finished,
-        evaluate_region_lightness_finished, pattern_figures, small_tilt::small_tilt_camera,
+        FinishedStone, PROFILE_AZIMUTHS_DEG, PatternFigures, PatternRequest, StoneOutline,
+        TiltMeans, TiltWindow, dark_pocket_pct, evaluate_pattern_stack_finished,
+        evaluate_screening_metrics_core_observed, evaluate_screening_metrics_observed,
+        pattern_figures, small_tilt::small_tilt_camera,
     },
     geometry::meet_solver::{SolveStrategy, SolvedTier},
-    optics::{materials::GemMaterial, raytracer::EnvironmentSource},
+    observation::ObservationStatus,
+    optics::{
+        materials::GemMaterial,
+        raytracer::{EnvironmentSource, camera::FACE_UP_PITCH},
+    },
 };
 use std::collections::BTreeSet;
 
@@ -75,6 +90,11 @@ pub enum ScoreFailure {
     /// The scorer cannot measure now (a render server that did not answer after its retry). The
     /// search then scores the whole final stage on this computer.
     Unavailable,
+    /// The stone itself cannot be measured, here or on a server: its solve does not give valid
+    /// planes. The search drops it and keeps the scorer.
+    InvalidStone,
+    /// A required observation could not be used, with its status and reason.
+    Observation(ObservationStatus),
 }
 
 /// Where the full measurement of a finalist happens.
@@ -82,13 +102,11 @@ pub enum ScoreFailure {
 /// `measure` is called from several lanes at once. The retry of a failed remote request belongs
 /// inside the scorer, not in the search.
 pub trait FinalScorer: Sync {
-    /// The full measurement of one gated finalist (what [`measure_stone`] returns), under the grading
-    /// tray, with the tilt traced over `tilt_rating_range_deg`.
+    /// The full measurement of one gated finalist under the grading tray, at the requested range.
     ///
     /// # Errors
     ///
-    /// [`ScoreFailure::Cancelled`] when `cancel` stopped it, [`ScoreFailure::Unavailable`] when the
-    /// scorer cannot measure at all.
+    /// Returns why a required observation could not be measured.
     fn measure(
         &self,
         stone: &GatedStone,
@@ -125,11 +143,12 @@ pub trait FinalScorer: Sync {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct LocalScorer;
 
-/// Measures `stone` on this computer: [`measure_stone`] on its planes, tools and finishes.
+/// Measures the planes, tools and finishes of a solved stone on this computer.
 ///
 /// # Errors
 ///
-/// [`ScoreFailure::Cancelled`] when `cancel` stopped the measurement.
+/// Returns cancellation, a stone that cannot be measured, or the status of an incomplete
+/// observation.
 pub fn measure_local(
     stone: &GatedStone,
     material: &GemMaterial,
@@ -137,16 +156,22 @@ pub fn measure_local(
     max_threads: Option<usize>,
     cancel: &(dyn Fn() -> bool + Sync),
 ) -> Result<MeasuredFigures, ScoreFailure> {
-    let planes = stone.design.planes_from_solved(&stone.solved);
-    let sensed = SensedStone::of(&stone.design, &stone.solved, &planes);
-    measure_stone(
+    check_cancel(cancel).map_err(|_| ScoreFailure::Cancelled)?;
+    let sensed = SensedStone::of_gated(stone).map_err(|_| ScoreFailure::InvalidStone)?;
+    measure_stone_observed(
         sensed.finished(),
         material,
         tilt_rating_range_deg,
         max_threads,
         cancel,
     )
-    .ok_or(ScoreFailure::Cancelled)
+    .map_err(|status| {
+        if status == CANCELLED {
+            ScoreFailure::Cancelled
+        } else {
+            ScoreFailure::Observation(status)
+        }
+    })
 }
 
 impl FinalScorer for LocalScorer {
@@ -193,11 +218,15 @@ pub struct CandidateFacts {
     pub shape: ShapeFigures,
 }
 
-/// The facts of a gated candidate: one mesh of its solved stone, no optics.
+/// The facts of a gated candidate: one mesh of its solved stone, no optics. The carat estimate
+/// is made at `specific_gravity`.
 ///
 /// `None` when the solid does not close, which the gate has ruled out for a gated stone.
 #[must_use]
-pub fn candidate_facts(stone: &GatedStone) -> Option<CandidateFacts> {
+pub fn candidate_facts(
+    stone: &GatedStone,
+    specific_gravity: Option<f64>,
+) -> Option<CandidateFacts> {
     let reading = read_stone(&stone.design, &stone.solved)?;
     let warnings = check_manufacturability_flat_with_geometry(
         &stone.design,
@@ -212,7 +241,9 @@ pub fn candidate_facts(stone: &GatedStone) -> Option<CandidateFacts> {
         &reading.mesh,
         &reading.metrics,
     );
-    let yield_report = stone.design.yield_report(&stone.solved);
+    let yield_report = stone
+        .design
+        .yield_report_at(&stone.solved, specific_gravity);
     let shape = stone.gated.shape.with_yield(&yield_report);
     Some(CandidateFacts {
         warnings,
@@ -248,13 +279,16 @@ pub fn candidate_inputs(
 
 /// The figures of a full measurement as the path keeps them, and the region lightness the
 /// detectors read beside them.
-#[must_use]
+///
+/// # Errors
+///
+/// Returns the status of an incomplete or invalid observation.
 pub fn final_figures(
     measured: MeasuredFigures,
     facts: &CandidateFacts,
-) -> (PathFigures, Option<[f32; 3]>) {
+) -> Result<(PathFigures, Option<[f32; 3]>), ObservationStatus> {
     let region_lightness = measured.region_lightness;
-    (path_figures(measured, facts.shape), region_lightness)
+    Ok((path_figures(measured, facts.shape)?, region_lightness))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -348,43 +382,70 @@ struct TiltReading {
     means: TiltMeans,
 }
 
-/// Traces the small-tilt poses of a screening score: each of [`SCREEN_TILTS_DEG`] toward the
-/// positive side of every profile axis. `None` when `cancel` stopped it.
+/// Traces the positive side of every profile axis at each screening tilt.
 fn trace_small_tilts(
     stone: FinishedStone<'_>,
     material: &GemMaterial,
     environment: EnvironmentSource<'_>,
     table_up: &TableUpFigures,
     cancel: &(dyn Fn() -> bool + Sync),
-) -> Option<TiltReading> {
-    let mut brilliance = table_up.brilliance_pct;
-    let mut windowing = table_up.windowing_pct;
-    let mut extinction = table_up.extinction_pct;
+) -> Result<TiltReading, ObservationStatus> {
+    let table_up = [
+        table_up.brilliance_pct,
+        table_up.windowing_pct,
+        table_up.extinction_pct,
+    ];
+    reduce_small_tilts(table_up, |azimuth, tilt| {
+        check_cancel(cancel)?;
+        small_tilt_pose(stone, material, environment, azimuth, tilt)
+    })
+}
+
+/// The brilliance, windowing and extinction of the pose `tilt_deg` degrees toward `azimuth_deg`,
+/// on the screening grid.
+pub(super) fn small_tilt_pose(
+    stone: FinishedStone<'_>,
+    material: &GemMaterial,
+    environment: EnvironmentSource<'_>,
+    azimuth_deg: f32,
+    tilt_deg: f32,
+) -> Result<[f32; 3], ObservationStatus> {
+    let (yaw, pitch) = small_tilt_camera(azimuth_deg, tilt_deg);
+    let pose = evaluate_screening_metrics_core_observed(stone, material, yaw, pitch, environment);
+    let reading = required(pose.d_line)?;
+    Ok([
+        reading.brilliance_pct,
+        reading.windowing_pct,
+        reading.extinction_pct,
+    ])
+}
+
+fn reduce_small_tilts(
+    table_up: [f32; 3],
+    mut trace: impl FnMut(f32, f32) -> Result<[f32; 3], ObservationStatus>,
+) -> Result<TiltReading, ObservationStatus> {
+    let [mut brilliance, mut windowing, mut extinction] = table_up;
     let mut poses = 1.0_f32;
     let mut windowing_by_tilt = [0.0_f32; 2];
-    for (slot, &tilt) in SCREEN_TILTS_DEG.iter().enumerate() {
+    for (reading, &tilt) in windowing_by_tilt.iter_mut().zip(&SCREEN_TILTS_DEG) {
         let mut at_tilt = 0.0_f32;
+        let mut at_tilt_poses = 0.0_f32;
         for &azimuth in &PROFILE_AZIMUTHS_DEG {
-            if cancel() {
-                return None;
-            }
-            let (yaw, pitch) = small_tilt_camera(azimuth, tilt);
-            let pose = evaluate_gem_optical_metrics_finished_core(
-                stone,
-                material,
-                yaw,
-                pitch,
-                environment,
-            );
-            brilliance += pose.brilliance_pct;
-            windowing += pose.windowing_pct;
-            extinction += pose.extinction_pct;
-            at_tilt += pose.windowing_pct;
+            let values = trace(azimuth, tilt)?;
+            percentages(values)?;
+            let [pose_brilliance, pose_windowing, pose_extinction] = values;
+            brilliance += pose_brilliance;
+            windowing += pose_windowing;
+            extinction += pose_extinction;
+            at_tilt += pose_windowing;
+            at_tilt_poses += 1.0;
             poses += 1.0;
         }
-        windowing_by_tilt[slot] = at_tilt / PROFILE_AZIMUTHS_DEG.len() as f32;
+        *reading = at_tilt / at_tilt_poses;
     }
-    Some(TiltReading {
+    finite([brilliance, windowing, extinction])?;
+    finite(windowing_by_tilt)?;
+    Ok(TiltReading {
         windowing_by_tilt,
         means: TiltMeans {
             brilliance: brilliance / poses,
@@ -396,7 +457,7 @@ fn trace_small_tilts(
 
 /// The screening score of the solved design `design` (14 units, see the module docs).
 ///
-/// `None` only when `cancel` stopped it. `max_threads` caps the threads of the pattern stack.
+/// Returns figures only after screening completes with eligible observations.
 #[must_use]
 pub fn screen_design(
     design: &Design,
@@ -406,39 +467,76 @@ pub fn screen_design(
     max_threads: Option<usize>,
     cancel: &(dyn Fn() -> bool + Sync),
 ) -> Option<ScreenFigures> {
-    if cancel() {
-        return None;
-    }
-    let planes = design.planes_from_solved(solved);
-    let sensed = SensedStone::of(design, solved, &planes);
+    screen_design_observed(design, solved, material, kind, max_threads, cancel).ok()
+}
+
+pub(super) fn screen_design_observed(
+    design: &Design,
+    solved: &[SolvedTier],
+    material: &GemMaterial,
+    kind: ScreenKind,
+    max_threads: Option<usize>,
+    cancel: &(dyn Fn() -> bool + Sync),
+) -> Result<ScreenFigures, ObservationStatus> {
+    check_cancel(cancel)?;
+    let masts = AlignedMasts::new(design, solved).ok_or(INVALID_INPUT)?;
+    let planes = design.planes_from_aligned(&masts);
+    let sensed = SensedStone::of(design, masts.as_slice(), &planes);
+    screen_sensed(&sensed, material, kind, max_threads, cancel)
+}
+
+/// The screening score of an already sensed stone; [`screen_design`] senses the stone first.
+///
+pub(crate) fn screen_sensed(
+    sensed: &SensedStone,
+    material: &GemMaterial,
+    kind: ScreenKind,
+    max_threads: Option<usize>,
+    cancel: &(dyn Fn() -> bool + Sync),
+) -> Result<ScreenFigures, ObservationStatus> {
+    check_cancel(cancel)?;
+    // The table-up pass, the screening stack, the small-tilt poses and the lightness score one
+    // stone: its outline is measured once.
     let stone = sensed.finished();
+    let outline = StoneOutline::measure(stone.geometry().planes);
+    let stone = stone.with_outline(&outline);
     let environment = canonical_environment();
-    let pitch = 90.0_f32.to_radians();
+    let pitch = FACE_UP_PITCH;
     let pass = if kind.full_table_up {
-        evaluate_gem_optical_metrics_finished(stone, material, 0.0, pitch, environment)
+        evaluate_screening_metrics_observed(stone, material, 0.0, pitch, environment)
     } else {
-        evaluate_gem_optical_metrics_finished_core(stone, material, 0.0, pitch, environment)
+        evaluate_screening_metrics_core_observed(stone, material, 0.0, pitch, environment)
     };
-    let table_up = TableUpFigures::from(pass);
-    let stack = evaluate_pattern_stack_finished(
+    let table_up = observed_table_up(&pass, kind.full_table_up)?;
+    let stack = require_trace(
+        evaluate_pattern_stack_finished(
+            stone,
+            material,
+            &PatternRequest::screening(),
+            max_threads,
+            cancel,
+        ),
+        cancel,
+    )?;
+    let pattern = pattern_figures(&stack);
+    validate_pattern(&pattern)?;
+    let tilts = trace_small_tilts(stone, material, environment, &table_up, cancel)?;
+    let region_lightness = trace_lightness(
         stone,
         material,
         environment,
-        &PatternRequest::screening(),
         max_threads,
+        kind.region_lightness,
         cancel,
     )?;
-    let tilts = trace_small_tilts(stone, material, environment, &table_up, cancel)?;
-    let region_lightness = if kind.region_lightness {
-        evaluate_region_lightness_finished(stone, material, environment, max_threads, cancel)
-    } else {
-        None
-    };
+    check_cancel(cancel)?;
+    let dark_pocket_pct = dark_pocket_pct(&stack, dark_pocket_min_poses_for(stack.poses.len()));
+    percentages([dark_pocket_pct])?;
     let [at_ten, at_twenty] = tilts.windowing_by_tilt;
-    Some(ScreenFigures {
+    Ok(ScreenFigures {
         table_up,
-        pattern: pattern_figures(&stack),
-        dark_pocket_pct: dark_pocket_pct(&stack, dark_pocket_min_poses_for(stack.poses.len())),
+        pattern,
+        dark_pocket_pct,
         small_tilt_windowing_pct: [at_ten, at_ten, f32::midpoint(at_ten, at_twenty), at_twenty],
         tilt_means: tilts.means,
         region_lightness,
@@ -452,12 +550,12 @@ pub fn screen_design(
 /// The angle error, in degrees, a path must survive: its changed tiers are moved by plus and minus
 /// this much, all together.
 ///
-/// Start value until the calibration (blueprint 5.4, guard 4).
+/// Start value until the calibration .
 pub const ROBUSTNESS_STEP_DEG: f64 = 0.3;
 
 /// The share of the target gain that must remain at each of the two moved angles.
 ///
-/// Start value until the calibration (blueprint 5.4, guard 4: "at least half its size").
+/// Start value until the calibration ("at least half its size").
 pub const ROBUSTNESS_KEEP_FRACTION: f32 = 0.5;
 
 /// A design with the changed tiers' angles moved, or why there is none.
@@ -530,4 +628,42 @@ pub fn gain_survives(gain: f32, moved_gains: &[f32]) -> bool {
     moved_gains
         .iter()
         .all(|&moved| moved >= ROBUSTNESS_KEEP_FRACTION * gain)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pleochroma::observation::ObservationReason;
+
+    #[test]
+    fn screening_averages_complete_measured_zero_poses() {
+        let tilts = reduce_small_tilts([9.0, 0.0, 0.0], |_, _| Ok([0.0; 3]))
+            .expect("zero is a measured value");
+        assert_eq!(tilts.windowing_by_tilt, [0.0; 2]);
+        assert_eq!(tilts.means.brilliance.to_bits(), 1.0_f32.to_bits());
+        assert_eq!(tilts.means.windowing.to_bits(), 0.0_f32.to_bits());
+    }
+
+    #[test]
+    fn screening_rejects_missing_partial_cancelled_and_non_finite_poses() {
+        for status in [
+            ObservationStatus::Estimated(ObservationReason::PartialCoverage),
+            ObservationStatus::Unavailable(ObservationReason::NoSamples),
+            CANCELLED,
+        ] {
+            let tilts = reduce_small_tilts([9.0, 0.0, 0.0], |_, tilt| {
+                if tilt >= SCREEN_TILTS_DEG[1] {
+                    Err(status)
+                } else {
+                    Ok([0.0; 3])
+                }
+            });
+            assert!(matches!(tilts, Err(actual) if actual == status));
+        }
+        let tilts = reduce_small_tilts([9.0, 0.0, 0.0], |_, _| Ok([0.0, f32::NAN, 0.0]));
+        assert!(matches!(
+            tilts,
+            Err(ObservationStatus::Failed(ObservationReason::NonFinite))
+        ));
+    }
 }

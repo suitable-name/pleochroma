@@ -2,87 +2,108 @@
 //! normal equations (Lawson-Hanson active set), and a condition estimate.
 //!
 //! Matrices are row-major flat slices; every routine is deterministic.
+//!
+//! `colour_fit::solve::linalg` holds a second Cholesky factorization, for the color fit. It
+//! differs on purpose: this file uses fused multiply-add (`mul_add`) in every sum and checks only
+//! the pivots, while that one rounds every product before the sum (no fused multiply-add) and
+//! also refuses a non-finite off-diagonal entry. They are kept apart because merging them would
+//! move the last bits of the results of one of the two callers.
 
-#![allow(
-    clippy::many_single_char_names,
-    reason = "matrix notation: L, A, H, n, b, x, y, z, s as in the Cholesky and Lawson-Hanson texts"
-)]
-
-/// Cholesky factor `L` (lower, row-major `n x n`) of a symmetric positive definite matrix, or
+/// Cholesky factor (lower, row-major `n x n`) of a symmetric positive definite matrix, or
 /// `None` if a pivot is not positive.
-pub(super) fn cholesky(a: &[f64], n: usize) -> Option<Vec<f64>> {
-    let mut l = vec![0.0_f64; n * n];
-    for i in 0..n {
-        for j in 0..=i {
-            let mut sum = a[i * n + j];
-            for k in 0..j {
-                sum = l[i * n + k].mul_add(-l[j * n + k], sum);
+pub(super) fn cholesky(matrix: &[f64], n: usize) -> Option<Vec<f64>> {
+    let mut factor = vec![0.0_f64; n * n];
+    for row in 0..n {
+        for col in 0..=row {
+            let mut sum = matrix[row * n + col];
+            for inner in 0..col {
+                sum = factor[row * n + inner].mul_add(-factor[col * n + inner], sum);
             }
-            if i == j {
+            if row == col {
                 if sum <= 0.0 || !sum.is_finite() {
                     return None;
                 }
-                l[i * n + i] = sum.sqrt();
+                factor[row * n + row] = sum.sqrt();
             } else {
-                l[i * n + j] = sum / l[j * n + j];
+                factor[row * n + col] = sum / factor[col * n + col];
             }
         }
     }
-    Some(l)
+    Some(factor)
 }
 
-/// Solve `L L^T x = b`.
-pub(super) fn cholesky_solve(l: &[f64], n: usize, b: &[f64]) -> Vec<f64> {
-    let mut y = vec![0.0; n];
-    for i in 0..n {
-        let mut sum = b[i];
-        for k in 0..i {
-            sum = l[i * n + k].mul_add(-y[k], sum);
+/// Solve `L L^T x = rhs` for the Cholesky factor `factor`.
+pub(super) fn cholesky_solve(factor: &[f64], n: usize, rhs: &[f64]) -> Vec<f64> {
+    let mut forward = vec![0.0; n];
+    for row in 0..n {
+        let mut sum = rhs[row];
+        for inner in 0..row {
+            sum = factor[row * n + inner].mul_add(-forward[inner], sum);
         }
-        y[i] = sum / l[i * n + i];
+        forward[row] = sum / factor[row * n + row];
     }
-    let mut x = vec![0.0; n];
-    for i in (0..n).rev() {
-        let mut sum = y[i];
-        for k in (i + 1)..n {
-            sum = l[k * n + i].mul_add(-x[k], sum);
+    let mut solution = vec![0.0; n];
+    for row in (0..n).rev() {
+        let mut sum = forward[row];
+        for inner in (row + 1)..n {
+            sum = factor[inner * n + row].mul_add(-solution[inner], sum);
         }
-        x[i] = sum / l[i * n + i];
+        solution[row] = sum / factor[row * n + row];
     }
-    x
+    solution
 }
 
-/// `y = A x` for a row-major `n x n` matrix.
-pub(super) fn mat_vec(a: &[f64], n: usize, x: &[f64]) -> Vec<f64> {
+/// `A x` for a row-major `n x n` matrix.
+pub(super) fn mat_vec(matrix: &[f64], n: usize, vector: &[f64]) -> Vec<f64> {
     (0..n)
-        .map(|i| {
+        .map(|row| {
             let mut sum = 0.0;
-            for j in 0..n {
-                sum = a[i * n + j].mul_add(x[j], sum);
+            for col in 0..n {
+                sum = matrix[row * n + col].mul_add(vector[col], sum);
             }
             sum
         })
         .collect()
 }
 
+/// The sub-system of the passive set `passive_idx`: the rows and columns of `normal` (`n x n`)
+/// and the entries of `linear` at those indices.
+fn passive_system(
+    normal: &[f64],
+    linear: &[f64],
+    n: usize,
+    passive_idx: &[usize],
+) -> (Vec<f64>, Vec<f64>) {
+    let size = passive_idx.len();
+    let mut sub = vec![0.0; size * size];
+    let mut rhs = vec![0.0; size];
+    for (row, &i) in passive_idx.iter().enumerate() {
+        rhs[row] = linear[i];
+        for (col, &j) in passive_idx.iter().enumerate() {
+            sub[row * size + col] = normal[i * n + j];
+        }
+    }
+    (sub, rhs)
+}
+
 /// Minimise `0.5 s^T H s - g^T s` over `s >= 0` for symmetric positive definite `H`
 /// (Lawson-Hanson active set on the normal equations). Deterministic; iteration-capped.
-pub(super) fn nnls_normal(h: &[f64], g: &[f64], n: usize) -> Vec<f64> {
-    let g_max = g.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+pub(super) fn nnls_normal(normal: &[f64], linear: &[f64], n: usize) -> Vec<f64> {
+    let g_max = linear.iter().fold(0.0_f64, |max, v| max.max(v.abs()));
     let tolerance = 1e-12 * g_max.max(f64::MIN_POSITIVE);
-    let mut s = vec![0.0; n];
+    let mut current = vec![0.0; n];
     let mut passive = vec![false; n];
     for _ in 0..(10 * n + 10) {
-        let hs = mat_vec(h, n, &s);
+        let normal_current = mat_vec(normal, n, &current);
         let mut best: Option<usize> = None;
-        let mut best_w = tolerance;
+        let mut best_gradient = tolerance;
         for j in 0..n {
             if passive[j] {
                 continue;
             }
-            let w = g[j] - hs[j];
-            if w > best_w {
-                best_w = w;
+            let gradient = linear[j] - normal_current[j];
+            if gradient > best_gradient {
+                best_gradient = gradient;
                 best = Some(j);
             }
         }
@@ -90,84 +111,117 @@ pub(super) fn nnls_normal(h: &[f64], g: &[f64], n: usize) -> Vec<f64> {
         passive[entering] = true;
         for _ in 0..(n + 5) {
             let idx: Vec<usize> = (0..n).filter(|&i| passive[i]).collect();
-            let m = idx.len();
-            let mut sub = vec![0.0; m * m];
-            let mut rhs = vec![0.0; m];
-            for (a, &i) in idx.iter().enumerate() {
-                rhs[a] = g[i];
-                for (b, &j) in idx.iter().enumerate() {
-                    sub[a * m + b] = h[i * n + j];
-                }
-            }
-            let Some(factor) = cholesky(&sub, m) else {
-                return s;
+            let (sub, rhs) = passive_system(normal, linear, n, &idx);
+            let Some(factor) = cholesky(&sub, idx.len()) else {
+                return current;
             };
-            let solved = cholesky_solve(&factor, m, &rhs);
-            let mut z = vec![0.0; n];
-            for (a, &i) in idx.iter().enumerate() {
-                z[i] = solved[a];
+            let solved = cholesky_solve(&factor, idx.len(), &rhs);
+            let mut trial = vec![0.0; n];
+            for (slot, &i) in idx.iter().enumerate() {
+                trial[i] = solved[slot];
             }
-            if idx.iter().all(|&i| z[i] > 0.0) {
-                s = z;
+            if idx.iter().all(|&i| trial[i] > 0.0) {
+                current = trial;
                 break;
             }
-            // Some index has z <= 0 here (the `all` above failed), so `blocking` is set.
+            // Some index has trial <= 0 here (the `all` above failed), so `blocking` is set.
             let mut alpha = f64::INFINITY;
             let mut blocking = idx[0];
             for &i in &idx {
-                if z[i] <= 0.0 {
-                    let d = s[i] - z[i];
-                    let a = if d > 0.0 { s[i] / d } else { 0.0 };
-                    if a < alpha {
-                        alpha = a;
+                if trial[i] <= 0.0 {
+                    let distance = current[i] - trial[i];
+                    let step = if distance > 0.0 {
+                        current[i] / distance
+                    } else {
+                        0.0
+                    };
+                    if step < alpha {
+                        alpha = step;
                         blocking = i;
                     }
                 }
             }
             for i in 0..n {
-                s[i] = f64::mul_add(alpha, z[i] - s[i], s[i]);
+                current[i] = f64::mul_add(alpha, trial[i] - current[i], current[i]);
             }
-            s[blocking] = 0.0;
+            current[blocking] = 0.0;
             for &i in &idx {
-                if s[i] <= 1e-14 {
-                    s[i] = 0.0;
+                if current[i] <= 1e-14 {
+                    current[i] = 0.0;
                     passive[i] = false;
                 }
             }
         }
     }
-    s
+    current
 }
 
 /// Estimate `lambda_max / lambda_min` of a symmetric positive definite matrix by power
 /// iteration and inverse iteration (200 steps each, fixed start vector). Underestimates when the
 /// start vector is nearly orthogonal to an extreme eigenvector; fine as a report number.
-pub(super) fn condition_estimate(a: &[f64], n: usize) -> f64 {
+pub(super) fn condition_estimate(matrix: &[f64], n: usize) -> f64 {
     let start = |i: usize| 0.37f64.mul_add((i * 7 % 11) as f64, 1.0);
-    let mut v: Vec<f64> = (0..n).map(start).collect();
+    let mut vector: Vec<f64> = (0..n).map(start).collect();
     let mut lambda_max = 0.0;
     for _ in 0..200 {
-        let w = mat_vec(a, n, &v);
-        let norm = w.iter().map(|x| x * x).sum::<f64>().sqrt();
+        let product = mat_vec(matrix, n, &vector);
+        let norm = product.iter().map(|x| x * x).sum::<f64>().sqrt();
         if norm == 0.0 {
             return f64::INFINITY;
         }
-        lambda_max = norm / v.iter().map(|x| x * x).sum::<f64>().sqrt();
-        v = w.iter().map(|x| x / norm).collect();
+        lambda_max = norm / vector.iter().map(|x| x * x).sum::<f64>().sqrt();
+        vector = product.iter().map(|x| x / norm).collect();
     }
-    let Some(factor) = cholesky(a, n) else {
+    let Some(factor) = cholesky(matrix, n) else {
         return f64::INFINITY;
     };
-    let mut v: Vec<f64> = (0..n).map(start).collect();
+    let mut vector: Vec<f64> = (0..n).map(start).collect();
     let mut inverse_norm = 0.0;
     for _ in 0..200 {
-        let w = cholesky_solve(&factor, n, &v);
-        let norm = w.iter().map(|x| x * x).sum::<f64>().sqrt();
+        let solved = cholesky_solve(&factor, n, &vector);
+        let norm = solved.iter().map(|x| x * x).sum::<f64>().sqrt();
         if norm == 0.0 || !norm.is_finite() {
             return f64::INFINITY;
         }
-        inverse_norm = norm / v.iter().map(|x| x * x).sum::<f64>().sqrt();
-        v = w.iter().map(|x| x / norm).collect();
+        inverse_norm = norm / vector.iter().map(|x| x * x).sum::<f64>().sqrt();
+        vector = solved.iter().map(|x| x / norm).collect();
     }
     lambda_max * inverse_norm
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cholesky;
+
+    /// The Cholesky form of this file is the fused multiply-add one its module docs state
+    /// (the twin test in `colour_fit::solve::linalg` shows that the other form differs in a
+    /// bit). The production factor equals the fused reference bit for bit: a guard that passes
+    /// on the code as it is.
+    #[test]
+    fn the_two_cholesky_forms_are_what_their_docs_say() {
+        let n = 6;
+        let mut a = vec![0.0; n * n];
+        for i in 0..n {
+            for j in 0..n {
+                a[i * n + j] = 1.0 / (i + j + 1) as f64 + if i == j { 0.25 } else { 0.0 };
+            }
+        }
+        let mut l = vec![0.0_f64; n * n];
+        for i in 0..n {
+            for j in 0..=i {
+                let mut sum = a[i * n + j];
+                for k in 0..j {
+                    sum = l[i * n + k].mul_add(-l[j * n + k], sum);
+                }
+                l[i * n + j] = if i == j {
+                    sum.sqrt()
+                } else {
+                    sum / l[j * n + j]
+                };
+            }
+        }
+        let production = cholesky(&a, n).expect("the matrix is positive definite");
+        let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(&production), bits(&l));
+    }
 }

@@ -15,10 +15,14 @@
 //! default crystal axis through the table, the unpolarised average for a one-color tensor) at the
 //! stone width the entry's numbers are calibrated for (`ColorVariant::reference_path_mm`, 7 mm for
 //! the Material Default and the presets); the tooltip names the color of each direction.
+//! [`across_colors`] gives the second color of a split tile: the color across the crystal axis (the
+//! ordinary ray) of each pleochroic row, read at the same optical path.
 //!
 //! [`entry_for_selection`] and [`selection_with_entry`] map between a design's
 //! [`MaterialSelection`] and an entry, so the desktop, the web app and the mobile app can share
-//! the list. No Slint here, so the rules are unit-testable without a window.
+//! the list. Both use [`shown_entry`]: the row [`entry_for_selection`] names for a design is the
+//! row an untouched Apply keeps, so a color pattern is removed only by picking another row, never
+//! by an untouched Apply. No Slint here, so the rules are unit-testable without a window.
 
 use pleochroma::{
     color::body_color::{BodyColor, BodyColors, Illuminant, body_colors},
@@ -40,7 +44,7 @@ use pleochroma_cut_core::{
     material::{CUSTOM_VARIANT_KEY, VariantChoice},
 };
 
-use super::BODY_COLOR_CUSTOM_LABEL;
+use super::{BODY_COLOR_CUSTOM_LABEL, same_material};
 use crate::lch_color::{axis_rows, color_family, lch_of_body_color};
 
 /// What one entry of the color combo stands for.
@@ -67,7 +71,8 @@ pub struct ColorEntryItem {
     /// The entry's face-up color as `"#rrggbb"`; empty for Custom, which has no color of its own.
     pub swatch_hex: String,
     /// The tooltip: for a pleochroic entry the color of each direction ("Along the Axis: Blue /
-    /// Across the Axis: Green"), else the face-up color; a note for an estimated or saved entry.
+    /// Across the Axis: Green."), else the face-up color ("Face-up color: Blue."); a note for
+    /// an estimated or saved entry follows as a sentence of its own (" Saved by you.").
     pub tooltip: String,
     /// What picking the row does.
     pub entry: ColorEntry,
@@ -98,23 +103,18 @@ pub fn rgb_from_hex(hex: &str) -> Option<[u8; 3]> {
     Some([byte(0)?, byte(2)?, byte(4)?])
 }
 
-/// Whether two selections name the same material (case-insensitively; two nameless selections
-/// count as the same), the rule of `parse_design_material_form`.
-const fn same_material(a: Option<&str>, b: Option<&str>) -> bool {
-    match (a, b) {
-        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
-        (None, None) => true,
-        _ => false,
-    }
-}
-
-/// The tooltip text of a tensor whose body `colors` are known: the color of each direction for a
-/// pleochroic one, else the face-up color.
-fn describe(tensor: &AbsorptionTensor, colors: &BodyColors) -> String {
-    if !tensor.is_pleochroic {
-        return format!(
-            "Face-up color: {}.",
-            color_family(lch_of_body_color(&colors.unpolarised))
+/// The tooltip text of a tensor whose body `colors` are known.
+///
+/// It names the color of each direction for a pleochroic tensor, else the face-up color. Each
+/// text ends with a period and is a sentence of its own; a direction whose color has no named
+/// family keeps its label alone ("Along the Axis"), and a face-up color without one reads
+/// "Face-up color.".
+#[must_use]
+pub fn direction_colors_text(tensor: &AbsorptionTensor, colors: &BodyColors) -> String {
+    if !tensor.pleochroic() {
+        return color_family(lch_of_body_color(&colors.unpolarised)).map_or_else(
+            || "Face-up color.".to_owned(),
+            |family| format!("Face-up color: {family}."),
         );
     }
     let mut rays: Vec<&BodyColor> = vec![&colors.o_ray];
@@ -122,12 +122,17 @@ fn describe(tensor: &AbsorptionTensor, colors: &BodyColors) -> String {
         rays.push(beta);
     }
     rays.push(&colors.e_ray);
-    axis_rows(tensor_rank(tensor))
+    let rows: Vec<String> = axis_rows(tensor_rank(tensor))
         .iter()
         .zip(rays)
-        .map(|(row, color)| format!("{}: {}", row.label, color_family(lch_of_body_color(color))))
-        .collect::<Vec<_>>()
-        .join(" / ")
+        .map(|(row, color)| {
+            color_family(lch_of_body_color(color)).map_or_else(
+                || row.label.to_owned(),
+                |family| format!("{}: {}", row.label, family),
+            )
+        })
+        .collect();
+    format!("{}.", rows.join(" / "))
 }
 
 /// The face-up optical path of a stone of the default 7 mm width for a tensor in `unit`
@@ -157,8 +162,45 @@ fn look_of(
     );
     (
         hex_from_rgb(swatch.srgb),
-        format!("{lead}{}", describe(tensor, &colors)),
+        format!("{lead}{}", direction_colors_text(tensor, &colors)),
     )
+}
+
+/// The color across the crystal axis (the ordinary ray) of each row of `items`, read at the
+/// optical path its swatch uses.
+///
+/// A row that is not pleochroic, a preset and Custom give their own swatch.
+#[must_use]
+pub fn across_colors(
+    host: &GemMaterial,
+    items: &[ColorEntryItem],
+    variants: &[ColorVariant],
+) -> Vec<Option<[u8; 3]>> {
+    items
+        .iter()
+        .map(|item| {
+            let source = match &item.entry {
+                ColorEntry::MaterialDefault => Some((
+                    &host.absorption,
+                    host.absorption_unit,
+                    MATERIAL_DEFAULT_REFERENCE_PATH_MM,
+                )),
+                ColorEntry::Variant { key } => variants
+                    .iter()
+                    .find(|variant| &variant.key == key)
+                    .map(|variant| (&variant.absorption, variant.unit, variant.reference_path_mm)),
+                ColorEntry::Preset(_) | ColorEntry::Custom => None,
+            };
+            source
+                .filter(|(tensor, _, _)| tensor.pleochroic())
+                .map(|(tensor, unit, width)| {
+                    body_colors(tensor, face_up_swatch_path(unit, width), Illuminant::D65)
+                        .o_ray
+                        .srgb
+                })
+                .or_else(|| item.swatch_rgb())
+        })
+        .collect()
 }
 
 /// The Material Default row: the material's own tensor.
@@ -247,7 +289,7 @@ fn preset_look(index: usize, lead: &str) -> (String, String) {
     );
     (
         hex_from_rgb(colors.unpolarised.srgb),
-        format!("{lead}{}", describe(&tensor, &colors)),
+        format!("{lead}{}", direction_colors_text(&tensor, &colors)),
     )
 }
 
@@ -290,7 +332,7 @@ fn custom_item() -> ColorEntryItem {
         swatch_hex: String::new(),
         tooltip: "Open the color editor: one color for a stone that looks the same in every \
                   direction, a color along and across the axis for a two-color stone, and a color \
-                  for each of alpha, beta and gamma for a three-color stone."
+                  for each of α, β and γ for a three-color stone."
             .to_owned(),
         entry: ColorEntry::Custom,
     }
@@ -399,40 +441,49 @@ pub fn color_entries_for_design(
     items
 }
 
-/// The position in `entries` of the row that shows `selection`'s color.
+/// The row `selection`'s color sits on, whatever list is shown for its material.
+///
+/// A Custom Color variant (key [`CUSTOM_VARIANT_KEY`]) is Custom and any other variant is its own
+/// row by key; an N-band color is Custom; a legacy preset triple is its preset row and any other
+/// triple is Custom; no color is Material Default. A color pattern does not change the row: a
+/// design with a pattern and no color sits on Material Default.
+fn shown_entry(selection: &MaterialSelection) -> ColorEntry {
+    if let Some(choice) = &selection.color_variant_override {
+        return if choice.key == CUSTOM_VARIANT_KEY {
+            ColorEntry::Custom
+        } else {
+            ColorEntry::Variant {
+                key: choice.key.clone(),
+            }
+        };
+    }
+    if has_color_bands(selection) {
+        return ColorEntry::Custom;
+    }
+    if let Some(rgb) = selection.body_color_override {
+        return preset_index_for_rgb(rgb).map_or(ColorEntry::Custom, ColorEntry::Preset);
+    }
+    ColorEntry::MaterialDefault
+}
+
+/// The position in `entries` of the row that shows `selection`'s color: [`shown_entry`]'s row.
 ///
 /// A color variant shows as its own row (by key), a Custom variant or a variant that is not
 /// listed (a deleted saved variant, a variant of another host) as Custom, the legacy N-band color
 /// as Custom, a legacy preset triple as its preset row (the plain one on an isotropic host, the
 /// "Legacy" row on a pleochroic one), any other triple as Custom, and no color as Material
-/// Default (position 0). Custom is the last row, so "the combo sits on Custom" always means
-/// "keep the design's color as it is".
+/// Default (position 0). A color pattern does not change the row. Custom is the last row, so "the
+/// combo sits on Custom" always means "keep the design's color as it is".
 #[must_use]
 pub fn entry_for_selection(selection: &MaterialSelection, entries: &[ColorEntryItem]) -> usize {
-    let find = |wanted: &ColorEntry| entries.iter().position(|item| item.entry == *wanted);
-    let custom = find(&ColorEntry::Custom).unwrap_or_else(|| entries.len().saturating_sub(1));
-    if let Some(choice) = &selection.color_variant_override {
-        if choice.key == CUSTOM_VARIANT_KEY {
-            return custom;
-        }
-        return find(&ColorEntry::Variant {
-            key: choice.key.clone(),
-        })
-        .unwrap_or(custom);
-    }
-    if selection
-        .body_color_bands_override
-        .as_ref()
-        .is_some_and(|bands| !bands.is_empty())
-    {
-        return custom;
-    }
-    if let Some(rgb) = selection.body_color_override {
-        return preset_index_for_rgb(rgb)
-            .and_then(|index| find(&ColorEntry::Preset(index)))
-            .unwrap_or(custom);
-    }
-    find(&ColorEntry::MaterialDefault).unwrap_or(0)
+    let custom = entries
+        .iter()
+        .position(|item| item.entry == ColorEntry::Custom)
+        .unwrap_or_else(|| entries.len().saturating_sub(1));
+    entries
+        .iter()
+        .position(|item| item.entry == shown_entry(selection))
+        .unwrap_or(custom)
 }
 
 /// `material` with a plain color: the stone's pattern replaced (it would otherwise hide the
@@ -445,8 +496,13 @@ fn plain(material: MaterialSelection, rgb: Option<[f32; 3]>) -> MaterialSelectio
 /// color pattern.
 ///
 /// A color variant belongs to its material, so it is kept only while the material stays. Legacy
-/// colors carry through a species change, since the combo is authoritative.
-fn keep_current(material: MaterialSelection, current: &MaterialSelection) -> MaterialSelection {
+/// colors carry through a species change, since the combo is authoritative. This is the rule of
+/// the Custom row of [`selection_with_entry`] and of the custom index of
+/// `with_body_color_choice`.
+pub(super) fn keep_current(
+    material: MaterialSelection,
+    current: &MaterialSelection,
+) -> MaterialSelection {
     let pattern = current.color_pattern_override.clone();
     if let Some(choice) = &current.color_variant_override {
         let base = material.with_color_pattern(pattern);
@@ -473,12 +529,12 @@ fn has_color_bands(current: &MaterialSelection) -> bool {
         .is_some_and(|bands| !bands.is_empty())
 }
 
-/// Whether `entry` is the row `current` already sits on, so an Apply with the combo left alone
-/// changes nothing. The material must be the same, and:
+/// Whether `entry` is the row the design already sits on (the row `entry_for_selection` shows),
+/// so an Apply with the combo left alone changes nothing. The material must be the same, and
+/// `entry` must be [`shown_entry`] of `current`, any row but Custom.
 ///
-/// * a variant row whose key is the design's variant (the snapshot and the color pattern stay);
-/// * a preset row whose triple is the design's legacy triple (no variant, no N-band form);
-/// * the Material Default row of a design with no color and no color pattern.
+/// A variant row then keeps the design's snapshot, a preset row keeps its triple, and the
+/// Material Default row of a design with no color keeps the design's color pattern.
 ///
 /// Custom is "keep the color" by itself and is not listed here.
 fn is_current_entry(
@@ -486,28 +542,9 @@ fn is_current_entry(
     material: &MaterialSelection,
     current: &MaterialSelection,
 ) -> bool {
-    if !same_material(material.name.as_deref(), current.name.as_deref()) {
-        return false;
-    }
-    match entry {
-        ColorEntry::Variant { key } => current
-            .color_variant_override
-            .as_ref()
-            .is_some_and(|choice| choice.key == *key),
-        ColorEntry::Preset(index) => {
-            current.color_variant_override.is_none()
-                && !has_color_bands(current)
-                && BODY_COLOR_PRESETS.get(*index).is_some_and(|preset| {
-                    current.body_color_override == Some(preset.absorption_rgb)
-                })
-        }
-        ColorEntry::MaterialDefault => {
-            !current.has_body_color_override()
-                && !has_color_bands(current)
-                && current.color_pattern_override.is_none()
-        }
-        ColorEntry::Custom => false,
-    }
+    same_material(material.name.as_deref(), current.name.as_deref())
+        && *entry != ColorEntry::Custom
+        && *entry == shown_entry(current)
 }
 
 /// `material` (the parsed material/RI row, see `parse_design_material_form`) with the color of
@@ -516,12 +553,14 @@ fn is_current_entry(
 /// `current` is the design's selection and `variants` the variants the combo lists
 /// ([`listed_variants`]).
 ///
-/// * The row the design already sits on changes nothing ([`is_current_entry`]): the color and the
-///   color pattern are kept as they are, so an Apply of the material row (an RI override, a
-///   species) never refreshes a variant snapshot behind the cutter's back ("Variant Changed:
-///   Update" is the way to refresh) and never drops a pattern.
-/// * Material Default clears every color; a generic preset sets its legacy triple; both replace
-///   the stone's color pattern (the desktop's rule: a plain color replaces the pattern).
+/// * The row the design already sits on (the row [`entry_for_selection`] shows) changes
+///   nothing ([`is_current_entry`]): the color and the color pattern are kept as they are, so an
+///   Apply of the material row (an RI override, a species) never refreshes a variant snapshot
+///   behind the cutter's back ("Variant Changed: Update" is the way to refresh) and never drops
+///   a pattern.
+/// * Material Default, picked on a design that sits on another row, clears every color and the
+///   pattern; a generic preset sets its legacy triple and replaces the stone's color pattern
+///   (the desktop's rule: a plain color replaces the pattern).
 /// * A variant is copied into the selection as a snapshot (`VariantChoice::from_variant`) and
 ///   also replaces the pattern. It applies only while the material stays the same and the design
 ///   names one: a variant belongs to its host, so on another material, or on a design with no
@@ -564,5 +603,7 @@ pub fn selection_with_entry(
     }
 }
 
+#[cfg(test)]
+mod across_tests;
 #[cfg(test)]
 mod tests;

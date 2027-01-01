@@ -50,14 +50,12 @@ fn biaxial_axes(gamma_axis: vec3<f32>, a_axis: vec3<f32>, flag: f32) -> BiaxialA
     return result;
 }
 
-fn biaxial_b_coeffs(n_alpha: f32, n_beta: f32, n_gamma: f32) -> vec3<f32> {
-    return vec3<f32>(1.0 / (n_alpha * n_alpha), 1.0 / (n_beta * n_beta), 1.0 / (n_gamma * n_gamma));
-}
-
-// optics::birefringence::BiaxialIndicatrix::indices_are_degenerate
-fn biaxial_indices_degenerate(a: f32, b: f32) -> bool {
-    let scale = max(max(abs(a), abs(b)), 1.0);
-    return abs(a - b) <= sqrt(1.1920929e-7) * scale;
+fn biaxial_coefficient_shifts(n_alpha: f32, n_beta: f32, n_gamma: f32) -> vec2<f32> {
+    let b2 = n_beta * n_beta;
+    return vec2<f32>(
+        (n_beta - n_alpha) * (n_beta + n_alpha) / ((n_alpha * n_alpha) * b2),
+        (n_beta - n_gamma) * (n_beta + n_gamma) / ((n_gamma * n_gamma) * b2),
+    );
 }
 
 // optics::birefringence::BiaxialIndicatrix::uniaxial_wave_indices
@@ -75,18 +73,29 @@ fn biaxial_wave_indices(
 ) -> vec2<f32> {
     let k = normalize_or_zero(wave_normal);
 
-    let ab_degen = biaxial_indices_degenerate(n_alpha, n_beta);
-    let bg_degen = biaxial_indices_degenerate(n_beta, n_gamma);
+    let ab_degen = n_alpha == n_beta;
+    let bg_degen = n_beta == n_gamma;
 
     if (ab_degen && bg_degen) {
-        let n = (n_alpha + n_beta + n_gamma) / 3.0;
-        return vec2<f32>(n, n);
+        return vec2<f32>(n_beta, n_beta);
     }
     if (ab_degen) {
-        return biaxial_uniaxial_wave_indices(k, ax2, 0.5 * (n_alpha + n_beta), n_gamma);
+        return biaxial_uniaxial_wave_indices(k, ax2, n_beta, n_gamma);
     }
     if (bg_degen) {
-        return biaxial_uniaxial_wave_indices(k, ax0, 0.5 * (n_beta + n_gamma), n_alpha);
+        return biaxial_uniaxial_wave_indices(k, ax0, n_beta, n_alpha);
+    }
+
+    if (n_alpha > n_beta || n_beta > n_gamma) {
+        let shift = biaxial_coefficient_shifts(n_alpha, n_beta, n_gamma);
+        let m = biaxial_transverse_projection(k, ax0, ax1, ax2, shift, vec3<f32>(n_alpha, n_beta, n_gamma)).m;
+        let diagonal = m.x - m.z;
+        let off = 2.0 * m.y;
+        let radius = sqrt(fma(diagonal, diagonal, off * off));
+        let b_mid = 1.0 / (n_beta * n_beta);
+        let lo = b_mid + 0.5 * (m.x + m.z - radius);
+        let hi = b_mid + 0.5 * (m.x + m.z + radius);
+        return vec2<f32>(1.0 / sqrt(max(lo, 1e-12)), 1.0 / sqrt(max(hi, 1e-12)));
     }
 
     let local = vec3<f32>(dot(ax0, k), dot(ax1, k), dot(ax2, k));
@@ -124,17 +133,7 @@ fn biaxial_wave_indices(
     return vec2<f32>(n_slow, n_fast);
 }
 
-// Mirrors optics::birefringence::cross_fma / dot_fma op-for-op: explicit `fma` (not
-// plain `*`/`-`/`dot`/`cross`) so this rounds identically to the CPU side -- see
-// BiaxialIndicatrix::eigenvector_world's doc comment for why bit-parity matters here.
-fn cross_fma(a: vec3<f32>, b: vec3<f32>) -> vec3<f32> {
-    return vec3<f32>(
-        fma(a.y, b.z, -(a.z * b.y)),
-        fma(a.z, b.x, -(a.x * b.z)),
-        fma(a.x, b.y, -(a.y * b.x)),
-    );
-}
-
+// Mirrors the explicitly fused dot product in optics::birefringence.
 fn dot_fma(a: vec3<f32>, b: vec3<f32>) -> f32 {
     return fma(a.x, b.x, fma(a.y, b.y, a.z * b.z));
 }
@@ -159,80 +158,36 @@ fn canonicalize_eigenvector_sign(v: vec3<f32>) -> vec3<f32> {
     return v;
 }
 
-// Eigenvector and root solves, mirroring optics::birefringence::BiaxialIndicatrix's
-// `eigenvector_world` and `precise_root_near` op for op (see their docs for the derivation).
-// The null vector comes from sign-aligned row-pair cross products of the transverse
-// impermeability matrix (Gamma = P.B.P). A largest-magnitude argmax branch over the candidates
-// is avoided: it degrades precision.
-// The root uses Sterbenz-exact differences of the principal `1/n^2` values instead of
-// `B^2 - 4C`, which subtracts two ~1-magnitude sums.
-fn precise_root_near(local: vec3<f32>, b: vec3<f32>, x: f32) -> f32 {
-    let a = local.x * local.x;
-    let bb = local.y * local.y;
-    let cc = local.z * local.z;
-    let big_b = fma(a, b.y + b.z, fma(bb, b.x + b.z, cc * (b.x + b.y)));
-
-    let xdiff = b.x - b.y;
-    let ydiff = b.z - b.x;
-
-    let a_plus_c = a + cc;
-    let a_plus_bb = a + bb;
-    let two_a_minus_bc = 2.0 * fma(bb, -cc, a);
-
-    let disc_sq = fma(
-        a_plus_c * a_plus_c,
-        xdiff * xdiff,
-        fma(a_plus_bb * a_plus_bb, ydiff * ydiff, two_a_minus_bc * xdiff * ydiff),
-    );
-    let disc = sqrt(max(disc_sq, 0.0));
-
-    let x_lo = 0.5 * (big_b - disc);
-    let x_hi = 0.5 * (big_b + disc);
-
-    if (abs(x - x_lo) <= abs(x - x_hi)) {
-        return x_lo;
-    }
-    return x_hi;
+struct BiaxialTransverseProjection {
+    t: vec3<f32>,
+    s: vec3<f32>,
+    m: vec3<f32>,
 }
 
-fn biaxial_eigenvector_world(
-    ax0: vec3<f32>, ax1: vec3<f32>, ax2: vec3<f32>,
-    local: vec3<f32>, b: vec3<f32>, x_in: f32, k_hat: vec3<f32>,
-) -> vec3<f32> {
-    let x = precise_root_near(local, b, x_in);
-
-    let s = fma(b.x, local.x * local.x, fma(b.y, local.y * local.y, b.z * local.z * local.z));
-
-    let m00 = fma(local.x * local.x, fma(-2.0, b.x, s), b.x - x);
-    let m11 = fma(local.y * local.y, fma(-2.0, b.y, s), b.y - x);
-    let m22 = fma(local.z * local.z, fma(-2.0, b.z, s), b.z - x);
-    let m01 = local.x * local.y * (s - b.x - b.y);
-    let m02 = local.x * local.z * (s - b.x - b.z);
-    let m12 = local.y * local.z * (s - b.y - b.z);
-
-    let row0 = vec3<f32>(m00, m01, m02);
-    let row1 = vec3<f32>(m01, m11, m12);
-    let row2 = vec3<f32>(m02, m12, m22);
-
-    let c01 = cross_fma(row0, row1);
-    let c02 = cross_fma(row0, row2);
-    let c12 = cross_fma(row1, row2);
-
-    var sign02 = 1.0;
-    if (dot_fma(c01, c02) < 0.0) {
-        sign02 = -1.0;
+fn biaxial_transverse_projection(
+    k: vec3<f32>, ax0: vec3<f32>, ax1: vec3<f32>, ax2: vec3<f32>, shift: vec2<f32>, n: vec3<f32>,
+) -> BiaxialTransverseProjection {
+    var middle = ax2;
+    var alternate = ax0;
+    if (n.y >= min(n.x, n.z) && n.y <= max(n.x, n.z)) {
+        middle = ax1;
+    } else if (n.x >= min(n.y, n.z) && n.x <= max(n.y, n.z)) {
+        middle = ax0;
+        alternate = ax1;
     }
-    var sign12 = 1.0;
-    if (dot_fma(c01, c12) < 0.0) {
-        sign12 = -1.0;
-    }
-    let v_local = c01 + c02 * sign02 + c12 * sign12;
-
-    let v_world = ax0 * v_local.x + ax1 * v_local.y + ax2 * v_local.z;
-    if (dot(v_world, v_world) > 1e-12) {
-        return normalize(canonicalize_eigenvector_sign(v_world));
-    }
-    return stable_orthonormal_basis_t(k_hat);
+    let seed = select(alternate, middle, abs(dot_fma(k, middle)) < 0.9);
+    let s = normalize_or_zero(cross(k, seed));
+    let t = normalize_or_zero(cross(s, k));
+    let ta = dot_fma(t, ax0);
+    let tg = dot_fma(t, ax2);
+    let sa = dot_fma(s, ax0);
+    let sg = dot_fma(s, ax2);
+    let m = vec3<f32>(
+        fma(shift.x, ta * ta, shift.y * (tg * tg)),
+        fma(shift.x, ta * sa, shift.y * (tg * sg)),
+        fma(shift.x, sa * sa, shift.y * (sg * sg)),
+    );
+    return BiaxialTransverseProjection(t, s, m);
 }
 
 struct BiaxialEigenResult {
@@ -247,16 +202,22 @@ fn biaxial_eigen_polarizations(
     wave_normal: vec3<f32>,
 ) -> BiaxialEigenResult {
     let k = normalize_or_zero(wave_normal);
-    let local = vec3<f32>(dot(ax0, k), dot(ax1, k), dot(ax2, k));
-    let bc = biaxial_b_coeffs(n_alpha, n_beta, n_gamma);
-    let ni = biaxial_wave_indices(n_alpha, n_beta, n_gamma, ax0, ax1, ax2, wave_normal);
-    let x_slow = 1.0 / (ni.x * ni.x);
-    let x_fast = 1.0 / (ni.y * ni.y);
+    let shift = biaxial_coefficient_shifts(n_alpha, n_beta, n_gamma);
+    let projection = biaxial_transverse_projection(k, ax0, ax1, ax2, shift, vec3<f32>(n_alpha, n_beta, n_gamma));
+    let m = projection.m;
+    let diagonal = m.x - m.z;
+    let off = 2.0 * m.y;
+    let radius = sqrt(fma(diagonal, diagonal, off * off));
+    let rounding = 4.0 * 1.1920929e-7 * max(abs(shift.x), abs(shift.y));
+    var d = vec2<f32>(1.0, 0.0);
+    if (radius > rounding) {
+        let pair = select(vec2<f32>(radius - diagonal, -off), vec2<f32>(-off, diagonal + radius), diagonal >= 0.0);
+        d = pair / sqrt(fma(pair.x, pair.x, pair.y * pair.y));
+    }
 
-    var result = BiaxialEigenResult();
-    result.d_slow = biaxial_eigenvector_world(ax0, ax1, ax2, local, bc, x_slow, k);
-    result.d_fast = biaxial_eigenvector_world(ax0, ax1, ax2, local, bc, x_fast, k);
-    return result;
+    let slow = canonicalize_eigenvector_sign(normalize_or_zero(projection.t * d.x + projection.s * d.y));
+    let fast = canonicalize_eigenvector_sign(normalize_or_zero(cross(k, slow)));
+    return BiaxialEigenResult(slow, fast);
 }
 
 // optics::birefringence::BiaxialIndicatrix::d_to_e_direction. The per-axis dot products are
@@ -402,7 +363,7 @@ fn quadratic_form3(alpha: f32, beta: f32, gamma: f32, a1: vec3<f32>, a2: vec3<f3
 // traced path's Stokes vector is importance, not the light's true state, and its azimuth drifts
 // from the assigned mode's axis after internal reflections. The assigned mode's E-field is exact
 // geometry, so these functions read no Stokes vector. See
-// `optics::raytracer::absorption::channel_absorption_alphas_assigned`. The isotropic branch takes
+// `optics::raytracer::absorption::channel_absorption_alphas_solved`. The isotropic branch takes
 // `isotropic_channel_alpha`.
 // ---------------------------------------------------------------------------------
 
@@ -426,7 +387,7 @@ fn assigned_mode_e_field_uniaxial(
 }
 
 // optics::birefringence::assigned_mode_alpha, specialised to the uniaxial tensor
-// (mirrors optics::raytracer::absorption::channel_absorption_alphas_assigned's uniaxial
+// (mirrors optics::raytracer::absorption::channel_absorption_alphas_solved's uniaxial
 // branch: AbsorptionTensor3::uniaxial(alpha_o, alpha_e, c_axis).quadratic_form(e_mode_hat),
 // with the tensor's (a1, a2, c) axis frame built from `stable_orthonormal_basis_t`).
 fn assigned_mode_alpha_uniaxial(
@@ -488,8 +449,8 @@ fn assigned_mode_alpha_biaxial(
 // wavelength, packed as (n_alpha, n_beta, n_gamma). Takes the curve data as explicit
 // arguments (like `dispersion_evaluate`) so the megakernel and Tier 2 share one body.
 //
-// Without curves (`has_curves == false`) it is the achromatic offsets, op for op the
-// expressions the megakernel has always used: `n_alpha := n_beta - delta_beta_alpha`,
+// Without curves (`has_curves == false`) it is the achromatic offsets:
+// `n_alpha := n_beta - delta_beta_alpha`,
 // `n_gamma := n_alpha + birefringence_delta`. With curves, `n_alpha` and `n_gamma` come
 // from their own curves (`GpuBiaxialCurves`, encoded like the extraordinary-ray curve, so
 // `extraordinary_dispersion_evaluate` reads them) and `n_beta` stays the base dispersion

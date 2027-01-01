@@ -17,6 +17,9 @@ exactly that. The pieces that reach outside are named here:
 - `tls::write_private_key_pem` writes a key file and, on Windows, starts `whoami` and
   `icacls` to restrict it; the allowlist functions read and write the allowlist file and a
   `<name>.lock` file beside it.
+- `deadline` sets the read and write time limits of the transport it wraps (a `TcpStream`),
+  and `socket_watch` `peek`s a second handle of a socket (which consumes nothing) on a thread
+  that the caller's function spawns.
 - With the `pairing` feature, `discovery` runs an mDNS responder (`announce`) and browser
   (`browse`), and `netinfo` binds a UDP socket to find the default route.
 
@@ -33,6 +36,8 @@ coordinator, and a `join`ed worker's side of its connection) and
 | `radiance` | The raw radiance-buffer encoding and the lossless payload encodings (shuffle + zstd/LZ4) |
 | `display` | The 8-bit picture payloads (raw RGBA8 or PNG) |
 | `framing` / `handshake` | Length-prefixed framing; the version and build-hash gate |
+| `deadline` | `DeadlineIo`: a transport whose reads and writes share one absolute deadline, on an injected clock, so that a peer answering a byte at a time cannot keep a handshake or an exchange alive |
+| `socket_watch` | `SocketWatch`: a watcher thread that wakes the owner of a connection when its socket became readable, so the owner can sleep on one wait |
 | `tls` | Mutual-TLS config, the fingerprint allowlist, restricted-permission key writes |
 | `enroll` / `token` | One-time enrollment tokens and the CA-pinning claim client |
 | `client` | Helpers for driving a connection from the viewer's side |
@@ -44,8 +49,8 @@ coordinator, and a `join`ed worker's side of its connection) and
 client config every dialer uses: the server is verified against
 `tls::COORDINATOR_TLS_NAME` whatever address was dialed, so a coordinator whose address
 changes keeps working. The chain, validity and signature checks are `rustls`'s own
-`webpki` verifier; a server certificate without the fixed name (a coordinator older than
-0.12.0) is checked against the dialed name instead. Trust still rests on the CA the client
+`webpki` verifier; a server certificate without the fixed name is
+checked against the dialed name instead. Trust still rests on the CA the client
 holds. `tls::client_config` is the plain variant, which checks the dialed name only.
 
 ## Why the split works
@@ -82,12 +87,32 @@ it.
 
 ## Protocol version and message set
 
-`messages::PROTOCOL_VERSION: u16 = 47` (see its doc comment for the history). Three protocols share one authenticated
+`messages::PROTOCOL_VERSION: u16 = 53` (see its doc comment for the history). A single reply
+(tilt curves, RI range, pattern score, job) is one frame that starts with a family tag byte
+(`messages::single_reply`); a stream event starts with its variant index, below `0x80`. Three protocols share one authenticated
 connection: **render** (offload sample tracing), **tilt curves** (offload one design's
 full tilt-performance sweep), and **library** (read a design catalogue). A peer may
 serve any subset, and — for a viewer — consume all three. A fourth, the **admin**
 protocol (`admin::protocol`: `AdminRequest` and `AdminPush`), runs on a connection whose
-`HELLO` role is `Monitor` (read-only) or `Admin`.
+`HELLO` role is `Monitor` (read-only) or `Admin`. Its status snapshot carries the facts a window
+needs as typed fields instead of display text: the coordinator's own clock (`now`, unix seconds),
+`LibraryStatus::problem` and the cached design count, `client_certificates` (`ClientCertificates`), the kind of each
+render route (`RouteKind`), the job-store limits and retention (`JobsSummary`), the saved
+settings with the list of settings whose saved value differs from the running one, the
+certificate fingerprint of each render computer and its render rate as `f64`. Every `LogLine`
+has the id of the coordinator's run and a sequence number; `Subscribe { after }` names the last
+line the administrator holds, so a reconnect sends only newer lines (a different run id starts
+over with the whole backlog).
+
+A pairing code comes back as an `IssuedToken` that carries the name the coordinator stored with
+the code and its remaining lifetime in seconds, counted when the reply is written (a duration,
+so a receiver with a different clock shows no skewed countdown); the code and the link are
+wiped from memory when the value is dropped. `CoordinatorEvent::TokenClaimed` carries the id of
+the code that was used (`None` for a code that was not issued through the control API). Every
+administration command that names a render computer (`DisconnectWorker`, and `Rename` and
+`Revoke` for renaming it or removing its access) takes its certificate fingerprint, never its
+label, because two computers can share a label; the three need the same permission as the device
+commands.
 
 **Batched previews and credits.** A `BatchRenderRequest` (`messages::batch`) asks for up to
 `MAX_BATCH_ITEMS` finished pictures at once; the worker answers each with its own
@@ -99,12 +124,9 @@ cancelled batch return theirs at its `BatchDone`, which is always the last messa
 A server that grants `0` credits takes no batches. A client reads the credits from the
 `Welcome`; the first request on a new connection is claimed before the connection exists, so it
 is trimmed to the credits once they are known. `messages::admits_items` is the rule as one pure
-function.
-
-**Beam tiles.** `BEAM_TILE_REQUEST` and `BEAM_TILES` are part of every `render` build so
-that indices and decoding agree between builds; only builds with the apps' retired `beam`
-features send or serve them; a worker or coordinator built without the feature answers
-`UNSUPPORTED_REQUEST` (code 5) and keeps the connection.
+function. A coordinator serves batches too: it spreads the items over its joined workers and its own
+lane and passes each finished PNG through unchanged, so its `Welcome::batch_credits` covers all of
+its machines. A joined worker reports the credits its session admits in `HELLO.batch_credits`.
 
 **Live passes.** `LIVE_PASS_REQUEST` and `LIVE_PASS` stay in every `render` build for the
 same reason. Adaptive sampling is an optional build feature of the apps (`adaptive-sampling`); a
@@ -113,7 +135,7 @@ worker or coordinator built without it answers a `LivePassRequest` with `UNSUPPO
 
 ```text
 -> HELLO    { protocol_version, build_hash, source_hash, role: Viewer | Worker | Monitor | Admin,
-              capability: Option<RenderCapability>, accept_encodings: Vec<PayloadEncoding> }
+              capability: Option<RenderCapability>, accept_encodings: Vec<PayloadEncoding>, batch_credits: u16 }
 <- WELCOME  { protocol_version, build_hash, source_hash, render: Option<RenderCapability>, library: bool,
               tilt_curves: bool, registration: Option<WorkerRegistration>, payload_encoding }
                                   RenderCapability { backend: Cpu | Gpu | Coordinator, max_pixels, min_cadence_ms, hdr }
@@ -157,8 +179,11 @@ tilt-curve capability are read from `WELCOME`, so a client does not need a rejec
 to learn that one is missing — `bridge::remote_render`'s `NoRenderCapacity` and
 `bridge::library_client`'s `NoLibraryCapacity` are the client-side counterparts. Some
 features have no `WELCOME` field and are found out by the refusal itself: `UNSUPPORTED_REQUEST`
-(code 5) for beam tiles, live passes, final images, display-only transfers and jobs, and
-`NO_RENDER_CAPACITY` (code 16, "try again later") for a coordinator with no idle worker. The
+(code 5) for live passes, final images, display-only transfers and jobs, and
+`NO_RENDER_CAPACITY` (code 16, "try again later") for a coordinator with no idle worker, for a worker without a free thread, and
+`REQUEST_IN_FLIGHT` (code 17, "send it again later") for a request that arrived while another
+request owns the connection. `JOB_STORE_FAILED` (code 18) says the server could not read or
+write its job store; it is a fault of the server, not a state conflict (`JOB_STATE`). The
 refractive-index range batch has no field of its own and uses `tilt_curves` as its bit. A
 client treats those codes as an answer, not as a broken connection.
 
@@ -168,7 +193,7 @@ client treats those codes as an answer, not as a broken connection.
 -> RENDER   { request_id, scene: SceneState, first_sample, samples, stream: StreamConfig, intent }
 <- FRAME    { request_id, first_sample, samples, payload_len, encoding, raw_len, width, height } + payload -- DELTA, full-res
 <- PREVIEW  { request_id, width, height, samples_done, payload_len, encoding, raw_len } + payload -- CUMULATIVE, reduced-res
-<- PROGRESS { request_id, samples_done }
+<- PROGRESS { request_id, samples_done, rows_done }
 -> CANCEL   { request_id }
 <- DONE     { request_id, cancelled, stats: Stats }             -- Stats.reclaimed_samples counts reclaimed samples
 <- ERROR    { code, message, request_id: Option<u32> }        -- codes: messages::error_codes
@@ -184,6 +209,18 @@ client treats those codes as an answer, not as a broken connection.
                                                                  -- the viewer's own share of a
                                                                     FINAL_IMAGE_REQUEST's reserved tail
 ```
+
+`PROGRESS` is the worker's heartbeat. `samples_done` is the request's (or a batch session's)
+traced samples; `rows_done` counts the image rows the worker's CPU tracer has finished, and
+only grows. The sample count moves when a sub-batch or a batch item ends, so a long one would
+look like a stall; the rows move inside it. A coordinator fails a worker that heartbeats for 60
+seconds with neither number growing and no `FRAME` bytes arriving. A GPU dispatch reports no
+rows, so for it `rows_done` stays `0` and the sample count alone counts.
+
+An analysis request (`TILT_CURVES_REQUEST`, `RI_RANGE_REQUEST`, `PATTERN_SCORE_REQUEST`) of a
+zoned material is preceded by its `ZoningPayload`, like a render. A worker applies it before it
+validates the request, and answers a payload that does not fit with `VALIDATION_FAILED`. A
+payload whose request never claims it is dropped when the request ends.
 
 A `FRAME`'s `samples` is exact and `[first_sample, first_sample + samples)` lies inside
 the request range; a coordinator's frame carries a *set* of samples from several lanes
@@ -207,14 +244,13 @@ with the same builder the viewer uses. A viewer sends an HDR scene only to a ser
 whose `RenderCapability::hdr` is `true`.
 
 **Tilt curves** (gated behind this crate's `render` feature, same as render — see
-below): a single request, a single reply, never a `StreamEvent` stream. One design's
-full brilliance/extinction/windowing sweep across 4 axes x 181 tilt points (8,688 bytes,
-measured ~1.36s to compute) is small and fast enough that `RENDER`'s progressive
-delta/preview/cadence machinery buys nothing — see `messages::tilt`'s module doc
-comment.
+below): one request and one reply. The worker traces the four axes separately on one
+thread. The reply returns all 181 tilt points per axis for Brilliance, Extinction and
+Windowing, with 8,688 bytes of curve samples. See the `messages::tilt` module for the
+request and reply contract.
 
 ```text
--> TILT_CURVES  { request_id, scene: SceneState }         -- only scene.planes/material/light_yaw/light_pitch matter
+-> TILT_CURVES  { request_id, scene: SceneState, model_version }  -- the figure model; messages::tilt lists the scene fields that matter
 <- <TiltCurvesResponse>
      Curves    { request_id, axes: [AxisTiltCurves; 4] }  -- brilliance_pct/extinction_pct/windowing_pct: Vec<f32>, 181 points each
      Cancelled { request_id }
@@ -236,10 +272,12 @@ also carries the sender's `THRESHOLD_VERSION`, which a worker with other thresho
 
 **Pattern score** (`messages::pattern`, `render` feature): the final scoring of one solved Design Paths
 candidate, one request and one reply like `RI_RANGE`. The scene carries the stone and its material; the
-request names the pattern model it was built for, which a worker with another model refuses.
+request names the pattern model and the figure model it was built for, and a worker that runs another of
+either refuses it. The table-up metrics of the reply carry the active energy, the light budget, the area
+classes and the head ladder.
 
 ```text
--> PATTERN_SCORE { request_id, scene: SceneState, model_version, tilt_rating_range_deg, rock, second, dark_pocket_min_poses }
+-> PATTERN_SCORE { request_id, scene: SceneState, model_version, figure_model_version, tilt_rating_range_deg, rock, second, dark_pocket_min_poses }
 <- <PatternScoreResponse>
      Scored    { request_id, figures, second_figures, dark_pocket_pct, region_lightness, table_up, tilt }
      Cancelled { request_id }
@@ -250,7 +288,7 @@ request names the pattern model it was built for, which a worker with another mo
 
 ```text
 -> Search       { query, shape_filter, gear_filter, range, order, tag_filter }
-                                          <- SearchResults { items, excluded_for_missing_curves }
+                                          <- SearchResults { items, excluded_for_missing_curves, matched_count }
 -> SearchPage   { query, shape_filter, gear_filter, range, cursor, tag_filter }
                                           <- SearchResultsPage { results, next_cursor, excluded_for_missing_curves }
 -> FilterOptions                          <- FilterOptions { shapes, gears, ranges }
@@ -269,6 +307,15 @@ cannot skip or duplicate rows when something is inserted mid-sync. A walk does n
 the server to end it: on every page the caller checks that the ids are above the cursor
 and ascend, that `next_cursor` equals the last row's id, and that the rows collected stay
 within a cap (`LibraryResponse::SearchResultsPage` states the rules).
+
+**Reply limits.** A client reads a library reply with `client::recv_library_response`: the
+frame is refused from its length prefix above `MAX_LIBRARY_REPLY_LEN` (64 MiB plus one control
+frame), and the decoded reply is checked by `LibraryResponse::validate`. The worker runs the same
+check before it writes a reply and answers a breach with the generic `Error`. The limits: at most
+`MAX_SEARCH_ROWS` (1000) rows per search reply, `MAX_ATTACHMENT_CONTENT_BYTES` (64 MiB) of file
+content, `MAX_ATTACHMENT_NAME_BYTES` (255) per file name, `MAX_ASC_TEXT_BYTES` (16 MiB) of `.asc`
+text and `MAX_FROSTED_TIERS` (4096) frosting entries. `FilterOptions`, `Design`, `Error` and the
+unit replies have no limit of their own and stay within the frame.
 
 Both protocols run over one connection and one handshake. A client doing many
 requests should hold the stream open rather than reconnecting per request — a full
@@ -541,7 +588,7 @@ viewer already resolves its own accumulation target down to the concrete sample
 count it asks for.
 
 `SceneState` round-trips exactly through `postcard` (verified in
-`tests/scene_roundtrip.rs` against a material with absorption bands and biaxial
+`tests/scene_roundtrip/main.rs` against a material with absorption bands and biaxial
 data, every `LightingPreset`, a diamond with empty absorption, and an empty plane
 set) — this is exactly the kind of fidelity a name/id-based scheme would have
 silently lost.
@@ -669,23 +716,13 @@ exceptions use the loopback interface only: the enrollment tests (`enroll`) bind
 listener on `127.0.0.1` and connect to it (a stub enrollment listener for `claim`, and a
 slow listener for `claim_any`'s deadline), and the TLS tests run handshakes between two
 in-memory connections with certificates from a private test CA built by `rcgen`
-(`tls::test_pki`, a dev-dependency). The tests include:
+(`tls::test_pki`, a dev-dependency; the `test-support` feature offers it to the connect
+tests of other crates). The tests include:
 
-- `tests/scene_roundtrip.rs` — `SceneState` round-trips exactly through `postcard`
+- `tests/scene_roundtrip/main.rs` — `SceneState` round-trips exactly through `postcard`
   (`render` feature only).
 - Inline `#[cfg(test)]` unit tests in the modules, covering round-trips, malformed-payload
   rejection, epoch-gating, partial/dribbling reads, the CA-pin and fixed-name verifiers
   and the TLS configs. A plain `cargo test -p pleochroma-net` does not compile `pairing`,
   `netinfo`, `discovery` or the `render`-only modules and their tests; run the `pairing`
   and `render` feature sets as well.
-
-The beam tile tests (`messages::beam_tiles`) compile only with `--cfg beam_tests`, never under
-`cargo test` or `--all-features`. Run them with `bash scripts/run_beam_tests.sh`, or by hand with:
-
-```
-RUSTFLAGS="-C target-cpu=x86-64-v3 --cfg beam_tests" CARGO_TARGET_DIR=target/beam-tests cargo test -p pleochroma-net --features render -- messages::beam_tiles
-```
-
-An explicit `RUSTFLAGS` replaces `.cargo/config.toml`'s flags, so the line restates its x86-64
-baseline (on another architecture leave `-C target-cpu=...` out); the own target dir keeps the
-regular build cache.

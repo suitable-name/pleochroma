@@ -7,42 +7,45 @@
 //! back in this module's hooks cannot meet a held borrow.
 
 use super::{
-    Deps, PreviewMark, Snap, TrialOrigin, default_axis, pattern_measure, record, refresh_with,
-    rescore, show_real_design, with_hub,
+    Choice, Deps, Hub, TrialOrigin, pattern_measure, record, refresh_with, rescore,
+    window_catalogue, with_hub,
 };
 use crate::{
-    EditorModel, GuideModel, MainWindow, PathsModel, SweepModel, TrialsModel,
+    GuideModel, MainWindow, TrialsModel, TypedDrafts,
     bridge::render_thread::RenderContext,
     gui::{
         editor::{
             baseline,
             callbacks::{HistoryMove, baseline_clone, refresh_after_renumbering_move},
             compare::{VariantSide, open_variants_compare},
+            state::EditorState,
+            stone_preview::{self, PreviewRequest},
             variants,
-            view::submit_design_ghost_preview,
         },
+        long_jobs::{self, JobSpec},
+        messages::MessageKind,
         show_toast,
+        thread_start::refusal_sentence,
         tutorial_events::raise,
     },
 };
 use pleochroma_editor::{
+    HistoryDesignId,
     guide::solving_events as events,
-    optimize_view::default_optimize_material_ri,
-    trials::{Trial, restore_edit},
+    long_jobs::LongJob,
+    stone_preview::PreviewOwner,
+    trials::{
+        ALL_SCORED_TEXT, CURRENT_TRIAL_TEXT, EDITOR_BUSY_TEXT, NO_DESIGN_TEXT, NO_SELECTION_TEXT, NOTE_LIMIT, Trial, cannot_take_text, kept_text,
+        pattern_subject, restore_edit, restore_label, restored_text, trial_side_label,
+    },
 };
-use slint::{ComponentHandle, SharedString};
-use std::{rc::Rc, sync::atomic::Ordering};
-
-const EDITOR_BUSY_TEXT: &str = "The editor is busy. Try again in a moment.";
-const NO_DESIGN_TEXT: &str = "Open or create a design first.";
-const NO_SELECTION_TEXT: &str = "Click a trial first.";
-
-/// The longest note a trial takes, in characters.
-const NOTE_LIMIT: usize = 200;
+use slint::{ComponentHandle, Model, SharedString};
+use std::{cell::RefCell, rc::Rc, sync::atomic::Ordering};
 
 /// Registers the view's callbacks.
 pub(super) fn wire(ui: &MainWindow) {
     let model = ui.global::<TrialsModel>();
+    model.set_note_limit(i32::try_from(NOTE_LIMIT).unwrap_or(i32::MAX));
     model.on_keep_trial(unit(ui, keep_trial));
     model.on_select(number(ui, select));
     model.on_toggle_star(number(ui, toggle_star));
@@ -50,26 +53,26 @@ pub(super) fn wire(ui: &MainWindow) {
     model.on_compare(unit(ui, compare));
     model.on_set_as_baseline(unit(ui, set_as_baseline));
     model.on_save_as_variant(unit(ui, save_as_variant));
-    model.on_delete(unit(ui, delete));
+    let weak = ui.as_weak();
+    model.on_delete(move || weak.upgrade().map_or(-1, |ui| delete(&ui)));
     model.on_rescore(unit(ui, rescore_trials));
     model.on_measure_pattern(unit(ui, measure_pattern));
     let weak = ui.as_weak();
-    model.on_set_note(move |trial, text: SharedString| {
-        if let (Some(ui), Ok(trial)) = (weak.upgrade(), u32::try_from(trial)) {
-            set_note(&ui, trial, text.as_str());
-        }
+    model.on_commit_trial_note(move |number, text| {
+        weak.upgrade()
+            .map_or_else(SharedString::new, |ui| commit_note(&ui, &number, &text))
     });
     let weak = ui.as_weak();
     model.on_sort_changed(move |index| {
-        let _ = with_hub(|hub| hub.sort_index = index);
+        let _ = with_hub(|hub| hub.book.sort_index = index);
         if let Some(ui) = weak.upgrade() {
             refresh_now(&ui);
         }
     });
     model.on_record_every_change_toggled(|on| {
         let _ = with_hub(|hub| {
-            hub.every_change = on;
-            hub.owed = false;
+            hub.book.every_change = on;
+            hub.book.owed = None;
         });
     });
 }
@@ -100,90 +103,108 @@ fn deps() -> Option<Rc<Deps>> {
     with_hub(|hub| hub.deps.clone()).flatten()
 }
 
-fn trial_of(number: u32) -> Option<Trial> {
-    with_hub(|hub| hub.list.get(number).cloned()).flatten()
-}
-
 /// The selected trial, or says that there is none.
 fn selected_trial(ui: &MainWindow) -> Option<Trial> {
     let trial = with_hub(|hub| {
-        hub.selected
-            .and_then(|number| hub.list.get(number).cloned())
+        hub.book
+            .selected
+            .and_then(|number| hub.book.list.get(number).cloned())
     })
     .flatten();
     if trial.is_none() {
-        show_toast(ui, NO_SELECTION_TEXT, "info");
+        show_toast(ui, NO_SELECTION_TEXT, MessageKind::Info);
     }
     trial
 }
 
 /// Shows the list as it is now.
-fn refresh_now(ui: &MainWindow) {
-    let snap = deps().and_then(|deps| deps.state.try_borrow().ok().map(|state| Snap::of(&state)));
-    refresh_with(ui, snap.as_ref());
+pub(super) fn refresh_now(ui: &MainWindow) {
+    let snap = deps().and_then(|deps| {
+        with_hub(|hub| {
+            let materials = hub.catalogue.held_revision();
+            hub.snap_of(&deps.state, materials)
+        })
+        .flatten()
+    });
+    refresh_with(ui, snap.as_deref());
 }
 
 // --- keeping ---------------------------------------------------------------------------------
 
 /// "Keep as Trial": the design as it is now.
 fn keep_trial(ui: &MainWindow) {
+    if !crate::gui::editor::drain_pending_edits(ui) {
+        return;
+    }
     let Some(deps) = deps() else {
         return;
     };
     let Ok(state) = deps.state.try_borrow() else {
-        show_toast(ui, EDITOR_BUSY_TEXT, "info");
+        show_toast(ui, EDITOR_BUSY_TEXT, MessageKind::Info);
         return;
     };
     if !state.has_design {
-        show_toast(ui, NO_DESIGN_TEXT, "info");
+        show_toast(ui, NO_DESIGN_TEXT, MessageKind::Info);
         return;
     }
     if let Some(number) = super::record_trial(ui, &state, TrialOrigin::Manual, None) {
-        show_toast(ui, &format!("Kept as Trial {number}."), "success");
+        show_toast(ui, &kept_text(number), MessageKind::Success);
         raise(ui, events::TRIAL_KEPT);
     }
 }
 
 // --- selecting and previewing -----------------------------------------------------------------
 
-/// A click on a row: selects the trial and previews its design on the stone; a click on the
-/// selected one clears the selection and puts the real design back.
+/// The open design, or `None` while another callback holds the editor state.
+pub(super) fn design_now(state: &RefCell<EditorState>) -> Option<HistoryDesignId> {
+    state
+        .try_borrow()
+        .ok()
+        .map(|state| state.current_design_id())
+}
+
+/// Stores the pick, then asks for the preview. What `show` answers changes nothing here.
+pub(super) fn pick_then_show(number: u32, over: HistoryDesignId, show: impl FnOnce() -> bool) {
+    let _ = with_hub(|hub| hub.pick(Some(number), Some(over)));
+    let _ = show();
+}
+
+/// A click on a row: picks the trial and asks for its preview on the stone. A click on the
+/// picked row clears the pick and ends the preview. A design that does not solve stays picked:
+/// the message names the reason, and the card's buttons still work.
 fn select(ui: &MainWindow, number: u32) {
+    if !crate::gui::editor::drain_pending_edits(ui) {
+        return;
+    }
     let Some(deps) = deps() else {
         return;
     };
-    if with_hub(|hub| hub.selected == Some(number)).unwrap_or(false) {
-        let was_previewing = with_hub(|hub| {
-            hub.selected = None;
-            hub.preview.take().is_some()
-        })
-        .unwrap_or(false);
-        if was_previewing {
-            show_real_design(ui, &deps);
+    match with_hub(|hub| hub.choice(number)) {
+        None | Some(Choice::Gone) => {}
+        Some(Choice::Unpick) => {
+            let _ = with_hub(|hub| hub.pick(None, None));
+            stone_preview::end(ui, &PreviewOwner::Trial { number });
+            refresh_now(ui);
         }
-        refresh_now(ui);
-        return;
+        Some(Choice::Preview(design)) => {
+            let Some(over) = design_now(&deps.state) else {
+                show_toast(ui, EDITOR_BUSY_TEXT, MessageKind::Info);
+                return;
+            };
+            let design = *design;
+            pick_then_show(number, over, || {
+                stone_preview::show(
+                    ui,
+                    PreviewRequest {
+                        owner: PreviewOwner::Trial { number },
+                        design,
+                        reveal: true,
+                    },
+                )
+            });
+            refresh_now(ui);
+        }
     }
-    let Some(trial) = trial_of(number) else {
-        return;
-    };
-    let mark = {
-        let Ok(state) = deps.state.try_borrow() else {
-            show_toast(ui, EDITOR_BUSY_TEXT, "info");
-            return;
-        };
-        PreviewMark {
-            epoch: state.design_epoch.load(Ordering::Relaxed),
-            generation: state.current_generation(),
-        }
-    };
-    let queued =
-        submit_design_ghost_preview(ui, &deps.render_ctx, &deps.preview_state, &trial.design);
-    let _ = with_hub(|hub| {
-        hub.selected = Some(number);
-        hub.preview = queued.then_some(mark);
-    });
-    refresh_now(ui);
 }
 
 // --- the buttons under the table ------------------------------------------------------------
@@ -194,6 +215,9 @@ fn restore(ui: &MainWindow) {
     if !ui.global::<GuideModel>().invoke_allows_history() {
         return;
     }
+    if !crate::gui::editor::drain_pending_edits(ui) {
+        return;
+    }
     let Some(trial) = selected_trial(ui) else {
         return;
     };
@@ -201,32 +225,28 @@ fn restore(ui: &MainWindow) {
         return;
     };
     let Ok(mut state) = deps.state.try_borrow_mut() else {
-        show_toast(ui, EDITOR_BUSY_TEXT, "info");
+        show_toast(ui, EDITOR_BUSY_TEXT, MessageKind::Info);
         return;
     };
     let epoch = state.design_epoch.load(Ordering::Relaxed);
     let edit = match restore_edit(&state.design, &trial, epoch) {
         Ok(Some(edit)) => edit,
         Ok(None) => {
-            show_toast(ui, "This trial is the current design.", "info");
+            show_toast(ui, CURRENT_TRIAL_TEXT, MessageKind::Info);
             return;
         }
         Err(reason) => {
-            show_toast(ui, &reason, "warning");
+            show_toast(ui, &reason, MessageKind::Warning);
             return;
         }
     };
-    let label = format!("Restore Trial {}", trial.number);
+    let label = restore_label(trial.number);
     match state.session.try_apply_mapped(edit, Some(label.as_str())) {
         Ok((change, renumbering)) => {
+            let _ = with_hub(|hub| hub.pick(None, None));
             // The replan below puts the real design on the stone; the edit watch must not see
             // the restore as an edit to record.
-            let revisions = record::revisions_of(&state);
-            let _ = with_hub(|hub| {
-                hub.selected = None;
-                hub.preview = None;
-                hub.watch.absorb(epoch, &revisions);
-            });
+            super::own_edit_recorded(&state);
             refresh_after_renumbering_move(
                 ui,
                 &deps.render_ctx,
@@ -236,57 +256,33 @@ fn restore(ui: &MainWindow) {
                 &HistoryMove::new(change, renumbering),
             );
             drop(state);
-            show_toast(
-                ui,
-                &format!(
-                    "Restored Trial {}. Undo takes it back in one step.",
-                    trial.number
-                ),
-                "success",
-            );
+            show_toast(ui, &restored_text(trial.number), MessageKind::Success);
             refresh_now(ui);
             raise(ui, events::TRIAL_RESTORED);
         }
-        Err(error) => show_toast(
-            ui,
-            &format!("The design cannot take this trial. {error}"),
-            "warning",
-        ),
+        Err(error) => show_toast(ui, &cannot_take_text(&error.to_string()), MessageKind::Warning),
     }
 }
 
 /// "Compare to Current": the trial and the design now, side by side in the Compare window.
 fn compare(ui: &MainWindow) {
+    if !crate::gui::editor::drain_pending_edits(ui) {
+        return;
+    }
     let Some(trial) = selected_trial(ui) else {
         return;
     };
-    let Some(deps) = deps() else {
-        return;
-    };
-    let Some(current) = deps
-        .state
-        .try_borrow()
-        .ok()
-        .map(|state| state.design.clone())
-    else {
-        show_toast(ui, EDITOR_BUSY_TEXT, "info");
-        return;
-    };
     open_variants_compare(
-        ui,
-        VariantSide {
-            design: trial.design,
-            label: format!("Trial {}", trial.number),
-        },
-        VariantSide {
-            design: current,
-            label: "Current design".to_owned(),
-        },
+        VariantSide::fixed(trial.design, trial_side_label(trial.number)),
+        VariantSide::open_design(),
     );
 }
 
 /// "Set as Baseline": the trial's design, with its masts, as the Baseline.
 fn set_as_baseline(ui: &MainWindow) {
+    if !crate::gui::editor::drain_pending_edits(ui) {
+        return;
+    }
     let Some(trial) = selected_trial(ui) else {
         return;
     };
@@ -294,205 +290,255 @@ fn set_as_baseline(ui: &MainWindow) {
         ui,
         &trial.design,
         trial.solved.clone(),
-        &format!("Trial {}", trial.number),
+        None,
+        &trial_side_label(trial.number),
     );
 }
 
 /// "Save as Variant...": the trial's design (not the design now) as a variant in the library.
 fn save_as_variant(ui: &MainWindow) {
+    if !crate::gui::editor::drain_pending_edits(ui) {
+        return;
+    }
     let Some(trial) = selected_trial(ui) else {
+        return;
+    };
+    let Some(deps) = deps() else {
         return;
     };
     variants::save_design(
         ui,
+        &deps.variants,
         trial.design,
-        &format!("Trial {}", trial.number),
+        &trial_side_label(trial.number),
         &trial.note,
         trial.design_epoch,
     );
 }
 
-/// "Delete": removes the selected trial.
-fn delete(ui: &MainWindow) {
-    let Some(deps) = deps() else {
-        return;
+/// The number of the trial that moves into the place of `removed` in the shown order: the next
+/// one, for the last one the one before it, -1 when nothing is left or `removed` was not shown.
+pub(super) fn next_in_place(shown: &[i32], removed: i32) -> i32 {
+    let Some(at) = shown.iter().position(|&number| number == removed) else {
+        return -1;
     };
-    let Some(was_previewing) = with_hub(|hub| {
-        let number = hub.selected?;
-        hub.list.remove(number);
-        hub.pending.retain(|(pending, _)| *pending != number);
-        hub.no_stone.remove(&number);
-        hub.measured.remove(&number);
-        if hub
-            .pattern_run
-            .as_ref()
-            .is_some_and(|run| run.number() == number)
-        {
-            // The trial is gone: its measurement stops.
-            hub.pattern_run = None;
-        }
-        hub.selected = None;
-        Some(hub.preview.take().is_some())
-    })
-    .flatten() else {
-        show_toast(ui, NO_SELECTION_TEXT, "info");
-        return;
+    shown
+        .get(at + 1)
+        .or_else(|| at.checked_sub(1).and_then(|before| shown.get(before)))
+        .copied()
+        .unwrap_or(-1)
+}
+
+/// "Delete": removes the selected trial and answers the number of the trial that now stands in
+/// its place, -1 when there is none.
+fn delete(ui: &MainWindow) -> i32 {
+    // Read before the delete: the refresh changes the rows.
+    let shown: Vec<i32> = ui
+        .global::<TrialsModel>()
+        .get_rows()
+        .iter()
+        .map(|row| row.number)
+        .collect();
+    let Some(number) = with_hub(Hub::delete_picked).flatten() else {
+        show_toast(ui, NO_SELECTION_TEXT, MessageKind::Info);
+        return -1;
     };
-    if was_previewing {
-        show_real_design(ui, &deps);
-    }
+    // The note goes with the trial, and no message about it is wanted.
+    ui.global::<TypedDrafts>()
+        .invoke_discard(format!("trial-note:{number}").into());
+    stone_preview::end(ui, &PreviewOwner::Trial { number });
     refresh_now(ui);
+    i32::try_from(number).map_or(-1, |number| next_in_place(&shown, number))
 }
 
 // --- the table -----------------------------------------------------------------------------
 
 /// The star of trial `number`.
 fn toggle_star(ui: &MainWindow, number: u32) {
-    let _ = with_hub(|hub| hub.list.toggle_star(number));
+    let _ = with_hub(|hub| hub.book.toggle_star(number));
     refresh_now(ui);
 }
 
-/// The note of trial `number`: trimmed and cut to [`NOTE_LIMIT`] characters.
-fn set_note(ui: &MainWindow, number: u32, text: &str) {
-    let note: String = text.trim().chars().take(NOTE_LIMIT).collect();
-    let _ = with_hub(|hub| hub.list.set_note(number, &note));
-    refresh_now(ui);
+/// The typed note of the trial `number` names: "" when it is kept, else the sentence why not.
+/// Shows no message; the draft store does.
+fn commit_note(ui: &MainWindow, number: &str, text: &str) -> SharedString {
+    match with_hub(|hub| hub.keep_note(number, text)) {
+        None => EDITOR_BUSY_TEXT.into(),
+        Some(Err(reason)) => reason.into(),
+        Some(Ok(())) => {
+            refresh_now(ui);
+            SharedString::new()
+        }
+    }
 }
 
 // --- re-scoring and measuring ---------------------------------------------------------------
 
-/// Whether an Optimize run, a Deep Solve, a Paths run or an Angle Sweep is using the processor; says so in a
-/// toast when it is.
-fn processor_busy(ui: &MainWindow) -> bool {
-    let editor = ui.global::<EditorModel>();
-    let busy = editor.get_optimize_running()
-        || editor.get_deep_solve_running()
-        || ui.global::<SweepModel>().get_running()
-        || ui.global::<PathsModel>().get_running();
-    if busy {
-        show_toast(
-            ui,
-            "An Optimize run, a Paths run or an Angle Sweep is using the processor. Try again when it is done.",
-            "info",
-        );
+/// The Cancel of a re-score's chip: drops the run, which stops its thread and ends its job.
+pub(super) fn cancel_rescore() {
+    let window = with_hub(|hub| {
+        hub.rescoring = None;
+        hub.ui.as_ref().and_then(slint::Weak::upgrade)
+    });
+    if let Some(ui) = window.flatten() {
+        refresh_now(&ui);
     }
-    busy
+}
+
+/// The Cancel of a pattern measurement's chip: drops the run, which stops its thread and ends
+/// its job.
+pub(super) fn cancel_pattern() {
+    let window = with_hub(|hub| {
+        hub.pattern_run = None;
+        hub.ui.as_ref().and_then(slint::Weak::upgrade)
+    });
+    if let Some(ui) = window.flatten() {
+        refresh_now(&ui);
+    }
 }
 
 /// "Measure the Pattern": traces the selected trial's rock stack (and the Baseline's, for the
 /// changes) under the Grading tray on a thread of its own. Nothing starts it but this button.
 fn measure_pattern(ui: &MainWindow) {
+    if !crate::gui::editor::drain_pending_edits(ui) {
+        return;
+    }
     let Some(trial) = selected_trial(ui) else {
         return;
     };
     let Some(deps) = deps() else {
         return;
     };
-    if with_hub(|hub| hub.pattern_run.is_some()).unwrap_or(false) {
-        show_toast(
-            ui,
-            "A pattern is being measured. Try again when it is done.",
-            "info",
-        );
-        return;
-    }
-    if processor_busy(ui) {
-        return;
-    }
-    let custom_materials = RenderContext::lock(&deps.render_ctx)
-        .custom_materials
-        .as_ref()
-        .clone();
-    let material = {
+    let catalogue = window_catalogue();
+    let (material, current_key, now_effects) = {
         let Ok(state) = deps.state.try_borrow() else {
-            show_toast(ui, EDITOR_BUSY_TEXT, "info");
+            show_toast(ui, EDITOR_BUSY_TEXT, MessageKind::Info);
             return;
         };
-        // A design that names no material is traced at its own refractive index, as the
-        // re-score does.
-        let mut material = state.design.material.clone();
-        let _ = default_optimize_material_ri(&state.design, &mut material, &custom_materials);
-        material
+        // The material of the design now; a design that names none is traced at its own
+        // refractive index, as the re-score does, and one that cannot be resolved is refused.
+        match RenderContext::design_material(&deps.render_ctx, &state.design) {
+            Ok(material) => (
+                material,
+                record::key_of_design(&catalogue, &state.design),
+                state.design.render_effects,
+            ),
+            Err(problem) => {
+                show_toast(ui, &problem.sentence(), MessageKind::Error);
+                return;
+            }
+        }
     };
-    let baseline = baseline_clone().map(|(_, snapshot)| pattern_measure::Subject {
+    let design = match pattern_subject(&trial, &current_key, &now_effects) {
+        Ok(design) => design,
+        Err(reason) => {
+            show_toast(ui, reason, MessageKind::Info);
+            return;
+        }
+    };
+    let filed_under = trial.material_key;
+    let subject = baseline_clone().map(|(_, snapshot)| pattern_measure::Subject {
         design: snapshot.design,
         solved: snapshot.solved,
     });
+    let Some(baseline) = with_hub(|hub| hub.baseline_job(subject)) else {
+        return;
+    };
     let job = pattern_measure::Job {
         number: trial.number,
         trial: pattern_measure::Subject {
-            design: trial.design,
+            design,
             solved: trial.solved,
         },
         baseline,
         material,
-        custom_materials,
+    };
+    let Some(ticket) = long_jobs::begin_or_tell(
+        ui,
+        JobSpec::with_chip(
+            LongJob::PatternMeasure,
+            "Measure the Pattern",
+            Box::new(cancel_pattern),
+        ),
+    ) else {
+        return;
     };
     match pattern_measure::start(job) {
-        Ok(run) => {
+        Ok(mut run) => {
+            run.ticket = Some(ticket);
             let _ = with_hub(|hub| {
                 hub.pattern_stamp = hub.current_stamp();
+                hub.pattern_filed = filed_under;
                 hub.pattern_run = Some(run);
             });
             refresh_now(ui);
         }
-        Err(reason) => show_toast(ui, &reason, "error"),
+        Err(error) => show_toast(
+            ui,
+            &refusal_sentence("The pattern could not be measured", &error),
+            MessageKind::Error,
+        ),
     }
 }
 
 /// "Re-score Trials": scores the trials of another material, or not scored, under the design's
 /// material and the Grading tray, on a thread of its own.
 fn rescore_trials(ui: &MainWindow) {
+    if !crate::gui::editor::drain_pending_edits(ui) {
+        return;
+    }
     let Some(deps) = deps() else {
         return;
     };
-    if processor_busy(ui) {
-        return;
-    }
-    let custom_materials = RenderContext::lock(&deps.render_ctx)
-        .custom_materials
-        .as_ref()
-        .clone();
-    let (key, material, material_default) = {
+    let (now, material) = {
         let Ok(state) = deps.state.try_borrow() else {
-            show_toast(ui, EDITOR_BUSY_TEXT, "info");
+            show_toast(ui, EDITOR_BUSY_TEXT, MessageKind::Info);
             return;
         };
         // A design that names no material is scored at its own refractive index, not as
-        // diamond: the same defaulting Optimize, the sweep and the strip do.
-        let mut material = state.design.material.clone();
-        let _ = default_optimize_material_ri(&state.design, &mut material, &custom_materials);
-        let material_default = default_axis::of(&state.design.material);
-        (
-            record::trial_key(
-                &state.design.material,
-                &state.design.render_effects,
-                material_default,
-            ),
-            material,
-            material_default,
-        )
+        // diamond: the same resolution Optimize, the sweep and the strip use. One that cannot
+        // be resolved is refused with the reason.
+        match RenderContext::design_material(&deps.render_ctx, &state.design) {
+            Ok(material) => (state.design.clone(), material),
+            Err(problem) => {
+                show_toast(ui, &problem.sentence(), MessageKind::Error);
+                return;
+            }
+        }
     };
-    let Some(items) =
-        with_hub(|hub| hub.rescoring.is_none().then(|| hub.items_to_rescore(&key))).flatten()
-    else {
+    // A second press while a re-score runs is refused by the run's own ticket.
+    let Some(items) = with_hub(|hub| hub.rescore_items(&now)) else {
         return;
     };
     if items.is_empty() {
-        show_toast(ui, "Every trial is scored already.", "info");
+        show_toast(ui, ALL_SCORED_TEXT, MessageKind::Info);
         return;
     }
-    let job = rescore::Job {
-        items,
-        material,
-        custom_materials,
-        material_default,
+    let job = rescore::Job { items, material };
+    let Some(ticket) = long_jobs::begin_or_tell(
+        ui,
+        JobSpec::with_chip(
+            LongJob::TrialScores,
+            "Re-score Trials",
+            Box::new(cancel_rescore),
+        ),
+    ) else {
+        return;
     };
-    match rescore::start(job, key) {
-        Ok(run) => {
-            let _ = with_hub(|hub| hub.rescoring = Some(run));
+    match rescore::start(job) {
+        Ok(mut run) => {
+            run.asked_under = record::key_of_design(&window_catalogue(), &now);
+            run.ticket = Some(ticket);
+            let _ = with_hub(|hub| {
+                hub.unscored.clear();
+                hub.rescoring = Some(run);
+            });
             refresh_now(ui);
         }
-        Err(reason) => show_toast(ui, &reason, "error"),
+        Err(error) => show_toast(
+            ui,
+            &refusal_sentence("The trials could not be scored", &error),
+            MessageKind::Error,
+        ),
     }
 }

@@ -25,12 +25,12 @@ pub mod hdr;
 pub mod history;
 pub mod layout;
 pub mod library;
-mod operation_material;
 pub mod operations;
 pub mod optimization;
+#[cfg(test)]
+mod optimize_label_tests;
 pub mod platform;
 pub mod platform_mock;
-pub mod recipe_steps;
 pub mod remote;
 pub mod remote_discovery;
 pub mod render;

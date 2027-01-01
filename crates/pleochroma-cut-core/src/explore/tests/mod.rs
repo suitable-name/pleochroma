@@ -5,9 +5,11 @@
 //! own files beside these and use the fixtures below.
 
 mod deep;
+mod further;
 mod gate;
 mod golden;
 mod helpers;
+mod model_keys;
 mod move_break_facets;
 mod move_crown;
 mod move_culet;
@@ -21,20 +23,53 @@ mod move_star;
 mod move_table;
 mod move_turn;
 mod plan;
+mod realized;
 mod refine;
 mod score;
 mod search;
 mod select;
 mod sense;
+mod sense_measure;
+mod serde;
 mod types;
 mod utility;
+mod weight;
 
-use super::base::BaseAnalysis;
+use super::{BaseAnalysis, ExploreResult, GateRules, GatedStone, MoveFamily, check_stone};
 use crate::{
     design::{ConstraintTier, Design, ScheduleMeta},
     preform::PreformSpec,
 };
 use pleochroma::optics::materials::GemMaterial;
+
+/// The tried summary of `result` adds up: every seed of a tried family is a gate failure, too
+/// sensitive, the same as an earlier stone, shown or worse, and what is shown is what the paths
+/// hold.
+fn assert_adds_up(result: &ExploreResult) {
+    assert_eq!(result.tried.families.len(), MoveFamily::ALL.len());
+    for (entry, family) in result.tried.families.iter().zip(MoveFamily::ALL) {
+        assert_eq!(entry.family, family);
+        if entry.not_tried.is_some() {
+            assert_eq!(entry.seeds, 0, "{family:?} was not tried");
+            continue;
+        }
+        assert_eq!(
+            entry.seeds,
+            entry.gate_failure_count()
+                + entry.too_sensitive
+                + entry.same_as_earlier
+                + entry.worse
+                + entry.shown,
+            "{family:?}"
+        );
+        let held = result
+            .paths
+            .iter()
+            .filter(|path| path.family == family)
+            .count();
+        assert_eq!(entry.shown, held, "{family:?}");
+    }
+}
 
 /// The girdle tier of [`brilliant`].
 const GIRDLE: usize = 4;
@@ -59,7 +94,19 @@ fn diamond() -> GemMaterial {
 
 /// The base analysis of [`brilliant`] in [`diamond`].
 fn brilliant_base() -> BaseAnalysis {
-    BaseAnalysis::build(&brilliant(), &diamond()).expect("the pinned brilliant solves and closes")
+    BaseAnalysis::build(&brilliant(), &diamond(), None)
+        .expect("the pinned brilliant solves and closes")
+}
+
+/// [`brilliant`] passed through the gate against itself.
+pub(in crate::explore) fn gated_brilliant() -> GatedStone {
+    check_stone(
+        &brilliant_base(),
+        &brilliant(),
+        MoveFamily::Pavilion,
+        GateRules::default(),
+    )
+    .expect("a design passes the gate against itself")
 }
 
 /// A new pavilion tier on the mains' index set, at `angle_deg`, named `name`.

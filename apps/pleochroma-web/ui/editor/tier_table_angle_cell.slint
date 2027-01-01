@@ -2,6 +2,8 @@ import { LineEdit } from "std-widgets.slint";
 import { Theme } from "../components/theme.slint";
 import { AppModel } from "../models/app_model.slint";
 import { GuideModel } from "../models/guide_model.slint";
+import { TierTableModel } from "tier_table_model.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
 
 // One tier row's angle cell. It is a plain `Text` until it is edited, so the row's
 // click-to-select and Ctrl+click behaviour around it is unaffected. A single click fires
@@ -10,14 +12,41 @@ import { GuideModel } from "../models/guide_model.slint";
 // scrolls the table.
 //
 // Commit: Enter (`accepted`) or focus loss both call `commit` with the field's text and
-// close edit mode. Escape closes edit mode WITHOUT committing. `cancelling` stops the
-// focus-loss handler from committing the value Escape just threw away, and Enter's
-// own teardown from committing twice. Every close path fires `closed()` so the table's
-// `FocusScope` can take keyboard focus back. While the field has focus
+// close edit mode. Escape closes edit mode WITHOUT committing. Every close path fires
+// `closed()` so the table's `FocusScope` can take keyboard focus back.
+//
+// The open editor belongs to a TIER, not to this cell (`TierCellEdit`): the table is a
+// virtualized list, so the row of the tier being edited is removed when it scrolls out of
+// view and made again when it comes back. A removed field runs no focus handler, so nothing
+// is committed then, and the new cell of that tier shows the same text and takes the
+// keyboard back.
+//
+// While the field has focus
 // `AppModel.text-focus` is set so the global shortcuts (Ctrl+Z/Y) stay with the field.
-// Up / Down step the field's value in the design by 0.1 degrees (Shift 1, Ctrl 0.01) via
-// `nudge`.
+// Up / Down (Shift 1, Ctrl 0.01 degrees) and the wheel change the field's TEXT while it is
+// open, never the design. With the editor closed, Ctrl+Scroll nudges the design via `nudge`.
+// The one inline angle edit of the page's tier table.
+export global TierCellEdit {
+    // The edited tier's `TierRowData.identity`; empty: no editor is open.
+    in-out property <string> identity;
+    in-out property <string> text;
+    // What the field held when it was opened or last applied. A text that differs is typed and
+    // not applied.
+    in-out property <string> opened;
+    // Another action has applied `opened`. Leaving the cell with that text commits nothing, so a
+    // later Undo is not reversed.
+    in-out property <bool> settled;
+    // The editor was just opened: its field selects the whole angle.
+    in-out property <bool> fresh;
+    // `AppModel.claim-serial` when this editor last took the keyboard.
+    in-out property <int> claim-serial;
+    // The table's `focus-pulse` already acted on: a row made again must not reopen for it.
+    in-out property <int> handled-pulse;
+}
+
 export component TierAngleCell inherits Rectangle {
+    // The row's `TierRowData.identity`.
+    in property <string> identity;
     in property <string> value;
     // The angle unrounded: seeds the editor so opening the cell and committing without a
     // change round-trips bit for bit (`value` is rounded to two decimals).
@@ -38,7 +67,8 @@ export component TierAngleCell inherits Rectangle {
     in property <string> relation: "";
     // A plain click on the value: the row selects itself.
     callback picked();
-    callback commit(string);
+    // `false`: the text was refused, and the editor stays open with it.
+    callback commit(string) -> bool;
     // (row, delta in degrees)
     callback nudge(int, float);
     callback closed();
@@ -48,51 +78,105 @@ export component TierAngleCell inherits Rectangle {
     out property <bool> hovered: area.has-hover;
 
     height: 100%;
-    property <bool> editing: false;
-    property <int> seen-pulse: 0;
-    property <bool> cancelling: false;
+    property <bool> editing: TierCellEdit.identity != "" && TierCellEdit.identity == root.identity;
 
-    changed focus-pulse => {
-        if root.focus-target == root.index && root.focus-pulse != root.seen-pulse {
-            root.seen-pulse = root.focus-pulse;
+    // The cell has a name of its own, the lessons' Angle. While the editor is open the name
+    // is empty, so the field reads as part of its row.
+    accessible-role: AccessibleRole.button;
+    accessible-label: root.editing ? "" : "Angle";
+    accessible-value: root.value;
+    accessible-enabled: root.editable;
+    accessible-action-default => {
+        root.picked();
+        if root.editable {
+            root.begin-edit();
+        }
+    }
+
+    // F2 on the list: the row may only just have been made (the list scrolled to it), so a new
+    // cell looks for the request too.
+    changed focus-pulse => { root.take-focus-request(); }
+    init => { root.take-focus-request(); }
+
+    function take-focus-request() {
+        if root.focus-target == root.index && root.focus-pulse != TierCellEdit.handled-pulse {
+            TierCellEdit.handled-pulse = root.focus-pulse;
             if root.editable {
-                root.cancelling = false;
-                root.editing = true;
+                root.begin-edit();
             }
+        }
+    }
+
+    // Commits the open editor's text. `false`: it was refused.
+    function commit-open() -> bool {
+        if TierCellEdit.settled && TierCellEdit.text == TierCellEdit.opened {
+            return true;
+        }
+        return root.commit(TierCellEdit.text);
+    }
+
+    // Opens the editor on the unrounded angle. An editor still open on another tier whose row is
+    // out of view is committed first, as leaving its field would have.
+    function begin-edit() {
+        if TierCellEdit.identity == root.identity {
+            return;
+        }
+        if TierCellEdit.identity != "" {
+            let row = TierTableModel.row-of-identity(TierCellEdit.identity);
+            if row >= 0 && !(TierCellEdit.settled && TierCellEdit.text == TierCellEdit.opened)
+                    && !TierTableModel.commit-angle(row, TierCellEdit.text) {
+                return;
+            }
+        }
+        TierCellEdit.text = root.full-value;
+        TierCellEdit.opened = root.full-value;
+        TierCellEdit.settled = false;
+        TierCellEdit.fresh = true;
+        TierCellEdit.identity = root.identity;
+    }
+
+    // One step of `delta` degrees: on the edited text while the editor is open (only Enter or
+    // leaving the field commits it), on the design otherwise (Ctrl+wheel on a free angle).
+    // `stepped-angle-text` answers "" for text that is not a plain number (a relation), which
+    // stays as typed.
+    function step-by(delta: float) {
+        if root.editing {
+            if TierTableModel.stepped-angle-text(TierCellEdit.text, delta) != "" {
+                TierCellEdit.text = TierTableModel.stepped-angle-text(TierCellEdit.text, delta);
+            }
+        } else if root.relation == "" {
+            root.nudge(root.index, delta);
         }
     }
 
     function step(shift: bool, ctrl: bool, sign: float) {
         if shift {
-            root.nudge(root.index, sign * 1.0);
+            root.step-by(sign * 1.0);
         } else if ctrl {
-            root.nudge(root.index, sign * 0.01);
+            root.step-by(sign * 0.01);
         } else {
-            root.nudge(root.index, sign * 0.1);
+            root.step-by(sign * 0.1);
         }
-    }
-
-    Tooltip {
-        text: root.relation != "" ? @markdown("This angle follows the relation = \{root.relation}. Change the tier it follows, or edit the relation in the Tier form.")
-            : (root.editable ? @markdown("Click to select this row, double-click to edit. Scroll while editing, or Ctrl+Scroll any time, to nudge 0.1 degrees.") : @markdown("\{root.locked-text}"));
     }
 
     area := TouchArea {
         clicked => { root.picked(); }
         double-clicked => {
             if root.editable {
-                root.cancelling = false;
-                root.editing = true;
+                root.begin-edit();
             }
         }
         scroll-event(event) => {
-            if root.editable && event.delta-y != 0 && (root.editing || event.modifiers.control) {
-                root.nudge(root.index, event.delta-y > 0 ? 0.1 : -0.1);
+            // A driven angle is set by the tiers it follows: the wheel does not nudge it.
+            if root.editable && root.relation == "" && event.delta-y != 0 && (root.editing || event.modifiers.control) {
+                root.step-by(event.delta-y > 0 ? 0.1 : -0.1);
                 return accept;
             }
             reject
         }
     }
+    Tooltip { TooltipText { text: root.relation != "" ? @markdown("This angle follows the relation = \{root.relation}. Change the tier it follows, or edit the relation in the Tier form.")
+            : (root.editable ? @markdown("Click to select this row, double-click to edit. While editing, Up, Down and the wheel step the text and Enter applies it. Ctrl+Scroll nudges the angle any time.") : @markdown("\{root.locked-text}")); } }
 
     if !root.editing: HorizontalLayout {
         spacing: 2px;
@@ -131,43 +215,61 @@ export component TierAngleCell inherits Rectangle {
     if root.editing: LineEdit {
         width: 100%;
         height: 100%;
-        text: root.full-value;
+        text <=> TierCellEdit.text;
+        accessible-label: "Angle in Degrees";
         font-size: 11px;
         init => {
-            self.select-all();
-            self.focus();
+            // A new editor selects the angle. One made again after its row scrolled back takes
+            // the keyboard with the cursor at the end, unless another field took it meanwhile.
+            if TierCellEdit.fresh || TierCellEdit.claim-serial == AppModel.claim-serial {
+                if TierCellEdit.fresh {
+                    TierCellEdit.fresh = false;
+                    self.select-all();
+                    self.focus();
+                } else {
+                    self.focus();
+                    self.set-selection-offsets(self.text.character-count, self.text.character-count);
+                }
+                // A focus taken during creation runs no `changed has-focus`.
+                AppModel.report-text-focus(self.has-focus);
+                TierCellEdit.claim-serial = AppModel.claim-serial;
+            }
         }
         accepted => {
-            root.commit(self.text);
-            root.cancelling = true;
-            root.editing = false;
+            if !root.commit-open() {
+                return;
+            }
+            // Closed before the field goes, so the focus loss Enter also triggers does not
+            // commit a second time.
+            TierCellEdit.identity = "";
             // The element is unmounted on the next re-evaluation, taking its own
             // `changed has-focus` tracker with it, so the flag must be cleared here.
             AppModel.text-focus = false;
             root.closed();
         }
+        property <int> claim-probe: AppModel.focus-probe;
+        changed claim-probe => { if self.has-focus { AppModel.answer-text-focus(); } }
         changed has-focus => {
-            AppModel.text-focus = self.has-focus;
-            if !self.has-focus {
-                if !root.cancelling {
-                    root.commit(self.text);
+            AppModel.report-text-focus(self.has-focus);
+            if self.has-focus {
+                TierCellEdit.claim-serial = AppModel.claim-serial;
+            } else if root.editing {
+                if root.commit-open() {
+                    TierCellEdit.identity = "";
+                    root.closed();
                 }
-                root.cancelling = false;
-                root.editing = false;
-                root.closed();
             }
         }
         key-pressed(event) => {
             if event.text == Key.Escape {
-                root.cancelling = true;
-                root.editing = false;
+                TierCellEdit.identity = "";
                 AppModel.text-focus = false;
                 root.closed();
                 return accept;
-            } else if event.text == Key.UpArrow {
+            } else if event.text == Key.UpArrow && root.editable {
                 root.step(event.modifiers.shift, event.modifiers.control, 1.0);
                 return accept;
-            } else if event.text == Key.DownArrow {
+            } else if event.text == Key.DownArrow && root.editable {
                 root.step(event.modifiers.shift, event.modifiers.control, -1.0);
                 return accept;
             }

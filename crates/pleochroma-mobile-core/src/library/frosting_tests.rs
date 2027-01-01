@@ -83,6 +83,52 @@ fn an_imported_gcs_keeps_its_frosting_through_load_and_export() {
     );
 }
 
+/// A new design saved from the editor lands with its frosting in the one transaction
+/// that sets the revision stamp, so a reader never meets the stamp without the frosting; a
+/// re-save that changes the frosting moves the stamp again.
+#[test]
+fn a_saved_new_design_stores_its_frosting_with_the_stamp() {
+    use pleochroma_cut_core::native::{DesignExtras, design_to_string};
+
+    let fx = Fixture::new();
+    assert_eq!(
+        fx.h().import(vec![picked("rb.gcs", &frosted_gcs())]).added,
+        1
+    );
+    let source = fx.all()[0].id;
+    let loaded = fx.h().load(source).expect("loads");
+    let native = design_to_string(
+        &design_of_file(&loaded.bytes),
+        None,
+        &DesignExtras::default(),
+    )
+    .expect("the design writes as a design file");
+
+    let saved = fx
+        .h()
+        .save(None, "Frosted copy.psdd", native.as_bytes())
+        .expect("saves");
+    assert_ne!(saved, source, "a new entry");
+    let database = fx.h().lock();
+    assert_eq!(
+        database.diagram_frosting(saved).expect("reads").len(),
+        2,
+        "the frosting is stored with the design"
+    );
+    let stamp = database.entry_updated_at(saved).expect("reads");
+    assert!(stamp.is_some(), "the save set the stamp");
+    drop(database);
+
+    // The same file again changes nothing: the stamp stays.
+    fx.h()
+        .save(Some(saved), "Frosted copy.psdd", native.as_bytes())
+        .expect("saves again");
+    let database = fx.h().lock();
+    assert_eq!(database.diagram_frosting(saved).expect("reads").len(), 2);
+    assert!(database.entry_updated_at(saved).expect("reads") >= stamp);
+    drop(database);
+}
+
 /// A polished `.gcs` stores no frosting and loads as the `.asc` it converted to.
 #[test]
 fn an_imported_gcs_without_frosting_loads_as_its_converted_asc() {

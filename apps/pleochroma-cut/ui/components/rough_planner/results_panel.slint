@@ -1,12 +1,16 @@
 import { Theme } from "../../theme.slint";
 import { ScrollView } from "std-widgets.slint";
 import { RoughPlanModel } from "../../models/rough_plan.slint";
-import { KitIcon, KitIcons, KitButton, KitBadge } from "../kit/kit.slint";
-import { WrapText } from "fields.slint";
+import { KitIcon, KitIcons, KitIconButton, KitButton, KitBadge } from "../kit/kit.slint";
+import { KitPopover } from "@pleochroma-kit/components/kit/menu.slint";
+import { PopupPlace } from "../../models/popup_place.slint";
+import { WrapText } from "../kit/kit.slint";
 import { ResultCard } from "result_card.slint";
 import { SaveNameRow, ConfirmOverwriteRow } from "save_name_row.slint";
+import { Zoning } from "../../models/zoning.slint";
+import { LiveText } from "../live_text.slint";
 
-// A placeholder row while a plan runs and there is nothing to show yet.
+// A placeholder row while a plan runs.
 component SkeletonRow inherits Rectangle {
     height: 46px;
     Rectangle {
@@ -20,10 +24,10 @@ component SkeletonRow inherits Rectangle {
 }
 
 // The Layouts tab of the right column: the loaded-plan banner, the summary with its (i) note, the
-// ranked layouts (the selected one expanded), the save name row and the footer. The window
-// mounts it only while the Layouts tab is selected.
+// ranked layouts (the selected one expanded), the save name row and the footer. The right column
+// keeps it alive while the other tab is shown.
 export component ResultsColumn inherits VerticalLayout {
-    // What the numbers mean and what was left out, as the (i) icon's tooltip.
+    // What the numbers mean and what was left out: the text of the (i) button.
     property <string> info_text: "Estimate after your kerf and allowance. Inclusions you added to the rough are kept clear of stones and count as material in the yield; a flaw you did not add is not known to the planner. Real yield also depends on how closely you follow the plan."
         + (RoughPlanModel.skipped_count > 0
             ? "\n\n" + RoughPlanModel.skipped_count + (RoughPlanModel.skipped_count == 1 ? " design" : " designs") + " skipped: no usable design file."
@@ -96,7 +100,9 @@ export component ResultsColumn inherits VerticalLayout {
                 KitButton {
                     text: "Plan Again with More Time";
                     h: 28px;
-                    hint: "Double the scan time limit and plan again.";
+                    enabled: RoughPlanModel.more_time_secs > 0;
+                    hint: "Plan again with a limit of " + RoughPlanModel.more_time_secs + " s.";
+                    reason: "The limit is the largest one already. Type 0 in Scan Plan Time Limit for a plan without a limit.";
                     clicked => { RoughPlanModel.plan_more_time(); }
                 }
             }
@@ -125,18 +131,36 @@ export component ResultsColumn inherits VerticalLayout {
         VerticalLayout {
             alignment: center;
             Rectangle {
-                width: 18px;
-                height: 18px;
-                accessible-role: AccessibleRole.text;
-                accessible-label: "About These Numbers";
-                accessible-description: root.info_text;
-                Tooltip { text: @markdown("\{root.info_text}"); }
-                KitIcon {
-                    x: (parent.width - self.width) / 2;
-                    y: (parent.height - self.height) / 2;
+                width: info.width;
+                height: info.height;
+                info := KitIconButton {
                     d: KitIcons.info;
-                    size: 14px;
+                    size: 20px;
+                    icon_size: 14px;
                     ink: Theme.text-muted;
+                    label: "About These Numbers";
+                    hint: root.info_text;
+                    clicked => { note.show(); }
+                }
+                note := PopupWindow {
+                    x: 0px;
+                    y: PopupPlace.offset_y(info.absolute-position.y, info.height, self.height, 4px);
+                    width: 280px;
+                    height: note_text.height + 24px;
+                    close-policy: close-on-click-outside;
+
+                    KitPopover {
+                        title: "About These Numbers";
+                        close => { note.close(); }
+
+                        note_text := WrapText {
+                            x: 12px;
+                            y: 12px;
+                            width: parent.width - 24px;
+                            text: root.info_text;
+                            font_size: 12px;
+                        }
+                    }
                 }
             }
         }
@@ -148,18 +172,27 @@ export component ResultsColumn inherits VerticalLayout {
         }
     }
 
+    // Why the plan's stored rough color is not shown.
+    if Zoning.colour_problem != "": colour_problem_text := LiveText {
+        text: Zoning.colour_problem;
+        min-width: 0px;
+        wrap: word-wrap;
+        font-size: 11px;
+        color: Theme.accent-amber;
+    }
+
     // A note (a plan saved, a staleness note)
     if RoughPlanModel.status_text != "": WrapText {
         text: RoughPlanModel.status_text;
+        live: true;
         font_size: 11px;
         text_color: RoughPlanModel.status_level == 1 ? Theme.accent-amber : Theme.text-secondary;
     }
 
-    // The layouts. While a plan runs, the previous ones stay dimmed until it finishes.
-    if RoughPlanModel.results.length > 0: ScrollView {
+    // The layouts of the last plan. A new plan takes them away when it starts.
+    if RoughPlanModel.results.length > 0: results_scroll := ScrollView {
         vertical-stretch: 1;
         content-width: self.visible-width;
-        opacity: RoughPlanModel.running ? 0.5 : 1.0;
 
         VerticalLayout {
             alignment: start;
@@ -176,7 +209,7 @@ export component ResultsColumn inherits VerticalLayout {
         }
     }
 
-    // While the first plan runs: placeholder rows
+    // While a plan runs: placeholder rows
     if RoughPlanModel.results.length == 0 && RoughPlanModel.running: VerticalLayout {
         vertical-stretch: 1;
         alignment: start;
@@ -238,7 +271,7 @@ export component ResultsColumn inherits VerticalLayout {
             icon: KitIcons.library;
             kind: 2;
             h: 34px;
-            accessible-label: "Show All in Library";
+            accessible-label: "Show in Library: All Layouts";
             hint: RoughPlanModel.links_enabled
                 ? "Show every design these layouts use in the library list."
                 : "Switch to the local library first: the layouts link to designs there.";
@@ -248,17 +281,19 @@ export component ResultsColumn inherits VerticalLayout {
         Rectangle { horizontal-stretch: 1; }
         // Saving reads the results a plan is producing, so it waits for the plan.
         KitButton {
-            text: RoughPlanModel.keep_count > 0 ? "Save " + RoughPlanModel.keep_count + " Starred\u{2026}" : "Save All\u{2026}";
+            text: RoughPlanModel.keep_count > 0 ? "Save " + RoughPlanModel.keep_count + " Starred..." : "Save All...";
             kind: 1;
             h: 34px;
-            accessible-label: RoughPlanModel.keep_count > 0 ? "Save Selected (" + RoughPlanModel.keep_count + ")" : "Save All";
-            enabled: !RoughPlanModel.running;
-            hint: RoughPlanModel.running ? "Wait for the plan to finish: saving reads the results it is producing."
-                : (RoughPlanModel.keep_count > 0
-                    ? "Save the layouts you starred under a name. Ctrl+S does the same."
-                    : "Save every layout under a name. Star layouts first to save only those. Ctrl+S does the same.");
+            accessible-label: RoughPlanModel.keep_count == 0 ? "Save All"
+                : (RoughPlanModel.keep_count == 1 ? "Save 1 Starred Layout"
+                : "Save " + RoughPlanModel.keep_count + " Starred Layouts");
+            enabled: !RoughPlanModel.running && !RoughPlanModel.saving;
+            hint: RoughPlanModel.keep_count > 0
+                ? "Save the layouts you starred under a name. Ctrl+S does the same."
+                : "Save every layout under a name. Star layouts first to save only those. Ctrl+S does the same.";
+            reason: RoughPlanModel.saving ? "Wait for the save to finish."
+                : (RoughPlanModel.running ? "Wait for the plan to finish: saving reads the layouts it is producing." : "");
             clicked => {
-                RoughPlanModel.save_selected_only = RoughPlanModel.keep_count > 0;
                 RoughPlanModel.begin_save(RoughPlanModel.keep_count > 0);
             }
         }

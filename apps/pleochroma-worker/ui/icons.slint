@@ -1,0 +1,28 @@
+// The extra 24 x 24 stroke icons of the coordinator window (the kit has the rest). They live in
+// their own file, which imports nothing, so every dialog file can use them without an import
+// cycle with `frame.slint`; `frame.slint` re-exports `CIcons` for the pages.
+export global CIcons {
+    out property <string> overview: "M4 13 H10 V20 H4 Z M14 4 H20 V20 H14 Z M4 4 H10 V9 H4 Z";
+    out property <string> phone: "M8 2.5 H16 A1.5 1.5 0 0 1 17.5 4 V20 A1.5 1.5 0 0 1 16 21.5 H8 A1.5 1.5 0 0 1 6.5 20 V4 A1.5 1.5 0 0 1 8 2.5 Z M11 18.5 H13";
+    out property <string> monitor: "M3 4.5 H21 V16 H3 Z M9 20 H15 M12 16 V20";
+    out property <string> server: "M4 4 H20 V10 H4 Z M4 14 H20 V20 H4 Z M7.5 7 H8.5 M7.5 17 H8.5";
+    out property <string> jobs: "M8 6 H20 M8 12 H20 M8 18 H20 M4 6 H4.5 M4 12 H4.5 M4 18 H4.5";
+    out property <string> book: "M5 4 H17 A2 2 0 0 1 19 6 V20 H7 A2 2 0 0 1 5 18 Z M5 18 A2 2 0 0 1 7 16 H19";
+    out property <string> log: "M4 5 H20 V19 H4 Z M7.5 9.5 L10 12 L7.5 14.5 M12 14.5 H16";
+    out property <string> tools: "M14.5 5.5 A4 4 0 0 0 19 11 L12 18 A2 2 0 0 1 9 15 L16 8 A4 4 0 0 0 14.5 5.5 Z";
+    out property <string> link: "M10 14 L14 10 M8.5 12.5 L6.5 14.5 A3 3 0 0 0 10.5 18.5 L12.5 16.5 M15.5 11.5 L17.5 9.5 A3 3 0 0 0 13.5 5.5 L11.5 7.5";
+    out property <string> qr: "M4 4 H10 V10 H4 Z M14 4 H20 V10 H14 Z M4 14 H10 V20 H4 Z M14 14 H16 M18 14 H20 V16 M14 18 H16 V20 M18 18 V20 H20";
+    out property <string> power: "M12 3 V12 M7 6.5 A7.5 7.5 0 1 0 17 6.5";
+    out property <string> wifi: "M3 9 A13 13 0 0 1 21 9 M6 12.5 A8.5 8.5 0 0 1 18 12.5 M9 16 A4 4 0 0 1 15 16 M12 19.5 H12.01";
+    out property <string> shield: "M12 3 L19 6 V11 C19 15.5 16 19 12 21 C8 19 5 15.5 5 11 V6 Z";
+    out property <string> folder: "M3 6 H10 L12 8 H21 V19 H3 Z";
+    out property <string> clock: "M12 3.5 A8.5 8.5 0 1 0 12 20.5 A8.5 8.5 0 1 0 12 3.5 Z M12 7.5 V12 L15 14";
+    out property <string> chip: "M7 7 H17 V17 H7 Z M10 10 H14 V14 H10 Z M9 4 V7 M15 4 V7 M9 17 V20 M15 17 V20 M4 9 H7 M4 15 H7 M17 9 H20 M17 15 H20";
+    out property <string> handshake: "M3 12 L7 8 L11 10 L14 8 L21 12 M7 8 L3 12 L8 17 L11 15 M14 8 L18 13 L14 17 L11 15";
+    out property <string> refresh: "M19 8 A8 8 0 1 0 20 13 M19 3.5 V8 H14.5";
+    out property <string> trash: "M5 7 H19 M9 7 V4.5 H15 V7 M7 7 L8 20 H16 L17 7";
+    out property <string> copy: "M8 8 H19 V19 H8 Z M5 15 V5 H15";
+    out property <string> alert: "M12 4 L21 19 H3 Z M12 10 V14 M12 16.5 H12.01";
+    out property <string> close: "M6 6 L18 18 M18 6 L6 18";
+    out property <string> paste: "M9 4 H15 V7 H9 Z M7 5.5 H5 V20 H19 V5.5 H17 M8.5 12 H15.5 M8.5 16 H13.5";
+}

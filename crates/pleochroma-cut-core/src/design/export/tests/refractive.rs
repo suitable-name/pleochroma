@@ -1,19 +1,9 @@
 //! Tests of the catalogue-aware refractive index and of the `.asc` `I` line.
 
 use super::*;
+use crate::design::tests::fixtures::custom_garnet;
 
 // --- Design::effective_refractive_index_with ---
-
-fn custom_garnet(n_d: f32) -> GemMaterial {
-    let mut gem = GemMaterial::diamond();
-    gem.name = "My Garnet".to_string();
-    gem.dispersion = pleochroma::optics::dispersion::DispersionModel::Cauchy {
-        a: n_d,
-        b: 0.0,
-        c: 0.0,
-    };
-    gem
-}
 
 /// A material selection that names `name` and carries `refractive_index_override`, nothing
 /// else.
@@ -84,8 +74,8 @@ fn effective_refractive_index_with_falls_back_to_the_legacy_value_when_nothing_r
     );
 }
 
-/// An index the `.asc` reader refuses (not above one, not finite) is never written to the `I`
-/// line: the override and a custom material's index are skipped, and the next rung answers.
+/// An index the `.asc` reader refuses (not above one, not finite) is never written to the
+/// `I` line: the override and a custom material's index are skipped, and the next rung answers.
 #[test]
 fn an_index_the_reader_refuses_is_skipped_for_the_i_line() {
     let mut design = round_brilliant_design();

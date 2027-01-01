@@ -3,20 +3,21 @@
 //! The machine decides the direction of the scratches a polished or ground facet shows
 //! (`pleochroma::optics::raytracer::surface::sweep`). Cutters' machines differ, so it is a
 //! per-user preference (`AppSettings::faceting_machine`), never part of a design. Every change
-//! is saved through the settings persister, becomes the machine in force
-//! ([`set_current_faceting_machine`]: the library scans and the exports read it) and is handed to
-//! the render context, which restarts the render when the stone on screen has a surface finish.
+//! is saved through the settings persister and handed to the render context, which restarts the
+//! render when the stone on screen has a surface finish. The batches read the settings when
+//! they start.
 //!
 //! The section also draws the machine: the lap seen from above, the band the stone travels over,
-//! the dop arm and the scratch direction at three radii of the band. The drawing is plain path
-//! data in a 200 by 200 box ([`figure`]), so it is tested without a window.
+//! the dop arm and the scratch direction at three radii of the band. The drawing, the angle
+//! sentence and the sweep picker's rules are `pleochroma_editor::surface_finish::machine`,
+//! shared with the browser; this module is the settings storage and the model wiring.
 
-use std::{
-    fmt::Write as _,
-    sync::{Arc, Mutex},
+use std::sync::{Arc, Mutex};
+
+use pleochroma::optics::raytracer::surface::FacetingMachine;
+use pleochroma_editor::surface_finish::{
+    CUSTOM_PRESET, machine_angles_text, machine_figure, sweep_preset_index, sweep_range_of_preset,
 };
-
-use pleochroma::optics::raytracer::surface::{FacetingMachine, SweepPreset, SweepRange};
 use slint::ComponentHandle;
 
 use crate::{
@@ -24,171 +25,9 @@ use crate::{
     bridge::render_thread::RenderContext,
     settings::{
         SettingsPersister,
-        model::{FacetingMachineSetting, set_current_faceting_machine},
+        model::FacetingMachineSetting,
     },
 };
-
-/// The centre of the drawing box, in its own units.
-const CENTRE: f32 = 100.0;
-
-/// The lap's radius in the drawing box.
-const LAP_UNITS: f32 = 90.0;
-
-/// Half the length of a scratch tick in the drawing box.
-const TICK_HALF: f32 = 11.0;
-
-/// How close two radii must be to count as the same, in millimetres.
-const SAME_MM: f32 = 0.05;
-
-/// The names of the sweep picker: 0 Narrow, 1 Typical, 2 Wide, 3 Custom.
-const PRESETS: [SweepPreset; 3] = [SweepPreset::Narrow, SweepPreset::Typical, SweepPreset::Wide];
-
-/// The picker entry that stands for a hand-set range.
-const CUSTOM_PRESET: i32 = 3;
-
-/// The path data of the drawing.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Figure {
-    lap: String,
-    band: String,
-    arm: String,
-    scratches: String,
-}
-
-/// A screen point of the drawing for the lap point `(x, y)` in millimetres (y up), given the scale
-/// in drawing units per millimetre.
-fn screen(x_mm: f32, y_mm: f32, units_per_mm: f32) -> (f32, f32) {
-    (
-        x_mm.mul_add(units_per_mm, CENTRE),
-        (-y_mm).mul_add(units_per_mm, CENTRE),
-    )
-}
-
-/// A full circle of `radius` drawing units about the centre, as two arcs.
-fn circle(radius: f32) -> String {
-    format!(
-        "M {:.2} {CENTRE} A {radius:.2} {radius:.2} 0 1 0 {:.2} {CENTRE} A {radius:.2} {radius:.2} 0 1 0 {:.2} {CENTRE} Z",
-        CENTRE - radius,
-        CENTRE + radius,
-        CENTRE - radius,
-    )
-}
-
-/// The distance along the arm's line from the lap's tangent point to the contact point at radius
-/// `radius_mm`: the contact point sits at `(d, y)` with `d² + y² = r²`.
-fn contact_y(machine: &FacetingMachine, radius_mm: f32) -> f32 {
-    let d = machine.mast_distance_mm;
-    radius_mm.mul_add(radius_mm, -(d * d)).max(0.0).sqrt()
-}
-
-/// The scratch ticks as pairs of end points in the drawing box: one at the inner, middle and outer
-/// radius of the sweep. The tick at radius `r` lies along the tangent of the circle through the
-/// contact point, turned by the arm offset (the same angle the renderer draws,
-/// [`FacetingMachine::angle_at_radius_deg`]).
-fn scratch_ticks(machine: &FacetingMachine) -> Vec<((f32, f32), (f32, f32))> {
-    let units_per_mm = LAP_UNITS / machine.lap_radius_mm.max(1.0);
-    let inner = machine.sweep.inner_mm;
-    let outer = machine.sweep.outer_mm;
-    [inner, f32::midpoint(inner, outer), outer]
-        .into_iter()
-        .map(|radius| {
-            let centre = screen(
-                machine.mast_distance_mm,
-                contact_y(machine, radius),
-                units_per_mm,
-            );
-            let theta = machine.angle_at_radius_deg(radius).to_radians();
-            // On screen (y down) a scratch at `theta` clockwise from horizontal runs along
-            // `(cos, sin)`.
-            let (dx, dy) = (theta.cos() * TICK_HALF, theta.sin() * TICK_HALF);
-            (
-                (centre.0 - dx, centre.1 - dy),
-                (centre.0 + dx, centre.1 + dy),
-            )
-        })
-        .collect()
-}
-
-/// The drawing of `machine`.
-fn figure(machine: &FacetingMachine) -> Figure {
-    let units_per_mm = LAP_UNITS / machine.lap_radius_mm.max(1.0);
-    let inner = machine.sweep.inner_mm * units_per_mm;
-    let outer = machine.sweep.outer_mm * units_per_mm;
-    // The band between the two sweep circles; a zero inner radius leaves a filled disc.
-    let mut band = circle(outer.max(0.5));
-    if inner >= 0.5 {
-        band.push(' ');
-        band.push_str(&circle(inner));
-    }
-    // The dop arm: a line at distance `d` from the lap centre, running from below the lap to the
-    // contact point at the outer radius of the sweep.
-    let d = machine
-        .mast_distance_mm
-        .clamp(-machine.lap_radius_mm, machine.lap_radius_mm);
-    let from = screen(d, -machine.lap_radius_mm, units_per_mm);
-    let to = screen(d, contact_y(machine, machine.sweep.outer_mm), units_per_mm);
-    let arm = format!("M {:.2} {:.2} L {:.2} {:.2}", from.0, from.1, to.0, to.1);
-    let mut scratches = String::new();
-    for (a, b) in scratch_ticks(machine) {
-        // Writing to a `String` cannot fail.
-        let _ = write!(
-            scratches,
-            "M {:.2} {:.2} L {:.2} {:.2} ",
-            a.0, a.1, b.0, b.1
-        );
-    }
-    Figure {
-        lap: circle(LAP_UNITS),
-        band,
-        arm,
-        scratches: scratches.trim_end().to_owned(),
-    }
-}
-
-/// `value` rounded to whole degrees, never `-0`.
-fn degrees(value: f32) -> String {
-    format!("{:.0}", value.round() + 0.0)
-}
-
-/// One plain sentence about the scratch angles the machine gives.
-fn angles_text(machine: &FacetingMachine) -> String {
-    let (low, high) = machine.angle_range_deg();
-    if high - low < 0.5 {
-        format!(
-            "The scratches run {} degrees from the line parallel to the girdle.",
-            degrees(low)
-        )
-    } else {
-        format!(
-            "The scratches fan out from {} to {} degrees from the line parallel to the girdle.",
-            degrees(low),
-            degrees(high)
-        )
-    }
-}
-
-/// The picker entry that matches `machine`'s sweep: Narrow, Typical or Wide when the range is that
-/// preset's for the lap, else Custom.
-fn preset_of(machine: &FacetingMachine) -> i32 {
-    PRESETS
-        .iter()
-        .position(|preset| {
-            let range = preset.range(machine.lap_radius_mm);
-            (range.inner_mm - machine.sweep.inner_mm).abs() < SAME_MM
-                && (range.outer_mm - machine.sweep.outer_mm).abs() < SAME_MM
-        })
-        .and_then(|position| i32::try_from(position).ok())
-        .unwrap_or(CUSTOM_PRESET)
-}
-
-/// The range picker entry `preset` stands for on a lap of `lap_radius_mm`; `None` for Custom (and
-/// anything out of range), which keeps the radii as they are.
-fn range_of_preset(preset: i32, lap_radius_mm: f32) -> Option<SweepRange> {
-    usize::try_from(preset)
-        .ok()
-        .and_then(|position| PRESETS.get(position))
-        .map(|preset| preset.range(lap_radius_mm))
-}
 
 /// The setting the model holds.
 fn setting_of(ui: &MainWindow) -> FacetingMachineSetting {
@@ -212,19 +51,38 @@ fn put_setting(ui: &MainWindow, setting: &FacetingMachineSetting) {
     model.set_sweep_outer_mm(setting.sweep_outer_mm);
 }
 
+/// Shows numbers that were loaded or reset: a mast at zero is then the centered arm, whatever
+/// pill was chosen before.
+fn show_setting(ui: &MainWindow, setting: &FacetingMachineSetting) {
+    put_setting(ui, setting);
+    ui.global::<FacetingMachineModel>().set_mast_aside(false);
+}
+
+/// The numbers the section holds after a change: a named sweep follows the lap, and nothing
+/// reaches beyond the rim. The order of a custom pair stays, or the slider under the hand would
+/// jump.
+fn fitted(mut setting: FacetingMachineSetting, preset: i32) -> FacetingMachineSetting {
+    if let Some(range) = sweep_range_of_preset(preset, setting.lap_radius_mm) {
+        setting.sweep_inner_mm = range.inner_mm;
+        setting.sweep_outer_mm = range.outer_mm;
+    }
+    setting.within_lap()
+}
+
 /// Pushes the drawing and the angle sentence for `machine`.
 fn publish_figure(ui: &MainWindow, machine: &FacetingMachine) {
     let model = ui.global::<FacetingMachineModel>();
-    let drawing = figure(machine);
+    let drawing = machine_figure(machine);
     model.set_lap_commands(drawing.lap.into());
     model.set_band_commands(drawing.band.into());
     model.set_arm_commands(drawing.arm.into());
     model.set_scratch_commands(drawing.scratches.into());
-    model.set_angles_text(angles_text(machine).into());
+    model.set_angles_text(machine_angles_text(machine).into());
 }
 
-/// Saves `setting`, makes it the machine in force, restarts the render when it matters and redraws
-/// the figure. The sweep radii the model holds are the user's; only the picker follows them.
+/// Saves `setting`, hands it to the render context, restarts the render when it matters and
+/// redraws the figure. The sweep radii the model holds are the user's, inside the lap; only the picker
+/// follows them.
 fn apply(
     ui: &MainWindow,
     setting: &FacetingMachineSetting,
@@ -233,17 +91,12 @@ fn apply(
 ) {
     let saved = *setting;
     store.update(|file| file.settings.faceting_machine = saved);
-    let machine = set_current_faceting_machine(setting);
-    {
-        let mut ctx = RenderContext::lock(render_ctx);
-        ctx.set_faceting_machine(machine);
-        // The machine only shows on a stone with a surface finish; the other renders stay put.
-        if ctx.scene_effects.has_surface() {
-            ctx.dirty = true;
-        }
-    }
+    let machine = setting.to_machine();
+    // The context guard restarts the picture only when the machine changes what is traced,
+    // which takes a stone with a surface finish.
+    RenderContext::lock(render_ctx).set_faceting_machine(machine);
     ui.global::<FacetingMachineModel>()
-        .set_sweep_preset(preset_of(&machine));
+        .set_sweep_preset(sweep_preset_index(&machine));
     publish_figure(ui, &machine);
 }
 
@@ -255,10 +108,10 @@ pub fn setup_faceting_machine_callbacks(
     settings_store: &Arc<SettingsPersister>,
 ) {
     let saved = settings_store.snapshot().settings.faceting_machine;
-    put_setting(ui, &saved);
+    show_setting(ui, &saved.within_lap());
     let machine = saved.to_machine();
     ui.global::<FacetingMachineModel>()
-        .set_sweep_preset(preset_of(&machine));
+        .set_sweep_preset(sweep_preset_index(&machine));
     publish_figure(ui, &machine);
 
     let model = ui.global::<FacetingMachineModel>();
@@ -275,13 +128,9 @@ pub fn setup_faceting_machine_callbacks(
         let Some(ui) = weak.upgrade() else {
             return;
         };
-        let mut setting = setting_of(&ui);
         let preset = ui.global::<FacetingMachineModel>().get_sweep_preset();
-        if let Some(range) = range_of_preset(preset, setting.lap_radius_mm) {
-            setting.sweep_inner_mm = range.inner_mm;
-            setting.sweep_outer_mm = range.outer_mm;
-            put_setting(&ui, &setting);
-        }
+        let setting = fitted(setting_of(&ui), preset);
+        put_setting(&ui, &setting);
         apply(&ui, &setting, &ctx, &store);
         if preset == CUSTOM_PRESET {
             ui.global::<FacetingMachineModel>()
@@ -299,12 +148,8 @@ pub fn setup_faceting_machine_callbacks(
         let Some(ui) = weak.upgrade() else {
             return;
         };
-        let mut setting = setting_of(&ui);
-        if let Some(range) = range_of_preset(preset, setting.lap_radius_mm) {
-            setting.sweep_inner_mm = range.inner_mm;
-            setting.sweep_outer_mm = range.outer_mm;
-            put_setting(&ui, &setting);
-        }
+        let setting = fitted(setting_of(&ui), preset);
+        put_setting(&ui, &setting);
         apply(&ui, &setting, &ctx, &store);
         // `apply` shows the preset the radii match; a picked Custom stays Custom.
         ui.global::<FacetingMachineModel>().set_sweep_preset(preset);
@@ -321,7 +166,7 @@ pub fn setup_faceting_machine_callbacks(
             return;
         };
         let setting = FacetingMachineSetting::default();
-        put_setting(&ui, &setting);
+        show_setting(&ui, &setting);
         apply(&ui, &setting, &ctx, &store);
     });
 }
@@ -329,109 +174,123 @@ pub fn setup_faceting_machine_callbacks(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bridge::render_thread::faceting_machine_of;
 
-    fn side_machine() -> FacetingMachine {
-        FacetingMachine {
-            mast_distance_mm: 30.0,
-            ..FacetingMachine::DEFAULT
+    fn setting(lap: f32, mast: f32, inner: f32, outer: f32) -> FacetingMachineSetting {
+        FacetingMachineSetting {
+            arm_offset_deg: 12.0,
+            lap_radius_mm: lap,
+            mast_distance_mm: mast,
+            sweep_inner_mm: inner,
+            sweep_outer_mm: outer,
         }
     }
 
     #[test]
-    #[expect(
-        clippy::suboptimal_flops,
-        reason = "test arithmetic written as the formula"
-    )]
-    fn a_centred_arm_draws_level_scratch_ticks_in_a_vertical_line() {
-        let ticks = scratch_ticks(&FacetingMachine::DEFAULT);
-        assert_eq!(ticks.len(), 3);
-        for ((x0, y0), (x1, y1)) in &ticks {
-            assert!((y0 - y1).abs() < 1e-3, "level: {y0} {y1}");
-            assert!(((x0 + x1) * 0.5 - CENTRE).abs() < 1e-3, "on the arm");
-            assert!((x1 - x0 - 2.0 * TICK_HALF).abs() < 1e-3);
-        }
-    }
+    fn a_reset_shows_the_centered_arm() {
+        pleochroma_cut_ui_units::on_ui_thread(|| {
+            let ui = MainWindow::new().expect("the window");
+            let model = ui.global::<FacetingMachineModel>();
+            // A step of a slider keeps the choice of a side mast.
+            model.set_mast_aside(true);
+            put_setting(&ui, &FacetingMachineSetting::default());
+            assert!(model.get_mast_aside());
 
-    #[test]
-    fn a_mast_to_the_side_fans_the_ticks_out_and_an_offset_turns_them_all() {
-        let ticks = scratch_ticks(&side_machine());
-        let slope = |((x0, y0), (x1, y1)): &((f32, f32), (f32, f32))| (y1 - y0).atan2(x1 - x0);
-        // The tangent turns with the radius: the inner tick leans more than the outer one.
-        assert!(slope(&ticks[0]).abs() > slope(&ticks[2]).abs());
-        // The offset turns every tick by the same angle (a clockwise turn is positive on screen).
-        let turned = scratch_ticks(&FacetingMachine {
-            arm_offset_deg: 30.0,
-            ..side_machine()
-        });
-        for (plain, with_offset) in ticks.iter().zip(&turned) {
-            let difference = (slope(with_offset) - slope(plain)).to_degrees();
-            assert!((difference - 30.0).abs() < 0.01, "{difference}");
-        }
-    }
-
-    #[test]
-    fn the_drawing_has_a_lap_a_band_with_a_hole_an_arm_and_three_ticks() {
-        let drawing = figure(&FacetingMachine::DEFAULT);
-        assert!(drawing.lap.starts_with("M 10.00 100"));
-        // Two circles: the outer and the inner edge of the band.
-        assert_eq!(drawing.band.matches('M').count(), 2);
-        assert!(drawing.arm.starts_with("M 100.00 190.00 L 100.00"));
-        assert_eq!(drawing.scratches.matches('M').count(), 3);
-        // A sweep from the lap centre fills the disc.
-        let filled = figure(&FacetingMachine {
-            sweep: SweepRange {
-                inner_mm: 0.0,
-                outer_mm: 80.0,
-            },
-            ..FacetingMachine::DEFAULT
-        });
-        assert_eq!(filled.band.matches('M').count(), 1);
-    }
-
-    #[test]
-    fn the_angle_sentence_says_one_angle_or_the_fan() {
-        let one = angles_text(&FacetingMachine::DEFAULT);
-        assert!(one.contains("run 0 degrees"), "{one}");
-        let fan = angles_text(&side_machine());
-        assert!(fan.contains("fan out from"), "{fan}");
-        assert!(!fan.contains("-0"), "{fan}");
-    }
-
-    #[test]
-    fn the_picker_follows_the_radii_and_a_named_sweep_sets_them() {
-        assert_eq!(preset_of(&FacetingMachine::DEFAULT), 1, "Typical");
-        for (index, preset) in PRESETS.iter().enumerate() {
-            let machine = FacetingMachine {
+            // Numbers that are loaded or reset end it.
+            let wide = FacetingMachineSetting {
                 lap_radius_mm: 150.0,
-                sweep: preset.range(150.0),
-                ..FacetingMachine::DEFAULT
+                mast_distance_mm: 0.0,
+                ..FacetingMachineSetting::default()
             };
-            let expected = i32::try_from(index).expect("a small index");
-            assert_eq!(preset_of(&machine), expected);
-            assert_eq!(range_of_preset(expected, 150.0), Some(preset.range(150.0)));
-        }
-        let custom = FacetingMachine {
-            sweep: SweepRange {
-                inner_mm: 12.0,
-                outer_mm: 90.0,
-            },
-            ..FacetingMachine::DEFAULT
-        };
-        assert_eq!(preset_of(&custom), CUSTOM_PRESET);
-        assert_eq!(range_of_preset(CUSTOM_PRESET, 100.0), None);
-        assert_eq!(range_of_preset(-1, 100.0), None);
+            show_setting(&ui, &wide);
+            assert!(!model.get_mast_aside());
+            assert_eq!(setting_of(&ui), wide);
+        });
+    }
+
+    /// A settings file whose machine has an unusable lap opens the section with the machine of
+    /// the drawing.
+    #[test]
+    fn the_dialog_opens_with_the_machine_of_the_drawing() {
+        pleochroma_cut_ui_units::on_ui_thread(|| {
+            let folder = tempfile::tempdir().expect("a temporary folder");
+            let path = folder.path().join("settings.toml");
+            std::fs::write(
+                &path,
+                "[settings.faceting_machine]\nlap_radius_mm = -3.0\n",
+            )
+            .expect("the settings file is written");
+            let (store, _) = SettingsPersister::load(path).expect("the settings open");
+            let store = Arc::new(store);
+            let ui = MainWindow::new().expect("the window");
+            let ctx = Arc::new(Mutex::new(RenderContext::default()));
+            setup_faceting_machine_callbacks(&ui, &ctx, &store);
+            let model = ui.global::<FacetingMachineModel>();
+            assert_eq!(
+                model.get_lap_radius_mm(),
+                FacetingMachine::DEFAULT.lap_radius_mm
+            );
+            assert_eq!(
+                model.get_lap_commands(),
+                slint::SharedString::from(machine_figure(&FacetingMachine::DEFAULT).lap)
+            );
+        });
+    }
+
+    /// A changed number reaches the settings and the render context; the picture restarts only
+    /// with a surface finish on the stone.
+    #[test]
+    fn a_changed_machine_reaches_the_settings_and_the_render_context() {
+        pleochroma_cut_ui_units::on_ui_thread(|| {
+            for surfaces in [vec![5_u32], Vec::new()] {
+                let has_surface = !surfaces.is_empty();
+                let folder = tempfile::tempdir().expect("a temporary folder");
+                let (store, _) = SettingsPersister::load(folder.path().join("settings.toml"))
+                    .expect("the settings open");
+                let store = Arc::new(store);
+                let ui = MainWindow::new().expect("the window");
+                let ctx = Arc::new(Mutex::new(RenderContext::default()));
+                ctx.lock().expect("the lock").scene_effects.facet_surfaces = surfaces;
+                setup_faceting_machine_callbacks(&ui, &ctx, &store);
+                // As after a first frame: an edit is then compared with the traced scene.
+                ctx.lock().expect("the lock").scene_generation();
+                ctx.lock().expect("the lock").dirty = false;
+                let model = ui.global::<FacetingMachineModel>();
+                model.set_arm_offset_deg(12.0);
+                model.invoke_value_changed();
+                assert_eq!(
+                    store.snapshot().settings.faceting_machine.arm_offset_deg,
+                    12.0
+                );
+                assert_eq!(faceting_machine_of(&ctx).arm_offset_deg, 12.0);
+                assert_eq!(ctx.lock().expect("the lock").dirty, has_surface);
+            }
+        });
     }
 
     #[test]
-    fn the_setting_round_trips_through_the_model_numbers_and_back_to_a_machine() {
-        let setting = FacetingMachineSetting {
-            arm_offset_deg: 12.5,
-            lap_radius_mm: 120.0,
-            mast_distance_mm: 35.0,
-            sweep_inner_mm: 50.0,
-            sweep_outer_mm: 100.0,
-        };
-        let machine = setting.to_machine();
-        assert_eq!(FacetingMachineSetting::from_machine(&machine), setting);
+    fn a_custom_sweep_follows_a_smaller_lap() {
+        assert_eq!(
+            fitted(setting(50.0, 80.0, 40.0, 80.0), CUSTOM_PRESET),
+            setting(50.0, 50.0, 40.0, 50.0)
+        );
+        let typical = sweep_range_of_preset(1, 50.0).expect("a named sweep");
+        assert_eq!(
+            fitted(setting(50.0, 80.0, 40.0, 80.0), 1),
+            setting(50.0, 50.0, typical.inner_mm, typical.outer_mm)
+        );
+        // A crossed pair is not swapped.
+        assert_eq!(
+            fitted(setting(50.0, 0.0, 45.0, 30.0), CUSTOM_PRESET),
+            setting(50.0, 0.0, 45.0, 30.0)
+        );
+        assert_eq!(
+            fitted(setting(100.0, 30.0, 40.0, 80.0), CUSTOM_PRESET),
+            setting(100.0, 30.0, 40.0, 80.0)
+        );
+        assert_eq!(
+            fitted(setting(50.0, 0.0, 40.0, 80.0), -1),
+            setting(50.0, 0.0, 40.0, 50.0)
+        );
     }
 }

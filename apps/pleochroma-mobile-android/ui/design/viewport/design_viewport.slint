@@ -23,7 +23,7 @@
 // (`ui/design/render`). The camera gestures are the same; the raster, picks and handles
 // belong to Solid and Diagram only.
 import { ProgressBar } from "../../shell/inputs.slint";
-import { PleoFigures, PleoFigure } from "@pleochroma-kit/shared/figures.slint";
+import { PleoFigures } from "@pleochroma-kit/shared/figures.slint";
 import { Theme } from "../../theme.slint";
 import { Icons } from "../../icons.slint";
 import { Prefs, Shell } from "../../models.slint";
@@ -239,23 +239,7 @@ export component DesignViewport inherits Rectangle {
     // The width of the figures card while it is folded (0 until it has been), which the open
     // grid takes.
     property <length> folded-figures-width: 0px;
-    property <bool> has-figures: PropsModel.metric-labels.length >= 5 && PropsModel.metric-values.length >= 5;
-    // Contrast follows Extinction when it was measured (the rows come from `metric_rows`).
-    property <bool> has-contrast: root.has-figures && PropsModel.metric-labels.length >= 6 && PropsModel.metric-values.length >= 6 && PropsModel.metric-labels[5] == "Contrast";
-    property <[PleoFigure]> figures: root.has-contrast ? [
-        { name: PropsModel.metric-labels[0], short: "Bril", value: PropsModel.metric-values[0], delta: "", part: 0, ink: Theme.accent, trend: 0, flag: false },
-        { name: PropsModel.metric-labels[1], short: "Fire", value: PropsModel.metric-values[1], delta: "", part: 0, ink: Theme.accent, trend: 0, flag: false },
-        { name: PropsModel.metric-labels[2], short: "Scint", value: PropsModel.metric-values[2], delta: "", part: 0, ink: Theme.accent, trend: 0, flag: false },
-        { name: PropsModel.metric-labels[3], short: "Wind", value: PropsModel.metric-values[3], delta: "", part: 0, ink: Theme.accent, trend: 0, flag: false },
-        { name: PropsModel.metric-labels[4], short: "Ext", value: PropsModel.metric-values[4], delta: "", part: 0, ink: Theme.accent, trend: 0, flag: false },
-        { name: PropsModel.metric-labels[5], short: "Contr", value: PropsModel.metric-values[5], delta: "", part: 0, ink: Theme.accent, trend: 0, flag: false },
-    ] : root.has-figures ? [
-        { name: PropsModel.metric-labels[0], short: "Bril", value: PropsModel.metric-values[0], delta: "", part: 0, ink: Theme.accent, trend: 0, flag: false },
-        { name: PropsModel.metric-labels[1], short: "Fire", value: PropsModel.metric-values[1], delta: "", part: 0, ink: Theme.accent, trend: 0, flag: false },
-        { name: PropsModel.metric-labels[2], short: "Scint", value: PropsModel.metric-values[2], delta: "", part: 0, ink: Theme.accent, trend: 0, flag: false },
-        { name: PropsModel.metric-labels[3], short: "Wind", value: PropsModel.metric-values[3], delta: "", part: 0, ink: Theme.accent, trend: 0, flag: false },
-        { name: PropsModel.metric-labels[4], short: "Ext", value: PropsModel.metric-values[4], delta: "", part: 0, ink: Theme.accent, trend: 0, flag: false },
-    ] : [];
+    property <bool> has-figures: PropsModel.picture-card-rows.length > 0;
 
     function button-code(button: PointerEventButton) -> int {
         if (button == PointerEventButton.left) {
@@ -349,6 +333,7 @@ export component DesignViewport inherits Rectangle {
     // The handles of the selected facet (they draw only; the gesture layer grabs them).
     if ViewportModel.handles-visible: Rectangle {
         Stem {
+            visible: ViewportModel.angle-visible;
             x0: ViewportModel.anchor-x;
             y0: ViewportModel.anchor-y;
             len: ViewportModel.angle-len;
@@ -356,6 +341,7 @@ export component DesignViewport inherits Rectangle {
         }
 
         Stem {
+            visible: ViewportModel.depth-visible;
             x0: ViewportModel.anchor-x;
             y0: ViewportModel.anchor-y;
             len: ViewportModel.depth-len;
@@ -371,6 +357,7 @@ export component DesignViewport inherits Rectangle {
         }
 
         HandleDot {
+            visible: ViewportModel.angle-visible;
             letter: "A";
             tint: #d9822b;
             cx: ViewportModel.angle-x;
@@ -379,6 +366,7 @@ export component DesignViewport inherits Rectangle {
         }
 
         HandleDot {
+            visible: ViewportModel.depth-visible;
             letter: "D";
             tint: #2f9e63;
             cx: ViewportModel.depth-x;
@@ -442,8 +430,10 @@ export component DesignViewport inherits Rectangle {
         figures-card := PleoFigures {
             x: root.pad-left;
             y: root.top-edge;
-            figures: root.figures;
+            figures: PropsModel.picture-card-rows;
+            notice: PropsModel.picture-card-notice;
             title: "FACE-UP";
+            subtitle: PropsModel.picture-card-caption;
             show_bars: false;
             show_deltas: false;
             font-base: max(12px, Theme.base-font * 0.86);
@@ -454,7 +444,8 @@ export component DesignViewport inherits Rectangle {
             folded <=> ViewportModel.figures-folded;
             copy => { ViewportModel.figures-copy(); }
             changed width => {
-                if (self.folded) {
+                // A card that shows its notice is not as wide as one with figures.
+                if (self.folded && self.notice == "") {
                     root.folded-figures-width = self.width;
                 }
             }

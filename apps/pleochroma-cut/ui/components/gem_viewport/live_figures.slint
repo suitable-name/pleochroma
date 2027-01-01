@@ -8,36 +8,90 @@ import { ExportModel } from "../../models/export.slint";
 import { KitFigure, KitFigures } from "../kit/kit.slint";
 import { FiguresHelp } from "figures_help.slint";
 
-// The face-up figures (Contrast and, for a stone with a crystal axis, Axis and Doubling among them)
-// on glass, and in the Advanced interface the Zones (ASET-style) block. A click copies them; the
-// "?" in the header opens the popover that explains how they are measured. Open by default; folded to one line when `ViewportModel.figures_folded` says so,
-// and by itself on a narrow view (`narrow`, not remembered).
+// The figures of the view on the picture (Contrast and, for a stone with a crystal axis, Axis and
+// Doubling among them) on glass, and in the Advanced interface the Zones (ASET-style) block. The
+// title says "FACE-UP" for the table-up figures and "THIS VIEW" for a tilted one, the line under it
+// what they were scored under; a lighting that gives white paper no light, or a view whose figures
+// could not be computed, leaves one sentence in place of them all. A click copies them; the
+// "?" in the header opens the popover that explains how they are measured. Open by default;
+// folded to one line when `ViewportModel.figures_folded` says so, and by itself on a narrow view
+// (`narrow`). The fold button writes the preference and the card follows it afterwards.
 //
-// The two states are two instances (`if`), so that `KitFigures` flipping its own `folded` never
-// leaves a stale binding behind when the view changes width.
+// The two states are two instances (`if`): each binds `folded` two-way to its own state
+// (`narrow_folded` for a narrow view, the preference for a wide one).
 export component LiveFigures inherits Rectangle {
     in property <bool> narrow: false;
     // Where the viewport's room for the popover ends (window coordinates): its right edge less the
     // margin, and the top of its bottom row.
     in property <length> view_right: 0px;
     in property <length> view_bottom: 0px;
+    // The top of that viewport (window coordinates).
+    in property <length> view_top: 0px;
 
-    // Mirrors `ViewportModel.figures_folded` (an `in` property: only `figures_folded_set` writes it).
-    property <bool> wide_folded: ViewportModel.figures_folded;
-    // A narrow view starts folded; the person may open it for now.
-    property <bool> narrow_open: false;
+    // Mirrors `ViewportModel.figures_folded` (an `in` property: only `figures_folded_set` writes
+    // it) into local states the cards are two-way bound to, so a card follows a later change of
+    // the preference even after the person folded it by hand.
+    property <bool> tracked_folded: ViewportModel.figures_folded;
+    property <bool> wide_folded: false;
+    // A narrow view starts folded; a later change of the preference, or the card's own fold
+    // button, opens or folds it like the wide card.
+    property <bool> narrow_folded: true;
+    // The cards' current height, for what the viewport lays out beside them (`DesignOverlays`).
+    // Written from `changed`, not bound to `height`, as in `EditFigures`.
+    in-out property <length> card_height: 0px;
+    // The same of their width, for the gestures card beside them.
+    in-out property <length> card_width: 0px;
+    init => {
+        self.card_height = self.height;
+        self.card_width = self.width;
+        root.wide_folded = ViewportModel.figures_folded;
+    }
+    changed height => { self.card_height = self.height; }
+    changed width => { self.card_width = self.width; }
+    // The height the viewport has for the cards, from their top to its bottom row. The figures card
+    // scrolls in what the "Center" card under it (124px and the gap) leaves.
+    in property <length> room: 10000px;
+    property <length> figures_room: root.room - (root.center_set ? 130px : 0px);
+    changed tracked_folded => {
+        root.wide_folded = root.tracked_folded;
+        root.narrow_folded = root.tracked_folded;
+    }
     property <bool> axis_set: CrystalAxisModel.axis_angle_text != "";
     property <bool> doubling_set: CrystalAxisModel.doubling_text != "";
+    // The shown result was measured. Without it, and before the first result, every figure
+    // is an empty text, which the card draws as not measured. Fire and Scintillation can
+    // each be missing alone.
+    property <bool> measured: ViewportModel.figures_measured;
+    property <bool> fire_set: ViewportModel.figures_fire_measured;
+    property <bool> scint_set: ViewportModel.figures_scintillation_measured;
     // Contrast is measured (`ViewportModel.contrast` is negative until it is).
-    property <bool> contrast_set: ViewportModel.contrast >= 0.0;
+    property <bool> contrast_set: root.measured && ViewportModel.contrast >= 0.0;
     // The zones block belongs to the Advanced interface; empty hides it.
     property <[float]> zones_shown: GuideModel.shows_advanced() ? ViewportModel.aset_shares : [];
+    // So does the block "Where the light goes"; the card itself hides it while nothing is
+    // measured.
+    property <bool> light_shown: GuideModel.shows_advanced();
+    // The second sentence of the tooltip's Extinction line, with its gap; empty while the
+    // share is not known.
+    property <string> extinction_note: ViewportModel.figures_extinction_note == "" ? "" : " " + ViewportModel.figures_extinction_note;
+    // A tooltip's text reaches no screen reader, so the card carries the sentence as text.
+    accessible-role: AccessibleRole.text;
+    accessible-label: ViewportModel.figures_no_light ? "" : ViewportModel.figures_extinction_note;
     // The "Center" line belongs to the Advanced interface and shows once the center of the face has
     // been rated (`ViewportModel.center_reflection_pct` is negative until it is). It is rated table
     // up and rocked under the grading tray, on demand, never per frame.
-    property <bool> center_set: GuideModel.shows_advanced() && ViewportModel.center_reflection_pct >= 0.0;
+    // Only a measurement of the stone the figures are of counts, and none without light.
+    property <bool> center_set: GuideModel.shows_advanced() && ViewportModel.center_reflection_pct >= 0.0
+        && !ViewportModel.figures_no_light && ViewportModel.center_stone != ""
+        && ViewportModel.center_stone == ViewportModel.figures_stone;
+    property <string> card_title: ViewportModel.figures_table_up ? "FACE-UP" : "THIS VIEW";
+    property <string> notice_line: ViewportModel.figures_no_light ? "No light in this view to measure." : ViewportModel.figures_failure;
+    // Above this share of the center, in percent, the viewer's reflection is flagged.
+    property <float> reflection_limit: 20.0;
+    // What the three figures of the center mean, for that card's tooltip.
+    property <styled-text> center_tip: @markdown("Click to copy the figures. **Reflection**: Part of the center that mirrors the viewer. An amber dot means more than \{root.reflection_limit} %. **Static**: Part of the center that looks the same in every pose of a small rock. **Light mix**: From how many directions the center returns light, 0 to 100. Measured table up under the grading tray, whatever the light of this view.");
     property <[KitFigure]> center_list: [
-        fig("Reflection", Math.round(ViewportModel.center_reflection_pct) + " %", ViewportModel.center_reflection_pct / 100.0, Theme.accent-purple, ViewportModel.center_reflection_pct > 20.0),
+        fig("Reflection", Math.round(ViewportModel.center_reflection_pct) + " %", ViewportModel.center_reflection_pct / 100.0, Theme.accent-purple, ViewportModel.center_reflection_pct > root.reflection_limit),
         fig("Static", Math.round(ViewportModel.center_static_pct) + " %", ViewportModel.center_static_pct / 100.0, Theme.accent-amber, false),
         fig("Light mix", Math.round(ViewportModel.center_light_mix) + "", ViewportModel.center_light_mix / 100.0, Theme.accent-emerald, false),
     ];
@@ -46,21 +100,23 @@ export component LiveFigures inherits Rectangle {
         return { name: name, value: value, delta: "", part: part, ink: ink, trend: 0, flag: flag };
     }
 
-    property <KitFigure> bril: fig("Brilliance", Math.round(ViewportModel.brilliance_pct) + " %", ViewportModel.brilliance_pct / 100.0, Theme.accent-emerald, false);
-    property <KitFigure> fire: fig("Fire", Math.round(ViewportModel.fire_index * 100.0) / 100.0 + "", min(1.0, ViewportModel.fire_index), Theme.accent-cyan, false);
-    property <KitFigure> scint: fig("Scintillation", Math.round(ViewportModel.scintillation_pct) + " %", ViewportModel.scintillation_pct / 100.0, Theme.accent-purple, false);
-    property <KitFigure> wind: fig("Windowing", Math.round(ViewportModel.windowing_pct) + " %", ViewportModel.windowing_pct / 100.0, Theme.text-secondary, ViewportModel.windowing_pct > 10.0);
-    property <KitFigure> ext: fig("Extinction", Math.round(ViewportModel.extinction_pct) + " %", ViewportModel.extinction_pct / 100.0, Theme.accent-amber, ViewportModel.extinction_pct > 12.0);
+    property <KitFigure> bril: fig("Brilliance", root.measured ? Math.round(ViewportModel.brilliance_pct) + " %" : "", ViewportModel.brilliance_pct / 100.0, Theme.accent-emerald, false);
+    property <KitFigure> fire: fig("Fire", root.fire_set ? ViewportModel.fire_index.to-fixed(1) + " %" : "", ViewportModel.fire_index / 100.0, Theme.accent-cyan, false);
+    // The folded line writes the number without its sign, as its neighbors do.
+    property <KitFigure> fire_folded: fig("Fire", root.fire_set ? ViewportModel.fire_index.to-fixed(1) : "", 0.0, Theme.accent-cyan, false);
+    property <KitFigure> scint: fig("Scintillation", root.scint_set ? Math.round(ViewportModel.scintillation_pct) + " %" : "", ViewportModel.scintillation_pct / 100.0, Theme.accent-purple, false);
+    property <KitFigure> wind: fig("Windowing", root.measured ? Math.round(ViewportModel.windowing_pct) + " %" : "", ViewportModel.windowing_pct / 100.0, Theme.text-secondary, ViewportModel.windowing_flagged);
+    property <KitFigure> ext: fig("Extinction", root.measured ? Math.round(ViewportModel.extinction_pct) + " %" : "", ViewportModel.extinction_pct / 100.0, Theme.accent-amber, ViewportModel.extinction_flagged);
     property <KitFigure> contrast: fig("Contrast", Math.round(ViewportModel.contrast) + "", ViewportModel.contrast / 100.0, Theme.aset-blue, false);
     property <KitFigure> axis: fig("Axis", CrystalAxisModel.axis_angle_text, 0.0, Theme.accent-purple, false);
     property <KitFigure> doubling: fig("Doubling", CrystalAxisModel.doubling_text, 0.0, Theme.accent-emerald, false);
 
     // Folded, the card shows its first three names on one line, so those are the short ones.
     property <[KitFigure]> folded_list: [
-        fig("Bril", Math.round(ViewportModel.brilliance_pct) + "", 0.0, Theme.accent-emerald, false),
-        fig("Wind", Math.round(ViewportModel.windowing_pct) + "", 0.0, Theme.text-secondary, ViewportModel.windowing_pct > 10.0),
-        fig("Ext", Math.round(ViewportModel.extinction_pct) + "", 0.0, Theme.accent-amber, ViewportModel.extinction_pct > 12.0),
-        root.fire,
+        fig("Bril", root.measured ? Math.round(ViewportModel.brilliance_pct) + "" : "", 0.0, Theme.accent-emerald, false),
+        fig("Wind", root.measured ? Math.round(ViewportModel.windowing_pct) + "" : "", 0.0, Theme.text-secondary, ViewportModel.windowing_flagged),
+        fig("Ext", root.measured ? Math.round(ViewportModel.extinction_pct) + "" : "", 0.0, Theme.accent-amber, ViewportModel.extinction_flagged),
+        root.fire_folded,
         root.scint,
     ];
     property <[KitFigure]> open_plain: root.axis_set
@@ -83,68 +139,96 @@ export component LiveFigures inherits Rectangle {
     width: figures_lay.preferred-width;
     height: figures_lay.preferred-height;
 
-    // What the figures mean (the card's own tooltip is its description).
-    Tooltip { text: @markdown("Click to copy these figures. **Brilliance**: the share of light returned to the eye. **Fire**: how much rainbow color the stone throws. **Scintillation**: sparkle as the light or stone moves. **Windowing**: the share of the face that looks see-through. **Extinction**: the share that looks dead dark. For a stone with a crystal axis, **Axis** is the angle between that axis and the table normal, and **Doubling** is how far apart, in arc-minutes, the two images of a birefringent stone fall. **Contrast**: how finely the viewer's own shadow is broken up across the face, 0 to 100. **Zones (ASET-style)**: where the light each spot of the face shows comes from, as in the Contrast view (ASET-style): Red 45-75\u{b0} above the girdle plane, Green 0-45\u{b0}, Blue 75-90\u{b0} (where your head is), Dark below the girdle plane or lost inside. They do not depend on the lighting; away from face-up the zones stay overhead, as in the Contrast view. See the glossary.\{RenderEffectsModel.figures_note_suffix}"); }
+    // What the figures mean. The card shows it as its tooltip, behind its own controls: a tooltip
+    // of this wrapper would lie under the card's click area, or open over the controls' own.
+    property <styled-text> tip: ViewportModel.figures_no_light ? @markdown("No light in this view to measure.") : ViewportModel.figures_failure != "" ? @markdown("\{ViewportModel.figures_failure}") : @markdown("Click to copy these figures. **Brilliance**: Light that comes back through the stone to your eye. 100 % is a sheet of white paper in the same light. **Fire**: Light that comes back able to show a spectral color under a small lamp. **Scintillation**: How much a spot of the face changes between bright and dark when the stone rocks by 3\u{b0}. **Windowing**: Part of the face that is see-through: most of its light leaves through the pavilion. **Extinction**: Part of the face that reads dark and is not a window.\{root.extinction_note} **Contrast**: How strongly neighboring spots differ in lightness, 0 to 100. Not a grade. For a stone with a crystal axis, **Axis** is the angle between that axis and the table normal, and **Doubling** is how far apart, in arc-minutes, the two images of a birefringent stone fall. **Zones (ASET-style)**: where the strongest light of each spot of the face comes from, as in the Contrast view: Red 45-75\u{b0} above the plane across your line of sight, Green 0-45\u{b0}, Blue 75-90\u{b0} (where your head is), Dark through the pavilion, from below that plane, or not followed to an exit. They do not depend on the lighting. See the glossary.\{RenderEffectsModel.figures_note_suffix}");
 
     figures_lay := VerticalLayout {
         alignment: start;
         spacing: 6px;
         if root.narrow: KitFigures {
-            title: "FACE-UP";
-            figures: !root.narrow_open ? root.folded_list : root.open_list;
-            folded: !root.narrow_open;
+            room: root.figures_room;
+            title: root.card_title;
+            show_tip: true;
+            tip: root.tip;
+            subtitle: ViewportModel.figures_caption;
+            notice: root.notice_line;
+            figures: root.narrow_folded ? root.folded_list : root.open_list;
+            folded <=> root.narrow_folded;
             show_bars: true;
             show_deltas: false;
+            light: ViewportModel.figures_light;
+            show_light: root.light_shown;
             aset: root.zones_shown;
             aset_note: "% of the face";
             aset_split: ViewportModel.aset_split_text;
             show_help: true;
             help => { ViewportModel.figures_help_open = !ViewportModel.figures_help_open; }
             copy => { ViewportModel.copy_metrics(); }
-            fold_toggled(f) => { root.narrow_open = !f; }
+            // Only the setter writes the preference; the two-way binding on `folded` keeps
+            // the card following a later change of the preference.
+            fold_toggled(f) => { ViewportModel.figures_folded_set(f); }
         }
         if !root.narrow: KitFigures {
-            title: "FACE-UP";
+            room: root.figures_room;
+            title: root.card_title;
+            show_tip: true;
+            tip: root.tip;
+            subtitle: ViewportModel.figures_caption;
+            notice: root.notice_line;
             figures: root.wide_folded ? root.folded_list : root.open_list;
-            folded: root.wide_folded;
+            folded <=> root.wide_folded;
             show_bars: true;
             show_deltas: false;
+            light: ViewportModel.figures_light;
+            show_light: root.light_shown;
             aset: root.zones_shown;
             aset_note: "% of the face";
             aset_split: ViewportModel.aset_split_text;
             show_help: true;
             help => { ViewportModel.figures_help_open = !ViewportModel.figures_help_open; }
             copy => { ViewportModel.copy_metrics(); }
-            fold_toggled(f) => {
-                root.wide_folded = f;
-                ViewportModel.figures_folded_set(f);
-            }
+            // Only the setter writes the preference; the two-way binding on `folded` keeps
+            // the card following a later change of the preference.
+            fold_toggled(f) => { ViewportModel.figures_folded_set(f); }
         }
         // The center of the face: the viewer's reflection, the static area when rocked, the light mix.
         if root.center_set: KitFigures {
             title: "CENTER";
+            show_tip: true;
+            tip: root.center_tip;
+            subtitle: "Table up under the grading tray";
             figures: root.center_list;
             folded: false;
             show_bars: true;
             show_deltas: false;
             aset: [];
             show_help: false;
+            copy => { ViewportModel.copy_metrics(); }
         }
     }
 
-    // "How the Face-Up Figures Are Measured": opens beside the card, at its right edge plus 12 px
-    // and at the same top, so it stays next to the "?" that opened it. Its height follows its
-    // content up to the room the viewport has. Where the view has under 280 px beside the card (a
-    // small window with the library open), it opens over the card instead, as wide as the view
-    // allows, so it never leaves the view and the window.
+    // "How the Figures Are Measured": opens beside the card, at its right edge plus 12 px and at
+    // the same top, so it stays next to the "?" that opened it. Its height follows its content up
+    // to the room the viewport has, and scrolls beyond that. Where the view has under 280 px
+    // beside the card (a small window with the library open), it opens over the card instead, as
+    // wide as the view allows. In a view too short for it below the card (the narrow stack), it
+    // takes up to the whole view and rises above the card's top, so its footer and last row stay
+    // in the view.
     property <length> help_room: root.view_right - root.absolute-position.x - root.width - 12px;
     property <bool> help_over: root.help_room < 280px;
+    // The least height the popover takes: 240px, or the view's own where that is lower.
+    property <length> help_floor: min(240px, root.view_bottom + 52px - root.view_top);
     if ViewportModel.figures_help_open && !TiltModel.dialog_open && !ExportModel.is_open && !ViewportModel.material_editor_open: FiguresHelp {
+        caption: ViewportModel.figures_caption;
+        light: ViewportModel.figures_light;
+        light_note: ViewportModel.figures_light_note;
+        comparison: ViewportModel.figures_comparison;
         x: root.help_over ? 0px : root.width + 12px;
-        y: 0px;
+        y: min(0px, root.view_bottom + 52px - root.absolute-position.y - self.height);
         width: root.help_over
             ? max(200px, min(460px, root.view_right - root.absolute-position.x))
             : min(460px, root.help_room);
-        height: min(self.content_height, max(root.help_over ? 120px : 200px, root.view_bottom - root.absolute-position.y));
+        height: min(self.content_height, max(root.help_floor, root.view_bottom - root.absolute-position.y));
     }
 }

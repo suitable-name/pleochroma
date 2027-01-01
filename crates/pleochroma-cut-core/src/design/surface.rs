@@ -38,11 +38,17 @@ use super::{
 };
 use glam::DVec3;
 use pleochroma::{
-    geometry::{cuts::StandardGemCuts, meet_solver::SolvedTier},
+    geometry::meet_solver::SolvedTier,
     optics::raytracer::surface::{DEFAULT_SCRATCH_STRENGTH, FacetSurface, PolishPreset},
 };
 use pleochroma_formats::asc::AscSchedule;
 use std::collections::BTreeMap;
+
+/// A design's `f64` finish value narrowed to the `f32` the packed word stores: the one rounding
+/// of an `as` cast, without the cast.
+fn word_value(value: f64) -> f32 {
+    DVec3::splat(value).as_vec3().x
+}
 
 /// The roughness `α` of the "Ground (Fine)" grade (a 1200-grit finish).
 pub const GROUND_FINE_ALPHA: f64 = 0.30;
@@ -238,28 +244,31 @@ impl SurfaceFinish {
     /// takes the grade's polish (a preset at the default Scratch Strength, or the Custom
     /// values), or the ground word of a ground grade at that grade's own roughness (the
     /// roughness stated for a frosted facet does not reach it).
+    ///
+    /// The packed word quantises `f32` values; the design keeps `f64` so a TOML value
+    /// round-trips exactly.
     #[must_use]
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "the packed word quantises f32 values; the design keeps f64 so a TOML value round-trips exactly"
-    )]
     pub fn facet_surface(&self, frosted: bool) -> FacetSurface {
         let alpha = self.ground_alpha.or_else(|| self.grade.ground_alpha());
-        let aniso = self.aniso as f32;
+        let aniso = word_value(self.aniso);
         let word = if frosted {
             match alpha {
-                Some(alpha) => FacetSurface::ground(alpha as f32, aniso),
+                Some(alpha) => FacetSurface::ground(word_value(alpha), aniso),
                 None => return FacetSurface::IDEAL,
             }
         } else if let Some(preset) = self.grade.polish_preset() {
             FacetSurface::from_preset(preset, DEFAULT_SCRATCH_STRENGTH)
         } else {
             match self.grade {
-                SurfaceGrade::GroundFine => FacetSurface::ground(GROUND_FINE_ALPHA as f32, 1.0),
-                SurfaceGrade::GroundCoarse => FacetSurface::ground(GROUND_COARSE_ALPHA as f32, 1.0),
+                SurfaceGrade::GroundFine => {
+                    FacetSurface::ground(word_value(GROUND_FINE_ALPHA), 1.0)
+                }
+                SurfaceGrade::GroundCoarse => {
+                    FacetSurface::ground(word_value(GROUND_COARSE_ALPHA), 1.0)
+                }
                 SurfaceGrade::Custom => self.ground_alpha.map_or_else(
-                    || FacetSurface::polished(self.rq_nm as f32, aniso),
-                    |alpha| FacetSurface::ground(alpha as f32, aniso),
+                    || FacetSurface::polished(word_value(self.rq_nm), aniso),
+                    |alpha| FacetSurface::ground(word_value(alpha), aniso),
                 ),
                 SurfaceGrade::Ideal
                 | SurfaceGrade::Mirror
@@ -273,7 +282,7 @@ impl SurfaceFinish {
         }
         let word = self
             .lap_deg
-            .map_or(word, |angle| word.with_custom_angle(angle as f32));
+            .map_or(word, |angle| word.with_custom_angle(word_value(angle)));
         if self.no_sweep {
             word.with_no_sweep()
         } else {
@@ -313,8 +322,24 @@ impl TierSurface {
 
     /// This surface in canonical form (finishes sanitised, facet positions finite, ascending
     /// and merged); `None` when it states nothing (the ideal tier with no differing facet).
+    ///
+    /// This form does not know the index wheel, so a position at the gear and the position `0`
+    /// stay two entries; [`Self::normalised_on_gear`] merges them, as the lookup
+    /// ([`Self::finish_at_on_gear`]) reads them as one facet.
     #[must_use]
     pub fn normalised(self) -> Option<Self> {
+        self.canonical(None)
+    }
+
+    /// [`Self::normalised`] on a wheel of `gear` teeth: a position at the gear is the position
+    /// `0`, so the two merge into one entry (the one at the gear, the later, wins and keeps the
+    /// position of the first).
+    #[must_use]
+    pub fn normalised_on_gear(self, gear: f64) -> Option<Self> {
+        self.canonical(Some(gear.max(1.0)))
+    }
+
+    fn canonical(self, gear: Option<f64>) -> Option<Self> {
         let mut facets: Vec<(f64, SurfaceFinish)> = self
             .facets
             .into_iter()
@@ -329,6 +354,14 @@ impl TierSurface {
                 Some(last) if (entry.0 - last.0).abs() < SAME_INDEX_EPSILON => *last = entry,
                 _ => merged.push(entry),
             }
+        }
+        if let Some(gear) = gear
+            && merged.len() > 1
+            && let (Some(&(first, _)), Some(&(last, _))) = (merged.first(), merged.last())
+            && first + gear - last < SAME_INDEX_EPSILON
+            && let Some((_, finish)) = merged.pop()
+        {
+            merged[0].1 = finish;
         }
         let finish = self.finish.sanitised();
         // A facet that has the tier's own finish states nothing.
@@ -356,22 +389,44 @@ impl TierSurface {
             .map_or(&self.finish, |(_, finish)| finish)
     }
 
-    /// This surface with the facet at `position` given `finish` (`None` removes its entry, so
-    /// it follows the tier again). Normalised; `None` when nothing is left.
+    /// This surface with the facet at `position` on a wheel of `gear` teeth given `finish`
+    /// (`None` removes its entry, so it follows the tier again). An entry that names the same
+    /// facet by another number (a position at the gear is the position `0`) is replaced too, so
+    /// no stale twin keeps overriding the facet. Normalised; `None` when nothing is left.
     #[must_use]
-    pub fn with_facet(mut self, position: f64, finish: Option<SurfaceFinish>) -> Option<Self> {
+    pub fn with_facet(
+        mut self,
+        position: f64,
+        finish: Option<SurfaceFinish>,
+        gear: f64,
+    ) -> Option<Self> {
         self.facets
-            .retain(|(at, _)| (at - position).abs() >= SAME_INDEX_EPSILON);
+            .retain(|&(at, _)| !same_wheel_position(at, position, gear));
         if let Some(finish) = finish {
             self.facets.push((position, finish));
         }
-        self.normalised()
+        self.normalised_on_gear(gear)
     }
 
     /// This surface with every facet position mapped through `map` (a gear change moves the
     /// positions); the tier's own finish is unchanged.
     #[must_use]
     pub fn with_positions_mapped(&self, map: impl Fn(f64) -> f64) -> Option<Self> {
+        self.mapped(map).normalised()
+    }
+
+    /// [`Self::with_positions_mapped`], normalised on the wheel of `gear` teeth the mapped
+    /// positions are on (see [`Self::normalised_on_gear`]).
+    #[must_use]
+    pub fn with_positions_mapped_on_gear(
+        &self,
+        gear: f64,
+        map: impl Fn(f64) -> f64,
+    ) -> Option<Self> {
+        self.mapped(map).normalised_on_gear(gear)
+    }
+
+    fn mapped(&self, map: impl Fn(f64) -> f64) -> Self {
         Self {
             finish: self.finish,
             facets: self
@@ -380,7 +435,6 @@ impl TierSurface {
                 .map(|&(position, finish)| (map(position), finish))
                 .collect(),
         }
-        .normalised()
     }
 
     /// The label of the tier's own grade, with the number of facets that differ:
@@ -452,12 +506,11 @@ impl Design {
     /// [`PartialEq`]'s check for the surface finish: equal by tier position, so two designs
     /// that finish the same tiers the same way compare equal whatever their id numbers.
     pub(super) fn tier_surface_eq(&self, other: &Self) -> bool {
-        if self.tier_surfaces.is_empty() && other.tier_surfaces.is_empty() {
-            return true;
-        }
-        self.tiers.len() == other.tiers.len()
-            && (0..self.tiers.len())
-                .all(|index| self.tier_surface(index) == other.tier_surface(index))
+        self.positions_eq(
+            other,
+            self.tier_surfaces.is_empty() && other.tier_surfaces.is_empty(),
+            |design, index| design.tier_surface(index),
+        )
     }
 
     /// The surface finish of every facet plane of this design, parallel to
@@ -474,7 +527,7 @@ impl Design {
         if self.tier_surfaces.is_empty() {
             return Vec::new();
         }
-        let Ok(schedule) = self.try_to_asc_schedule_from_solved(solved) else {
+        let Ok(schedule) = self.try_geometry_schedule_from_solved(solved) else {
             return Vec::new();
         };
         self.facet_surfaces_of_schedule(&schedule)
@@ -482,7 +535,7 @@ impl Design {
 
     /// [`Self::facet_surfaces_from_solved`] from the schedule of the solve.
     fn facet_surfaces_of_schedule(&self, schedule: &AscSchedule) -> Vec<FacetSurface> {
-        let provenance = StandardGemCuts::asc_plane_provenance(schedule);
+        let provenance = self.turned_asc_planes(schedule).provenance;
         let preform_len = self.preform.plane_count();
         let gear = self.index_wheel_gear();
         let girdle_frosted = self.render_effects.girdle_frosted;
@@ -547,7 +600,7 @@ impl Design {
         if self.tier_surfaces.is_empty() {
             return Vec::new();
         }
-        let Ok(schedule) = self.try_to_asc_schedule_from_solved(solved) else {
+        let Ok(schedule) = self.try_geometry_schedule_from_solved(solved) else {
             return Vec::new();
         };
         let whole_surfaces = self.facet_surfaces_of_schedule(&schedule);
@@ -656,7 +709,11 @@ mod tests {
     #[test]
     fn a_facet_entry_overrides_the_tier_and_a_gear_change_moves_it() {
         let tier = TierSurface::of_tier(SurfaceFinish::of_grade(SurfaceGrade::Fine))
-            .with_facet(24.0, Some(SurfaceFinish::of_grade(SurfaceGrade::Prepolish)))
+            .with_facet(
+                24.0,
+                Some(SurfaceFinish::of_grade(SurfaceGrade::Prepolish)),
+                96.0,
+            )
             .expect("states a finish");
         assert_eq!(
             tier.finish_at_on_gear(24.0, 96.0).grade,
@@ -679,8 +736,44 @@ mod tests {
 
         // Removing the last entry of an ideal tier leaves nothing to store.
         let only = TierSurface::of_tier(SurfaceFinish::IDEAL)
-            .with_facet(1.0, Some(SurfaceFinish::of_grade(SurfaceGrade::Mirror)))
+            .with_facet(
+                1.0,
+                Some(SurfaceFinish::of_grade(SurfaceGrade::Mirror)),
+                96.0,
+            )
             .expect("states a finish");
-        assert_eq!(only.with_facet(1.0, None), None);
+        assert_eq!(only.with_facet(1.0, None, 96.0), None);
+    }
+
+    /// An entry stored at the gear (96) and the facet typed as 0 are one
+    /// facet; clearing or setting it by either number replaces the entry (`with_facet` compares
+    /// on the ring, not with a plain `< 1e-6`) and leaves no stale twin for
+    /// `finish_at_on_gear` to find first.
+    #[test]
+    fn a_facet_entry_at_the_gear_and_at_zero_are_one_entry() {
+        let mirror = SurfaceFinish::of_grade(SurfaceGrade::Mirror);
+        let tier = TierSurface::of_tier(SurfaceFinish::of_grade(SurfaceGrade::Fine))
+            .with_facet(96.0, Some(mirror), 96.0)
+            .expect("states a finish");
+        let cleared = tier
+            .clone()
+            .with_facet(0.0, None, 96.0)
+            .expect("tier stays");
+        assert!(
+            cleared.facets.is_empty(),
+            "the entry at 96 follows the tier again"
+        );
+        let reset = tier
+            .with_facet(
+                0.0,
+                Some(SurfaceFinish::of_grade(SurfaceGrade::Prepolish)),
+                96.0,
+            )
+            .expect("states a finish");
+        assert_eq!(reset.facets.len(), 1);
+        assert_eq!(
+            reset.finish_at_on_gear(96.0, 96.0).grade,
+            SurfaceGrade::Prepolish
+        );
     }
 }

@@ -10,6 +10,7 @@
 //
 // Not imported by `theme.slint`; it reads `Shell` from `models.slint` for the sheet detent.
 import { Shell } from "../../models.slint";
+import { PleoFigure } from "@pleochroma-kit/shared/figures.slint";
 
 // One line of the material or color picker. `detail` is the second line.
 export struct MaterialItem {
@@ -360,10 +361,16 @@ export global PropsModel {
     in property <int> metrics-state: 0;
     // One sentence under the rows (why they are missing or old, or what lit them).
     in property <string> metrics-note: "";
-    // The five rows; empty until the first measurement.
+    // The metric rows; empty until the first measurement.
     in property <[string]> metric-labels;
     in property <[string]> metric-values;
     in property <[string]> metric-meanings;
+    // The rows of the card on the picture (the core picks them by label), and the line it
+    // shows in their place while the numbers are not current ("": they are).
+    in property <[PleoFigure]> picture-card-rows;
+    in property <string> picture-card-notice: "";
+    // The line under the card's title: what its figures were scored under ("": not current).
+    in property <string> picture-card-caption: "";
 
     callback metrics-compute();
 

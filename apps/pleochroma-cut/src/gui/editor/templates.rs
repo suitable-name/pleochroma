@@ -17,11 +17,6 @@
 //!   ([`GalleryDialog::choice`]). Building the design is `new_design.rs`'s job.
 //! - The thumbnails ([`thumbnails`]) are drawn by a worker thread the first time the dialog
 //!   opens and set on their cards as they arrive ([`set_thumbnail`]).
-//!
-//! # Every gallery entry is selectable
-//!
-//! `TemplateCardData::ready` is `true` for every card; `template_gallery.slint` has no "not
-//! selectable yet" state to render.
 
 mod thumbnails;
 
@@ -39,7 +34,7 @@ use pleochroma_editor::{
     retarget::view::resolved_material_from_selection,
     templates::{
         GalleryCard, GalleryGroup, NewDesignChoice, gallery_cards, gallery_design, material_note,
-        template_spec,
+        parse_new_girdle_width, template_spec,
     },
 };
 use slint::{
@@ -51,10 +46,6 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-/// The widest stone the dialog accepts, in millimetres -- the same bound
-/// `new_design_dialog.slint` checks.
-const MAX_STONE_WIDTH_MM: f64 = 200.0;
-
 /// The template the dialog opens on when `EditorModel.new_template_index` names none:
 /// "Standard Round Brilliant".
 const DEFAULT_TEMPLATE_INDEX: i32 = 1;
@@ -65,7 +56,6 @@ fn card_data(card: &GalleryCard) -> TemplateCardData {
         name: SharedString::from(card.name.as_str()),
         shape: SharedString::from(card.shape.as_str()),
         description: SharedString::from(card.description.as_str()),
-        ready: true,
         template_index: card.template_index,
         designed_for: SharedString::from(card.designed_for()),
         thumbnail: Image::default(),
@@ -95,8 +85,8 @@ fn string_model(items: impl IntoIterator<Item = String>) -> ModelRc<SharedString
 }
 
 /// Pushes the template gallery into `TemplateGalleryModel` once, at startup: the
-/// `pleochroma_editor::templates::gallery_cards` in their three sections, every one
-/// `ready`, none with a picture yet (the worker draws those when the dialog first opens).
+/// `pleochroma_editor::templates::gallery_cards` in their three sections, none with a picture
+/// yet (the worker draws those when the dialog first opens).
 pub(in crate::gui::editor) fn setup_template_gallery(ui: &MainWindow) {
     let gallery = ui.global::<TemplateGalleryModel>();
     gallery.set_shapes(card_rows(GalleryGroup::Shapes));
@@ -135,7 +125,7 @@ fn missing_thumbnails(ui: &MainWindow) -> Vec<i32> {
 }
 
 /// The material combo's entries: the design material list without its "(none)" first entry
-/// and its trailing "Custom RI…" sentinel (a template is cut from a named material).
+/// and its trailing "Custom RI..." sentinel (a template is cut from a named material).
 fn material_labels(custom: &[GemMaterial]) -> Vec<String> {
     let mut options = design_material_options(custom);
     options.pop();
@@ -151,8 +141,13 @@ fn material_selection(ui_index: i32, custom: &[GemMaterial]) -> Option<MaterialS
     let options = design_material_options(custom);
     // The combo omits the list's "(none)" first entry, so its index is one behind.
     let name = design_material_name_from_index(ui_index.checked_add(1)?, &options)?;
-    Some(MaterialSelection {
-        name: Some(name),
+    Some(named_selection(&name))
+}
+
+/// The plain selection of the material called `name`.
+fn named_selection(name: &str) -> MaterialSelection {
+    MaterialSelection {
+        name: Some(name.to_owned()),
         specific_gravity_override: None,
         refractive_index_override: None,
         body_color_override: None,
@@ -160,7 +155,72 @@ fn material_selection(ui_index: i32, custom: &[GemMaterial]) -> Option<MaterialS
         absorption_path_scale_override: None,
         color_pattern_override: None,
         color_variant_override: None,
-    })
+    }
+}
+
+/// Where the material the combo had selected sits after the catalogue changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Seat {
+    /// Nothing was selected: the index is left alone.
+    Nothing,
+    /// The same material, at this index of the new list (found by name, the stable key).
+    Kept(i32),
+    /// The material is gone from the catalogue: its name, for the sentence. The combo then shows
+    /// no selection rather than the entry that now sits at the old index.
+    Removed(String),
+}
+
+/// Follows the material selected at `old_index` of `old` into `new` by name (case ignored).
+fn reseat(old: &[String], old_index: i32, new: &[String]) -> Seat {
+    let Some(name) = usize::try_from(old_index)
+        .ok()
+        .and_then(|index| old.get(index))
+    else {
+        return Seat::Nothing;
+    };
+    new.iter()
+        .position(|label| label.eq_ignore_ascii_case(name))
+        .and_then(|index| i32::try_from(index).ok())
+        .map_or_else(|| Seat::Removed(name.clone()), Seat::Kept)
+}
+
+/// The catalogue of custom materials changed (a material saved, edited or deleted): re-lists the
+/// New Design dialog's material combo and keeps the chosen material by name. A removed one is
+/// shown as removed, with no selection, so Create refuses it instead of cutting another species.
+/// A dialog never opened lists fresh when it first opens.
+pub(in crate::gui) fn catalogue_changed(ui: &MainWindow, custom: &[GemMaterial]) {
+    let gallery = ui.global::<TemplateGalleryModel>();
+    let old: Vec<String> = gallery
+        .get_material_options()
+        .iter()
+        .map(|label| label.to_string())
+        .collect();
+    let new = material_labels(custom);
+    if old.is_empty() || old == new {
+        return;
+    }
+    let seat = reseat(&old, gallery.get_material_index(), &new);
+    gallery.set_material_options(string_model(new));
+    match seat {
+        Seat::Nothing => {}
+        Seat::Kept(index) => {
+            gallery.set_material_index(index);
+            let template_index = ui.global::<EditorModel>().get_new_template_index();
+            if let Some(spec) = template_spec(template_index) {
+                gallery
+                    .set_material_note(SharedString::from(material_note_for(spec, index, custom)));
+            }
+        }
+        Seat::Removed(name) => {
+            gallery.set_material_index(-1);
+            gallery.set_material_note(SharedString::from(removed_sentence(&name)));
+        }
+    }
+}
+
+/// The line under the combo for a chosen material that is no longer in the catalogue.
+fn removed_sentence(name: &str) -> String {
+    format!("'{name}' was removed from your materials. Pick another material.")
 }
 
 /// The material combo's index of the template's own material (the first entry if the list
@@ -180,8 +240,13 @@ fn material_note_for(spec: &TemplateSpec, ui_index: i32, custom: &[GemMaterial])
         .name
         .clone()
         .unwrap_or_else(|| "This material".to_string());
-    let n_d = resolved_material_from_selection(&selection, custom).n_d;
-    material_note(spec, &label, n_d)
+    // The selection names its material, so the schedule index (the 0.0) is never consulted. A
+    // name the catalog cannot give shows the editor's sentence instead of another material's
+    // index.
+    match resolved_material_from_selection(&selection, custom, 0.0) {
+        Ok(material) => material_note(spec, &label, material.n_d()),
+        Err(problem) => problem.sentence(),
+    }
 }
 
 /// `template_index` if it names a card of the dialog (a template, or `0` for the blank
@@ -225,37 +290,23 @@ fn apply_template(ui: &MainWindow, template_index: i32, custom: &[GemMaterial]) 
     }
 }
 
-/// Reads the stone width the dialog typed: empty is "not set" (`None`); otherwise a number
-/// above 0 and at most [`MAX_STONE_WIDTH_MM`] millimetres.
-///
-/// # Errors
-///
-/// A sentence for the toast when the text is not such a number.
-fn parse_stone_width(text: &str) -> Result<Option<f64>, String> {
-    let text = text.trim();
-    if text.is_empty() {
-        return Ok(None);
-    }
-    match text.parse::<f64>() {
-        Ok(mm) if mm.is_finite() && mm > 0.0 && mm <= MAX_STONE_WIDTH_MM => Ok(Some(mm)),
-        _ => Err(format!(
-            "The girdle width must be a number above 0 and at most {MAX_STONE_WIDTH_MM} mm."
-        )),
-    }
-}
-
 /// What the dialog's Create asks for, validated: the template, the gear its combo offers at
-/// `gear_index`, the material at `material_index` and the stone width typed.
+/// `gear_index`, the material at `material_index` of `displayed` (the labels the combo shows;
+/// the index is read against what the person saw, never against a list re-sorted since)
+/// and the girdle width typed. The chosen material is then looked up in `custom`, the catalogue
+/// as it is now: one that was removed meanwhile is refused with its sentence instead of
+/// silently becoming another species.
 ///
 /// # Errors
 ///
 /// A sentence for the toast when the template, gear, material or width is not valid.
-fn build_choice(
+pub(in crate::gui::editor) fn build_choice(
     template_index: i32,
     gear_index: i32,
     material_index: i32,
     width_text: &str,
-    custom: Vec<GemMaterial>,
+    displayed: &[String],
+    custom: Arc<Vec<GemMaterial>>,
 ) -> Result<NewDesignChoice, String> {
     let spec =
         template_spec(template_index).ok_or_else(|| "Pick one of the shapes first.".to_string())?;
@@ -263,9 +314,14 @@ fn build_choice(
         .ok()
         .and_then(|index| spec.allowed_gears_among(&GEAR_PRESETS).get(index).copied())
         .ok_or_else(|| "Pick an index gear from the list.".to_string())?;
-    let material = material_selection(material_index, &custom)
+    let name = usize::try_from(material_index)
+        .ok()
+        .and_then(|index| displayed.get(index))
         .ok_or_else(|| "Pick a material from the list.".to_string())?;
-    let girdle_diameter_mm = parse_stone_width(width_text)?;
+    let material = named_selection(name);
+    resolved_material_from_selection(&material, &custom, 0.0)
+        .map_err(|problem| problem.sentence())?;
+    let girdle_diameter_mm = parse_new_girdle_width(width_text)?;
     Ok(NewDesignChoice {
         template_index,
         gear_teeth,
@@ -292,12 +348,10 @@ impl GalleryDialog {
         }
     }
 
-    /// The custom materials the render thread holds.
-    fn custom_materials(&self) -> Vec<GemMaterial> {
-        RenderContext::lock(&self.render_ctx)
-            .custom_materials
-            .as_ref()
-            .clone()
+    /// The custom materials the render thread holds: the shared list itself, so reading it
+    /// copies no material.
+    fn custom_materials(&self) -> Arc<Vec<GemMaterial>> {
+        RenderContext::custom_catalog(&self.render_ctx)
     }
 
     /// The dialog opened: lists the materials, fills the options for the selected
@@ -344,28 +398,39 @@ impl GalleryDialog {
     /// A sentence for the toast when the choice is not valid.
     pub(in crate::gui::editor) fn choice(
         &self,
+        ui: &MainWindow,
         template_index: i32,
         gear_index: i32,
         material_index: i32,
         width_text: &str,
     ) -> Result<NewDesignChoice, String> {
+        // The index is read against the labels the combo shows now.
+        let displayed: Vec<String> = ui
+            .global::<TemplateGalleryModel>()
+            .get_material_options()
+            .iter()
+            .map(|label| label.to_string())
+            .collect();
         build_choice(
             template_index,
             gear_index,
             material_index,
             width_text,
+            &displayed,
             self.custom_materials(),
         )
     }
 }
 
 #[cfg(test)]
+mod catalogue_tests;
+#[cfg(test)]
 mod tests {
     use super::*;
     use pleochroma_cut_core::templates::TEMPLATES;
     use pleochroma_editor::templates::{AngleAdaptation, create_from_template};
 
-    fn garnet() -> GemMaterial {
+    pub(super) fn garnet() -> GemMaterial {
         let mut material = GemMaterial::diamond();
         material.name = "MyGarnet".to_string();
         material
@@ -401,7 +466,6 @@ mod tests {
         let card = card_rows(GalleryGroup::Shapes)
             .row_data(1)
             .expect("the oval is the second shape");
-        assert!(card.ready);
         assert!(!card.has_thumbnail);
         assert!(
             card.designed_for.starts_with("Designed for Sapphire"),
@@ -509,18 +573,6 @@ mod tests {
     }
 
     #[test]
-    fn the_stone_width_is_empty_or_a_sensible_number() {
-        assert_eq!(parse_stone_width(""), Ok(None));
-        assert_eq!(parse_stone_width("  "), Ok(None));
-        assert_eq!(parse_stone_width("6.5"), Ok(Some(6.5)));
-        assert_eq!(parse_stone_width(" 12 "), Ok(Some(12.0)));
-        assert_eq!(parse_stone_width("200"), Ok(Some(200.0)));
-        for bad in ["0", "-3", "abc", "6,5", "201", "inf", "NaN", "1e400"] {
-            assert!(parse_stone_width(bad).is_err(), "{bad:?} was accepted");
-        }
-    }
-
-    #[test]
     fn a_choice_carries_the_gear_the_combo_shows() {
         let oval = template_spec(6).expect("the oval");
         let gears = oval.allowed_gears_among(&GEAR_PRESETS);
@@ -531,7 +583,8 @@ mod tests {
                 i32::try_from(index).unwrap(),
                 default_material_index(oval, &[]),
                 "7.5",
-                Vec::new(),
+                &material_labels(&[]),
+                Arc::new(Vec::new()),
             )
             .expect("a valid choice");
             assert_eq!(choice.gear_teeth, *gear);
@@ -552,13 +605,100 @@ mod tests {
             (6, 0, 500, "6.5"),
             (6, 0, 0, "wide"),
         ] {
-            let error = build_choice(template, gear, material, width, Vec::new())
-                .err()
-                .unwrap_or_else(|| {
-                    panic!("({template}, {gear}, {material}, {width:?}) was accepted")
-                });
+            let error = build_choice(
+                template,
+                gear,
+                material,
+                width,
+                &material_labels(&[]),
+                Arc::new(Vec::new()),
+            )
+            .err()
+            .unwrap_or_else(|| panic!("({template}, {gear}, {material}, {width:?}) was accepted"));
             assert!(error.ends_with('.'), "{error}");
         }
+        let nothing_chosen = build_choice(6, 0, -1, "6.5", &material_labels(&[]), Arc::new(Vec::new()));
+        assert_eq!(
+            nothing_chosen.err().as_deref(),
+            Some("Pick a material from the list.")
+        );
+    }
+
+    /// The index is read against the labels the combo displays, and a
+    /// material removed from the catalogue since is refused with its sentence, never swapped for
+    /// the entry that now sits at that index.
+    #[test]
+    fn a_choice_follows_the_listed_material_and_refuses_a_removed_one() {
+        let mut ruby_like = GemMaterial::diamond();
+        ruby_like.name = "AAA First".to_string();
+        let listed = Arc::new(vec![ruby_like, garnet()]);
+        let displayed = material_labels(&listed);
+        let index = i32::try_from(
+            displayed
+                .iter()
+                .position(|label| label == "MyGarnet")
+                .expect("the garnet is listed"),
+        )
+        .unwrap();
+
+        // Unchanged catalogue: the chosen name is the one the person saw.
+        let choice =
+            build_choice(6, 0, index, "6.5", &displayed, Arc::clone(&listed)).expect("valid");
+        assert_eq!(choice.material.name.as_deref(), Some("MyGarnet"));
+
+        // The garnet was deleted meanwhile: the shown index still names it, so it is refused.
+        let current = Arc::new(vec![listed[0].clone()]);
+        let error = build_choice(6, 0, index, "6.5", &displayed, current).expect_err("refused");
+        assert!(error.ends_with('.'), "{error}");
+        assert!(error.contains("MyGarnet"), "{error}");
+    }
+
+    /// The dialog's combo follows the chosen material by name when the catalogue changes
+    /// while it is open (entries inserted, deleted, reordered); a removed material has no seat, so
+    /// no other entry takes its index, and Create refuses the empty selection.
+    #[test]
+    fn the_combo_keeps_the_chosen_material_by_name_when_the_catalogue_changes() {
+        let mut first = GemMaterial::diamond();
+        first.name = "AAA First".to_string();
+        let before = material_labels(&[garnet()]);
+        let garnet_at =
+            i32::try_from(before.iter().position(|l| l == "MyGarnet").unwrap()).unwrap();
+
+        // A material inserted in front moves the garnet down by one.
+        let after = material_labels(&[first.clone(), garnet()]);
+        let moved = reseat(&before, garnet_at, &after);
+        let Seat::Kept(index) = moved else {
+            panic!("the garnet is still listed: {moved:?}");
+        };
+        assert_eq!(index, garnet_at + 1);
+        assert_eq!(after[usize::try_from(index).unwrap()], "MyGarnet");
+
+        // The garnet deleted: removed, never the entry that now sits at its index.
+        let without = material_labels(&[first]);
+        assert_eq!(
+            reseat(&before, garnet_at, &without),
+            Seat::Removed("MyGarnet".to_string())
+        );
+        assert!(removed_sentence("MyGarnet").contains("removed"));
+        // Nothing selected stays nothing; no selection (-1) is refused by Create.
+        assert_eq!(reseat(&before, -1, &without), Seat::Nothing);
+        let error = build_choice(6, 0, -1, "6.5", &without, Arc::new(Vec::new())).expect_err("refused");
+        assert_eq!(error, "Pick a material from the list.");
+    }
+
+    /// The dialog reads the render's own material list; fails
+    /// when a read copies the catalogue.
+    #[test]
+    fn reading_the_catalogue_copies_no_material() {
+        let render_ctx = Arc::new(Mutex::new(RenderContext::default()));
+        RenderContext::lock(&render_ctx).custom_materials = Arc::new(vec![garnet()]);
+        let dialog = GalleryDialog::new(&render_ctx);
+        let read = dialog.custom_materials();
+        assert!(Arc::ptr_eq(
+            &read,
+            &RenderContext::lock(&render_ctx).custom_materials
+        ));
+        assert_eq!(read[0].name, "MyGarnet");
     }
 
     /// The dialog's defaults build the template as authored, for every card.
@@ -571,7 +711,8 @@ mod tests {
                 0,
                 default_material_index(spec, &[]),
                 "6.5",
-                Vec::new(),
+                &material_labels(&[]),
+                Arc::new(Vec::new()),
             )
             .expect("the defaults are a valid choice");
             let created = create_from_template(&choice).expect("the defaults build");

@@ -57,6 +57,10 @@ mod variants;
 #[cfg(test)]
 mod frosting_tests;
 #[cfg(test)]
+mod import_provenance_tests;
+#[cfg(test)]
+mod import_warning_tests;
+#[cfg(test)]
 mod mirror_tests;
 #[cfg(test)]
 mod tests;
@@ -158,6 +162,10 @@ pub struct ImportReport {
     pub duplicates: usize,
     /// Files that were not imported, each as `(file name, sentence saying why)`.
     pub failed: Vec<(String, String)>,
+    /// What the reader noticed in files that were stored all the same (a skipped line, an
+    /// index that is not a number, a record that came twice), each as `(file name, sentence)`.
+    /// A file stored from a damaged source is never silent.
+    pub warnings: Vec<(String, String)>,
 }
 
 /// The file a library entry opens from.

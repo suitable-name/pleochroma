@@ -12,7 +12,7 @@
 //!
 //! Remote claims chunks from the epoch's shared cursor rather than reserving a fixed
 //! `[0, N)` up front. Each chunk is sized to about [`LIVE_CHUNK_TARGET_SECS`] of the
-//! worker's measured rate ([`live_chunk_samples`]), so the first picture of a settle arrives
+//! worker's measured rate ([`ChunkPolicy::LIVE`]), so the first picture of a settle arrives
 //! quickly. The next chunk is requested when the previous one's `Done` arrives; a slow worker
 //! simply claims less, a fast one more, and nothing is claimed past the epoch's target.
 //!
@@ -26,27 +26,32 @@
 //! # Failure
 //!
 //! A failed chunk (worker error, dropped connection, liveness timeout) keeps its valid
-//! prefix (the worker's `samples_done` is always a prefix of the requested range) and
-//! returns the untraced remainder: to the LOCAL tracer through the cursor's retry pile
-//! when a local lane exists (`LiveComputeTarget::Both`), or to this lane's own retry
-//! queue otherwise (`RemoteOnly`, where local is suspended). After
+//! prefix from a plain worker (a coordinator exposes its chunk only on verified success) and
+//! returns the untraced remainder to the cursor's retry pile: the LOCAL tracer drains it
+//! when a local lane exists (`LiveComputeTarget::Both`), and this lane itself claims it
+//! again otherwise (`RemoteOnly`, where local is suspended). After
 //! [`MAX_CONSECUTIVE_CHUNK_FAILURES`] failures in a row the lane gives up for this
-//! epoch; the next settle starts a fresh epoch and tries again.
+//! epoch; a later settle starts a fresh epoch; when it may do so is decided by the tick
+//! (`CoordinatorHealth`).
 
 #[cfg(test)]
 mod tests;
 
-use crate::bridge::sample_cursor::{ChunkEnd, LiveEpoch};
+use crate::bridge::{
+    remote::frame_accumulator::lent_remote_accumulator,
+    sample_cursor::{ChunkEnd, LiveEpoch},
+};
+use pleochroma_dispatch::{ChunkPolicy, marginal_rate};
 use pleochroma_net::{client::Accumulator, messages::TransferMode};
 use std::{
-    collections::VecDeque,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
 /// Target wall-clock length of one live remote chunk at the worker's measured rate: the
-/// first rate-sized chunk of a settle, and every chunk of a lane without growth.
-pub const LIVE_CHUNK_TARGET_SECS: f64 = 1.5;
+/// first rate-sized chunk of a settle, and every chunk of a lane without growth. The target
+/// of [`ChunkPolicy::LIVE`], the one definition of the live view's chunk sizing.
+pub const LIVE_CHUNK_TARGET_SECS: f64 = ChunkPolicy::LIVE.target.as_secs_f64();
 /// The longest a growing chunk gets when the remote streams its progress while it renders
 /// (`TransferMode::LiveProgressive`): the picture updates at the stream cadence anyway, so a
 /// long chunk keeps the worker busy without making the view less live.
@@ -55,14 +60,6 @@ pub const LIVE_CHUNK_GROWN_SECS_STREAMED: f64 = 30.0;
 /// reach the picture only when it ends: long enough that the idle gap at each chunk boundary
 /// stops dominating, short enough that the picture still changes every few seconds.
 pub const LIVE_CHUNK_GROWN_SECS_WHEN_FINISHED: f64 = 8.0;
-/// The first chunk of an epoch, before any rate has been measured on this lane: small,
-/// so a slow worker cannot hold a big slice hostage before its rate is known.
-pub const LIVE_FIRST_CHUNK_SAMPLES: u32 = 8;
-/// Floor for a rate-sized chunk -- per-request overhead dominates below this.
-pub const LIVE_CHUNK_MIN_SAMPLES: u32 = 2;
-/// Ceiling for one chunk: the worker's per-request limit, which `Welcome` does not advertise.
-/// Its one definition is `pleochroma_dispatch`'s.
-pub use pleochroma_dispatch::DEFAULT_MAX_CHUNK_SAMPLES as LIVE_CHUNK_MAX_SAMPLES;
 /// Consecutive chunk failures after which the lane stops claiming for this epoch.
 pub const MAX_CONSECUTIVE_CHUNK_FAILURES: u32 = 2;
 
@@ -76,31 +73,8 @@ pub const fn grown_chunk_secs(mode: TransferMode) -> f64 {
     }
 }
 
-/// How many samples the next chunk should cover given the lane's current rate estimate
-/// (samples/second, `None` before the first measurement) and its chunk duration in seconds.
-#[must_use]
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "target is finite and within the MIN..=MAX u32 sample bounds checked before the cast"
-)]
-pub fn live_chunk_samples(rate_samples_per_sec: Option<f64>, target_secs: f64) -> u32 {
-    let Some(rate) = rate_samples_per_sec else {
-        return LIVE_FIRST_CHUNK_SAMPLES;
-    };
-    let target = rate * target_secs;
-    if !target.is_finite() || target < f64::from(LIVE_CHUNK_MIN_SAMPLES) {
-        return LIVE_CHUNK_MIN_SAMPLES;
-    }
-    if target > f64::from(LIVE_CHUNK_MAX_SAMPLES) {
-        return LIVE_CHUNK_MAX_SAMPLES;
-    }
-    target.round() as u32
-}
-
 /// One chunk to send: a `RenderRequest` covering `[first_sample, first_sample +
-/// samples)` whose replies must be applied into `accumulator` (already started for
-/// `request_id` with that expected range).
+/// samples)` whose replies must be applied into `accumulator`.
 pub struct ChunkRequest {
     /// The request id the chunk was claimed under.
     pub request_id: u32,
@@ -109,11 +83,23 @@ pub struct ChunkRequest {
     /// Number of samples.
     pub samples: u32,
     /// The chunk's own fresh accumulator, also registered as the epoch's in-flight
-    /// chunk so the display can fold in its streamed progress.
+    /// chunk so the display can fold in its streamed progress; not started: the connection
+    /// starts it when it sends the request.
     pub accumulator: Arc<Mutex<Accumulator>>,
 }
 
-/// What the caller should do after [`LiveLane::chunk_failed`].
+#[cfg(test)]
+impl ChunkRequest {
+    /// Starts the request on the accumulator, what the connection does.
+    pub fn start(&self) {
+        self.accumulator
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .begin_request_for_range(self.request_id, self.first_sample, self.samples);
+    }
+}
+
+/// What the caller should do after a failed chunk or an empty `DONE`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChunkVerdict {
     /// Keep going: request the next chunk.
@@ -121,6 +107,16 @@ pub enum ChunkVerdict {
     /// Too many consecutive failures -- stop remote work for this epoch (and show one
     /// status note).
     GaveUp,
+}
+
+/// What the `DONE` of the chunk in flight means for the epoch.
+#[must_use]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DoneOutcome {
+    /// The traced samples count, all of the range or a prefix of it ([`ChunkEnd::is_complete`]).
+    Merged(ChunkEnd),
+    /// No sample came: a failed attempt, already counted, with what to do next.
+    Empty(ChunkVerdict),
 }
 
 /// The lane's life cycle.
@@ -145,11 +141,19 @@ struct InFlight {
     first_progress: Option<(Instant, u32)>,
 }
 
+/// Why a lane ended without finishing its work, and whether that was already reported.
+#[derive(Default)]
+struct LaneEnd {
+    reason: Option<String>,
+    noted: bool,
+}
+
 /// See the module doc comment.
 pub struct LiveLane {
     epoch: Arc<LiveEpoch>,
-    /// `true` for `LiveComputeTarget::Both`: a failed chunk's remainder goes to the
-    /// local tracer. `false` for `RemoteOnly`: it goes to [`Self::own_retry`].
+    /// `true` for `LiveComputeTarget::Both`: a failed chunk's remainder is left to the
+    /// local tracer, so this lane claims fresh samples only. `false` for `RemoteOnly`: the
+    /// lane claims the retry pile of the cursor first and takes its own remainder again.
     local_lane: bool,
     /// "Final picture" live transfer: the remote sends finished
     /// display frames, never radiance, so the epoch is ONE request over the whole
@@ -163,11 +167,17 @@ pub struct LiveLane {
     /// The cap of [`Self::target_secs`]: [`LIVE_CHUNK_TARGET_SECS`] (no growth) unless set
     /// by [`Self::with_chunk_growth`].
     max_target_secs: f64,
+    coordinator: bool,
     consecutive_failures: u32,
     in_flight: Option<InFlight>,
-    own_retry: VecDeque<(u32, u32)>,
     state: LaneState,
+    /// The target a display-only lane claimed its request for; the last target set, for a
+    /// lane that sends full data. `None` before either.
     last_target: Option<u32>,
+    /// Why the lane ended for this epoch when that is not the normal end of the work (a frame
+    /// that cannot travel as one message), and whether [`Self::take_end_note`] already handed
+    /// the reason out.
+    end: LaneEnd,
 }
 
 impl LiveLane {
@@ -182,12 +192,35 @@ impl LiveLane {
             rate: None,
             target_secs: LIVE_CHUNK_TARGET_SECS,
             max_target_secs: LIVE_CHUNK_TARGET_SECS,
+            coordinator: false,
             consecutive_failures: 0,
             in_flight: None,
-            own_retry: VecDeque::new(),
             state: LaneState::Active,
             last_target: None,
+            end: LaneEnd {
+                reason: None,
+                noted: false,
+            },
         }
+    }
+
+    /// The reason the lane ended (`end_reason`), once: the first call after the lane ended gives
+    /// the sentence to show, every later call `None`, so the note appears once per epoch.
+    pub fn take_end_note(&mut self) -> Option<String> {
+        if self.end.noted {
+            return None;
+        }
+        let reason = self.end.reason.clone()?;
+        self.end.noted = true;
+        Some(reason)
+    }
+
+    /// The sentence that says why the lane ended without finishing its work, or `None`;
+    /// [`Self::take_end_note`] hands it to the orchestrator once.
+    #[cfg(test)]
+    #[must_use]
+    pub fn end_reason(&self) -> Option<&str> {
+        self.end.reason.as_deref()
     }
 
     /// Lets the chunk duration double after every completed rate-sized chunk, up to
@@ -200,8 +233,24 @@ impl LiveLane {
         self
     }
 
+    /// Coordinator full-data chunks use `FinalOnly` to verify the whole range in one frame.
+    /// Keep their growth consistent with when a complete image can be displayed.
+    pub const fn set_coordinator_transfer(&mut self, coordinator: bool) {
+        self.coordinator = coordinator;
+        self.target_secs = self.target_secs.min(self.growth_limit());
+    }
+
+    const fn growth_limit(&self) -> f64 {
+        if self.coordinator && !self.display_only {
+            self.max_target_secs
+                .min(LIVE_CHUNK_GROWN_SECS_WHEN_FINISHED)
+        } else {
+            self.max_target_secs
+        }
+    }
+
     /// A lane for a final-picture epoch: no local lane shares it,
-    /// its one chunk claims the whole budget (up to [`LIVE_CHUNK_MAX_SAMPLES`], the
+    /// its one chunk claims the whole budget (up to `ChunkPolicy::LIVE.max_samples`, the
     /// per-request limit -- anything beyond stays untraced, local being paused), and a
     /// finished chunk ends the lane without merging anything (the display frames are
     /// the image). A failed chunk is retried whole, like any `RemoteOnly` chunk.
@@ -226,15 +275,21 @@ impl LiveLane {
 
     /// Updates a full-data budget without losing contributions. Returns `true`
     /// when final-picture transfer needs a fresh whole-image request instead:
-    /// separate RGBA requests cannot be averaged into a converged image.
+    /// separate RGBA requests cannot be averaged into a converged image. A final-picture
+    /// lane that has not claimed its request yet just takes the new target.
     pub fn set_target_samples(&mut self, target: u32) -> bool {
+        if self.display_only {
+            // The request on the wire covers one whole image; its target never changes.
+            if let Some(claimed) = self.last_target {
+                return claimed != target;
+            }
+            self.epoch.set_target_samples(target);
+            return false;
+        }
         let changed = self
             .last_target
             .replace(target)
             .is_some_and(|old| old != target);
-        if changed && self.display_only {
-            return true;
-        }
         self.epoch.set_target_samples(target);
         if changed && self.state == LaneState::Exhausted {
             self.state = LaneState::Active;
@@ -262,46 +317,63 @@ impl LiveLane {
         self.state != LaneState::Active && self.in_flight.is_none()
     }
 
-    /// Claims the next chunk under `request_id`: this lane's own retry queue first
-    /// (`RemoteOnly` only), then the epoch's shared pool, sized by
-    /// [`live_chunk_samples`]. Registers a fresh accumulator (with the expected range)
-    /// as the epoch's in-flight chunk. `None` when the lane is not idle or nothing is
-    /// left to claim (the lane then becomes exhausted).
+    /// How many samples the next chunk covers, by [`ChunkPolicy::LIVE`]: the whole
+    /// per-request ceiling for a display-only lane, the calibration size before any rate
+    /// was measured, else the measured rate over the current chunk duration.
+    fn chunk_want(&self) -> u32 {
+        let policy = ChunkPolicy::LIVE;
+        if self.display_only {
+            return policy.max_samples;
+        }
+        let target = Duration::try_from_secs_f64(self.target_secs).unwrap_or(policy.target);
+        let policy = policy.with_target(target);
+        self.rate.map_or_else(
+            || policy.first_chunk_samples(),
+            |rate| policy.samples_for_rate(rate),
+        )
+    }
+
+    /// Claims the next chunk under `request_id`, sized by [`ChunkPolicy::LIVE`]. A
+    /// `RemoteOnly` lane claims through the cursor's retry pile first (the tail of its own
+    /// failed chunk, in the bounded size), then fresh samples; a lane that shares the epoch
+    /// with the local tracer claims fresh samples only, since the retry pile is the tracer's.
+    /// Registers a fresh accumulator as the epoch's in-flight chunk. `None` when the lane is not idle or nothing is left to claim (the lane then
+    /// becomes exhausted).
     pub fn next_chunk(&mut self, request_id: u32, now: Instant) -> Option<ChunkRequest> {
         if !self.is_idle() {
             return None;
         }
-        let target = self.epoch.target_samples();
-        self.last_target = Some(target);
-        let want = if self.display_only {
-            LIVE_CHUNK_MAX_SAMPLES
+        self.last_target = Some(self.epoch.target_samples());
+        let want = self.chunk_want();
+        let claimed = if self.local_lane {
+            self.epoch.claim_remote(want)
         } else {
-            live_chunk_samples(self.rate, self.target_secs)
+            self.epoch.claim_local(want)
         };
-        let retry = self
-            .own_retry
-            .iter()
-            .position(|&(start, count)| start < target && count > 0);
-        let claimed = retry
-            .and_then(|index| {
-                let (start, count) = self.own_retry.remove(index)?;
-                let taken = count.min(want).min(target - start);
-                if taken < count {
-                    self.own_retry.insert(index, (start + taken, count - taken));
-                }
-                Some((start, taken))
-            })
-            .or_else(|| self.epoch.claim_remote(want));
-        let Some((first_sample, samples)) = claimed else {
+        let Some(range) = claimed else {
             self.state = LaneState::Exhausted;
             return None;
         };
+        let (first_sample, samples) = (range.first_sample(), range.samples());
         let (width, height) = self.epoch.dimensions();
-        let mut accumulator = Accumulator::new(width, height);
-        accumulator.begin_request_for_range(request_id, first_sample, samples);
+        // The previous chunk's decoder and buffer are lent on.
+        let lent = self.epoch.take_lent().unwrap_or_default();
+        let accumulator = match lent_remote_accumulator(width, height, lent) {
+            Ok(accumulator) => accumulator,
+            Err(message) => {
+                // A frame too large to travel as one message cannot be rendered remotely, at
+                // any chunk size: the lane ends for this epoch and the claimed samples go back
+                // to the cursor's retry pile, so a local tracer still renders every one of them.
+                self.epoch.return_to_local(range);
+                self.state = LaneState::Exhausted;
+                let reason = format!("{message}. It renders on this computer.");
+                tracing::warn!("{reason}");
+                self.end.reason = Some(reason);
+                return None;
+            }
+        };
         let accumulator = Arc::new(Mutex::new(accumulator));
-        self.epoch
-            .begin_chunk(first_sample, samples, Arc::clone(&accumulator));
+        self.epoch.begin_chunk(range, Arc::clone(&accumulator));
         self.in_flight = Some(InFlight {
             request_id,
             dispatched_at: now,
@@ -331,9 +403,11 @@ impl LiveLane {
     /// into the epoch, refreshes the rate estimate and resets the failure streak. A
     /// complete rate-sized chunk also grows the next one (see [`Self::with_chunk_growth`]).
     /// A short `Done` (fewer samples than assigned) still hands its remainder back like
-    /// a failure would, without counting as one. `None` if `request_id` is not the
-    /// chunk in flight.
-    pub fn chunk_done(&mut self, request_id: u32, now: Instant) -> Option<ChunkEnd> {
+    /// a failure would, without counting as one. A `Done` without any sample is
+    /// [`DoneOutcome::Empty`]: it counts as a failed attempt. `None` if `request_id` is
+    /// not the chunk in flight.
+    #[must_use]
+    pub fn chunk_done(&mut self, request_id: u32, now: Instant) -> Option<DoneOutcome> {
         let flight = self.take_in_flight(request_id)?;
         let end = self.epoch.finish_chunk()?;
         if self.display_only {
@@ -341,10 +415,17 @@ impl LiveLane {
             // complete as far as this lane is concerned, and it never claims again.
             self.consecutive_failures = 0;
             self.state = LaneState::Exhausted;
-            return Some(ChunkEnd {
-                done: end.count,
+            return Some(DoneOutcome::Merged(ChunkEnd {
+                done: end.range.samples(),
                 ..end
-            });
+            }));
+        }
+        // A DONE that merged no sample proved nothing: the range goes
+        // back to be claimed again and the attempt draws on the same bounded failure budget as
+        // a failed chunk, so a worker answering empty DONEs can never be retried forever.
+        if end.traced_nothing() {
+            self.hand_back(end);
+            return Some(DoneOutcome::Empty(self.count_failure()));
         }
         // The calibration chunk (sized before any rate was known) does not grow the next.
         let sized_by_rate = self.rate.is_some();
@@ -356,15 +437,15 @@ impl LiveLane {
                 .map_or(measured, |prev| prev.mul_add(0.5, measured * 0.5));
             self.rate = Some(blended);
         }
-        if end.done == end.count {
+        if end.is_complete() {
             self.consecutive_failures = 0;
             if sized_by_rate {
-                self.target_secs = (self.target_secs * 2.0).min(self.max_target_secs);
+                self.target_secs = (self.target_secs * 2.0).min(self.growth_limit());
             }
         } else {
             self.hand_back(end);
         }
-        Some(end)
+        Some(DoneOutcome::Merged(end))
     }
 
     /// The in-flight chunk `request_id` was cut off by a live-remote suspension (live
@@ -384,9 +465,7 @@ impl LiveLane {
     pub fn chunk_paused(&mut self, request_id: u32) -> Option<ChunkEnd> {
         self.take_in_flight(request_id)?;
         let end = self.epoch.finish_chunk()?;
-        if end.done < end.count {
-            self.hand_back(end);
-        }
+        self.hand_back(end);
         Some(end)
     }
 
@@ -399,12 +478,44 @@ impl LiveLane {
         if let Some(end) = self.epoch.finish_chunk() {
             self.hand_back(end);
         }
+        Some(self.count_failure())
+    }
+
+    /// The chunk in flight was refused, not lost: nothing more is asked in this epoch.
+    /// Keeps the valid prefix and hands the remainder back like [`Self::chunk_failed`], but
+    /// counts no failure. `false` when `request_id` is not the chunk in flight.
+    pub fn refuse(&mut self, request_id: u32) -> bool {
+        if self.take_in_flight(request_id).is_none() {
+            return false;
+        }
+        if let Some(end) = self.epoch.finish_chunk() {
+            self.hand_back(end);
+        }
+        self.state = LaneState::GaveUp;
+        true
+    }
+
+    /// Counts one failed attempt against the epoch's budget and decides whether to go on.
+    const fn count_failure(&mut self) -> ChunkVerdict {
         self.consecutive_failures += 1;
         if self.consecutive_failures >= MAX_CONSECUTIVE_CHUNK_FAILURES {
             self.state = LaneState::GaveUp;
-            return Some(ChunkVerdict::GaveUp);
+            return ChunkVerdict::GaveUp;
         }
-        Some(ChunkVerdict::Continue)
+        ChunkVerdict::Continue
+    }
+
+    /// The connection ended with the chunk in flight: its range is claimed again, without the
+    /// samples that had arrived. `None` when nothing was in flight, or when the end is on its
+    /// way.
+    pub fn lose_chunk(&mut self) -> Option<ChunkVerdict> {
+        if !self.epoch.has_chunk_streaming() {
+            return None;
+        }
+        self.in_flight.take()?;
+        let range = self.epoch.abandon_chunk()?;
+        self.epoch.return_to_local(range);
+        Some(self.count_failure())
     }
 
     /// Stops the lane for good WITHOUT merging the in-flight chunk (a drag, a scene
@@ -413,7 +524,6 @@ impl LiveLane {
     pub fn abandon(&mut self) -> Option<u32> {
         self.state = LaneState::Abandoned;
         self.epoch.abandon_chunk();
-        self.own_retry.clear();
         self.in_flight.take().map(|f| f.request_id)
     }
 
@@ -427,30 +537,28 @@ impl LiveLane {
         }
     }
 
-    /// Returns a chunk's untraced tail to whoever can still trace it.
-    fn hand_back(&mut self, end: ChunkEnd) {
-        let (start, count) = end.remainder();
-        if count == 0 {
-            return;
-        }
-        if self.local_lane {
-            self.epoch.return_to_local(start, count);
-        } else {
-            self.own_retry.push_back((start, count));
-        }
+    /// Returns a chunk's untraced tail to the cursor's retry pile (nothing for a chunk that
+    /// finished completely): the local tracer drains it when one shares the epoch, else
+    /// this lane claims it again ([`Self::next_chunk`]).
+    fn hand_back(&self, end: ChunkEnd) {
+        self.epoch.return_to_local(end.remainder());
     }
 }
 
-/// The chunk's steady-state throughput: from its first real progress report to `now`
-/// when there is one with a usable span, else over the whole dispatch (which includes
+/// The chunk's steady-state throughput: [`marginal_rate`] from its first real progress report
+/// to `now` when there is one with a usable span, else over the whole dispatch (which includes
 /// connection latency and so errs slow -- the next chunk corrects it).
+///
+/// The whole-dispatch fallback is deliberately not [`marginal_rate`]: it has no
+/// `MIN_RATE_SPAN` floor, so a fast worker whose calibration chunk ends within that span still
+/// gets a rate and the next chunk is sized from it, instead of staying at the calibration size.
+/// Only a chunk that traced nothing or took no time at all gives no rate.
 fn measured_rate(flight: &InFlight, done: u32, now: Instant) -> Option<f64> {
-    const MIN_SPAN: Duration = Duration::from_millis(50);
-    if let Some((t0, s0)) = flight.first_progress {
-        let span = now.saturating_duration_since(t0);
-        if done > s0 && span >= MIN_SPAN {
-            return Some(f64::from(done - s0) / span.as_secs_f64());
-        }
+    let steady = flight.first_progress.and_then(|(t0, s0)| {
+        marginal_rate(done.saturating_sub(s0), now.saturating_duration_since(t0))
+    });
+    if steady.is_some() {
+        return steady;
     }
     let span = now.saturating_duration_since(flight.dispatched_at);
     if done == 0 || span.is_zero() {
@@ -477,6 +585,7 @@ mod chunk_paused_tests {
         let epoch = Arc::new(LiveEpoch::new(1, 1, 100));
         let mut lane = LiveLane::new(Arc::clone(&epoch), true);
         let chunk = lane.next_chunk(1, t(0)).unwrap();
+        chunk.start();
         apply_frame(
             &chunk.accumulator,
             1,
@@ -485,7 +594,9 @@ mod chunk_paused_tests {
             2.0,
         );
         let end = lane.chunk_paused(1).expect("in flight");
-        assert_eq!(end.remainder(), (chunk.first_sample + chunk.samples, 0));
+        let remainder = end.remainder();
+        assert!(remainder.is_empty(), "nothing is left untraced");
+        assert_eq!(remainder.first_sample(), chunk.first_sample + chunk.samples);
         assert_eq!(epoch.remote_done(), chunk.samples);
     }
 
@@ -499,6 +610,7 @@ mod chunk_paused_tests {
         let mut lane = LiveLane::new(Arc::clone(&epoch), true);
         let chunk = lane.next_chunk(1, t(0)).unwrap();
         assert!(chunk.samples > 1, "need room for a partial trace");
+        chunk.start();
         apply_frame(&chunk.accumulator, 1, chunk.first_sample, 1, 3.0);
 
         let end = lane.chunk_paused(1).expect("in flight");

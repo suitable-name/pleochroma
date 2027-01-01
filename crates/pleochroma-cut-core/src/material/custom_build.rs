@@ -86,6 +86,31 @@ pub fn custom_base(
     )
 }
 
+/// Drops every third (beta) band set of a `material` that is not a biaxial host carrying its
+/// beta-alpha offset, the color zones included; the other two sets stay.
+///
+/// The tracers read a beta set only on such a host and `GemMaterial::validate` refuses it
+/// elsewhere. A stored material can name a biaxial character without a usable offset, or hold
+/// a recipe with three directions on a uniaxial one.
+pub fn drop_beta_without_host(material: &mut GemMaterial) {
+    if material.biaxial_delta_beta_alpha.is_some() {
+        return;
+    }
+    let mut dropped = material.absorption.beta_ray.take().is_some();
+    if let Some(zoning) = material.zoning.as_mut() {
+        dropped |= zoning.base.tensor.beta_ray.take().is_some();
+        for zone in &mut zoning.zones {
+            dropped |= zone.absorption.tensor.beta_ray.take().is_some();
+        }
+    }
+    if dropped {
+        tracing::warn!(
+            name = material.name.as_str(),
+            "a custom material's third (beta) band set has no biaxial host; it is dropped"
+        );
+    }
+}
+
 /// `material` colored by the first choice that applies: an active physics recipe, then per-ray
 /// rows that fit the material's optical character, then the seven-band rows, else the color
 /// the material already has.
@@ -128,7 +153,8 @@ impl CustomBuild {
     /// holds the magnitude of its birefringence (`gamma - alpha`), whatever sign was stored; the
     /// color; the default orientation baked into the axes; then the per-axis curves and
     /// inclusion families (`with_custom_physics`) and the structure (`with_custom_structure`),
-    /// which read the axes and the biaxial delta set before them.
+    /// which read the axes and the biaxial delta set before them. Last, a beta band set without
+    /// a biaxial host is dropped ([`drop_beta_without_host`]).
     #[must_use]
     pub fn build(self) -> GemMaterial {
         let mut material = self.base;
@@ -153,6 +179,8 @@ impl CustomBuild {
             self.families.as_deref(),
             self.orientation,
         );
-        with_custom_structure(material, self.structure.as_ref())
+        let mut material = with_custom_structure(material, self.structure.as_ref());
+        drop_beta_without_host(&mut material);
+        material
     }
 }

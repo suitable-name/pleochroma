@@ -8,7 +8,7 @@ import { TipBox, FieldCaption } from "../tip_box.slint";
 import { CandidateRow } from "parts.slint";
 
 // 4b. Optimize mode: the three settings (Advanced mode only), the Search
-// button, its progress, what it found and the options to pick from.
+// button, its progress, what it found and the candidates to pick from.
 // Picking one fills the table, the verdict and the comparison below;
 // Apply commits that one.
 export component OptimizeSection inherits VerticalLayout {
@@ -42,7 +42,7 @@ export component OptimizeSection inherits VerticalLayout {
             spacing: 4px;
             FieldCaption {
                 text: "Range";
-                hint: "How far each crown and pavilion angle may move from its Shift angle, either side. A wider range finds more but takes longer to be worth it, and the options stay valid either way.";
+                hint: "How far each crown and pavilion angle may move from its Shift angle, either side. A wider range finds more but takes longer to be worth it, and the candidates stay valid either way.";
             }
             // The two combos share the column and may shrink (min-width) instead of pushing the
             // row, and with it the whole dialog body, wider than the visible column.
@@ -83,7 +83,7 @@ export component OptimizeSection inherits VerticalLayout {
 
     if GuideModel.shows_advanced(): ToggleRow {
         text: "Keep the Design's Look";
-        hint: "Searches only stones in which every facet row keeps its share of the crown, pavilion or girdle within a fifth and the rows keep their order, and scores every option with a penalty for drifting from the table size and the crown-to-pavilion ratio of the design as it is. When the Shift result itself changes the look and the search finds no stone that keeps it, the search starts again from the largest part of the Shift change that keeps the look. When no valid option keeps the look even then, it runs without the first limit and marks the options.";
+        hint: "Searches only stones in which every facet row keeps its share of the crown, pavilion or girdle within a fifth and the rows keep their order, and scores every candidate with a penalty for drifting from the table size and the crown-to-pavilion ratio of the design as it is. When the Shift result itself changes the look and the search finds no stone that keeps it, the search starts again from the largest part of the Shift change that keeps the look. When no valid candidate keeps the look even then, it runs without the first limit and marks the candidates.";
         checked: RetargetModel.keep_look;
         enabled: !RetargetModel.is_busy;
         label_color: Theme.text-secondary;
@@ -103,14 +103,15 @@ export component OptimizeSection inherits VerticalLayout {
     action-button-search-done := ActionButton {
         height: 32px;
         text: RetargetModel.search_done ? "Search Again" : "Search for Better Angles";
-        hint: "Search for better crown and pavilion angles, starting from the Shift result. It runs in the background and can be cancelled. Every option it offers is checked the same way Shift is, so none of them loses the girdle.";
+        hint: "Search for better crown and pavilion angles, starting from the Shift result. It runs in the background and can be cancelled. Every candidate is checked the same way Shift is.";
         fill: Theme.accent-cyan;
         hover_fill: Theme.accent-cyan-hover;
         ink: Theme.text-on-accent;
         edge: Theme.accent-cyan;
         font_size: 12px;
         weight: 700;
-        enabled: !RetargetModel.is_busy && RetargetModel.validity_state != 1;
+        enabled: !RetargetModel.is_busy && RetargetModel.validity_state != 1 && !RetargetModel.crown_text_blocks;
+        reason: RetargetModel.crown_text_blocks ? "Correct the crown fraction first." : "";
         clicked => { RetargetModel.search(); }
     }
 
@@ -160,17 +161,18 @@ export component OptimizeSection inherits VerticalLayout {
     if RetargetModel.candidates.length > 0: VerticalLayout {
         spacing: 4px;
 
-        Text { text: "Options (Click One to See It)"; font-size: 10px; font-weight: 700; color: Theme.text-muted; }
+        Text { text: "Results (Click One to See It)"; font-size: 10px; font-weight: 700; color: Theme.text-muted; }
 
         // The list is one Tab stop; Up and Down pick the previous or next
-        // option like a click does, Space picks the first one.
+        // candidate like a click does, Space picks the first one.
         cand_focus := FocusScope {
             height: cand_list.preferred-height;
             enabled: !RetargetModel.is_busy;
             accessible-role: AccessibleRole.list;
-            accessible-label: "Retarget Options";
-            accessible-description: "Up and Down pick the previous or next option. The picked option fills the table and the comparison.";
+            accessible-label: "Retarget Results";
+            accessible-description: "Up and Down pick the previous or next candidate. The picked candidate fills the table and the comparison.";
             key-pressed(event) => {
+                if !self.enabled { return reject; }
                 if event.text == Key.DownArrow {
                     if RetargetModel.selected_candidate < RetargetModel.candidates.length - 1 {
                         RetargetModel.select_candidate(RetargetModel.selected_candidate + 1);

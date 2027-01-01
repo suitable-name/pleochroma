@@ -1,17 +1,53 @@
 //! Material resolution for the render loop: by-name lookup and the render-time
 //! overrides layered on top of it.
 //!
-//! By-name resolution ([`resolve_material`]/[`resolve_material_with_override`]) and
-//! the override stack ([`MaterialOverrides`]) live in `pleochroma::render_setup::materials`,
-//! which re-exports them here. The browser app resolves through the same code. See that
-//! module's doc comment. [`apply_material_overrides`] is a thin adapter that adds the
-//! `StoneWidthCache` lookup, so the live loop can reuse one cache across frames.
+//! Name resolution and render overrides are shared with the browser.
+//! [`apply_material_overrides`] adds the live loop's stone width cache.
 
+use super::RenderContext;
 use crate::bridge::frame_cache::stone_width::StoneWidthCache;
-pub use pleochroma::render_setup::{
-    MaterialOverrides, resolve_material, resolve_material_with_override,
-};
+pub use pleochroma::render_setup::MaterialOverrides;
 use pleochroma::{geometry::plane::GpuFacetPlane, optics::materials::GemMaterial, render_setup};
+
+use pleochroma::render_setup::find_material;
+use pleochroma_cut_core::Design;
+use pleochroma_editor::material_lookup::{MaterialProblem, StoneMaterial, design_stone_material};
+use std::sync::{Arc, Mutex, PoisonError};
+
+impl RenderContext {
+    /// Borrows the material before applying a view color or preview pattern.
+    #[must_use]
+    pub fn base_material(&self) -> Option<&GemMaterial> {
+        self.material_override
+            .as_ref()
+            .or_else(|| find_material(&self.custom_materials, &self.material_name))
+    }
+
+    /// Shares the custom catalog using a plain lock. The edit guard may cancel work
+    /// when it is dropped and is unnecessary for a read.
+    #[must_use]
+    pub fn custom_catalog(ctx: &Mutex<Self>) -> Arc<Vec<GemMaterial>> {
+        Arc::clone(&ctx.lock().unwrap_or_else(PoisonError::into_inner).custom_materials)
+    }
+
+    /// Resolves the design against the window's catalog after releasing the context lock.
+    ///
+    /// # Errors
+    ///
+    /// Returns the reason the design's material could not be resolved.
+    pub fn design_material(ctx: &Mutex<Self>, design: &Design) -> Result<StoneMaterial, MaterialProblem> {
+        design_stone_material(design, &Self::custom_catalog(ctx))
+    }
+}
+
+/// Why a material name that resolves to nothing has no picture.
+pub(super) fn unknown_material_sentence(name: &str) -> String {
+    if name.trim().is_empty() {
+        MaterialProblem::MissingTarget.sentence()
+    } else {
+        MaterialProblem::NotInCatalog(name.to_owned()).sentence()
+    }
+}
 
 /// Applies every [`MaterialOverrides`] field on top of a resolved base material. See
 /// `pleochroma::render_setup::apply_material_overrides` for what each field does.
@@ -33,6 +69,16 @@ pub fn apply_material_overrides(
     };
     let overrides = reconciled_second_axis(&material, overrides);
     render_setup::apply_material_overrides(material, &overrides, model_width)
+}
+
+/// `material` with the overrides that change the path of the light. For a pass that reads no
+/// absorption: the girdle width only scales absorption, so none is measured and the material
+/// keeps a scale that does not follow the design.
+#[must_use]
+pub fn apply_optics_overrides(material: GemMaterial, overrides: &MaterialOverrides) -> GemMaterial {
+    let mut overrides = reconciled_second_axis(&material, overrides);
+    overrides.stone_width_mm = 0.0;
+    render_setup::apply_material_overrides(material, &overrides, None)
 }
 
 /// `overrides` with the Second Axis made consistent with the Crystal Axis it travels with.
@@ -63,52 +109,57 @@ fn reconciled_second_axis(
     }
 }
 
-/// Everything needed to name the material for a frame: the two tables to look a
-/// name up in, the name itself, and the editor's already-resolved override that
-/// beats both when it is set.
-pub struct MaterialSources<'a> {
-    /// Built-in gem materials.
-    pub materials: &'a [GemMaterial],
-    /// User-defined gem materials.
-    pub custom_materials: &'a [GemMaterial],
-    /// Explicit material that takes precedence over `material_name`.
-    pub material_override: Option<&'a GemMaterial>,
-    /// Name of the selected material.
-    pub material_name: &'a str,
-}
-
-/// Resolves the current gem material and applies the user's material overrides.
-///
-/// [`resolve_material_with_override`] prefers the explicit material over its name.
-///
-/// Bounce count is not resolved here; callers use `RenderContext::max_bounces` directly.
-///
-/// # Panics (in practice, never)
-///
-/// Falls back to `GemMaterial::diamond()` if neither the override nor the name
-/// resolves. The render worker calls this only while `SuspensionFlags::material_unresolved`
-/// is `false`, which guarantees that `material_override` is set or `material_name` names
-/// a real material, so the fallback is unreachable.
-pub(in crate::bridge::render_thread) fn resolve_frame_material(
-    sources: &MaterialSources<'_>,
-    overrides: &MaterialOverrides,
-    active_planes: &[GpuFacetPlane],
-    width_cache: &mut StoneWidthCache,
-) -> GemMaterial {
-    let current_mat = resolve_material_with_override(
-        sources.materials,
-        sources.custom_materials,
-        sources.material_override,
-        sources.material_name,
-    )
-    .unwrap_or_else(GemMaterial::diamond);
-    apply_material_overrides(current_mat, overrides, active_planes, width_cache)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use pleochroma::geometry::cuts::StandardGemCuts;
+    use pleochroma_cut_core::PreformSpec;
+    use std::{sync::atomic::Ordering, thread};
+
+    #[test]
+    fn reading_the_catalog_shares_the_list_and_cancels_nothing() {
+        let context = RenderContext {
+            custom_materials: Arc::new(vec![GemMaterial::new_custom(
+                "My Garnet", 1.74, 0.02, 0.0, [0.0; 3],
+            )]),
+            ..RenderContext::default()
+        };
+        let cancel = Arc::clone(&context.frame_cancel);
+        let catalog = Arc::clone(&context.custom_materials);
+        let ctx = Arc::new(Mutex::new(context));
+        assert!(Arc::ptr_eq(&RenderContext::custom_catalog(&ctx), &catalog));
+        assert!(Arc::ptr_eq(&RenderContext::custom_catalog(&ctx), &catalog));
+        assert!(!cancel.load(Ordering::Relaxed));
+        assert!(Arc::ptr_eq(&ctx.lock().expect("context").frame_cancel, &cancel));
+
+        let poison = Arc::clone(&ctx);
+        assert!(thread::spawn(move || {
+            let _guard = poison.lock().expect("context before poisoning");
+            panic!("poison the context for the read");
+        })
+        .join()
+        .is_err());
+        assert!(Arc::ptr_eq(&RenderContext::custom_catalog(&ctx), &catalog));
+        assert!(!cancel.load(Ordering::Relaxed));
+
+        let preform = PreformSpec::cylinder(96, 1.5, 1.0, 1.5);
+        let mut design = Design::fresh(preform, 96, 8, 1.54);
+        for name in ["my garnet", "Sapphire"] {
+            design.material.name = Some(name.to_owned());
+            assert!(RenderContext::design_material(&ctx, &design).is_ok());
+        }
+        design.material.name = Some("Nowhere".to_owned());
+        assert!(matches!(
+            RenderContext::design_material(&ctx, &design),
+            Err(MaterialProblem::NotInCatalog(name)) if name == "Nowhere"
+        ));
+        design.material.name = Some("Tourmaline".to_owned());
+        design.material.refractive_index_override = Some(1.01);
+        assert!(matches!(
+            RenderContext::design_material(&ctx, &design),
+            Err(MaterialProblem::IndexDoesNotFit { .. })
+        ));
+    }
 
     /// The material the live loop traces is the one the metrics score for the same stone
     /// size (`render_setup::material_for_stone`), for a built-in (`ModelUnit`) and a band
@@ -116,16 +167,9 @@ mod tests {
     #[test]
     fn the_live_material_equals_the_scoring_material_for_a_sized_stone() {
         let planes = StandardGemCuts::standard_round_brilliant();
-        let builtins = GemMaterial::all_materials();
         let banded = GemMaterial::sapphire().with_body_color_bands(&[[550.0, 60.0, 0.3]], 1.0);
         for (name, override_material) in [("Emerald", None), ("Sapphire", Some(&banded))] {
             for stone_width_mm in [0.0_f32, 10.87] {
-                let sources = MaterialSources {
-                    materials: &builtins,
-                    custom_materials: &[],
-                    material_override: override_material,
-                    material_name: name,
-                };
                 let overrides = MaterialOverrides {
                     inclusion_sigma_s: 0.0,
                     c_axis_override: None,
@@ -133,14 +177,16 @@ mod tests {
                     edge_rounding_radius: 0.0,
                     stone_width_mm,
                 };
-                let live = resolve_frame_material(
-                    &sources,
+                let bare = override_material
+                    .or_else(|| find_material(&[], name))
+                    .cloned()
+                    .expect("resolves");
+                let live = apply_material_overrides(
+                    bare.clone(),
                     &overrides,
                     &planes,
                     &mut StoneWidthCache::new(),
                 );
-                let bare = resolve_material_with_override(&builtins, &[], override_material, name)
-                    .expect("resolves");
                 assert_eq!(
                     live,
                     render_setup::material_for_stone(bare, stone_width_mm, &planes),
@@ -158,6 +204,83 @@ mod tests {
             edge_rounding_radius: 0.0,
             stone_width_mm: 0.0,
         }
+    }
+
+    #[test]
+    fn a_design_without_a_width_is_scaled_as_the_reference_stone() {
+        let planes = StandardGemCuts::standard_round_brilliant();
+        let open = &planes[..3];
+        assert!(StoneWidthCache::new().ensure(open).is_none(), "test premise");
+
+        let sized = MaterialOverrides {
+            stone_width_mm: 9.0,
+            ..overrides_with(None, None)
+        };
+        let live = |material: GemMaterial| {
+            apply_material_overrides(material, &sized, open, &mut StoneWidthCache::new())
+                .absorption_path_scale
+        };
+
+        let emerald = GemMaterial::by_name("Emerald").expect("built-in");
+        let reference = render_setup::apply_material_overrides(
+            emerald.clone(),
+            &sized,
+            Some(render_setup::REFERENCE_MODEL_WIDTH),
+        );
+        let scale = live(emerald.clone());
+        assert_eq!(scale, reference.absorption_path_scale);
+        assert_ne!(scale, emerald.absorption_path_scale);
+
+        let sapphire = GemMaterial::sapphire()
+            .with_body_color_bands(&[[550.0, 60.0, 0.3]], 1.0)
+            .with_absorption_path_scale(0.7);
+        assert_eq!(live(sapphire), 0.7);
+    }
+
+    #[test]
+    fn the_optics_material_does_not_follow_the_stone_width() {
+        let banded = GemMaterial::sapphire().with_body_color_bands(&[[550.0, 60.0, 0.3]], 1.0);
+        let at = |mm: f32| {
+            apply_optics_overrides(
+                banded.clone(),
+                &MaterialOverrides {
+                    stone_width_mm: mm,
+                    ..overrides_with(None, None)
+                },
+            )
+        };
+        let plain = render_setup::apply_material_overrides(
+            banded.clone(),
+            &overrides_with(None, None),
+            None,
+        );
+        let live = apply_material_overrides(
+            banded.clone(),
+            &MaterialOverrides {
+                stone_width_mm: 10.87,
+                ..overrides_with(None, None)
+            },
+            &StandardGemCuts::standard_round_brilliant(),
+            &mut StoneWidthCache::new(),
+        );
+        assert_eq!(at(0.0), at(10.87));
+        assert_eq!(at(0.0), plain);
+        assert_ne!(live, plain, "the live material does follow the width");
+
+        let mut baked = GemMaterial::by_name("Tanzanite").expect("built-in");
+        baked.alpha_axis = Some(pleochroma::optics::birefringence::alpha_axis_from_turn(
+            glam::Vec3::Y,
+            60.0,
+        ));
+        let completed =
+            apply_optics_overrides(baked, &overrides_with(Some(glam::Vec3::X), None));
+        assert_eq!(
+            completed.alpha_axis,
+            Some(pleochroma::optics::birefringence::alpha_axis_from_turn(
+                glam::Vec3::X,
+                0.0
+            ))
+        );
     }
 
     /// A Crystal Axis without a Second Axis drops the biaxial material's own Second Axis and

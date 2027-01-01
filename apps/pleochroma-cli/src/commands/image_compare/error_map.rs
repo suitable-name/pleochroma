@@ -47,11 +47,6 @@ pub(super) fn to_rgba(error_map: &[f32]) -> Vec<u8> {
 }
 
 /// Rounds 0..=255 float channels to bytes.
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "each channel is clamped to 0..=255 before it is rounded to a byte"
-)]
 fn channels(rgb: [f32; 3]) -> [u8; 3] {
-    rgb.map(|value| value.clamp(0.0, 255.0).round() as u8)
+    rgb.map(|value| pleochroma::cast::f32_to_u8(value.clamp(0.0, 255.0).round()))
 }

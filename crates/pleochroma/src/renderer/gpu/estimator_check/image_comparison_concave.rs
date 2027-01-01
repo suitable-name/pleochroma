@@ -11,36 +11,79 @@
 use crate::{
     geometry::tool::{StoneGeometry, pack_planes_and_tools},
     optics::{
-        fluorescence::Fluorescence,
         materials::GemMaterial,
         raytracer::{
-            BACKDROP_GREY, LightingPreset, build_plane_soa, environment::environment_white_balance,
-            illuminant_temperature_k, pixel_rotations, sample_draws,
+            BACKDROP_GREY, LightingPreset, TraceRay, TraceRequest, build_plane_soa,
+            environment::environment_white_balance, pixel_rotations, sample_draws,
             trace_spectral_ray_with_finish_soa_geom,
         },
     },
     renderer::{
-        buffers::{GpuGemMaterial, GpuTransportParams, encode_facet_finishes, transport_env_mode},
-        gpu::{frame::classify_material, tool_check::image_check_tools},
+        buffers::{GpuGemMaterial, GpuTransportParams, encode_facet_finishes},
+        gpu::{
+            frame::{FrameParamInputs, classify_material, frame_params},
+            self_check_error::SelfCheck,
+            tool_check::image_check_tools,
+        },
     },
 };
 
 use super::{
-    MaterialForDispatch, SceneBuffersForDispatch, camera_params_for, cpu_samples,
-    dispatch_transport_for_class,
+    MaterialForDispatch, SceneBuffersForDispatch, TransportPipelines, camera_params_for,
+    cpu_samples, dispatch_transport_for_class,
     image_comparison::{ImageComparisonResult, compute_image_comparison_result},
     round_brilliant_planes, test_camera,
 };
+
+/// The studio rig of the concave comparison: the preset with the grey backdrop.
+pub(super) const fn concave_environment(
+    preset: LightingPreset,
+    exposure: f32,
+    light_yaw: f32,
+    light_pitch: f32,
+) -> crate::optics::raytracer::EnvironmentSource<'static> {
+    preset
+        .studio(exposure, light_yaw, light_pitch)
+        .with_backdrop(BACKDROP_GREY)
+}
+
+/// The parameters of the concave comparison's GPU dispatch: the production frame builder's, with
+/// `tool_count` tool records and the debug buffers off.
+pub(super) fn concave_comparison_params(
+    environment: crate::optics::raytracer::EnvironmentSource<'_>,
+    tool_count: u32,
+    pixels: u32,
+    max_bounces: u32,
+    sample_offset: u32,
+) -> GpuTransportParams {
+    frame_params(
+        &FrameParamInputs {
+            tool_count,
+            ..FrameParamInputs::for_check(
+                environment,
+                environment_white_balance(environment),
+                max_bounces,
+                sample_offset,
+            )
+        },
+        0,
+        pixels as usize,
+    )
+}
 
 /// Runs the concave-stone image comparison against the CPU reference.
 ///
 /// # Panics
 ///
 /// Panics if `"Diamond"` is ever removed from `GemMaterial::all_materials()`.
-#[must_use]
+///
+/// # Errors
+///
+/// The failure of a GPU dispatch or readback, naming the check.
 pub fn run_image_comparison_concave(
     ctx: &crate::renderer::gpu::GpuContext,
-) -> ImageComparisonResult {
+) -> SelfCheck<ImageComparisonResult> {
+    let mut pipelines = TransportPipelines::new(ctx);
     let material = GemMaterial::by_name("Diamond")
         .expect("\"Diamond\" is a built-in material in GemMaterial::all_materials()");
     let preset = LightingPreset::Daylight;
@@ -54,11 +97,7 @@ pub fn run_image_comparison_concave(
     let gpu_finishes = encode_facet_finishes(&[], packed.len());
     let max_bounces = 10u32;
     let (exposure, light_yaw, light_pitch) = (1.0f32, 0.4f32, 0.35f32);
-    let temp_k = illuminant_temperature_k(preset);
-    let environment = preset
-        .studio(exposure, light_yaw, light_pitch)
-        .with_backdrop(BACKDROP_GREY);
-    let wb = environment_white_balance(environment);
+    let environment = concave_environment(preset, exposure, light_yaw, light_pitch);
 
     let cpu_samples_per_pixel = 500u32;
     let gpu_samples_per_pixel = 500u32;
@@ -68,6 +107,7 @@ pub fn run_image_comparison_concave(
         planes: &planes,
         tools: &tools,
     };
+    let prepared_tools = crate::geometry::tool::PreparedTools::new(&tools);
     let cpu_flat = cpu_samples(width, height, cpu_samples_per_pixel, 0, |pixel, sample| {
         let rot = pixel_rotations(pixel);
         let draws = sample_draws(pixel, sample, &rot);
@@ -80,44 +120,36 @@ pub fn run_image_comparison_concave(
             draws.jitter_y,
         );
         trace_spectral_ray_with_finish_soa_geom(
-            ray,
-            geom,
-            &soa,
-            &[],
+            TraceRequest::new(
+                TraceRay {
+                    initial_ray: ray,
+                    max_bounces,
+                    environment,
+                    rng_seed: draws.seed,
+                    hero_rand: draws.hero_rand,
+                },
+                geom,
+                &soa,
+                &prepared_tools,
+                &[],
+            ),
             &material,
-            Fluorescence::none(),
-            max_bounces,
-            environment,
-            draws.seed,
-            draws.hero_rand,
             None,
         )
     });
 
     let camera_params = camera_params_for(&camera, width, height, gpu_samples_per_pixel);
-    let params = GpuTransportParams::new(
+    // Tier 3 reads `out_xyz` only.
+    let params = concave_comparison_params(
+        environment,
+        u32::try_from(tools.len()).expect("a few tools"),
         width * height,
         max_bounces,
         cpu_samples_per_pixel,
-        transport_env_mode::STUDIO_RIG,
-        0.0,
-        temp_k,
-        preset.params().spot_mult,
-        exposure,
-        light_yaw,
-        light_pitch,
-        wb.to_array(),
-    )
-    .with_studio_use_d65(preset.uses_d65())
-    .with_studio_model(preset.model().gpu_id())
-    .with_tent(preset.params().tent)
-    .with_backdrop(BACKDROP_GREY)
-    .with_tool_count(u32::try_from(tools.len()).expect("a few tools"))
-    // Tier 3 reads `out_xyz` only, as a production frame does.
-    .with_debug_buffers_disabled();
+    );
     let total_gpu = (width * height * gpu_samples_per_pixel) as usize;
     let gpu_dispatch = dispatch_transport_for_class(
-        ctx,
+        &mut pipelines,
         &camera_params,
         &params,
         MaterialForDispatch {
@@ -132,14 +164,14 @@ pub fn run_image_comparison_concave(
             tray_mirror: None,
         },
         total_gpu,
-    );
+    )?;
 
-    compute_image_comparison_result(
+    Ok(compute_image_comparison_result(
         width,
         height,
         cpu_samples_per_pixel,
         gpu_samples_per_pixel,
         &cpu_flat,
         &gpu_dispatch.xyz,
-    )
+    ))
 }

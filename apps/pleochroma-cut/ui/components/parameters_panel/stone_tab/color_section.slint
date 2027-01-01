@@ -1,0 +1,197 @@
+// The body color of the design on the Stone tab: the tiles, the color editor and the notes.
+
+import { Theme } from "../../../theme.slint";
+import { EditorModel } from "../../../models/editor.slint";
+import { GuideModel } from "../../../models/guide.slint";
+import { BodyColorEditorModel, ColorEditorHost } from "../../../models/body_color_editor.slint";
+import { PhysicscolorModel } from "../../../models/physics_color.slint";
+import { TipButton } from "../../compact_controls.slint";
+import { LchEditor } from "../../material_editor/lch_editor.slint";
+import { StoneColorTile } from "../../kit/stone.slint";
+
+export component StoneColorSection inherits VerticalLayout {
+    in property <bool> unlocked;
+    // The body color override does not apply to a physics or zoned material.
+    in property <bool> color_enabled;
+    // Material Default, which also clears an override a physics material carries.
+    in property <bool> default_color_enabled;
+    // The inline color editor under the swatch tiles ("Custom").
+    property <bool> color_picker_open: BodyColorEditorModel.open_host == ColorEditorHost.stone-tab;
+    property <int> tile_count: EditorModel.body_color_options.length;
+    property <string> lock_reason: root.unlocked ? "" : GuideModel.locked_hint;
+    property <string> zone_note: "This material's color comes from its zones. Use Color Pattern below to change this stone's zones.";
+    property <string> physics_note: EditorModel.physics_override_conflict
+        ? (PhysicscolorModel.ui_enabled
+            ? (root.unlocked
+                ? "A color override is set and replaces this material's physical color. Choose \"Default\" in the color tiles to restore it."
+                : "A color override is set and replaces this material's physical color. " + GuideModel.locked_hint)
+            : (root.unlocked
+                ? "A color override is set and replaces this material's own color. Choose \"Default\" in the color tiles to restore it."
+                : "A color override is set and replaces this material's own color. " + GuideModel.locked_hint))
+        : (PhysicscolorModel.ui_enabled
+            ? "This material has a physical color. A color override would replace it, so it is unavailable."
+            : "This material defines its own color.");
+    property <string> color_reason: !root.unlocked
+        ? GuideModel.locked_hint
+        : (EditorModel.design_material_is_zoned ? root.zone_note : (EditorModel.design_material_is_physics ? root.physics_note : ""));
+
+    spacing: 8px;
+
+    // The body color of the design: the material's own color, its variants, a few generic
+    // colors and Custom, as tiles five to a row. Picking one is a design edit (one undo
+    // step); Custom opens the color editor under the tiles.
+    Rectangle {
+        height: tiles.preferred-height;
+        accessible-role: AccessibleRole.list;
+        accessible-label: "Body Color";
+        accessible-description: "The color this design is shown in: the material's own color, one of its color variants or a generic color. The last entry, Custom, opens an editor for tone, saturation and hue.";
+        tiles := VerticalLayout {
+            spacing: 8px;
+            for r in Math.ceil(root.tile_count / 5): HorizontalLayout {
+                spacing: 7px;
+                for k in 5: VerticalLayout {
+                    horizontal-stretch: 1;
+                    preferred-width: 0px;
+                    min-width: 0px;
+                    if r * 5 + k < root.tile_count: StoneColorTile {
+                        swatch: EditorModel.body_color_swatches[r * 5 + k];
+                        swatch2: EditorModel.body_color_swatches_across[r * 5 + k];
+                        split: r * 5 + k < EditorModel.body_color_swatches_across.length;
+                        text: EditorModel.body_color_options[r * 5 + k] == "Material Default"
+                            ? "Default"
+                            : (r * 5 + k == root.tile_count - 1 ? "Custom" : EditorModel.body_color_options[r * 5 + k]);
+                        label: EditorModel.body_color_options[r * 5 + k];
+                        hint: EditorModel.body_color_tips[r * 5 + k];
+                        reason: root.color_reason;
+                        custom: r * 5 + k == root.tile_count - 1;
+                        on: root.color_picker_open ? r * 5 + k == root.tile_count - 1 : EditorModel.body_color_index == r * 5 + k;
+                        enabled: r * 5 + k == 0 ? root.default_color_enabled : root.color_enabled;
+                        picked => {
+                            if r * 5 + k == root.tile_count - 1 {
+                                BodyColorEditorModel.open_requested(ColorEditorHost.stone-tab);
+                            } else {
+                                BodyColorEditorModel.close_requested(ColorEditorHost.stone-tab);
+                                EditorModel.body_color_picked(r * 5 + k);
+                            }
+                        }
+                    }
+                    if r * 5 + k >= root.tile_count: Rectangle { }
+                }
+            }
+        }
+    }
+
+    // The chosen entry's name and what it looks like (for a stone with two or three
+    // colors, the color of each direction).
+    // The tip wraps under the name: a pleochroic stone's "Along the Axis: ... / Across the
+    // Axis: ..." line is too long for one line of the dock.
+    if !root.color_picker_open && EditorModel.body_color_options.length > 0: VerticalLayout {
+        spacing: 2px;
+        Text {
+            text: EditorModel.body_color_options[EditorModel.body_color_index] == "Material Default"
+                ? "Default"
+                : EditorModel.body_color_options[EditorModel.body_color_index];
+            font-size: 12px;
+            font-weight: 600;
+            color: Theme.text-primary;
+            vertical-alignment: center;
+        }
+        Text {
+            text: EditorModel.body_color_tips[EditorModel.body_color_index];
+            font-size: 11px;
+            color: Theme.text-muted;
+            wrap: word-wrap;
+            accessible-role: AccessibleRole.text;
+        }
+    }
+
+    // The design holds a snapshot of a saved variant that was edited since.
+    if EditorModel.body_color_variant_stale && !root.color_picker_open: HorizontalLayout {
+        spacing: 6px;
+        Text {
+            text: "Variant Changed";
+            font-size: 10px;
+            color: Theme.accent-amber;
+            vertical-alignment: center;
+            accessible-role: AccessibleRole.text;
+        }
+        TipButton {
+            enabled: root.unlocked;
+            reason: root.lock_reason;
+            text: "Update";
+            hint: "The saved variant this design uses was changed after it was picked. Copy its current color into this design. It is one step you can undo.";
+            clicked => { EditorModel.update_body_color_variant(); }
+        }
+        Rectangle { horizontal-stretch: 1; }
+    }
+    if EditorModel.body_color_index == EditorModel.body_color_options.length - 1 && !root.color_picker_open: TipButton {
+        enabled: root.color_enabled;
+        reason: root.color_reason;
+        text: "Choose Color...";
+        hint: "Open the color editor to choose the tone,\nsaturation and hue of this design's color (of each\ndirection, for a stone that shows several colors).";
+        clicked => { BodyColorEditorModel.open_requested(ColorEditorHost.stone-tab); }
+    }
+    if root.color_picker_open: VerticalLayout {
+        spacing: 4px;
+        Text {
+            text: BodyColorEditorModel.axis_labels.length > 1
+                ? "Tone, saturation and hue of each direction of the stone's color. It depends on the size of the stone. The closest color the material model can reach is used. It changes this design and you can undo it."
+                : "Tone, saturation and hue of the color. It depends on the size of the stone. The closest color the material model can reach is used. It changes this design and you can undo it.";
+            font-size: 10px;
+            color: Theme.text-muted;
+            wrap: word-wrap;
+            accessible-role: AccessibleRole.text;
+        }
+        LchEditor {
+            host: ColorEditorHost.stone-tab;
+            enabled: root.color_enabled;
+        }
+    }
+    // The legacy-color note: an old design keeps the single color it was saved with on a
+    // material whose own color depends on the direction. It renders as saved; Convert
+    // opens the color editor with that color on every direction.
+    if EditorModel.body_color_legacy_note && !root.color_picker_open: VerticalLayout {
+        spacing: 3px;
+        Text {
+            text: "Legacy Color: No Pleochroism. This design keeps the single color it was saved with, so the stone shows the same color in every direction.";
+            font-size: 10px;
+            color: Theme.accent-amber;
+            wrap: word-wrap;
+            accessible-role: AccessibleRole.text;
+        }
+        HorizontalLayout {
+            spacing: 6px;
+            TipButton {
+                enabled: root.color_enabled;
+                reason: root.color_reason;
+                text: "Convert...";
+                hint: "Open the color editor with this color on every direction of the stone.\nSet a different color for each direction to bring back the\nstone's color shading by direction (pleochroism). Nothing changes\nuntil you apply it, and you can undo it.";
+                clicked => { BodyColorEditorModel.open_requested(ColorEditorHost.stone-tab); }
+            }
+            TipButton {
+                enabled: root.color_enabled;
+                reason: root.color_reason;
+                text: "Nearest Variant";
+                hint: "Replace this color with the variant of the material whose color is closest to it\n(the material's own color counts too). The stone then shows its color\nshading by direction. It is one step you can undo.";
+                clicked => { EditorModel.convert_to_nearest_variant(); }
+            }
+            Rectangle { horizontal-stretch: 1; }
+        }
+    }
+    // The zoned-material note: its color is its zones, so the override is unavailable.
+    if EditorModel.design_material_is_zoned: Text {
+        text: root.zone_note;
+        font-size: 10px;
+        color: Theme.text-muted;
+        wrap: word-wrap;
+        accessible-role: AccessibleRole.text;
+    }
+    // The physics-color indicator: this material brings its own color.
+    if EditorModel.design_material_is_physics: Text {
+        text: root.physics_note;
+        font-size: 10px;
+        color: EditorModel.physics_override_conflict ? Theme.accent-amber : Theme.text-muted;
+        wrap: word-wrap;
+        accessible-role: AccessibleRole.text;
+    }
+}

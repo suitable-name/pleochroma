@@ -87,7 +87,7 @@ Replaced: the GIA sample 1110 Cr3+ cross sections alone at 800 ppma*cm (owner de
 | Baseline / reflection treatment | Baseline 0.030 removed |
 | Fit domain | 380-780 nm, bounded least-squares energy-Gaussian fit, log residual |
 | Deliberate strength adjustments | The 320 nm charge-transfer edge band is a stand-in with its centre on the bound; a weak 590 nm tail band is added to set T(600) = 0.86 (without it L* 80, C* 78) |
-| Not known | The finished-stone color; the Fe-richer GRR 72 from the same mine would give L* 51, h 62 (not fitted). Computed swatch (7 mm, D65): L* 77, C* 72, h 66 |
+| Not known | The finished-stone color; the Fe-richer GRR 72 from the same mine would give L* 51, h 62 (not fitted). Computed swatch (7 mm, D65): L* 74.8, C* 76.9, h 64.7 |
 | Where the bands live | `garnets_pyrope_through_spessartine.rs`, function `spessartine_absorption` |
 
 ## Tsavorite
@@ -98,12 +98,12 @@ Replaced: the GIA sample 1110 Cr3+ cross sections alone at 800 ppma*cm (owner de
 | Source | Caltech Mineral Spectroscopy Server; CSV `caltech_tsavorite_grr229_0p758mm.csv` |
 | Orientation / rays | Isotropic (cubic) |
 | Temperature | Room (not stated in the comment) |
-| Thickness as used | Recorded at 0.758 mm; used over the 8.8 mm face-up path at 0.5 times the sample's vanadium (about 0.9 wt% V2O3) |
+| Thickness as used | Recorded at 0.758 mm; used over the face-up path of one model unit at 0.175 times the sample's vanadium (the stored peaks are 0.25 times it, then `.scaled(0.7)`) |
 | Ordinate convention | Not stated |
 | Baseline / reflection treatment | Baseline 0.042 removed |
 | Fit domain | 380-780 nm, bounded least-squares energy-Gaussian fit, log residual |
-| Deliberate strength adjustments | 0.5 times the sample's vanadium; the comment gives the scaling rule (multiply every peak by s/0.5 for another V content; 0.35 times gives L* 65, 0.18 times, about 0.32 wt% V2O3, gives L* 78) |
-| Not known | The finished-stone color. Computed swatch (7 mm, D65): L* 56, C* 86, h 147 |
+| Deliberate strength adjustments | 0.175 times the sample's vanadium (0.25 times in the stored peaks, then `.scaled(0.7)` to match the median hue and the lighter dealer photos); the swatch of the earlier 0.5 times entry was L* 56, C* 86, h 147; the factor was chosen before the tensor took the 9.905 / 8.8 path factor, and the saturation of the present entry has not been measured against the photos |
+| Not known | The finished-stone color. Computed swatch (7 mm, D65): L* 77.7, C* 65.6, h 137.5 |
 | Where the bands live | `garnets_grossular_and_andradite.rs`, the Grossular Garnet (Tsavorite) entry's `AbsorptionTensor::isotropic` (inline bands; no named constant) |
 
 ## Demantoid
@@ -116,12 +116,12 @@ Strength and mix changed 2026-11-16: the entry now sits between this record's sl
 | Source | Caltech Mineral Spectroscopy Server; CSV `caltech_demantoid_gia2952_2p5mm.csv`; the near-infrared band is compared with Stubna et al. 2019 (861 nm) |
 | Orientation / rays | Isotropic (cubic) |
 | Temperature | Room (not stated in the comment) |
-| Thickness as used | Recorded at 2.5 mm; used at the slab's own composition over the 8.8 mm face-up path |
+| Thickness as used | Recorded at 2.5 mm (the slab fit alone, 2026-10-19, used at the slab's own composition over the 8.8 mm face-up path); the current entry is the mix of the next row, per model unit |
 | Ordinate convention | Not stated |
 | Baseline / reflection treatment | Scattering baseline 0.816 removed |
 | Fit domain | 380-780 nm, bounded least-squares energy-Gaussian fit, log residual |
-| Deliberate strength adjustments | None applied. The comment notes that 0.75 times all peaks would give L* 50, and that the heated Ural demantoid GRR 2667 is 2.6 times more absorbing per cm (near-black at 7 mm; not used) |
-| Not known | The finished-stone color. Computed swatch (7 mm, D65): L* 41, C* 92, h 140 |
+| Deliberate strength adjustments | The current entry is the midpoint mix of 2026-11-16: 0.19 times the slab plus 0.15 times the Topazolite variant (Fe3+ andradite GRR 48), plus one tuned, not measured, energy Gaussian at 613 nm (FWHM 4880 cm^-1, peak 0.473 per model unit; no spectrum behind it), solved together for L*, a*, b*. The slab alone (2026-10-19) had no adjustment applied; the comment notes that 0.75 times all its peaks would give L* 50, and that the heated Ural demantoid GRR 2667 is 2.6 times more absorbing per cm (near-black at 7 mm; not used) |
+| Not known | The finished-stone color. Computed swatch (7 mm, D65): L* 63.0, C* 73.8, h 130.2 (the slab alone, before the 2026-11-16 midpoint with the dealer-photo mix, was L* 41, C* 92, h 140) |
 | Where the bands live | `garnets_grossular_and_andradite.rs`, the Andradite Garnet (Demantoid) entry's `AbsorptionTensor::isotropic` (inline bands; no named constant) |
 
 ## Tanzanite
@@ -157,7 +157,7 @@ The Rust file of this entry (`peridot_through_benitoite.rs`) links here with a `
 | Baseline / reflection treatment | Not stated |
 | Fit domain | 380-780 nm, bounded least-squares fits, log residual (fitted 2026-10-19) |
 | Deliberate strength adjustments | The 345 / 341 / 376 nm bands stand in for the ultraviolet edge; the 840 / 1000 nm bands stand in for the Fe2+ near-infrared pair (fitted amplitudes sat on the fit bound; only their 650-780 nm tails matter) |
-| Not known | The finished-stone color. Computed swatch (7 mm, D65): L* 76, C* 63, h 111 |
+| Not known | The finished-stone color. Computed swatch (7 mm, D65): L* 82.3, C* 51.4, h 112.6 |
 | Where the bands live | `peridot_through_benitoite.rs`, function `peridot_absorption` |
 
 ## Tanzanite indices
@@ -390,7 +390,7 @@ Restored 2026-11-16: the dealer-photo strengths of 2026-11-03 (3.5 x the crystal
 | Ordinate convention | Decadic absorbance per cm; alpha = 2.3026 (A - baseline) / 10 per mm |
 | Baseline / reflection treatment | Constant A 0.19 / 0.08 / 0.13 per cm removed (the 800-1100 nm minima: 0.19, 0.08, 0.13; R2's 0.019 / 0.008 / 0.013 A per mm) |
 | Fit domain | 380-900 nm, free-centre energy Gaussians, weights 1 over 380-780 nm: alpha five bands (UV edge 308 nm, 430 nm, the 497 nm Fe2+-Ti4+ band FWHM 4718 cm^-1, 620 and 700 nm; rms 0.017 per mm); beta three (UV edge on its 300 nm bound, 380 nm, a faint broad one; rms 0.011); gamma three (rms 0.006) |
-| Deliberate strength adjustments | 0.10 times the light zone (alpha 2.3 per mm at 486 nm would be opaque over 9.9 mm; R2's "0.2-0.3" is too dark for a swatch). The measured colors DISAGREE with the old swatch and the old one is the wrong one: alpha L* 63 C* 39 h 41 (brownish red), beta L* 98 C* 7 h 108, gamma L* 99 C* 3 h 111 (pale yellow), unpolarised L* 89 C* 9 h 60 against the old L* 82 C* 22 h 356 (a pink, the mean of a red-brown, a yellow-green and a violet ray; dE2000 17.3). The (alpha + beta) / 2 view is L* 84 C* 14 h 53. The three-ray mean has no green: the greenish, olive and brown stones owe their color to Fe3+, Mn3+ (viridine) and V3+ / Cr3+ |
+| Deliberate strength adjustments | 0.10 times the light zone (alpha 2.3 per mm at 486 nm would be opaque over 9.9 mm; R2's "0.2-0.3" is too dark for a swatch). The measured colors DISAGREE with the old swatch and the old one is the wrong one: alpha L* 63 C* 39 h 41 (brownish red), beta L* 98 C* 7 h 108, gamma L* 99 C* 3 h 111 (pale yellow), unpolarised L* 89 C* 9 h 60 against the old L* 82 C* 22 h 356 (a pink, the mean of a red-brown, a yellow-green and a violet ray; dE2000 17.3). The (alpha + beta) / 2 view is L* 84 C* 14 h 53. The three-ray mean has no green: the greenish, olive and brown stones owe their color to Fe3+, Mn3+ (viridine) and V3+ / Cr3+. These figures are the crystal's alone; the entry is 0.65 x this crystal plus 0.35 x the Greener variant since the dealer-photo round below, and its unpolarised mean (7 mm, D65) is L* 85.7 C* 22.6 h 101.6 |
 | Not known | One crystal; the UV edge centres (below the data window); the dark zone's band top; other chromophores |
 | Where the bands live | `andalusite_through_glass.rs`, the Andalusite entry's `AbsorptionTensor::biaxial` (inline bands; no named constant) |
 
@@ -550,6 +550,8 @@ Owner, passing on a review: "The render seems to err toward saturated", and "I w
 | Spinel | 0.83 (L* 43, h 27, brownish); - | 2.13 (L* 32) | x 0.45 | 1.40, h 12, L* 48 (1.68); swatch L* 61 C* 50 h 7 |
 | Rutile (owner: "way less yellow in the photos"; the measure is the whole stone, as lab rutile has few body-colored pixels between its fire) | lab-rutile dealer 0.08-0.21 (median 0.14, C* 3-10); Commons synthetic round 0.14 | 0.53 (C* 33, a lemon yellow) | x 0.08 (the tuned 350 nm band, peak 8.0 -> 0.64) | about 0.14 (x 0.1: 0.17, x 0.05: 0.10), L* 86 unchanged |
 | Citrine | 0.79; 0.95-1.13 | 0.57 (a pale lemon) | x 2 | 0.80, h 83 (1.01); swatch L* 85 C* 77 h 87 (superseded 2026-11-16: reverted to x 1) |
+
+The Tsavorite, Peridot and Spessartine tensors were later multiplied by 9.905 / 8.8, the face-up path of one model unit over the fitted path. The s_uv and swatch figures of this table are those of the round; each material's present swatch stands in its own record above.
 
 **Overall** (all twenty dealer-photo materials, rendered again): the median render / photo saturation went from 1.28 to 1.13 and the spread between materials (log sd) from 0.33 to 0.20; the unchanged entries render identically.
 

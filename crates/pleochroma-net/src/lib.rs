@@ -6,7 +6,8 @@
 //!
 //! Types, codec, and framing, plus a few small pieces that touch the machine:
 //! [`enroll::claim`] and `enroll::claim_any` open outbound `TcpStream`s to a worker's
-//! enrollment listener (`claim_any` one per address, each on its own thread); the key writer
+//! enrollment listener (`claim_any` one per address, each on its own thread where the system
+//! gives one); the key writer
 //! behind [`tls::write_private_key_pem`] starts `whoami` and `icacls` on Windows; and, with
 //! the `pairing` feature, `discovery` runs an mDNS responder and browser and `netinfo`
 //! binds a UDP socket to find the default route. The crate runs no server and accepts no
@@ -59,6 +60,8 @@
 //! - [`messages`]: `HELLO`/`WELCOME` and the tagged `ClientMessage`/`StreamEvent`
 //!   families, with `postcard` encode/decode.
 //! - [`framing`]: length-prefixed message framing over any `Read`/`Write`.
+//! - [`deadline`]: a transport whose reads and writes share one absolute deadline.
+//! - [`socket_watch`]: the watcher thread that wakes the owner of a socket when data arrived.
 //! - [`handshake`]: build-compatibility check refusing to pair a viewer and worker
 //!   running different `pleochroma` physics.
 //! - [`tls`]: mutual-TLS config (private CA, TLS 1.3 only) plus the client-certificate
@@ -82,8 +85,11 @@
 /// The coordinator's status, events, settings patch and permissions, shared by its window
 /// and remote administration.
 pub mod admin;
+/// All-or-nothing file writes (temporary file, sync, rename, directory sync).
+pub mod atomic_write;
 /// Viewer-side protocol driver.
 pub mod client;
+pub mod deadline;
 /// Coordinator discovery on the LAN over mDNS (`pairing` feature).
 #[cfg(feature = "pairing")]
 pub mod discovery;
@@ -111,6 +117,9 @@ pub mod radiance;
 /// Scene types a worker needs to trace a frame (`render` feature only).
 #[cfg(feature = "render")]
 pub mod scene;
+pub mod socket_watch;
+#[cfg(test)]
+mod test_dir;
 /// Mutual-TLS config and the client-certificate fingerprint allowlist.
 pub mod tls;
 pub mod token;

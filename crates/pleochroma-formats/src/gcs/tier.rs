@@ -5,8 +5,15 @@
 const FLAT_EPS: f64 = 1e-9;
 
 /// Above this, a normal's `nz` makes a facet a crown facet; anything else (the
-/// pavilion and the vertical girdle) uses the pavilion index winding.
-const CROWN_EPS: f64 = 1e-9;
+/// pavilion and the vertical girdle) uses the pavilion index winding. It lies above the
+/// rounding of `cos 90°` (6e-17) and far below the `nz` of any tilt an angle is written
+/// with.
+const CROWN_EPS: f64 = 1e-12;
+
+/// The one crown decision of both directions, angle to normal and normal to angle.
+fn is_crown(nz: f64) -> bool {
+    nz > CROWN_EPS
+}
 
 /// A tooth position within this distance of 0 or of the tooth count reads as the
 /// tooth count itself.
@@ -31,8 +38,8 @@ pub struct GcsVertex {
 ///
 /// Matches the stored `index_angle` on every non-flat facet of the corpus. The manual
 /// only states that "pav vs crown has opposite index ordering" (Gem Cut Studio User's
-/// Manual v1.1.0, p.59). The corpus has no chiral design, so crown and pavilion
-/// winding are never tested where they interact.
+/// Manual v1.1.0, p.59). Every file of the corpus is mirrored about index 0; for
+/// other designs the rule rests on the manual.
 #[must_use]
 pub fn side_rule_index_angle(normal: [f64; 3]) -> Option<f64> {
     let [nx, ny, nz] = normal;
@@ -40,7 +47,7 @@ pub fn side_rule_index_angle(normal: [f64; 3]) -> Option<f64> {
         return None;
     }
     let phi = ny.atan2(nx).to_degrees();
-    let raw = if nz > CROWN_EPS {
+    let raw = if is_crown(nz) {
         90.0 + phi
     } else {
         270.0 - phi
@@ -51,17 +58,17 @@ pub fn side_rule_index_angle(normal: [f64; 3]) -> Option<f64> {
 /// The unit outward normal of a facet at polar `angle_deg` and `index_angle_deg`.
 ///
 /// The inverse of [`side_rule_index_angle`] (polar angle 0 table, 90 girdle, 180
-/// culet). The azimuth is `index_angle - 90°` on the crown
-/// (`angle_deg < 90`) and `270° - index_angle` otherwise.
+/// culet). The azimuth is `index_angle - 90°` on the crown and `270° - index_angle`
+/// otherwise, decided by the normal's `nz` exactly as [`side_rule_index_angle`] decides it.
 #[must_use]
 pub fn normal_from_index_angle(angle_deg: f64, index_angle_deg: f64) -> [f64; 3] {
-    let phi = if angle_deg < 90.0 {
+    let theta = angle_deg.to_radians();
+    let phi = if is_crown(theta.cos()) {
         index_angle_deg - 90.0
     } else {
         270.0 - index_angle_deg
     }
     .to_radians();
-    let theta = angle_deg.to_radians();
     [
         theta.sin() * phi.cos(),
         theta.sin() * phi.sin(),
@@ -164,11 +171,13 @@ impl GcsTier {
     ///
     /// Written as `-(180.0 - angle_deg)` so that a 180-degree culet signs its zero
     /// NEGATIVE (`-0.0`): `.asc` tells a crown table (`0.0`) from a pavilion culet
-    /// (`-0.0`) by the sign bit alone (see [`crate::asc::AscTier::angle_deg`]).
+    /// (`-0.0`) by the sign bit alone (see [`crate::asc::AscTier::angle_deg`]). A polar
+    /// `-0.0` is the table all the same, so the crown side returns a positive zero.
     #[must_use]
     pub fn to_signed_asc_angle(&self) -> f64 {
         if self.angle_deg < 90.0 {
-            self.angle_deg
+            // `-0.0 + 0.0` is `+0.0`; every other value is unchanged.
+            self.angle_deg + 0.0
         } else {
             -(180.0 - self.angle_deg)
         }

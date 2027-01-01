@@ -5,6 +5,9 @@ import { ManipulateModel } from "manipulate_model.slint";
 // (index) with the handle's letter beside it. The hovered/dragged handle (`active`)
 // is drawn larger and brighter. Purely presentational -- no TouchArea, so every
 // pointer event still reaches `SolidView`'s touch area underneath.
+//
+// Everything scales with `ManipulateModel.handle-scale` (1.0 normally, 1.6 with the
+// "Larger Handles" preference); the Rust hit test multiplies its radius by the same factor.
 component HandleMarker inherits Rectangle {
     in property <length> tip-x;
     in property <length> tip-y;
@@ -14,7 +17,7 @@ component HandleMarker inherits Rectangle {
     in property <int> shape: 0;
     in property <bool> active: false;
 
-    property <length> marker-size: root.active ? 18px : 14px;
+    property <length> marker-size: (root.active ? 18px : 14px) * ManipulateModel.handle-scale;
     property <color> fill: root.active ? root.marker-color.brighter(0.5) : root.marker-color;
 
     // Centred on the tip.
@@ -23,8 +26,8 @@ component HandleMarker inherits Rectangle {
     width: root.marker-size;
     height: root.marker-size;
     background: root.shape == 2 ? transparent : root.fill;
-    border-radius: root.shape == 0 ? root.marker-size / 2 : 2px;
-    border-width: root.shape == 2 ? 0px : 1.5px;
+    border-radius: root.shape == 0 ? root.marker-size / 2 : 2px * ManipulateModel.handle-scale;
+    border-width: root.shape == 2 ? 0px : 1.5px * ManipulateModel.handle-scale;
     border-color: Theme.bg-darkest;
 
     // The diamond: a closed four-point path through the middle of each side of the
@@ -41,7 +44,7 @@ component HandleMarker inherits Rectangle {
         viewbox-height: self.height / 1px;
         fill: root.fill;
         stroke: Theme.bg-darkest;
-        stroke-width: 1.5px;
+        stroke-width: 1.5px * ManipulateModel.handle-scale;
         MoveTo {
             x: root.width / 2px;
             y: 0;
@@ -61,13 +64,32 @@ component HandleMarker inherits Rectangle {
         Close { }
     }
 
-    Text {
-        text: root.letter;
-        x: root.width + 3px;
-        y: -10px;
-        font-size: 11px;
-        font-weight: 700;
-        color: root.fill;
+    // The letter grows at half the marker's rate. It sits on a dark backplate, since bare text
+    // is hard to read on the light facet colors. Each shape keeps its own corner, so the
+    // letters of nearby markers do not overlap: circle (A) up and right, square (D) down and
+    // right, diamond (I) up and left. The index marker is drawn last, on top.
+    property <float> letter-grow: 1.0 + (ManipulateModel.handle-scale - 1.0) * 0.5;
+    property <length> plate-w: 17px * root.letter-grow;
+    property <length> plate-h: 18px * root.letter-grow;
+    Rectangle {
+        x: root.shape == 2 ? -root.plate-w - 2px : root.width + 2px;
+        y: root.shape == 1 ? root.height - 2px : -root.plate-h + 2px;
+        width: root.plate-w;
+        height: root.plate-h;
+        background: Theme.bg-darkest.transparentize(0.12);
+        border-radius: 4px;
+        border-width: 1px;
+        border-color: root.fill;
+        Text {
+            text: root.letter;
+            width: parent.width;
+            height: parent.height;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            font-size: 13px * root.letter-grow;
+            font-weight: 800;
+            color: root.fill.brighter(0.3);
+        }
     }
 }
 
@@ -82,7 +104,7 @@ export component SliceLineOverlay inherits Rectangle {
     width: 100%;
     height: 100%;
 
-    property <color> line-color: #4ade80;
+    property <color> line-color: Theme.success;
     property <float> x0: ManipulateModel.line-x0 / 1px;
     property <float> y0: ManipulateModel.line-y0 / 1px;
     property <float> x1: ManipulateModel.line-x1 / 1px;
@@ -185,12 +207,12 @@ export component ManipulateOverlay inherits Rectangle {
     height: 100%;
 
     property <color> angle-color: Theme.accent-cyan;
-    property <color> depth-color: #3b82f6;
+    property <color> depth-color: Theme.primary;
     property <color> index-color: Theme.accent-amber;
 
     // One stroke per handle. The viewbox equals the element's size so path
     // coordinates are plain logical pixels.
-    Path {
+    if ManipulateModel.angle-visible: Path {
         x: 0px;
         y: 0px;
         width: parent.width;
@@ -200,7 +222,7 @@ export component ManipulateOverlay inherits Rectangle {
         viewbox-width: self.width / 1px;
         viewbox-height: self.height / 1px;
         stroke: root.angle-color;
-        stroke-width: 2px;
+        stroke-width: 2px * ManipulateModel.handle-scale;
         MoveTo {
             x: ManipulateModel.anchor-x / 1px;
             y: ManipulateModel.anchor-y / 1px;
@@ -210,7 +232,7 @@ export component ManipulateOverlay inherits Rectangle {
             y: ManipulateModel.angle-tip-y / 1px;
         }
     }
-    Path {
+    if ManipulateModel.depth-visible: Path {
         x: 0px;
         y: 0px;
         width: parent.width;
@@ -220,7 +242,7 @@ export component ManipulateOverlay inherits Rectangle {
         viewbox-width: self.width / 1px;
         viewbox-height: self.height / 1px;
         stroke: root.depth-color;
-        stroke-width: 2px;
+        stroke-width: 2px * ManipulateModel.handle-scale;
         MoveTo {
             x: ManipulateModel.anchor-x / 1px;
             y: ManipulateModel.anchor-y / 1px;
@@ -240,7 +262,7 @@ export component ManipulateOverlay inherits Rectangle {
         viewbox-width: self.width / 1px;
         viewbox-height: self.height / 1px;
         stroke: root.index-color;
-        stroke-width: 2px;
+        stroke-width: 2px * ManipulateModel.handle-scale;
         MoveTo {
             x: ManipulateModel.anchor-x / 1px;
             y: ManipulateModel.anchor-y / 1px;
@@ -253,17 +275,17 @@ export component ManipulateOverlay inherits Rectangle {
 
     // The anchor: the facet centroid the handles grow from.
     Rectangle {
-        x: ManipulateModel.anchor-x - 3px;
-        y: ManipulateModel.anchor-y - 3px;
-        width: 6px;
-        height: 6px;
-        border-radius: 3px;
+        x: ManipulateModel.anchor-x - 3px * ManipulateModel.handle-scale;
+        y: ManipulateModel.anchor-y - 3px * ManipulateModel.handle-scale;
+        width: 6px * ManipulateModel.handle-scale;
+        height: 6px * ManipulateModel.handle-scale;
+        border-radius: 3px * ManipulateModel.handle-scale;
         background: Theme.text-primary;
         border-width: 1px;
         border-color: Theme.bg-darkest;
     }
 
-    HandleMarker {
+    if ManipulateModel.angle-visible: HandleMarker {
         tip-x: ManipulateModel.angle-tip-x;
         tip-y: ManipulateModel.angle-tip-y;
         marker-color: root.angle-color;
@@ -271,7 +293,7 @@ export component ManipulateOverlay inherits Rectangle {
         shape: 0;
         active: ManipulateModel.hovered-handle == 0;
     }
-    HandleMarker {
+    if ManipulateModel.depth-visible: HandleMarker {
         tip-x: ManipulateModel.depth-tip-x;
         tip-y: ManipulateModel.depth-tip-y;
         marker-color: root.depth-color;

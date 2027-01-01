@@ -1,15 +1,30 @@
 //! The data model of a guided tutorial: a [`Guide`] is a list of [`GuideStep`]s, each
 //! with a [`Goal`] that the editor judges from STATE (see [`super::goal_met`]).
 //!
-//! A tutorial is plain data. Writing one takes the builder calls below and, at most, a
-//! new [`Goal`] kind; nothing in a UI changes. The worked example
-//! ([`super::worked_example_guide`]) is built from the static [`super::STEPS`] the web app
-//! shares; every other guide is defined directly with [`Guide::new`] and [`GuideStep::new`],
-//! or generated at run time (see [`super::GuideCatalog::add_generated`]).
+//! A tutorial is plain data. For a built-in lesson, define each step in a named function
+//! with [`GuideStep::new`] and its builders. Call those functions in lesson order in the
+//! array passed to [`Guide::with_steps`]. Use [`Guide::step`] to append a single step.
+//!
+//! Write control names as `[[Add This Tier]]` in the intro, actions, check, why and
+//! waiting text. Keep titles and summaries free of marks. Builders store plain text
+//! for display and retain the control ranges for validation. Use [`GuideText::literal`]
+//! for design data and [`GuideStep::set_text`] for subsequent changes to labeled fields.
+//!
+//! The worked example ([`super::worked_example_guide`]) is built from the static
+//! [`super::STEPS`] the web app shares. Guides can also be generated at run time (see
+//! [`super::GuideCatalog::add_generated`]).
+
+mod fields;
+#[cfg(test)]
+mod label_tests;
+
+pub use fields::StepField;
+use fields::StepLabels;
 
 use super::{
     MANUAL,
     goal::Goal,
+    label::{GuideText, Labels, PLAIN},
     perform::Perform,
     steps::{ALL_GROUPS, Group},
 };
@@ -119,26 +134,27 @@ pub enum StartingState {
     /// `0` is the Empty card, the same as [`Self::NewEmpty`]), with the same save guard. The
     /// design is cut from the template's own rough (`lesson_start_spec`).
     Template(usize),
-    /// Start from this library catalogue entry (its row id), opened into the editor with
-    /// the same save guard.
-    LibraryDesign(i64),
 }
 
 /// One step of a guide: the text the panel shows, what the step waits for, and which
 /// controls stay usable meanwhile.
+///
+/// The public strings and [`Self::for_screen`] are plain display text. In builders
+/// and [`Self::set_text`], mark each control as `[[Compare...]]`, matching its case
+/// and punctuation exactly. Use [`GuideText::literal`] for externally supplied names.
 #[derive(Clone, Debug)]
 pub struct GuideStep {
-    /// Heading.
+    /// Plain heading. Control marks are forbidden in titles.
     pub title: String,
-    /// One sentence of context.
+    /// Plain context sentence. Author controls in the intro passed to [`Self::new`].
     pub intro: String,
-    /// The numbered actions, one short line each.
+    /// Plain numbered lines. Author each line separately with [`Self::actions()`].
     pub actions: Vec<String>,
-    /// What to look for once done (shown after "Look for: "); `""` hides the line.
+    /// Plain "Look for" text. Author names with [`Self::check()`]. Empty hides the line.
     pub check: String,
-    /// Optional explanation; `""` hides it.
+    /// Plain explanation. Author names with [`Self::why()`]. Empty hides the line.
     pub why: String,
-    /// The status chip's "Waiting for: ..." text; `""` on a reading step.
+    /// Plain "Waiting for" text from [`Self::goal()`]. Empty on a reading step.
     pub waiting: String,
     /// The control outlined while this step is current, or `""` for none. One of
     /// [`super::HIGHLIGHT_TARGETS`].
@@ -149,19 +165,28 @@ pub struct GuideStep {
     pub allow: Vec<Group>,
     /// What the Next button does while the step is unfinished: the step's action, done for the
     /// learner through the editor's own paths. `None` on a reading step and on a step that
-    /// cannot be done automatically, which keeps its Skip step button. Filled in when the
-    /// guide is added to the catalogue (see [`super::perform`]).
+    /// cannot be done automatically, which keeps its Skip step button. Built-in guides get
+    /// theirs when `static_guides` builds the catalogue (`perform::attach_performs`); a
+    /// generated guide brings its own.
     pub perform: Option<Perform>,
+    labels: StepLabels,
 }
 
 impl GuideStep {
     /// A reading step: `title` and one sentence of `intro`, completed by the Next button,
     /// locking nothing. Add the rest with the builder calls.
     #[must_use]
-    pub fn new(title: impl Into<String>, intro: impl Into<String>) -> Self {
+    pub fn new(title: impl Into<GuideText>, intro: impl Into<GuideText>) -> Self {
+        let (title, title_labels) = Labels::split(title);
+        let (intro, intro_labels) = Labels::split(intro);
         Self {
-            title: title.into(),
-            intro: intro.into(),
+            title,
+            intro,
+            labels: StepLabels {
+                title: title_labels,
+                intro: intro_labels,
+                ..StepLabels::default()
+            },
             actions: Vec::new(),
             check: String::new(),
             why: String::new(),
@@ -178,32 +203,32 @@ impl GuideStep {
     pub fn actions<I, S>(mut self, actions: I) -> Self
     where
         I: IntoIterator<Item = S>,
-        S: Into<String>,
+        S: Into<GuideText>,
     {
-        self.actions = actions.into_iter().map(Into::into).collect();
+        (self.actions, self.labels.actions) = actions.into_iter().map(Labels::split).unzip();
         self
     }
 
     /// Sets the "Look for" line.
     #[must_use]
-    pub fn check(mut self, check: impl Into<String>) -> Self {
-        self.check = check.into();
+    pub fn check(mut self, check: impl Into<GuideText>) -> Self {
+        (self.check, self.labels.check) = Labels::split(check);
         self
     }
 
     /// Sets the explanation shown small under the step.
     #[must_use]
-    pub fn why(mut self, why: impl Into<String>) -> Self {
-        self.why = why.into();
+    pub fn why(mut self, why: impl Into<GuideText>) -> Self {
+        (self.why, self.labels.why) = Labels::split(why);
         self
     }
 
     /// Sets what the step waits for and the "Waiting for: ..." text that says so. A step
     /// with a goal other than [`Goal::Manual`] needs both.
     #[must_use]
-    pub fn goal(mut self, goal: Goal, waiting: impl Into<String>) -> Self {
+    pub fn goal(mut self, goal: Goal, waiting: impl Into<GuideText>) -> Self {
         self.goal = goal;
-        self.waiting = waiting.into();
+        (self.waiting, self.labels.waiting) = Labels::split(waiting);
         self
     }
 
@@ -271,21 +296,29 @@ pub struct Guide {
     pub starting_state: StartingState,
     /// The steps, in order.
     pub steps: Vec<GuideStep>,
+    title_labels: Labels,
+    summary_labels: Labels,
 }
 
 impl Guide {
-    /// An empty guide that starts from the current design. Add steps with [`Self::step`].
+    /// An empty guide that starts from the current design.
+    ///
+    /// Add steps with [`Self::step`] or [`Self::with_steps`].
     #[must_use]
     pub fn new(
         id: impl Into<String>,
-        title: impl Into<String>,
-        summary: impl Into<String>,
+        title: impl Into<GuideText>,
+        summary: impl Into<GuideText>,
         category: GuideCategory,
     ) -> Self {
+        let (title, title_labels) = Labels::split(title);
+        let (summary, summary_labels) = Labels::split(summary);
         Self {
             id: id.into(),
-            title: title.into(),
-            summary: summary.into(),
+            title,
+            summary,
+            title_labels,
+            summary_labels,
             category,
             starting_state: StartingState::CurrentDesign,
             steps: Vec::new(),
@@ -303,6 +336,13 @@ impl Guide {
     #[must_use]
     pub fn step(mut self, step: GuideStep) -> Self {
         self.steps.push(step);
+        self
+    }
+
+    /// Appends steps in the order they are yielded.
+    #[must_use]
+    pub fn with_steps(mut self, steps: impl IntoIterator<Item = GuideStep>) -> Self {
+        self.steps.extend(steps);
         self
     }
 
@@ -332,7 +372,7 @@ impl Guide {
     /// This guide as `platform` shows it.
     ///
     /// On the desktop that is the guide itself, unchanged. On the web it is the guide with
-    /// the web overlay applied: reworded lines, omitted steps, replaced goals, aliased
+    /// the web overlay applied: reworded lines, omitted steps, replaced goals, replaced
     /// highlight targets and fixed lock groups (see [`super::web_view`]). The catalogue is
     /// never filtered or edited; every lesson stays in it once.
     #[must_use]
@@ -376,6 +416,12 @@ fn guide_problem(guide: &Guide, extra_targets: &[&str]) -> Option<String> {
     if !is_valid_guide_id(&guide.id) {
         return Some(format!("{:?} is not a valid guide id", guide.id));
     }
+    if let Some(problem) = guide.title_labels.problem(&guide.title, true) {
+        return Some(format!("guide {:?}, title: {problem}", guide.id));
+    }
+    if let Some(problem) = guide.summary_labels.problem(&guide.summary, true) {
+        return Some(format!("guide {:?}, summary: {problem}", guide.id));
+    }
     if guide.title.trim().is_empty() || guide.summary.trim().is_empty() {
         return Some(format!("guide {:?} needs a title and a summary", guide.id));
     }
@@ -402,6 +448,9 @@ fn guide_problem(guide: &Guide, extra_targets: &[&str]) -> Option<String> {
 }
 
 fn step_problem(step: &GuideStep, extra_targets: &[&str]) -> Option<String> {
+    if let Some(problem) = step.labels_problem() {
+        return Some(problem);
+    }
     if step.title.trim().is_empty() || step.intro.trim().is_empty() {
         return Some("needs a title and an intro".to_owned());
     }
@@ -439,4 +488,28 @@ fn step_problem(step: &GuideStep, extra_targets: &[&str]) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Guide, GuideCategory, GuideStep};
+
+    #[test]
+    fn with_steps_appends_the_steps_in_order() {
+        let guide = Guide::new(
+            "test-guide",
+            "Test Guide",
+            "An ordered list of steps.",
+            GuideCategory::GettingStarted,
+        )
+        .step(GuideStep::new("First", "An existing step."))
+        .with_steps([
+            GuideStep::new("Second", "The first step to append."),
+            GuideStep::new("Third", "The second step to append."),
+        ])
+        .with_steps([]);
+
+        let titles: Vec<_> = guide.steps.iter().map(|step| step.title.as_str()).collect();
+        assert_eq!(titles, ["First", "Second", "Third"]);
+    }
 }

@@ -75,19 +75,16 @@ impl BirefringenceParams {
     ///
     /// The WGSL twin mirrors this expression.
     #[must_use]
-    #[expect(
-        clippy::similar_names,
-        reason = "n_o2/n_e2 are the squared ordinary/extraordinary indices, mirrored by the WGSL twin"
-    )]
     pub fn walk_off_tan(n_o: f32, n_e: f32, sin_t: f32, cos_t: f32) -> f32 {
         if (n_o - n_e).abs() < 1e-5 {
             return 0.0;
         }
-        let n_o2 = n_o * n_o;
-        let n_e2 = n_e * n_e;
-        ((n_o2 - n_e2) * sin_t * cos_t)
-            / (n_e2 * cos_t)
-                .mul_add(cos_t, n_o2 * sin_t * sin_t)
+        // The squared ordinary and extraordinary indices (`n_o2`/`n_e2` in the WGSL twin).
+        let ord_sq = n_o * n_o;
+        let ext_sq = n_e * n_e;
+        ((ord_sq - ext_sq) * sin_t * cos_t)
+            / (ext_sq * cos_t)
+                .mul_add(cos_t, ord_sq * sin_t * sin_t)
                 .max(1e-6)
     }
 

@@ -115,7 +115,7 @@ const _: () = {
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct EwRayCore {
-    /// Ray origin (xyz, w unused/0).
+    /// Ray origin (xyz); w holds the path's lost-light word `CRYSTAL_LOST` as a number.
     pub origin: [f32; 4],
     /// Ray propagation/Poynting direction (xyz, w unused/0).
     pub dir: [f32; 4],
@@ -127,8 +127,10 @@ pub struct EwRayCore {
     pub pending_mis_dir: [f32; 4],
     /// Running Henyey-Greenstein NEE contribution (xyz, w unused/0).
     pub nee_xyz: [f32; 4],
-    /// Observer vector (xyz, w unused/0).
-    pub observer: [f32; 4],
+    /// Observer direction for a ray record.
+    pub observer: [f32; 3],
+    /// Atomic workgroup count in the shader. Only used in trailing dispatch records.
+    pub dispatch_workgroups: u32,
     /// Metadata: x = flags, y = seed0, z = event tag, w = tuple index.
     pub ray_meta: [u32; 4],
 }
@@ -142,6 +144,7 @@ const _: () = {
     assert!(offset_of!(EwRayCore, pending_mis_dir) == 64);
     assert!(offset_of!(EwRayCore, nee_xyz) == 80);
     assert!(offset_of!(EwRayCore, observer) == 96);
+    assert!(offset_of!(EwRayCore, dispatch_workgroups) == 108);
     assert!(offset_of!(EwRayCore, ray_meta) == 112);
 };
 

@@ -41,13 +41,7 @@ pub(crate) struct EntryPolarizationSolution {
 /// and discards the other. Production code needs both polarizations, so it calls
 /// [`entry_solve_pair_with_incidence`].
 #[must_use]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "kept for tests/possible future single-polarization callers -- see doc comment above"
-    )
-)]
+#[cfg(test)]
 pub(crate) fn entry_solve(
     n1: f32,
     n_o: f32,
@@ -76,7 +70,7 @@ pub(crate) struct EntryIncidenceFrame {
 }
 
 #[must_use]
-pub(crate) fn entry_incidence_frame(n1: f32, frame: &UniaxialFrame) -> EntryIncidenceFrame {
+pub(crate) const fn entry_incidence_frame(n1: f32, frame: &UniaxialFrame) -> EntryIncidenceFrame {
     let q1 = n1 * frame.cos_i;
     EntryIncidenceFrame {
         k_tan: n1 * frame.sin_i,
@@ -99,6 +93,7 @@ fn entry_rows(mode: &FrameMode, q1: f32, q1_over_n2: f32) -> [Cplx; 2] {
 /// `(s_incident, p_incident)`. Equivalent to [`entry_incidence_frame`] followed by
 /// [`entry_solve_pair_with_incidence`].
 #[must_use]
+#[cfg(any(test, feature = "gpu-self-test"))]
 pub(crate) fn entry_solve_pair(
     n1: f32,
     n_o: f32,

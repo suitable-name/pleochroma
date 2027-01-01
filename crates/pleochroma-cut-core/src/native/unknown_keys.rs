@@ -70,9 +70,6 @@ pub struct UnknownFileKeys {
     /// `[material.custom.absorption_ray_bands_per_mm]` as read, kept when it carries keys this
     /// build does not claim. The keys are written back while the rows are unchanged.
     pub ray_bands: Option<RayBandsTable>,
-    /// Keys of each `[[attachments]]` entry that this build did not claim, and a role it does
-    /// not know, by the attachment's name.
-    pub attachments: BTreeMap<String, toml::Table>,
 }
 
 impl UnknownFileKeys {
@@ -97,6 +94,5 @@ impl UnknownFileKeys {
             && self.meet_picks.is_empty()
             && self.color_variant_bands.is_none()
             && self.ray_bands.is_none()
-            && self.attachments.values().all(toml::Table::is_empty)
     }
 }

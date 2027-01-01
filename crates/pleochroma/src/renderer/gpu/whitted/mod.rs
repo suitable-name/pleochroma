@@ -2,6 +2,7 @@
 //! the same scalar-index kernel; only UV and fluorescence are refused by prep.
 mod buffers;
 pub(crate) mod context;
+use super::context::GpuFailure;
 mod dispatch;
 mod env_cache;
 #[cfg(not(target_arch = "wasm32"))]
@@ -12,7 +13,15 @@ mod scheduling;
 pub use native_dispatch::{WhittedGpuRange, WhittedGpuTurnLimits};
 mod pipeline;
 #[cfg(all(test, not(target_arch = "wasm32")))]
+mod studio_text_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests_hdr;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests_probes;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests_sky_axis;
 // Also built for the tests, which drive its slot on the native device.
 #[cfg(any(target_arch = "wasm32", test))]
 mod web_dispatch;
@@ -48,11 +57,32 @@ pub(super) fn check_finite(floats: &[f32]) -> Result<(), WhittedGpuError> {
     }
 }
 
+/// The Ray-Traced error of a classified device failure.
+pub(super) fn whitted_error(failure: GpuFailure) -> WhittedGpuError {
+    match failure {
+        GpuFailure::Declined(detail) => WhittedGpuError::Declined(detail),
+        GpuFailure::Lost(detail) => WhittedGpuError::DeviceLost(detail),
+    }
+}
+
+/// The error of a submission, wait or map that failed with `symptom`: what the device recorded
+/// decides (a refused request stays recoverable); with nothing recorded the device is treated
+/// as lost, with `symptom` as the text.
+pub(super) fn operation_failed(ctx: &super::GpuContext, symptom: &str) -> WhittedGpuError {
+    whitted_error(ctx.classify_failed_operation(symptom))
+}
+
+/// The decline of a dispatch that raised a validation error: recoverable, never a lost device.
+/// The native and the browser chunk paths share this sentence.
+pub(super) fn dispatch_declined(error: &wgpu::Error) -> WhittedGpuError {
+    WhittedGpuError::Declined(format!("Ray-Traced dispatch: {error}"))
+}
+
 /// Hard native slot capacity (768 KiB per output or staging buffer).
 #[cfg(not(target_arch = "wasm32"))]
 pub const CHUNK_PIXELS: u32 = 65_536;
 #[cfg(target_arch = "wasm32")]
-pub const CHUNK_PIXELS: u32 = 4096;
+pub const CHUNK_PIXELS: u32 = web_dispatch::WEB_CHUNK_PIXELS;
 pub use crate::renderer::buffers::whitted::WHITTED_KERNEL_HASH;
 
 /// Acquire only the four-storage-buffer limits, without compiling either image
@@ -62,19 +92,14 @@ pub use crate::renderer::buffers::whitted::WHITTED_KERNEL_HASH;
 ///
 /// Returns an error when no adapter is available or it cannot provide the
 /// four-storage-buffer limits.
-#[cfg_attr(
-    target_arch = "wasm32",
-    expect(
-        clippy::future_not_send,
-        reason = "wgpu's web backend futures are inherently !Send (browser-side Rc \
-                  handles); wasm32-unknown-unknown has no second thread regardless"
-    )
-)]
 pub async fn acquire_whitted_context() -> Result<super::GpuContext, super::GpuAcquireError> {
     context::acquire().await
 }
 
+/// Why a GPU Ray-Traced pass gave no picture. `#[non_exhaustive]`: a later cause is
+/// a new variant, so a caller outside the crate keeps a fallback arm.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum WhittedGpuError {
     Declined(String),
     DeviceLost(String),
@@ -92,3 +117,26 @@ impl std::fmt::Display for WhittedGpuError {
     }
 }
 impl std::error::Error for WhittedGpuError {}
+
+impl WhittedGpuError {
+    /// The message a front end posts for a pass that gave no picture and did not lose the
+    /// device: the cause in words, then the error's own text. A device loss is reported by its
+    /// raw reason (the front end's lost-device message), so it reads as the reason alone.
+    ///
+    /// Pure and total: every cause, a later one included, gives a non-empty message, so a front
+    /// end's catch-all arm never posts an empty line.
+    #[must_use]
+    pub fn pass_message(&self) -> String {
+        match self {
+            Self::DeviceLost(reason) if !reason.is_empty() => reason.clone(),
+            Self::DeviceLost(_) => "Ray-Traced GPU device lost".to_owned(),
+            Self::Declined(reason) => format!("Ray-Traced GPU pass refused: {reason}"),
+            Self::NonFinite(reason) => {
+                format!("Ray-Traced GPU pass returned invalid values: {reason}")
+            }
+        }
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod error_tests;

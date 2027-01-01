@@ -33,19 +33,23 @@
 //! Every number and row comes from [`SheetLayout`]; this module only writes it as HTML.
 
 use super::{
-    VECTOR_VIEW_HEIGHT, VECTOR_VIEW_WIDTH,
+    SheetMaterials, VECTOR_VIEW_HEIGHT, VECTOR_VIEW_WIDTH,
     details::SheetDetails,
-    diagram::{CutViews, DiagramImage, render_vector_cut_views},
+    diagram::{CutViews, DiagramImage, Stone, draw_vector_views},
+    error::SheetError,
     layout::{LINE_BREAK, SectionLine, SheetLayout},
     orientation::push_orientation,
+    scale::{html_view_scale, unlabelled_note, views_css},
+    web_font::font_faces,
 };
-use pleochroma::{
-    geometry::meet_solver::{Block, SolvedTier},
-    optics::materials::GemMaterial,
-};
-use pleochroma_cut_core::{CrystalOrientation, CutSheetRow, Design, SolveMismatch};
+use pleochroma::geometry::meet_solver::{Block, SolvedTier};
+use pleochroma_cut_core::{CrystalOrientation, CutSheetRow, Design};
 use pleochroma_solid::diagram2d::{VectorView, view_to_svg};
+use pleochroma_text::FAMILY;
 use std::fmt::Write as _;
+
+mod page;
+pub(super) use page::sheet_page;
 
 /// The standard (RFC 4648) base64 alphabet, padded. Hand-rolled because the only use is the
 /// `data:` URI of the embedded pictures, so a crate dependency is not worth it.
@@ -119,7 +123,7 @@ pub(super) const SCREEN_BAR_TEXT: &str = "Cutting instructions \u{b7} Pleochroma
 
 /// The shaded renderings the additional information shows.
 #[derive(Clone, Copy)]
-enum Renderings<'a> {
+pub(super) enum Renderings<'a> {
     /// None: the design does not close, or the caller has none.
     Missing,
     /// One picture, the legacy three-panel diagram ([`cutting_sheet_html`]).
@@ -135,35 +139,41 @@ enum Renderings<'a> {
 /// pre-rendered picture (see [`super::diagram::render_cut_diagram`]) for the additional
 /// information; `None` prints none.
 ///
-/// `custom` is the caller's catalogue materials. The printed "RI range" uses the custom
-/// material's own `n_D` when the design is on one, so pass `&[]` only when no catalogue is at
-/// hand.
+/// `materials` resolves the refractive index, the orientation and the carat estimate: the
+/// printed "RI range" and the Stone summary use a custom material's own `n_D`, and the carat
+/// estimate its recorded specific gravity, when the design is on one.
 ///
 /// # Errors
 ///
-/// [`SolveMismatch`], the one [`Design::try_cutting_sheet`] returns: `solved` must have one
-/// entry per tier `design` currently has, in the same order.
+/// [`SheetError::Unresolved`] when a tier depth is unavailable.
+/// [`SheetError::Solve`] with the [`pleochroma_cut_core::SolveMismatch`] that
+/// [`Design::try_cutting_sheet`] returns: `solved` must have one entry per tier `design`
+/// currently has, in the same order. [`SheetError::Font`] when the font the page is measured
+/// with cannot be embedded. [`SheetError::Drawing`] for a drawing failure and
+/// [`SheetError::Incomplete`] for interrupted flat reconstruction. An open stone or
+/// a failed concave cut gets a notice, with any supplied images omitted.
 pub fn cutting_sheet_html(
     design: &Design,
     solved: &[SolvedTier],
     diagram: Option<&DiagramImage>,
-    custom: &[GemMaterial],
-) -> Result<String, SolveMismatch> {
-    let layout = SheetLayout::build(design, solved, custom, &SheetDetails::from_design(design))?;
-    let vectors = render_vector_cut_views(design, solved, VECTOR_VIEW_WIDTH, VECTOR_VIEW_HEIGHT);
-    Ok(build_html(
-        &layout,
-        vectors.as_ref(),
-        diagram.map_or(Renderings::Missing, Renderings::Single),
-    ))
+    materials: SheetMaterials<'_>,
+) -> Result<String, SheetError> {
+    sheet_page(
+        design,
+        solved,
+        materials,
+        None,
+        &SheetDetails::from_design(design),
+        Some(diagram.map_or(Renderings::Missing, Renderings::Single)),
+    )
 }
 
 /// Builds `design`'s printable cutting instructions with explicit header `details`; `views`
 /// are the four shaded renderings of the additional information (`None` prints none).
 ///
-/// The main part is the template (see this module's doc comment); the views of its grid are
-/// line drawings drawn from `design` itself, and a design that does not close prints a notice
-/// in their place.
+/// The line drawings come from `design`. An open stone or failed concave cut gets a
+/// notice in their place and omits the shaded renderings.
+/// `materials` is used as in [`cutting_sheet_html`].
 ///
 /// # Errors
 ///
@@ -172,10 +182,10 @@ pub fn cutting_sheet_html_with(
     design: &Design,
     solved: &[SolvedTier],
     views: Option<&CutViews>,
-    custom: &[GemMaterial],
+    materials: SheetMaterials<'_>,
     details: &SheetDetails,
-) -> Result<String, SolveMismatch> {
-    cutting_sheet_html_with_default(design, solved, views, custom, None, details)
+) -> Result<String, SheetError> {
+    cutting_sheet_html_with_default(design, solved, views, materials, None, details)
 }
 
 /// [`cutting_sheet_html_with`] with the stored default orientation of the design's material.
@@ -190,43 +200,86 @@ pub fn cutting_sheet_html_with_default(
     design: &Design,
     solved: &[SolvedTier],
     views: Option<&CutViews>,
-    custom: &[GemMaterial],
+    materials: SheetMaterials<'_>,
     stored_default: Option<CrystalOrientation>,
     details: &SheetDetails,
-) -> Result<String, SolveMismatch> {
-    let layout = SheetLayout::build_with_default(design, solved, custom, stored_default, details)?;
-    let vectors = render_vector_cut_views(design, solved, VECTOR_VIEW_WIDTH, VECTOR_VIEW_HEIGHT);
-    Ok(build_html(
-        &layout,
-        vectors.as_ref(),
-        views.map_or(Renderings::Missing, Renderings::Four),
-    ))
+) -> Result<String, SheetError> {
+    sheet_page(
+        design,
+        solved,
+        materials,
+        stored_default,
+        details,
+        Some(views.map_or(Renderings::Missing, Renderings::Four)),
+    )
 }
 
-/// The whole page for `layout`: the screen-only bar, the template, then the additional
-/// information.
+/// The template's four line drawings, made for the scale the stylesheet places them at
+/// ([`html_view_scale`]).
+pub(super) fn html_vector_views(
+    design: &Design,
+    stone: &Stone,
+) -> Result<[VectorView; 4], SheetError> {
+    draw_vector_views(
+        design,
+        stone,
+        VECTOR_VIEW_WIDTH,
+        VECTOR_VIEW_HEIGHT,
+        html_view_scale(),
+    )
+}
+
+/// A page with drawings or the standard notice for a stone that does not close.
 fn build_html(
     layout: &SheetLayout,
     vectors: Option<&[VectorView; 4]>,
     renderings: Renderings<'_>,
-) -> String {
-    let mut out = HTML_HEAD.replacen("{TITLE}", &html_escape(layout.heading()), 1);
-    push_screen_bar(&mut out, layout);
-    out.push_str("<main class=\"template\">\n<div class=\"top\">\n<div class=\"left\">\n");
-    push_header(&mut out, layout);
-    push_facet_data(&mut out, layout);
-    push_size_data(&mut out, layout);
-    push_design_data(&mut out, layout);
-    out.push_str("</div>\n");
-    push_views(&mut out, vectors);
-    out.push_str("</div>\n");
-    push_comments(&mut out, layout);
-    push_section(&mut out, "Pavilion", &layout.pavilion_lines());
-    push_section(&mut out, "Crown", &layout.crown_lines());
-    out.push_str("</main>\n");
-    push_additional(&mut out, layout, renderings);
-    out.push_str(HTML_TAIL);
-    out
+) -> Result<String, SheetError> {
+    write_page(layout, vectors.ok_or(&SheetError::NotClosed), renderings)
+}
+
+/// The whole page for `layout`: the screen-only bar, the template, then the additional
+/// information.
+///
+/// # Errors
+///
+/// [`SheetError::Font`] when the font face of the page cannot be made.
+fn write_page(
+    layout: &SheetLayout,
+    vectors: Result<&[VectorView; 4], &SheetError>,
+    renderings: Renderings<'_>,
+) -> Result<String, SheetError> {
+    let mut body = String::new();
+    push_screen_bar(&mut body, layout);
+    body.push_str("<main class=\"template\">\n<div class=\"top\">\n<div class=\"left\">\n");
+    push_header(&mut body, layout);
+    push_facet_data(&mut body, layout);
+    push_size_data(&mut body, layout);
+    push_design_data(&mut body, layout);
+    body.push_str("</div>\n");
+    push_views(&mut body, vectors);
+    body.push_str("</div>\n");
+    if let Some(note) = vectors.ok().and_then(unlabelled_note) {
+        let _ = writeln!(body, "<p class=\"views-note\">{}</p>", html_escape(&note));
+    }
+    push_comments(&mut body, layout);
+    push_section(&mut body, "Pavilion", &layout.pavilion_lines());
+    push_section(&mut body, "Crown", &layout.crown_lines());
+    body.push_str("</main>\n");
+    push_additional(&mut body, layout, renderings);
+    body.push_str(HTML_TAIL);
+
+    // The font face holds the glyphs of every character the page shows. The face goes into the
+    // pristine template first: the title is free text and may hold any placeholder.
+    let title = html_escape(layout.heading());
+    let faces = font_faces(&format!("{title}{body}"))?;
+    let mut out = HTML_HEAD
+        .replacen("{FONT_FACES}", &faces, 1)
+        .replacen("{FAMILY}", FAMILY, 1)
+        .replacen("{VIEWS_CSS}", &views_css(), 1)
+        .replacen("{TITLE}", &title, 1);
+    out.push_str(&body);
+    Ok(out)
 }
 
 /// The bar above the first sheet: the heading, then what the page is. Screen only: the print
@@ -330,11 +383,11 @@ fn push_design_data(out: &mut String, layout: &SheetLayout) {
     out.push_str("</table>\n");
 }
 
-/// The 2 x 2 grid of the four line drawings, or the "not a closed solid" notice.
-fn push_views(out: &mut String, vectors: Option<&[VectorView; 4]>) {
+/// The 2 x 2 grid of the four line drawings or the reason they are unavailable.
+fn push_views(out: &mut String, vectors: Result<&[VectorView; 4], &SheetError>) {
     out.push_str("<div class=\"views\">\n");
     match vectors {
-        Some(views) => {
+        Ok(views) => {
             for (label, view) in VIEW_LABELS.iter().zip(views) {
                 let _ = writeln!(
                     out,
@@ -343,20 +396,26 @@ fn push_views(out: &mut String, vectors: Option<&[VectorView; 4]>) {
                 );
             }
         }
-        None => out.push_str(
+        Err(SheetError::NotClosed) => out.push_str(
             "<p class=\"diagram-missing\">Diagram unavailable: this design does not \
              currently close to a solid.</p>\n",
         ),
+        Err(error) => {
+            let _ = writeln!(
+                out,
+                "<p class=\"diagram-missing\">Diagram unavailable: {}.</p>",
+                html_escape(&error.to_string())
+            );
+        }
     }
     out.push_str("</div>\n");
 }
 
-/// The views grid alone, for the tests: a closed design always has its drawings, so the notice
-/// is only reachable with `None`.
+/// The views grid alone, with `None` standing for an open stone.
 #[cfg(test)]
 pub(super) fn views_block(vectors: Option<&[VectorView; 4]>) -> String {
     let mut out = String::new();
-    push_views(&mut out, vectors);
+    push_views(&mut out, vectors.ok_or(&SheetError::NotClosed));
     out
 }
 
@@ -506,8 +565,8 @@ fn push_summary(out: &mut String, layout: &SheetLayout) {
 }
 
 /// The mast table: every tier in cutting order with its code, its name, its mast (model units),
-/// the mast in millimetres when a girdle diameter is set, the cheater offset when some tier has
-/// one, and for a concave tier its tool in millimetres when a girdle diameter is set.
+/// the mast in millimetres when a girdle width is set, the cheater offset when some tier has
+/// one, and for a concave tier its tool in millimetres when a girdle width is set.
 ///
 /// The stylesheet gives it the template's look: a rule under the header, every other row on a
 /// grey band from the first, the code centred and the figures right-aligned.
@@ -570,10 +629,10 @@ fn push_mast_table(out: &mut String, layout: &SheetLayout) {
 }
 
 /// A concave tier's tool in millimetres: the displacement and the diameter, each the
-/// resolver's width-relative ratio times the stone width (the girdle diameter); `-` for a flat
-/// tier or without a girdle diameter.
+/// resolver's width-relative ratio times the axis width of Size Data in millimetres (the width
+/// every concave ratio is taken of); `-` for a flat tier or without an axis width.
 fn tool_mm_text(row: &CutSheetRow, layout: &SheetLayout) -> String {
-    let (Some(concave), Some(width_mm)) = (&row.concave, layout.girdle_diameter_mm) else {
+    let (Some(concave), Some(width_mm)) = (&row.concave, layout.axis_width_mm) else {
         return "-".to_string();
     };
     let [x, y, z] = concave.displacement.map(|ratio| ratio * width_mm);
@@ -584,7 +643,10 @@ fn tool_mm_text(row: &CutSheetRow, layout: &SheetLayout) -> String {
 }
 
 /// The opening half of the page: `<!DOCTYPE html>` through the stylesheet and `<body>`, with
-/// `{TITLE}` standing for the escaped heading.
+/// `{TITLE}` standing for the escaped heading, `{FONT_FACES}` for the `@font-face` rules of the
+/// glyphs the page uses, `{FAMILY}` for the font family of `pleochroma-text`, which every text
+/// style names first, and `{VIEWS_CSS}` for the rules of the views grid, whose measures come from
+/// the constants of [`super::scale`] so that they are the scale the drawings are made for.
 ///
 /// The template's measures are in points on a US Letter page with 0.4 in margins (a 7.7 in
 /// wide column). On screen the template and the additional information are each a white sheet
@@ -599,10 +661,10 @@ const HTML_HEAD: &str = r#"<!DOCTYPE html>
 <meta charset="utf-8">
 <title>{TITLE}</title>
 <style>
-  :root { color-scheme: light; }
+{FONT_FACES}  :root { color-scheme: light; }
   * { box-sizing: border-box; }
   body {
-    font-family: Helvetica, Arial, sans-serif;
+    font-family: '{FAMILY}', sans-serif;
     background: #e5e7eb;
     color: #000000;
     margin: 0;
@@ -650,23 +712,11 @@ const HTML_HEAD: &str = r#"<!DOCTYPE html>
   table.sizes td:nth-child(1), table.sizes td:nth-child(4) { width: 17%; }
   table.sizes td:nth-child(2), table.sizes td:nth-child(3) { width: 33%; }
   table.design td { width: 50%; white-space: normal; }
-  .views {
-    width: 58%; display: grid;
-    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-    grid-template-rows: minmax(0, 1fr) minmax(0, 1fr);
-    border: 1.2pt solid #000000;
-  }
-  .views .cell { position: relative; min-height: 0; }
-  .views .cell:nth-child(odd) { border-right: 1.2pt solid #000000; }
-  .views .cell:nth-child(-n+2) { border-bottom: 1.2pt solid #000000; }
-  .views .cell svg {
-    position: absolute; left: 4pt; top: 4pt;
-    width: calc(100% - 8pt); height: calc(100% - 8pt);
-  }
-  .views .diagram-missing {
+{VIEWS_CSS}  .views .diagram-missing {
     grid-column: 1 / span 2; grid-row: 1 / span 2; align-self: center;
     text-align: center; color: #b91c1c; font-style: italic; padding: 12pt;
   }
+  p.views-note { font-size: 8pt; text-align: center; margin-top: 3pt; }
   section.comments h2.block { width: 37%; }
   section.comments p { font-size: 9pt; text-align: center; margin-top: 3pt; }
   h2.section {
@@ -740,3 +790,8 @@ const HTML_HEAD: &str = r#"<!DOCTYPE html>
 
 /// The closing half of the page.
 const HTML_TAIL: &str = "</body>\n</html>\n";
+
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+mod tests_prepared;

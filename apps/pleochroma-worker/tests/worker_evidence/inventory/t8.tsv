@@ -1,0 +1,95 @@
+68f5e00969f22710	T8.1-P3	WK-284	late-worker-stays-idle-after-job	required	A worker registering after the job finished is never checked out, asserted by idleness or lanes taken
+0149c5819df605f9	T8.1-P3	WK-285	library-viewer-gets-no-capability-change	required	A library-only viewer gets no capability change, checked across a second request and answer
+08c628f40a2b2162	T8.1-P3	WK-286	heartbeat-totals-strictly-grow	required	Each viewer's heartbeat total grows from first to last
+08c628f40a2b2162	T8.1-P3	WK-286	heartbeat-test-uses-gated-lane	required	A gated fake lane, not a sized workload, holds items until two heartbeats are seen
+08c628f40a2b2162	T8.1-P3	WK-286	two-viewers-use-two-certificates	required	The two-viewer test connects with two different certificates
+2c7f11b08b225343	T8.1-P3	WK-287	fan-out-job-merges-two-lanes	required	A fan-out picture test asserts that at least two lanes each merged a chunk
+2c7f11b08b225343	T8.1-P3	WK-287	batch-answered-by-both-lanes	required	A batch larger than the worker window has items answered by both lanes
+3a16e1d4b0a0d800	T8.1-P3	WK-288	late-lane-picture-matches-reference	required	A job that gained lanes while running produces the single-machine picture
+3a16e1d4b0a0d800	T8.1-P3	WK-288	dying-worker-interactive-picture-matches	required	An interactive job with own lane and a dying worker matches the reference picture
+3a16e1d4b0a0d800	T8.1-P3	WK-288	own-plus-real-worker-picture-matches	required	An own-lane plus joined-worker job with many small chunks matches the reference picture
+3a16e1d4b0a0d800	T8.1-P3	WK-288	batch-pngs-match-after-lane-loss	required	Batch pictures after a lane loss equal the reference PNGs
+3a16e1d4b0a0d800	T8.1-P3	WK-288	pinned-fallback-picture-matches	required	The fallback after the pinned worker died matches the reference picture
+3a16e1d4b0a0d800	T8.1-P3	WK-288	oversize-sample-request-split-correctly	required	A request above the per-request sample maximum is split without losing or doubling samples
+1f6f67bdbe9bdca5	T8.1-P3	WK-289	serve-handle-shuts-down-on-drop	required	ServeHandle shuts down on drop with the default deadline and explicit shutdown returns the report
+1f6f67bdbe9bdca5	T8.1-P3	WK-289	rig-drop-joins-workers-and-cleans	required	The test rig drop joins worker threads and removes temp folders
+1f6f67bdbe9bdca5	T8.1-P3	WK-289	fixture-docs-match-shutdown	required	The fixture docs about shutdown state what happens
+b33728bd9843a4c3	T8.1-P3	WK-290	event-loops-have-overall-deadline	required	Coordinator event collectors fail with the transcript when an overall deadline passes
+b33728bd9843a4c3	T8.1-P3	WK-290	late-test-fails-fast-without-late-lane	required	The late-lane test fails at a progress bound when the late worker was not used
+30d117585f4b55a2	T8.1-P3	WK-291	lane-participation-is-gated	required	Tests asserting which lane got a chunk gate the fake worker so participation is deterministic
+30d117585f4b55a2	T8.1-P3	WK-291	silent-worker-wait-tolerates-stall	required	The liveness test does not depend on observing a worker before it is dropped
+dd98f31ac34810af	T8.1-P3	WK-292	fixtures-pass-own-asset-cache	required	Each coordinator fixture passes its own cache folder so the cache environment variable cannot leak in
+528ab0e5a543ca8b	T8.1-P3	WK-293	beam-followups-have-one-outcome	superseded	Beam tile follow-up requests have exactly one expected outcome
+528ab0e5a543ca8b	T8.1-P3	WK-293	adaptive-tests-run-in-gate	owner	The adaptive-sampling live pass tests run in the closing gate
+684af0b8a534dab3	T8.1-P3	WK-294	picture-events-follow-documented-order	required	The picture transcript has PROGRESS, exactly one FINAL_IMAGE and DONE last
+684af0b8a534dab3	T8.1-P3	WK-294	e2e-asserts-single-full-frame	required	The end-to-end tests assert one FRAME holding all samples where documented
+684af0b8a534dab3	T8.1-P3	WK-294	refused-hdr-reaches-no-worker	required	The HDR refusal test asserts the worker received no chunk
+684af0b8a534dab3	T8.1-P3	WK-294	fallback-request-outcome-asserted	required	The outcome of the fallback request is asserted
+684af0b8a534dab3	T8.1-P3	WK-294	tilt-curves-match-local	required	Served tilt curves equal a local computation of the same scene
+684af0b8a534dab3	T8.1-P3	WK-294	no-batch-picture-after-done	required	No picture of a batch arrives after its BATCH_DONE
+684af0b8a534dab3	T8.1-P3	WK-294	advertisement-covers-held-assets	required	The advertisement test is named for its behaviour and covers held assets
+684af0b8a534dab3	T8.1-P3	WK-294	coordinator-test-docs-match-asserts	required	Test docs and the module list describe exactly what exists and is asserted
+682f281b3f864fbf	T8.1-P3	WK-295	liveness-waits-on-observable	required	Liveness tests wait on a counted observable instead of fixed sleeps
+682f281b3f864fbf	T8.1-P3	WK-295	tilt-test-uses-smallest-scene	required	The tilt test uses the smallest scene the tilt code accepts
+9ba441c77a09ad39	T8.1-P3	WK-296	corrupt-chunk-never-merged	required	Undecodable, non-tiling, short, stale-id or error chunk replies never produce a wrong merged picture
+9ba441c77a09ad39	T8.1-P3	WK-296	worker-drop-mid-chunk-recovers	required	A worker dying after partial FRAME or PROGRESS, or going silent, has its range redone
+9ba441c77a09ad39	T8.1-P3	WK-296	viewer-disconnect-frees-workers-and-budget	required	A viewer disconnect in render, final image or batch cancels workers, checks them in and frees memory
+9ba441c77a09ad39	T8.1-P3	WK-296	cancel-works-in-every-phase	required	Cancel works in live, queue, lane wait, contribution, encode and asset forwarding phases
+9ba441c77a09ad39	T8.1-P3	WK-296	pipelined-request-supersedes-coordinator-job	required	A pipelined request supersedes a running coordinator job
+9ba441c77a09ad39	T8.1-P3	WK-296	two-certificates-compete-on-fan-out	required	Two viewer certificates competing on fan-out jobs keep FIFO order and the per-viewer cap
+9ba441c77a09ad39	T8.1-P3	WK-296	rejoin-and-join-left-once	required	A rejoin with the same identity reports Joined and Left once per label
+9ba441c77a09ad39	T8.1-P3	WK-296	wrong-pong-and-late-checkin-handled	required	A wrong PONG nonce and a check-in after removal are handled
+9ba441c77a09ad39	T8.1-P3	WK-296	memory-budget-reduces-lanes	required	The memory budget reduces the lanes of a job end to end
+9ba441c77a09ad39	T8.1-P3	WK-296	hdr-refusal-and-asset-timeout	required	A worker refusing an HDR map and an asset wait timeout are handled
+9ba441c77a09ad39	T8.1-P3	WK-296	bad-contribution-handled	required	An invalid or late CONTRIBUTION is handled
+9ba441c77a09ad39	T8.1-P3	WK-296	shutdown-with-workers-and-jobs	required	Coordinator shutdown with joined workers or jobs in flight completes cleanly
+9ba441c77a09ad39	T8.1-P3	WK-296	non-default-payload-encoding-served	required	A payload encoding other than the negotiated default works end to end
+d17ed7a026b1933c	T8.2-P3	WK-329	handlers-leave-rearm-to-request-loop	required	The three handler timeout restores and their doc claims are gone; the request loop re-arms each read
+d17ed7a026b1933c	T8.2-P3	WK-329	later-request-served-on-same-socket	required	The reworded socket tests prove the connection serves a later request after tilt, RI range and pattern score
+b9c0e78a4408ddaa	T8.2-P3	WK-330	mtls-uses-production-server-config	required	mTLS tests run through the production transport and accept_tls, the expired certificate case included
+b9c0e78a4408ddaa	T8.2-P3	WK-330	no-client-certificate-refused	required	A client with no certificate is refused
+b9c0e78a4408ddaa	T8.2-P3	WK-330	server-certificate-as-client-refused	required	The server certificate presented as a client is refused
+b9c0e78a4408ddaa	T8.2-P3	WK-330	tls12-client-refused	required	A TLS 1.2-only client is refused and the round trip is TLS 1.3
+b9c0e78a4408ddaa	T8.2-P3	WK-330	wrong-role-refused-at-hello	required	A worker certificate on the viewer port, and the reverse, gets ROLE_REFUSED at HELLO
+4410454faee974ab	T8.2-P3	WK-331	stream-cancel-stops-tracer	required	Cancelling a stream stops the tracer before all samples are traced
+4410454faee974ab	T8.2-P3	WK-331	ri-range-cancel-reaches-compute	required	The RI range computation sees the cancel flag before the reply is written
+4410454faee974ab	T8.2-P3	WK-331	pattern-score-cancel-reaches-compute	required	The pattern score measurement sees the cancel flag before the reply is written
+e7ae96dd937297fa	T8.2-P3	WK-332	shutdown-closes-live-socket	required	Shutdown closes a live connection; a client read timeout counts as failure
+e19d791c2dfd1107	T8.2-P3	WK-333	cancelled-start-leaves-no-listener	required	A cancelled start shuts down cleanly and its address refuses connections
+2af8d0c4a2f881b6	T8.2-P3	WK-334	final-only-emits-progress-gated	required	FinalOnly emits PROGRESS, proven with a producer released by the test
+2af8d0c4a2f881b6	T8.2-P3	WK-334	subbatch-seed-resettable-in-tests	unconfirmed	Tests can reset or bypass the process-wide sub-batch seed
+2a52f8b055672aeb	T8.2-P3	WK-335	gpu-missing-fails-when-required	required	With PLEOCHROMA_REQUIRE_GPU=1 a missing adapter fails, otherwise a skip line is printed
+2a52f8b055672aeb	T8.2-P3	WK-335	hybrid-test-proves-split	required	The hybrid test proves both GPU and CPU traced samples of the served picture
+8b7270a0fae80046	T8.2-P3	WK-336	redundant-cancel-tests-removed	required	The duplicate finite-peer test and implied asserts are gone and the stale frame test covers a stale frame or is renamed
+8b7270a0fae80046	T8.2-P3	WK-336	write-timeout-claims-match-test	required	Never-draining peer tests claim only that a write timeout is armed and surfaces
+8b7270a0fae80046	T8.2-P3	WK-336	frame-order-checked-as-received	required	Stream FRAME ranges tile the samples in the order received
+8b7270a0fae80046	T8.2-P3	WK-336	ri-range-equals-local-compute	required	The served RI range equals the local computation of the same scene
+8b7270a0fae80046	T8.2-P3	WK-336	pattern-score-assert-not-redundant	required	The redundant formatted pattern score assertion is removed
+8b7270a0fae80046	T8.2-P3	WK-336	shutdown-timing-assert-removed	required	The wall-clock assertion after a clean shutdown is removed
+8b7270a0fae80046	T8.2-P3	WK-336	consecutive-passes-add-up	required	Two live passes on one connection sum to the longer reference pass, or the test is renamed
+c042c101f89112a7	T8.2-P3	WK-337	temp-databases-and-pki-removed	required	Test databases, PKI and cache folders are removed by a drop guard, also when a test fails
+c042c101f89112a7	T8.2-P3	WK-337	test-capability-is-plain-literal	required	The test capability is a shared literal that creates no worker folder
+499d4d3f2b2196ce	T8.2-P3	WK-338	socket-tests-have-timeouts	required	Every socket test connects with read and write timeouts
+499d4d3f2b2196ce	T8.2-P3	WK-338	start-poll-has-deadline	required	Waiting for a server start has a deadline
+24c5655071fd6893	T8.2-P3	WK-339	beam-refusal-in-default-build	superseded	The beam request refusal is tested in a file gated only by not(feature = beam)
+24c5655071fd6893	T8.2-P3	WK-339	adaptive-set-runs-in-gate	owner	The adaptive-sampling server tests run in the closing gate
+ba68f08f53fc135f	T8.2-P3	WK-340	server-tests-named-by-content	required	Server test files and docs carry no protocol version names
+ba68f08f53fc135f	T8.2-P3	WK-340	server-test-comments-match-code	required	Comments on EOF, cadence, GPU batch half and feature gates match the code
+ba68f08f53fc135f	T8.2-P3	WK-340	module-list-complete-and-cfgs-needed	required	The server test module list is complete and redundant cfgs are gone
+6269b392933cef05	T8.2-P3	WK-341	serve-args-built-from-cli	required	Test ServeArgs come from cli::parse, not full literals
+6269b392933cef05	T8.2-P3	WK-341	shared-scene-hdr-and-temp-helpers	required	Scenes, zoned material, unique_hdr, temp guards and close comparison each have one definition
+6269b392933cef05	T8.2-P3	WK-341	one-fake-worker-and-rig	required	One fake worker builder and one Rig serve all coordinator tests
+6269b392933cef05	T8.2-P3	WK-341	hdr-limit-test-uses-constant	required	The HDR over-limit test derives its value from the limit constant
+6cafbcc62934ceb5	T8.2-P3	WK-342	trace-panic-keeps-connection	required	A trace panic answers TRACE_PANIC and the connection keeps serving
+6cafbcc62934ceb5	T8.2-P3	WK-342	accept-loop-survives-panic	required	A panic in connection handling is caught by the accept loop backstop
+6cafbcc62934ceb5	T8.2-P3	WK-342	bad-viewer-frames-refused	required	Oversized, undecodable or truncated frames on a viewer connection are refused
+6cafbcc62934ceb5	T8.2-P3	WK-342	wrong-version-hello-refused-end-to-end	required	A HELLO with another protocol version is refused through handle_connection
+6cafbcc62934ceb5	T8.2-P3	WK-342	slow-handshake-times-out	required	A slow TLS handshake or HELLO through the accept path is cut off at the injected timeout
+6cafbcc62934ceb5	T8.2-P3	WK-342	stalled-peer-write-times-out	required	A real peer that stops reading ends stream and analysis replies at the write timeout
+6cafbcc62934ceb5	T8.2-P3	WK-342	idle-socket-times-out	required	An idle real socket is closed at the injected idle timeout
+6cafbcc62934ceb5	T8.2-P3	WK-342	mid-stream-request-is-answered	required	A non-render, non-cancel request during a stream or live pass gets a reply instead of being dropped
+6cafbcc62934ceb5	T8.2-P3	WK-342	viewer-port-limiter-cap	required	The viewer port refuses connections beyond the limiter cap
+6cafbcc62934ceb5	T8.2-P3	WK-342	per-address-preauth-cap	required	The per-address pre-authentication cap holds through the accept path
+6cafbcc62934ceb5	T8.2-P3	WK-342	shutdown-under-load	required	Shutdown completes during a streaming render, blocked write, handshake or with joined workers
+6cafbcc62934ceb5	T8.2-P3	WK-342	certificate-swap-while-serving	required	A certificate swap takes effect on a running listener
+6cafbcc62934ceb5	T8.2-P3	WK-342	no-library-connection-served	required	--no-library and the library-only connection path behave as documented

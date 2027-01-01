@@ -1,30 +1,35 @@
-import { ComboBox, LineEdit } from "std-widgets.slint";
+import { ComboBox } from "std-widgets.slint";
 import { Theme } from "../../theme.slint";
-import { EditorModel } from "../../models/editor.slint";
 import { GuideModel } from "../../models/guide.slint";
 import { BaselineModel } from "../../models/baseline.slint";
 import { TuneModel, TuneTierRow } from "../../models/tune.slint";
 import { CompactButton } from "../compact_controls.slint";
+import { TypedField } from "../typed_field.slint";
+import { TipBox } from "../tip_box.slint";
 import { StaleBadge } from "../stale_badge.slint";
 import { TuneMetricLegend } from "tune_metric_legend.slint";
 import { SweepStyle } from "../sweep_dialog/sweep_style.slint";
 import { WrapNote } from "wrap_note.slint";
 import { KitSection, KitCard } from "../kit/kit.slint";
 import { R3Wide, R3Link } from "../kit/r3c.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
 
 // One tier of the tuning list: a mark for "accepted" (a dot with a tick, so it never rests on
 // color), the code, the name, the angle and how it differs from the Baseline's. A tier whose angle
 // follows a relation, or a girdle tier, is greyed with its note and cannot be picked. The picked
-// row also shows Up and Dn (Advanced) to move it in the tuning order, and it answers the keys:
+// row also shows Up and Dn to move it in the tuning order, and it answers the keys:
 // Up and Down pick the tier above or below, Alt+Up and Alt+Down move the picked one.
 component TuneTierRowView inherits Rectangle {
     in property <TuneTierRow> item;
     in property <bool> unlocked: true;
-    in property <bool> advanced: false;
-    // The selection was moved by a key: the new row takes the focus, so the next key works.
+    // A key moved the selection or the row: the new row takes the focus, so the next key works.
     in property <bool> grab_focus: false;
+    // The row took the keyboard that was asked for.
+    callback grabbed();
     callback picked();
-    callback moved(int);
+    // The Up or Dn button, and Alt+Up or Alt+Down; the second value says whether the row or
+    // its button had the keyboard.
+    callback moved(int, bool);
     // Up (-1) or Down (+1) was pressed on the picked row.
     callback stepped(int);
 
@@ -32,11 +37,13 @@ component TuneTierRowView inherits Rectangle {
     changed selected_mirror => {
         if root.selected_mirror && root.grab_focus {
             row_focus.focus();
+            root.grabbed();
         }
     }
     init => {
         if root.item.selected && root.grab_focus {
             row_focus.focus();
+            root.grabbed();
         }
     }
 
@@ -60,17 +67,21 @@ component TuneTierRowView inherits Rectangle {
     }
 
     // Only the picked row is a Tab stop, so a long list never puts one stop per row in the way.
+    // A click gives the keyboard to its row, so every row that can be picked is on.
     row_focus := FocusScope {
-        enabled: root.item.selected && root.unlocked;
+        enabled: (root.item.selectable || root.item.selected) && root.unlocked;
+        focus-on-tab-navigation: root.item.selected;
+        focus-on-click: false;
         key-pressed(event) => {
+            if !self.enabled { return reject; }
             if event.modifiers.alt && event.text == Key.UpArrow {
-                if root.advanced && root.item.can_up {
-                    root.moved(-1);
+                if root.item.can_up {
+                    root.moved(-1, true);
                 }
                 return accept;
             } else if event.modifiers.alt && event.text == Key.DownArrow {
-                if root.advanced && root.item.can_down {
-                    root.moved(1);
+                if root.item.can_down {
+                    root.moved(1, true);
                 }
                 return accept;
             } else if event.modifiers.control || event.modifiers.meta {
@@ -88,7 +99,7 @@ component TuneTierRowView inherits Rectangle {
     row_touch := TouchArea {
         enabled: root.item.selectable && root.unlocked;
         mouse-cursor: pointer;
-        clicked => { root.picked(); }
+        clicked => { row_focus.focus(); root.picked(); }
     }
 
     HorizontalLayout {
@@ -127,21 +138,23 @@ component TuneTierRowView inherits Rectangle {
             overflow: elide;
         }
         Text { width: 56px; text: root.item.angle; font-size: 12px; font-weight: 600; color: Theme.accent-amber; horizontal-alignment: right; vertical-alignment: center; }
-        if root.advanced && root.item.selected: CompactButton {
+        if root.item.selected: CompactButton {
             width: 26px;
             text: "Up";
             font_size: 10px;
             hint: "Move this tier up the tuning order (Alt+Up). The order is kept for this session.";
+            reason: root.unlocked ? "This tier is the first in the tuning order." : GuideModel.locked_hint;
             enabled: root.unlocked && root.item.can_up;
-            clicked => { root.moved(-1); }
+            clicked => { root.moved(-1, self.held); }
         }
-        if root.advanced && root.item.selected: CompactButton {
+        if root.item.selected: CompactButton {
             width: 28px;
             text: "Dn";
             font_size: 10px;
             hint: "Move this tier down the tuning order (Alt+Down). The order is kept for this session.";
+            reason: root.unlocked ? "This tier is the last in the tuning order." : GuideModel.locked_hint;
             enabled: root.unlocked && root.item.can_down;
-            clicked => { root.moved(1); }
+            clicked => { root.moved(1, self.held); }
         }
     }
 }
@@ -274,14 +287,14 @@ component TuneChart inherits Rectangle {
         clicked => { TuneModel.chart_clicked(self.mouse-x / self.width); }
     }
 
-    Tooltip { text: @markdown("Move the pointer over the chart to read off an angle. A\nclick sets that angle on the tier, as one undo step."); }
+    Tooltip { TooltipText { text: @markdown("Move the pointer over the chart to read off an angle. A\nclick sets that angle on the tier, as one undo step."); } }
 }
 
 // The Inspector's Optimize tab, Tune view: the tiers in tuning order and, for the picked tier, the
 // nudge buttons, the angle box, Jump to Best, Pair With, Accept, Revert This Tier and Next Tier,
 // with a small sweep of its angle. State in `models/tune.slint`, Rust in `gui::editor::tune_panel`.
 //
-// The view is Advanced (the Simple interface shows the Search view alone). Nothing here scores
+// The view exists in the Advanced interface only. Nothing here scores
 // the tiers by what a nudge could still bring: the list shows the angle and how it differs from
 // the Baseline, no more.
 //
@@ -292,25 +305,24 @@ export component TuneTab inherits VerticalLayout {
     // `models/guide.slint`); every input and button below ANDs it into its own `enabled:`.
     in property <bool> unlocked: true;
 
-    property <bool> advanced: GuideModel.shows_advanced();
     // The sweep chart shows: opened by its link, or by Jump to Best.
     property <bool> show_sweep: false;
-    // A key moved the selection (the new row takes the focus).
-    property <bool> kbd_nav: false;
+    // A key moved the pick or the picked tier: its row takes the keyboard, once. The timer ends
+    // a request that no row answered, for example when the row kept the keyboard all along.
+    property <bool> key_step;
+    Timer { interval: 100ms; running: root.key_step; triggered => { root.key_step = false; } }
     // The guide's Tune lesson waits for the view to open.
     init => {
-        TuneModel.advanced = root.advanced;
         GuideModel.event("tune_opened");
     }
-    changed advanced => { TuneModel.advanced = root.advanced; }
 
-    // Picks the tier `delta` rows from `index` (skipping one tier that cannot be picked).
-    function step_from(index: int, delta: int) {
-        root.kbd_nav = true;
-        if index + delta >= 0 && index + delta < TuneModel.tiers.length && TuneModel.tiers[index + delta].selectable {
-            TuneModel.select_tier(TuneModel.tiers[index + delta].tier);
-        } else if index + 2 * delta >= 0 && index + 2 * delta < TuneModel.tiers.length && TuneModel.tiers[index + 2 * delta].selectable {
-            TuneModel.select_tier(TuneModel.tiers[index + 2 * delta].tier);
+    // Picks the next tier that can be picked, `delta` rows from the tier `id` or further on;
+    // Rust searches (`tune_view::step_target`), so any run of disabled rows is passed.
+    function step_from(id: string, delta: int) {
+        // Set before the call: the rows change in the next pass, after this has returned.
+        root.key_step = true;
+        if !TuneModel.step_tier(id, delta) {
+            root.key_step = false;
         }
     }
 
@@ -351,21 +363,19 @@ export component TuneTab inherits VerticalLayout {
     // --- The tiers, in tuning order ---
     if TuneModel.tiers.length > 0: VerticalLayout {
         spacing: 1px;
-        for row[i] in TuneModel.tiers: TuneTierRowView {
+        for row in TuneModel.tiers: TuneTierRowView {
             item: row;
             unlocked: root.unlocked;
-            advanced: root.advanced;
-            grab_focus: root.kbd_nav;
-            picked => { root.kbd_nav = false; TuneModel.select_tier(row.tier); }
-            moved(direction) => { TuneModel.move_tier(row.tier, direction); }
-            stepped(delta) => { root.step_from(i, delta); }
+            grab_focus: root.key_step;
+            grabbed => { root.key_step = false; }
+            picked => { TuneModel.select_tier(row.id); }
+            // A moved row is taken out of the list and put in again.
+            moved(direction, held) => {
+                root.key_step = held;
+                TuneModel.move_tier(row.id, direction);
+            }
+            stepped(delta) => { root.step_from(row.id, delta); }
         }
-    }
-    if !root.advanced && TuneModel.hidden_in_use: Text {
-        text: "Some advanced settings are in use. Switch to Advanced to see them.";
-        font-size: 9px;
-        color: Theme.text-muted;
-        wrap: word-wrap;
     }
 
     // --- The picked tier ---
@@ -403,17 +413,15 @@ export component TuneTab inherits VerticalLayout {
                     enabled: root.unlocked;
                     clicked => { TuneModel.nudge(-0.1); }
                 }
-                LineEdit {
+                angle_field := TypedField {
                     width: 92px;
-                    height: 30px;
+                    draft_id: "tune-angle:" + TuneModel.tier_id;
+                    saved: TuneModel.angle_text;
+                    label: "Tune Angle";
+                    hint: "Type an angle in degrees, or a relation such as =P1 + 2. Enter applies it as one undo step.";
                     enabled: root.unlocked;
-                    font-size: 11px;
-                    text <=> TuneModel.angle_text;
-                    accessible-label: "Tune Angle";
-                    accepted(typed) => { TuneModel.angle_edited(typed); }
-                    changed has-focus => { EditorModel.text_focus = self.has-focus; }
                 }
-                CompactButton {
+                nudge_up_button := CompactButton {
                     width: 38px;
                     height: 30px;
                     font_size: 11px;
@@ -432,13 +440,14 @@ export component TuneTab inherits VerticalLayout {
                     clicked => { TuneModel.nudge(0.5); }
                 }
                 Rectangle { horizontal-stretch: 1; }
-                if root.advanced: CompactButton {
+                CompactButton {
                     width: 96px;
                     height: 30px;
                     font_size: 11px;
                     text: "Jump to Best";
                     hint: "Set the best angle for the chosen objective, independently\nof which curves are visible. One undo step. The sweep opens\nbelow so you see where it landed.";
                     enabled: root.unlocked && TuneModel.can_jump;
+                    reason: TuneModel.jump_reason;
                     clicked => {
                         TuneModel.jump_to_best();
                         root.show_sweep = true;
@@ -446,20 +455,35 @@ export component TuneTab inherits VerticalLayout {
                 }
             }
 
-            // Pair With: Advanced only.
-            if root.advanced: HorizontalLayout {
+            // Why the typed angle was refused.
+            if angle_field.problem != "": Text {
+                text: angle_field.problem;
+                font-size: 9px;
+                color: Theme.danger;
+                wrap: word-wrap;
+                accessible-role: AccessibleRole.text;
+            }
+
+            // Pair With.
+            HorizontalLayout {
                 spacing: 6px;
                 height: 30px;
-                ComboBox {
+                pair_box := TipBox {
                     width: 170px;
                     height: 30px;
-                    enabled: root.unlocked && TuneModel.pair_names.length > 1;
-                    accessible-label: "Pair With";
-                    model: TuneModel.pair_names;
-                    current-index <=> TuneModel.pair_index;
-                    selected => {
-                        if self.current-index > 0 {
-                            TuneModel.pair_chosen(self.current-index - 1);
+                    hint: "Choose a second tier. The Angle Sweep opens with both.";
+                    ComboBox {
+                        min-width: 0px;
+                        min-height: 0px;
+                        enabled: root.unlocked && TuneModel.pair_names.length > 1;
+                        accessible-label: "Pair With";
+                        accessible-description: pair_box.hint;
+                        model: TuneModel.pair_names;
+                        current-index <=> TuneModel.pair_index;
+                        selected => {
+                            if self.current-index > 0 {
+                                TuneModel.pair_chosen(self.current-index - 1);
+                            }
                         }
                     }
                 }
@@ -506,7 +530,7 @@ export component TuneTab inherits VerticalLayout {
                     clicked => { TuneModel.revert_tier(); }
                 }
                 Rectangle { horizontal-stretch: 1; }
-                CompactButton {
+                next_tier_button := CompactButton {
                     width: 76px;
                     height: 28px;
                     font_size: 11px;
@@ -522,26 +546,31 @@ export component TuneTab inherits VerticalLayout {
                 enabled: root.unlocked && TuneModel.can_accept;
                 h: 40px;
                 clicked => {
-                    TuneModel.accept();
-                    TuneModel.next_tier();
+                    if (TuneModel.accept()) {
+                        TuneModel.next_tier();
+                    }
                 }
             }
 
-            // The mini sweep: Advanced only. Its objective is always shown; the chart folds.
-            if root.advanced: VerticalLayout {
+            // The mini sweep. Its objective is always shown; the chart folds.
+            VerticalLayout {
                 spacing: 6px;
                 HorizontalLayout {
                     spacing: 6px;
                     height: 28px;
                     Text { text: "Objective"; font-size: 10px; font-weight: 700; color: Theme.text-muted; vertical-alignment: center; }
-                    ComboBox {
+                    objective_box := TipBox {
                         width: 120px;
-                        enabled: root.unlocked;
-                        accessible-label: "Tune Objective";
-                        accessible-description: "The figure the best angle and the plateau are scored on.";
-                        model: TuneModel.figure_names;
-                        current-index <=> TuneModel.figure_index;
-                        selected => { TuneModel.figure_changed(); }
+                        hint: "The figure the best angle and the plateau are scored on.";
+                        ComboBox {
+                            min-width: 0px;
+                            enabled: root.unlocked;
+                            accessible-label: "Tune Objective";
+                            accessible-description: objective_box.hint;
+                            model: TuneModel.figure_names;
+                            current-index <=> TuneModel.figure_index;
+                            selected => { TuneModel.figure_changed(); }
+                        }
                     }
                     Rectangle { horizontal-stretch: 1; }
                     if TuneModel.sweep_stale: StaleBadge {
@@ -561,6 +590,10 @@ export component TuneTab inherits VerticalLayout {
                 }
                 if root.show_sweep: VerticalLayout {
                     spacing: 4px;
+                    if TuneModel.sweep_note != "": WrapNote {
+                        text: TuneModel.sweep_note;
+                        font_size: 11px;
+                    }
                     TuneChart {
                         unlocked: root.unlocked;
                         opacity: TuneModel.sweep_stale ? 0.55 : 1.0;
@@ -578,7 +611,7 @@ export component TuneTab inherits VerticalLayout {
                     }
                     // Its full height, so the line is never cut in half at the top of the scroll area.
                     WrapNote {
-                        text: "Each curve uses its own range below; heights are not comparable. Fire is a unitless index. Ring, star and shading follow the objective.";
+                        text: "Each curve uses its own range below; heights are not comparable. Fire is a percentage of the light on the face. Ring, star and shading follow the objective.";
                         font_size: 9px;
                     }
                     TuneMetricLegend {

@@ -1,6 +1,6 @@
 # sample: synthetic V-corundum
 # host: corundum (Al2O3), uniaxial; E_perp_c = o-ray
-# composition: 0.26 wt% V2O3 (research: "305 ppma V"; the arithmetic gives about 1700 ppma per atom basis, see tests)
+# composition: 0.26 wt% V2O3. Historical source note quotes "305 ppma V" with unverified denominator. Ideal Al2O3–V2O3 mass balance gives 1770 ppm of cation sites or 708 ppma_all; the prior ~1700 all-atom label confused those bases. Calibration unresolved.
 # units: lambda_nm; alpha in cm^-1, Napierian (T = exp(-alpha*L), L in cm)
 # path_cm: 0.20
 # note: no measured CIELAB is given for this sample

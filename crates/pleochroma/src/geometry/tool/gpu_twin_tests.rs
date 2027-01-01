@@ -31,10 +31,10 @@ const T_FLOOR: f32 = 1e-4;
 const BIG: f32 = 1e30;
 
 /// xorshift32, as in the other seeded generators in this workspace.
-struct Rng(u32);
+pub(super) struct Rng(pub(super) u32);
 
 impl Rng {
-    fn next_u32(&mut self) -> u32 {
+    pub(super) fn next_u32(&mut self) -> u32 {
         let mut x = self.0;
         x ^= x << 13;
         x ^= x >> 17;
@@ -44,21 +44,19 @@ impl Rng {
     }
 
     /// Uniform in `[-1, 1)`.
-    fn signed(&mut self) -> f32 {
+    pub(super) fn signed(&mut self) -> f32 {
         (self.next_u32() >> 8) as f32 / (1u32 << 23) as f32 - 1.0
     }
 
     /// Uniform in `[lo, hi)`.
-    #[expect(
-        clippy::suboptimal_flops,
-        reason = "the seeded rays and points are the scenario these twin tests were written \
-                  against; a fused multiply-add would move the last bit of every one"
-    )]
-    fn range(&mut self, lo: f32, hi: f32) -> f32 {
-        lo + (hi - lo) * 0.5 * (self.signed() + 1.0)
+    pub(super) fn range(&mut self, lo: f32, hi: f32) -> f32 {
+        // The seeded rays and points are the scenario these twin tests were written against;
+        // a fused multiply-add would move the last bit of every one, so the product is named.
+        let offset = (hi - lo) * 0.5 * (self.signed() + 1.0);
+        lo + offset
     }
 
-    fn unit_vec(&mut self) -> Vec3 {
+    pub(super) fn unit_vec(&mut self) -> Vec3 {
         loop {
             let v = Vec3::new(self.signed(), self.signed(), self.signed());
             let l = v.length();
@@ -78,6 +76,8 @@ struct Scan {
     cover_k: usize,
     next_c: f32,
     next_k: usize,
+    /// The lowest-index tool whose interval ends exactly at `pos` (the shader's `tied`).
+    tie: Option<usize>,
 }
 
 fn scan_init() -> Scan {
@@ -87,6 +87,7 @@ fn scan_init() -> Scan {
         cover_k: 0,
         next_c: BIG,
         next_k: 0,
+        tie: None,
     }
 }
 
@@ -103,6 +104,9 @@ fn scan_add(mut s: Scan, k: usize, iv: Option<(f32, f32)>, pos: f32) -> Scan {
     } else if lo > pos && lo < s.next_c {
         s.next_c = lo;
         s.next_k = k;
+    } else if hi == pos && s.tie.is_none() {
+        // A surface shared by several tools belongs to the lowest index (see `ct_scan_add`).
+        s.tie = Some(k);
     }
     s
 }
@@ -167,7 +171,7 @@ fn carve_step(mut st: Carve, acc: Scan, b: f32) -> Carve {
     if st.start_kind == 2 {
         st.state = State::HitTool;
         st.hit_t = st.pos;
-        st.hit_k = st.start_k;
+        st.hit_k = acc.tie.map_or(st.start_k, |tie| tie.min(st.start_k));
         // Cavity to material where the tool union ends.
         st.entering = true;
         return st;
@@ -188,26 +192,9 @@ fn carve_step(mut st: Carve, acc: Scan, b: f32) -> Carve {
 
 // ---- port of `ct_reach` / `ct_ray_may_hit` / `ct_point_may_be_inside` ----
 
-#[expect(
-    clippy::suboptimal_flops,
-    reason = "mirrors the WGSL twin (`ct_reach`) bit for bit: the same one fused product, the rest plain"
-)]
-#[expect(
-    clippy::imprecise_flops,
-    reason = "mirrors the WGSL twin (`ct_reach`) term by term: a fused sum of squares, not `hypot`"
-)]
-fn reach(t: &ToolPrimitive) -> f32 {
-    let rmax = t.origin[3].max(t.profile[0].max(t.profile[1]));
-    let ext_a = t.axis[3] + t.profile[2];
-    let ext_r = rmax + t.profile[2];
-    ext_a.mul_add(ext_a, ext_r * ext_r).sqrt() * 1.001 + 1e-4
-}
-
+/// The production reject (`PreparedTool::ray_may_hit`), which shares `reach` with this port.
 fn ray_may_hit(t: &ToolPrimitive, ray: Ray) -> bool {
-    let r = reach(t);
-    let origin = Vec3::new(t.origin[0], t.origin[1], t.origin[2]);
-    let w = (ray.origin - origin).cross(ray.dir);
-    w.dot(w) <= r * r * ray.dir.dot(ray.dir)
+    PreparedTool::new(*t).ray_may_hit(ray)
 }
 
 fn point_may_be_inside(t: &ToolPrimitive, p: Vec3) -> bool {
@@ -233,6 +220,53 @@ fn gpu_style_intersect_side(
     ray: Ray,
     planes: &[GpuFacetPlane],
     tools: &[ToolPrimitive],
+) -> Option<(HitRecord, bool)> {
+    gpu_style_intersect_side_with(ray, planes, tools, true)
+}
+
+/// [`gpu_style_intersect_side`] with the bounding-sphere reject switched by `reject`: with it
+/// off, every tool's closed-form interval is scanned, so the result is what the reject must
+/// leave unchanged.
+pub(super) fn gpu_style_intersect_side_with(
+    ray: Ray,
+    planes: &[GpuFacetPlane],
+    tools: &[ToolPrimitive],
+    reject: bool,
+) -> Option<(HitRecord, bool)> {
+    gpu_style_intersect_side_counted(ray, planes, tools, reject).0
+}
+
+/// What the port did for one ray: bounding tests, interval evaluations and scans.
+#[derive(Debug, Default, Clone, Copy)]
+pub(super) struct CarveCounts {
+    /// Bounding-sphere tests (`ct_ray_may_hit`), one per tool.
+    pub(super) reach_tests: usize,
+    /// Closed-form interval evaluations over all scans.
+    pub(super) interval_evals: usize,
+    /// Interval evaluations of the first scan.
+    pub(super) first_scan_evals: usize,
+    /// Scans run.
+    pub(super) scans: usize,
+}
+
+/// [`gpu_style_intersect_side_with`] and the [`CarveCounts`] of the walk.
+pub(super) fn gpu_style_intersect_side_counted(
+    ray: Ray,
+    planes: &[GpuFacetPlane],
+    tools: &[ToolPrimitive],
+    reject: bool,
+) -> (Option<(HitRecord, bool)>, CarveCounts) {
+    let mut counts = CarveCounts::default();
+    let hit = carve_with_counts(ray, planes, tools, reject, &mut counts);
+    (hit, counts)
+}
+
+fn carve_with_counts(
+    ray: Ray,
+    planes: &[GpuFacetPlane],
+    tools: &[ToolPrimitive],
+    reject: bool,
+    counts: &mut CarveCounts,
 ) -> Option<(HitRecord, bool)> {
     let (mut t_near, mut t_far) = (-1e30_f32, 1e30_f32);
     let (mut near_n, mut far_n) = (Vec3::ZERO, Vec3::ZERO);
@@ -261,15 +295,40 @@ fn gpu_style_intersect_side(
     if t_near > t_far {
         return None;
     }
+    // The per-ray tool mask (`CtMask`): one bit per tool, four `u32` words. Each tool's
+    // bounding test runs once; a scan visits the tools left in the mask and clears the ones
+    // that lie at or behind the scan position.
+    let mut mask = [0_u32; 4];
+    for (k, tool) in tools.iter().enumerate() {
+        if reject {
+            counts.reach_tests += 1;
+        }
+        if !reject || ray_may_hit(tool, ray) {
+            mask[k >> 5] |= 1 << (k & 31);
+        }
+    }
+    let max_scans = mask.iter().map(|w| w.count_ones()).sum::<u32>();
     let mut st = carve_begin(t_near, t_far);
-    for _scan in 0..=tools.len() {
+    for _scan in 0..=max_scans {
         if st.state != State::Scan {
             break;
         }
+        counts.scans += 1;
         let mut acc = scan_init();
-        for (k, tool) in tools.iter().enumerate() {
-            if ray_may_hit(tool, ray) {
-                acc = scan_add(acc, k, tool.ray_interval(ray), st.pos);
+        // Each word is visited once per scan, so the words as the scan began are what it sees.
+        for (w, mut bits) in mask.into_iter().enumerate() {
+            while bits != 0 {
+                let k = w * 32 + bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let interval = tools[k].ray_interval(ray);
+                counts.interval_evals += 1;
+                if counts.scans == 1 {
+                    counts.first_scan_evals += 1;
+                }
+                acc = scan_add(acc, k, interval, st.pos);
+                if interval.is_none_or(|(_, hi)| hi <= st.pos) {
+                    mask[k >> 5] &= !(1 << (k & 31));
+                }
             }
         }
         st = carve_step(st, acc, t_far);
@@ -298,7 +357,7 @@ fn gpu_style_intersect_side(
     Some((hit, st.entering))
 }
 
-fn same_hit(a: Option<HitRecord>, b: Option<HitRecord>) -> bool {
+pub(super) fn same_hit(a: Option<HitRecord>, b: Option<HitRecord>) -> bool {
     match (a, b) {
         (None, None) => true,
         (Some(a), Some(b)) => {
@@ -312,7 +371,72 @@ fn same_hit(a: Option<HitRecord>, b: Option<HitRecord>) -> bool {
     }
 }
 
-fn cube_planes() -> Vec<GpuFacetPlane> {
+/// The twin contract after the carve moved to f64. The CPU carve computes the
+/// boundary parameter in f64 and rounds it once to f32; the f32 port computes it in f32 and may
+/// land one step away. So `t` must agree within one f32 ulp of the CPU value (the spacing from
+/// `|t|` to the next float up), which is the single final rounding and nothing more.
+pub(super) fn twin_t_bound(cpu_t: f32) -> f32 {
+    let t = cpu_t.abs();
+    f32::from_bits(t.to_bits() + 1) - t
+}
+
+/// The normal bound of the twin contract, derived the same way. A plane normal
+/// is exact in both, so only the two final roundings of a component remain. A tool normal is a
+/// function of the hit point; the port evaluates it at the f32 point `origin + dir * t`, whose
+/// error per component is the `t` error (at most `twin_t_bound`, counted twice for the CPU's and
+/// the port's own rounding of `t`) plus the rounding of the product and the sum (`EPSILON`
+/// times the magnitudes): the `shift`. How far a normal moves under that shift is the tool's own
+/// sensitivity, which is not bounded by one constant (a bicone or cone tip has local radius near
+/// 0, a cylinder `1 / radius`, a seam jumps). So the sensitivity is measured: the largest
+/// change of the tool's `outward_normal` over the eight corner shifts of the point, doubled for
+/// the first-order estimate, plus the two final roundings.
+pub(super) fn twin_normal_bound(ray: Ray, cpu_t: f32, tool: Option<&ToolPrimitive>) -> f32 {
+    let floor = 2.0 * f32::EPSILON;
+    let Some(tool) = tool else {
+        return floor;
+    };
+    let t = cpu_t.abs();
+    let carried = 2.0 * twin_t_bound(t);
+    let rounded = f32::EPSILON * (ray.origin.abs().max_element() + t);
+    let shift = carried + rounded;
+    let point = ray.origin + ray.dir * cpu_t;
+    let base = tool.outward_normal(point);
+    let mut spread = 0.0_f32;
+    for corner in 0..8_u8 {
+        let sign = |bit: u8| if corner & bit == 0 { -1.0 } else { 1.0 };
+        let moved = tool.outward_normal(point + Vec3::new(sign(1), sign(2), sign(4)) * shift);
+        spread = spread.max((moved - base).abs().max_element());
+    }
+    2.0_f32.mul_add(spread, floor)
+}
+
+/// Whether the port's hit is the CPU's within the derived twin bounds: the same facet, `t`
+/// within [`twin_t_bound`], normal within [`twin_normal_bound`] of the tool the hit is on
+/// (`plane_count` facets come first, then the tools).
+pub(super) fn same_hit_within_bound(
+    cpu: Option<HitRecord>,
+    port: Option<HitRecord>,
+    ray: Ray,
+    plane_count: usize,
+    tools: &[ToolPrimitive],
+) -> bool {
+    match (cpu, port) {
+        (None, None) => true,
+        (Some(c), Some(p)) => {
+            let normal_gap = (c.normal - p.normal).abs().max_element();
+            let tool = c
+                .facet_idx
+                .checked_sub(plane_count)
+                .and_then(|k| tools.get(k));
+            c.facet_idx == p.facet_idx
+                && (c.t - p.t).abs() <= twin_t_bound(c.t)
+                && normal_gap <= twin_normal_bound(ray, c.t, tool)
+        }
+        _ => false,
+    }
+}
+
+pub(super) fn cube_planes() -> Vec<GpuFacetPlane> {
     [
         (Vec3::X, -0.5),
         (Vec3::NEG_X, -0.5),
@@ -328,7 +452,7 @@ fn cube_planes() -> Vec<GpuFacetPlane> {
 
 /// A random tool of any kind and sweep, placed around the cube so some cut the faces, some
 /// sit inside, some miss.
-fn random_tool(rng: &mut Rng) -> ToolPrimitive {
+pub(super) fn random_tool(rng: &mut Rng) -> ToolPrimitive {
     let centre = Vec3::new(
         rng.range(-0.6, 0.6),
         rng.range(-0.6, 0.6),
@@ -357,6 +481,8 @@ fn random_tool(rng: &mut Rng) -> ToolPrimitive {
     }
 }
 
+/// `t` and normal agree within the derived twin bound (`twin_t_bound`,
+/// `twin_normal_bound`), not bit for bit: the CPU carve is f64 rounded once.
 #[test]
 fn the_scan_carve_matches_the_cpu_carve_on_random_stones_and_rays() {
     let planes = cube_planes();
@@ -367,6 +493,7 @@ fn the_scan_carve_matches_the_cpu_carve_on_random_stones_and_rays() {
     for scene in 0..400_usize {
         let count = 1 + scene % 6;
         let tools: Vec<ToolPrimitive> = (0..count).map(|_| random_tool(&mut rng)).collect();
+        let prepared = PreparedTools::new(&tools);
         let geom = StoneGeometry {
             planes: &planes,
             tools: &tools,
@@ -382,12 +509,12 @@ fn the_scan_carve_matches_the_cpu_carve_on_random_stones_and_rays() {
             let gpu_side = gpu_style_intersect_side(ray, &planes, &tools);
             let gpu = gpu_side.map(|(hit, _)| hit);
             assert!(
-                same_hit(cpu, gpu),
+                same_hit_within_bound(cpu, gpu, ray, planes.len(), &tools),
                 "scene {scene} ray {i}: CPU {cpu:?} vs scan {gpu:?}\nray {ray:?}\ntools {tools:?}"
             );
             // The side the bounce adopts: the scan's `entering` is the CPU carve's
             // `now_inside`, as `Some(entering)` (a stone with tools always reports one).
-            let cpu_side = intersect_stone_soa_side(ray, &soa, planes.len(), &tools)
+            let cpu_side = intersect_stone_soa_side(ray, &soa, planes.len(), &prepared)
                 .map(|(_, entering)| entering);
             assert_eq!(
                 gpu_side.map(|(_, entering)| Some(entering)),
@@ -413,6 +540,11 @@ fn the_scan_carve_matches_the_cpu_carve_on_random_stones_and_rays() {
         "the test must exercise both entries ({entries}) and exits ({exits})"
     );
 }
+
+// The legacy f32 cone solver control, and the backward carve port with the per-ray tool mask
+// tests.
+mod cone_port_tests;
+mod lost_exit_tests;
 
 #[test]
 fn overlapping_tools_are_walked_to_the_end_of_their_union() {
@@ -508,6 +640,7 @@ fn a_ray_parallel_to_a_plane_and_outside_it_misses_exactly_as_on_the_cpu() {
 fn a_restart_across_a_tool_rim_wedge_is_reported_as_an_entry_like_on_the_cpu() {
     let planes = cube_planes();
     let tools = [ToolPrimitive::ball(Vec3::new(0.0, 0.5, 0.0), 0.3)];
+    let prepared = PreparedTools::new(&tools);
     let soa = build_plane_soa(&planes);
 
     // (ray, expected entry/exit, what it is)
@@ -548,7 +681,7 @@ fn a_restart_across_a_tool_rim_wedge_is_reported_as_an_entry_like_on_the_cpu() {
     for (ray, entering, what) in cases {
         let (hit, gpu_entering) =
             gpu_style_intersect_side(ray, &planes, &tools).unwrap_or_else(|| panic!("{what}"));
-        let (cpu_hit, cpu_side) = intersect_stone_soa_side(ray, &soa, planes.len(), &tools)
+        let (cpu_hit, cpu_side) = intersect_stone_soa_side(ray, &soa, planes.len(), &prepared)
             .unwrap_or_else(|| panic!("{what}: the CPU misses"));
         assert!(
             same_hit(Some(cpu_hit), Some(hit)),

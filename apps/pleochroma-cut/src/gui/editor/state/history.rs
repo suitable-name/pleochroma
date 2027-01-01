@@ -1,12 +1,13 @@
-//! [`EditorState`]'s `History`-mutating entry points. Every one routes through the
-//! shared [`pleochroma_editor::EditorSession`] (so the desktop and the web app edit
-//! identically) and keeps the desktop's own signatures; the desktop supplies the
-//! coalescing clock ([`coalesce_timestamp`]). `apply_optimize_outcome`/`is_dirty`
-//! are the session's own methods, reached through `Deref`.
+//! [`EditorState`]'s own entry points into the shared [`pleochroma_editor::EditorSession`]:
+//! the edits that need the desktop's clock ([`coalesce_timestamp`]) or its signature.
+//! Everything else (Undo, Redo, jumps, `apply_optimize_outcome`) is the session's own and is
+//! reached through `Deref`.
 
 use super::core::EditorState;
-use pleochroma_cut_core::{Edit, EditError};
-use pleochroma_editor::{EditChange, NudgeOutcome, PinOutcome, scratch::ScratchDelta};
+use pleochroma_cut_core::{Edit, EditError, TierId};
+use pleochroma_editor::{
+    EditorSession, NudgeOutcome, manipulate::DragHost, scratch::ScratchGroups,
+};
 use std::{
     sync::OnceLock,
     time::{Duration, Instant},
@@ -21,9 +22,38 @@ pub(in crate::gui::editor) fn coalesce_timestamp() -> Duration {
     ORIGIN.get_or_init(Instant::now).elapsed()
 }
 
+/// The identity text of the flat tier `id` of the design of `epoch`: how the tier form and the
+/// Tune view name a tier, also after the tier list moved.
+#[must_use]
+pub(in crate::gui::editor) fn flat_tier_identity(epoch: u64, id: TierId) -> String {
+    format!("{epoch}:flat:{}", id.0)
+}
+
 impl EditorState {
-    /// Applies `edit` through [`pleochroma_cut_core::History::apply`] -- the only way
-    /// this group mutates `design`. See this group's `mod.rs` doc comment.
+    pub(in crate::gui::editor) fn tier_form_identity(&self, row: usize) -> String {
+        let epoch = self.design_epoch.load(std::sync::atomic::Ordering::Relaxed);
+        self.design.tier_id_at(row).map_or_else(
+            || {
+                row.checked_sub(self.design.tiers.len())
+                    .and_then(|index| self.design.concave_tier_ids.get(index))
+                    .map_or_else(String::new, |id| format!("{epoch}:concave:{}", id.0))
+            },
+            |id| flat_tier_identity(epoch, id),
+        )
+    }
+
+    /// The table row of the flat tier whose [`Self::tier_form_identity`] is `identity`; `None`
+    /// for an empty text, a concave tier or a tier that is gone.
+    #[must_use]
+    pub(in crate::gui::editor) fn row_of_tier_identity(&self, identity: &str) -> Option<usize> {
+        if identity.is_empty() {
+            return None;
+        }
+        (0..self.design.tiers.len()).find(|&row| self.tier_form_identity(row) == identity)
+    }
+
+    /// Applies `edit` through the session, which records it in the history. See this group's
+    /// `mod.rs` doc comment.
     pub(in crate::gui::editor) fn apply(&mut self, edit: Edit) -> Result<(), EditError> {
         self.session.apply(edit).map(|_| ())
     }
@@ -71,93 +101,24 @@ impl EditorState {
             .nudge_displayed_angles(targets, delta_deg, coalesce_timestamp())
     }
 
-    /// Sets tier `tier`'s angle as one coalescing edit of a handle drag -- see
-    /// [`pleochroma_editor::EditorSession::set_tier_angle`].
-    ///
-    /// `now` is the drag's GESTURE clock (one [`coalesce_timestamp`] read taken at
-    /// pointer-down and passed to every call of the gesture): a pointer held still for
-    /// longer than the coalescing window between two moves must not split the drag
-    /// into two undo steps, and passing the same instant every time makes that
-    /// impossible.
-    ///
-    /// # Errors
-    ///
-    /// The session's error, verbatim.
-    pub(in crate::gui::editor) fn set_tier_angle(
-        &mut self,
-        tier: usize,
-        angle_deg: f64,
-        now: Duration,
-    ) -> Result<Option<EditChange>, EditError> {
-        self.session.set_tier_angle(tier, angle_deg, now)
-    }
-
-    /// Pins tier `tier`'s mast as one coalescing edit of a handle drag -- see
-    /// [`pleochroma_editor::EditorSession::pin_tier_mast`] and, for `now`,
-    /// [`Self::set_tier_angle`].
-    ///
-    /// # Errors
-    ///
-    /// The session's error, verbatim.
-    pub(in crate::gui::editor) fn pin_tier_mast(
-        &mut self,
-        tier: usize,
-        mast: f64,
-        now: Duration,
-    ) -> Result<Option<PinOutcome>, EditError> {
-        self.session.pin_tier_mast(tier, mast, now)
-    }
-
-    /// Turns tier `tier`'s index-wheel positions by `k_teeth` (relative to now) as one
-    /// coalescing edit of a handle drag -- see
-    /// [`pleochroma_editor::EditorSession::rotate_tier_indices`] and, for `now`,
-    /// [`Self::set_tier_angle`].
-    ///
-    /// # Errors
-    ///
-    /// The session's error, verbatim.
-    pub(in crate::gui::editor) fn rotate_tier_indices(
-        &mut self,
-        tier: usize,
-        k_teeth: i64,
-        now: Duration,
-    ) -> Result<Option<EditChange>, EditError> {
-        self.session.rotate_tier_indices(tier, k_teeth, now)
-    }
-
-    /// Undoes through [`pleochroma_cut_core::History::undo`] -- see [`Self::apply`].
-    ///
-    /// # Errors
-    ///
-    /// Propagates [`pleochroma_cut_core::History::undo`]'s error verbatim (a failed
-    /// replay of the recorded inverse edit). The Undo callback uses `undo_mapped` instead,
-    /// which also returns the row renumbering; this one serves callers that need none.
-    pub(in crate::gui::editor) fn undo(&mut self) -> Result<bool, EditError> {
-        self.session.undo().map(|change| change.is_some())
-    }
-
-    /// Redoes through [`pleochroma_cut_core::History::redo`] -- see [`Self::undo`].
-    ///
-    /// Test-only: the Redo callback needs the step's row renumbering, so it calls
-    /// `EditorSession::redo_mapped` directly.
-    ///
-    /// # Errors
-    ///
-    /// Same as [`Self::undo`], symmetrically for
-    /// [`pleochroma_cut_core::History::redo`].
-    #[cfg(test)]
-    pub(in crate::gui::editor) fn redo(&mut self) -> Result<bool, EditError> {
-        self.session.redo().map(|change| change.is_some())
-    }
-
     /// Compares `self.design`'s current settings/preform/yield-relevant fields
     /// against the scratch snapshot recorded the last time this ran, records a fresh
     /// snapshot, and returns which groups actually changed -- see
     /// [`pleochroma_editor::scratch::PushedScratch::record`]. Called once per editor
     /// refresh (`view::panel::refresh_editor_panel`, `push_stale_content`).
-    pub(in crate::gui::editor) fn record_scratch_push(&self) -> ScratchDelta {
+    pub(in crate::gui::editor) fn record_scratch_push(&self) -> ScratchGroups {
         self.last_pushed_scratch
             .borrow_mut()
-            .record(&self.session.design)
+            .record(
+                &self.session.design,
+                self.session.printed_proportions().as_ref(),
+            )
+    }
+}
+
+/// A handle drag edits the session; its revert and cancel undo through the session's undo.
+impl DragHost for EditorState {
+    fn session_mut(&mut self) -> &mut EditorSession {
+        &mut self.session
     }
 }

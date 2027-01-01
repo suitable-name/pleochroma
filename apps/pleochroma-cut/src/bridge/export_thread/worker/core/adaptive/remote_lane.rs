@@ -16,24 +16,30 @@
 //! One [`RemoteEngine`] per remote worker, in a fixed order, all behind one trait so the pass
 //! loop and its tests do not care whether the other side is a socket or a function. A render
 //! currently has at most one, since the export names one worker. The loop and
-//! [`super::assignment`] handle any number.
+//! [`super::assignment`] handle any number. The connection belongs to the sweep ([`SweepLane`]);
+//! a frame borrows it.
 
-use super::super::{
-    super::types::{AccumulationCarry, AccumulationOutcome},
-    lanes::{RenderJob, resolve_remote_capability},
+use super::{
+    super::{
+        super::types::{AccumulationCarry, AccumulationOutcome},
+        lanes::{RenderJob, resolve_remote_capability},
+    },
+    sweep_lane::{Connect, SweepLane},
 };
 use crate::bridge::export_thread::{
     params::ComputeTarget,
-    remote::{LivePassClient, LivePassFailure, LiveStream, scene_state_from_snapshot},
+    remote::{
+        LivePassClient, LivePassFailure, LiveStream, RemoteCapability, scene_state_from_snapshot,
+    },
 };
 use glam::Vec3;
-use pleochroma::renderer::adaptive::LiveTiles;
+use pleochroma::{optics::raytracer::FrameSolveReport, renderer::adaptive::LiveTiles};
 use pleochroma_net::SceneState;
 use std::sync::atomic::AtomicBool;
 
 /// Message for `RemoteOnly` without a configured worker, saying where the render must run.
-const NO_WORKER: &str = "Adaptive sampling with Remote Only needs a remote worker; without one it \
-                         renders on this computer only: choose Local Only or set a worker up.";
+pub(super) const NO_WORKER: &str = "Adaptive sampling with Remote Only needs a coordinator; without one it \
+                         renders on this computer only: choose Local Only or set a coordinator up.";
 
 /// One remote worker as the pass loop sees it: it traces a chunk of a pass.
 pub(super) trait RemoteEngine: Send {
@@ -50,6 +56,10 @@ pub(super) trait RemoteEngine: Send {
         live: &LiveTiles,
         cancel: &AtomicBool,
     ) -> Result<Vec<(Vec3, Vec3)>, LivePassFailure>;
+
+    /// What the replies since the last call lost to failed crystal boundary solves. The loop
+    /// takes it after every [`Self::trace`] and keeps it only with pixels it merged.
+    fn take_lost(&mut self) -> FrameSolveReport;
 }
 
 impl<S: LiveStream + Send> RemoteEngine for LivePassClient<S> {
@@ -61,6 +71,26 @@ impl<S: LiveStream + Send> RemoteEngine for LivePassClient<S> {
         cancel: &AtomicBool,
     ) -> Result<Vec<(Vec3, Vec3)>, LivePassFailure> {
         Self::trace(self, scene, samples, live, cancel)
+    }
+
+    fn take_lost(&mut self) -> FrameSolveReport {
+        Self::take_lost(self)
+    }
+}
+
+impl<E: RemoteEngine + ?Sized> RemoteEngine for &mut E {
+    fn trace(
+        &mut self,
+        scene: &SceneState,
+        samples: (u32, u32),
+        live: &LiveTiles,
+        cancel: &AtomicBool,
+    ) -> Result<Vec<(Vec3, Vec3)>, LivePassFailure> {
+        E::trace(self, scene, samples, live, cancel)
+    }
+
+    fn take_lost(&mut self) -> FrameSolveReport {
+        E::take_lost(self)
     }
 }
 
@@ -96,7 +126,8 @@ impl RemoteLane<'_> {
     }
 }
 
-/// Opens the remote lane `job` asks for, or explains why it has none.
+/// Opens the remote lane `job` asks for, or explains why it has none. The coordinator is probed
+/// and connected once per sweep: `carry` keeps the verdict and the connection.
 ///
 /// With `path_cache` every pass the worker is given asks it to shade the stone from a path cache
 /// of its own (it builds and keeps the cache of its tiles; none travels).
@@ -104,10 +135,30 @@ impl RemoteLane<'_> {
 /// # Errors
 ///
 /// `Failed` only for `RemoteOnly`, which has no local fallback.
-pub(super) fn open(
+pub(super) fn open<'c>(
     job: &RenderJob<'_>,
     path_cache: bool,
-) -> Result<RemoteLane<'static>, AccumulationOutcome> {
+    carry: &'c mut AccumulationCarry,
+) -> Result<RemoteLane<'c>, AccumulationOutcome> {
+    open_with(job, carry, |capability| {
+        Box::new(move || {
+            LivePassClient::connect(&capability).map(|client| {
+                Box::new(client.with_path_cache(path_cache)) as Box<dyn RemoteEngine>
+            })
+        })
+    })
+}
+
+/// [`open`] with its way to connect handed in, so that a test counts the connections.
+///
+/// # Errors
+///
+/// As [`open`].
+pub(super) fn open_with<'c>(
+    job: &RenderJob<'_>,
+    carry: &'c mut AccumulationCarry,
+    connect: impl FnOnce(RemoteCapability) -> Connect,
+) -> Result<RemoteLane<'c>, AccumulationOutcome> {
     if !job.compute_target.uses_remote(job.worker.is_some()) {
         return Ok(RemoteLane::local_only());
     }
@@ -130,16 +181,14 @@ pub(super) fn open(
     };
     if job.scene.env_map.is_some() {
         return without_remote(
-            "A remote worker does not trace an adaptive render of a scene with an HDR \
-             environment."
+            "The coordinator does not trace an adaptive render of a scene with an HDR map."
                 .to_owned(),
         );
     }
-    // The ordinary export's verdict, on a carry of its own: this loop caches nothing between
-    // frames.
+    // The ordinary export's verdict, probed once per sweep.
     let mut pending_note = None;
     let capability = resolve_remote_capability(
-        &mut AccumulationCarry::default(),
+        carry,
         job.compute_target,
         job.worker,
         job.scene,
@@ -154,21 +203,28 @@ pub(super) fn open(
             ..RemoteLane::local_only()
         });
     };
-    match LivePassClient::connect(&capability) {
-        Ok(client) => Ok(RemoteLane {
-            engines: vec![Box::new(client.with_path_cache(path_cache))],
-            scene: Some(scene_state_from_snapshot(
-                job.scene,
-                job.width,
-                job.height,
-                job.cam_yaw,
-                job.cam_pitch,
-            )),
-            note: None,
-            remote_only,
-        }),
-        Err(why) => without_remote(format!("The remote worker could not be reached ({why}).")),
+    if let Err(why) = SweepLane::prepare(&mut carry.adaptive_lane, || connect(capability)) {
+        // The rest of the sweep stays here: later frames neither probe nor connect.
+        carry.adaptive_lane = None;
+        carry.remote_capability = None;
+        return without_remote(format!("The coordinator could not be reached ({why})."));
     }
+    Ok(RemoteLane {
+        engines: carry
+            .adaptive_lane
+            .iter_mut()
+            .map(|lane| Box::new(lane) as Box<dyn RemoteEngine + 'c>)
+            .collect(),
+        scene: Some(scene_state_from_snapshot(
+            job.scene,
+            job.width,
+            job.height,
+            job.cam_yaw,
+            job.cam_pitch,
+        )),
+        note: None,
+        remote_only,
+    })
 }
 
 #[cfg(test)]

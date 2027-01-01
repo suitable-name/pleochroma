@@ -1,173 +1,23 @@
-import { HelpModel } from "../../models/help.slint";
 import { RadvWorkaroundModel } from "../../models/radv_workaround.slint";
-import { RawTextModel } from "../../models/raw_text.slint";
 import { RemoteWorkerModel } from "../../models/remote_worker.slint";
-import { SweepModel } from "../../models/sweep.slint";
-import { TutorialsModel } from "../../models/tutorials.slint";
 import { UpdateModel } from "../../models/update.slint";
 import { ConfirmActionDialog } from "../confirm_action_dialog.slint";
-import { GlossaryDialog } from "../glossary_dialog.slint";
-import { RawTextDialog } from "../raw_text_dialog.slint";
-import { SweepDialog } from "../sweep_dialog.slint";
-import { TutorialBrowser } from "../tutorial_browser.slint";
-import { WelcomeDialog } from "../welcome_dialog.slint";
+import { AnchorExplainer } from "../anchor_explainer.slint";
+import { PhysicscolorModel } from "../../models/physics_color.slint";
+import { RiFieldModel } from "../../models/ri_field.slint";
+import { EditorModel } from "../../models/editor.slint";
+import { JobEditModel } from "../../models/job_edit.slint";
+import { CloseQuestion } from "../../types.slint";
 
-// The in-window modal questions and cards `app.slint` mounts over the dialogs' area (the window
-// less the two guide gutters while a guide is lifted). Split out of `app.slint` to keep that
-// file under its line budget. Covers the glossary, Edit as Text, Angle Sweep, the tutorial
-// browser, the welcome dialog, the new-version question, the RADV workaround question and the
-// window-close guard. Each is a `FocusScope` (or a `ConfirmActionDialog`, which brings its
-// own) with an explicit `z`, so it draws above `GlobalDialogsOverlay` and the toast.
-//
-// Mounted with explicit `x`/`y`/`width`/`height` (the dialogs' area): every child is an
-// `if` branch, which contributes no layout info, so left to itself it would be 0 x 0. A plain
-// `Rectangle` with no `TouchArea` passes input through while every branch is false.
+// Questions sit above the main window's dialogs, below the messages, and take the same area between the guide gutters.
+// The root passes input through when its questions are closed.
 export component WindowQuestionDialogs inherits Rectangle {
-    in property <bool> welcome_open: false;
     in property <bool> update_consent_open: false;
     in property <bool> radv_prompt_open: false;
     in-out property <bool> close_confirm_open: false;
-    in property <string> close_confirm_message: "";
-    in property <bool> close_confirm_can_save: true;
+    in property <CloseQuestion> close_question;
     callback close_confirm_save();
     callback close_confirm_discard();
-
-    // The glossary (Help > Glossary, "More in the glossary" in a tooltip) -- see
-    // `models/help.slint`. Same wrapping-`FocusScope` convention as the dialogs
-    // above: Escape closes it, every other key is swallowed so a shortcut cannot
-    // fire on the design underneath, and Tab moves between its own controls.
-    if HelpModel.glossary_open: FocusScope {
-        x: 0px;
-        y: 0px;
-        width: 100%;
-        height: 100%;
-        z: 420;
-        key-pressed(event) => {
-            if event.text == Key.Escape {
-                HelpModel.glossary_open = false;
-            } else if event.text == Key.Tab || event.text == Key.Backtab {
-                return reject;
-            }
-            return accept;
-        }
-
-        GlossaryDialog {
-            width: 100%;
-            height: 100%;
-        }
-    }
-
-    // The Edit as Text dialog (Edit > Edit as Text..., the palette) -- see
-    // `models/raw_text.slint`. Same wrapping-`FocusScope` convention: every key the text
-    // box does not use is swallowed so a shortcut cannot fire on the design underneath.
-    // Escape leaves the comparison first, then closes (asking first when there are edits
-    // that were not applied); Tab moves between the dialog's own controls.
-    if RawTextModel.is_open: FocusScope {
-        x: 0px;
-        y: 0px;
-        width: 100%;
-        height: 100%;
-        z: 415;
-        key-pressed(event) => {
-            if event.text == Key.Escape {
-                if RawTextModel.compare_open {
-                    RawTextModel.compare_open = false;
-                } else {
-                    RawTextModel.request_close();
-                }
-            } else if event.text == Key.Tab || event.text == Key.Backtab {
-                return reject;
-            }
-            return accept;
-        }
-
-        RawTextDialog {
-            width: 100%;
-            height: 100%;
-        }
-    }
-
-    // The Angle Sweep dialog (Edit > Angle Sweep..., the palette) -- see `models/sweep.slint`.
-    // Same wrapping-`FocusScope` convention: Escape stops a running sweep, else closes
-    // the dialog; every other key the number fields do not use is swallowed so a shortcut
-    // cannot fire on the design underneath; Tab moves between the dialog's own controls.
-    if SweepModel.dialog_open: FocusScope {
-        x: 0px;
-        y: 0px;
-        width: 100%;
-        height: 100%;
-        z: 405;
-        init => { self.focus(); }
-        key-pressed(event) => {
-            if event.text == Key.Escape {
-                if SweepModel.running {
-                    SweepModel.cancel();
-                } else {
-                    SweepModel.close_dialog();
-                }
-            } else if event.text == Key.Tab || event.text == Key.Backtab {
-                return reject;
-            }
-            return accept;
-        }
-
-        SweepDialog {
-            width: 100%;
-            height: 100%;
-        }
-    }
-
-    // The tutorial browser (Help > Tutorials..., the palette, the empty state) -- see
-    // `models/tutorials.slint`. Same wrapping-`FocusScope` convention as the glossary
-    // above: Escape closes it, every other key is swallowed, Tab moves between its own
-    // controls. Its search box takes the keyboard when it opens.
-    if TutorialsModel.browser_open: FocusScope {
-        x: 0px;
-        y: 0px;
-        width: 100%;
-        height: 100%;
-        z: 410;
-        key-pressed(event) => {
-            if event.text == Key.Escape {
-                TutorialsModel.close_browser();
-            } else if event.text == Key.Tab || event.text == Key.Backtab {
-                return reject;
-            }
-            return accept;
-        }
-
-        TutorialBrowser {
-            width: 100%;
-            height: 100%;
-        }
-    }
-
-    // The welcome dialog: shown to a new user, and when Preferences' "Show the welcome tour
-    // again" asks for it. It waits until Preferences and the start-up restore question are
-    // closed. Escape means "Not now", Enter takes the tour.
-    if root.welcome_open: FocusScope {
-        x: 0px;
-        y: 0px;
-        width: 100%;
-        height: 100%;
-        z: 430;
-        init => { self.focus(); }
-        key-pressed(event) => {
-            if event.text == Key.Escape {
-                TutorialsModel.tour_dismiss();
-            } else if event.text == Key.Return {
-                TutorialsModel.tour_start();
-            } else if event.text == Key.Tab || event.text == Key.Backtab {
-                return reject;
-            }
-            return accept;
-        }
-
-        WelcomeDialog {
-            width: 100%;
-            height: 100%;
-        }
-    }
 
     // The one-time "Check for New Versions?" question (`update_consent_open` above says when
     // it may show). Closing it without an answer (Cancel, the close button, Escape) stores
@@ -177,7 +27,8 @@ export component WindowQuestionDialogs inherits Rectangle {
         y: 0px;
         width: 100%;
         height: 100%;
-        z: 420;
+        z: 900;
+        layer: 900;
         heading: "Check for New Versions?";
         message: "Pleochroma can check GitHub once a day for a newer release and tell you about it. Nothing is downloaded or installed, and nothing but the request itself is sent.";
         primary_label: "Check Daily";
@@ -198,7 +49,8 @@ export component WindowQuestionDialogs inherits Rectangle {
         y: 0px;
         width: 100%;
         height: 100%;
-        z: 420;
+        z: 902;
+        layer: 902;
         heading: "RADV Shader Workaround";
         message: "Your graphics driver is " + RadvWorkaroundModel.driver_text + ". With this driver, some stones with color zones, play-of-color structure or oriented inclusions render too bright or with errors on the graphics card. The workaround turns off one optimization of the AMD shader compiler; GPU rendering is about 10 % slower. The program restarts to apply it.";
         primary_label: "Restart With Workaround";
@@ -219,11 +71,10 @@ export component WindowQuestionDialogs inherits Rectangle {
         y: 0px;
         width: 100%;
         height: 100%;
-        z: 420;
+        z: 904;
+        layer: 904;
         heading: "Render on " + RemoteWorkerModel.use_remote_name + "?";
-        message: RemoteWorkerModel.use_remote_final_too
-            ? "The live picture and final pictures currently run on this computer only. Turn on " + RemoteWorkerModel.use_remote_name + " as well, so both computers render together?"
-            : "The live picture currently runs on this computer only. Turn on " + RemoteWorkerModel.use_remote_name + " as well, so both computers render together?";
+        message: RemoteWorkerModel.use_remote_question;
         primary_label: "Use " + RemoteWorkerModel.use_remote_name;
         primary_hint: "Render on both computers. You can change this later in the Render settings.";
         cancel_label: "Keep on this computer";
@@ -232,20 +83,180 @@ export component WindowQuestionDialogs inherits Rectangle {
         cancel => { RemoteWorkerModel.use_remote_answered(false); }
     }
 
-    // Window-close unsaved-changes guard (see `close_confirm_open` in `app.slint`). Save and
-    // Discard call `MainWindow`'s callbacks, handled in Rust (`gui::main_window`), not
-    // `EditorModel`'s: closing the window is not the editor's concern.
+    // Closing the window: what would be lost or stopped (`gui::window_close`).
     if root.close_confirm_open: ConfirmActionDialog {
         width: 100%;
         height: 100%;
-        z: 500;
-        heading: "Unsaved Changes";
-        message: root.close_confirm_message;
+        z: 920;
+        layer: 920;
+        heading: root.close_question.heading;
+        message: root.close_question.message;
         // An empty label hides the button: nothing to save without a dirty design.
-        primary_label: root.close_confirm_can_save ? "Save" : "";
-        secondary_label: "Discard";
+        primary_label: root.close_question.save_label;
+        primary_hint: root.close_question.save_hint;
+        secondary_label: root.close_question.close_label;
+        secondary_hint: root.close_question.close_hint;
         primary => { root.close_confirm_save(); }
         secondary => { root.close_confirm_discard(); }
         cancel => { root.close_confirm_open = false; }
+    }
+
+    // An opened file's custom material carries a color recipe, but its color was changed after
+    // the recipe was saved: ask whether the recipe or the changed color wins (the changed
+    // color is in use until the user answers). Only in a build with the physics color
+    // editor (`physical-color`): without it Rust never asks, it keeps the recipe and says so
+    // in the open toast.
+    if PhysicscolorModel.ui_enabled && PhysicscolorModel.color_conflict_name != "": ConfirmActionDialog {
+        width: 100%;
+        height: 100%;
+        z: 906;
+        layer: 906;
+        heading: "Which Color Should Stay?";
+        message: "The material \"" + PhysicscolorModel.color_conflict_name
+            + "\" has a color recipe, but its color was changed after the recipe was saved. Keep the recipe's color, or use the changed one?";
+        primary_label: "Keep Physics Recipe";
+        primary_hint: "Keep the physics recipe: the color is worked out from it.";
+        secondary_label: "Use Edited Color";
+        secondary_hint: "Use the changed color, and leave the recipe out.";
+        // An explicit choice is required to resolve the color recipe.
+        dismissable: false;
+        primary => { PhysicscolorModel.color_conflict_resolved(true); }
+        secondary => { PhysicscolorModel.color_conflict_resolved(false); }
+    }
+
+    // Startup question: reopen the last design, or recover an autosave. It only appears at
+    // startup, when none of the other dialogs can be open.
+    if EditorModel.startup_restore_path != "": ConfirmActionDialog {
+        width: 100%;
+        height: 100%;
+        z: 908;
+        layer: 908;
+        heading: EditorModel.startup_restore_is_autosave
+            ? "Recover Unsaved Work?"
+            : "Reopen Last Design?";
+        message: EditorModel.startup_restore_is_autosave
+            ? "The previous session ended without saving. A recovery file is still on disk:\n" + EditorModel.startup_restore_path
+            : EditorModel.startup_restore_path;
+        primary_label: EditorModel.startup_restore_is_autosave ? "Recover" : "Reopen";
+        primary_hint: EditorModel.startup_restore_is_autosave
+            ? "Open the recovery file, with the work of the session that ended without saving."
+            : "Open the design you were working on last time.";
+        // "Not Now" is the dialog's close button, as Escape and the X are: one "not now" button.
+        secondary_label: "";
+        cancel_label: "Not Now";
+        // Only a leftover AUTOSAVE is ever safe to delete outright here -- an
+        // ordinary recent file is the cutter's own real save, not a recovery
+        // snapshot, so its third action is Discard: the offer goes (the file leaves
+        // the recent list), the file stays.
+        tertiary_label: EditorModel.startup_restore_is_autosave ? "Delete" : "Discard";
+        tertiary_hint: EditorModel.startup_restore_is_autosave
+            ? "Delete the recovery file for good. The unsaved work in it is lost."
+            : "Do not offer this design again: remove it from File > Open Recent. The file itself is not deleted.";
+        primary => { EditorModel.startup_restore_accept(); }
+        tertiary => {
+            if EditorModel.startup_restore_is_autosave {
+                EditorModel.startup_restore_delete();
+            } else {
+                EditorModel.startup_restore_forget();
+            }
+        }
+        cancel => { EditorModel.startup_restore_dismiss(); }
+    }
+
+    if EditorModel.unsaved_dialog_open: ConfirmActionDialog {
+        width: 100%;
+        height: 100%;
+        z: 918;
+        layer: 918;
+        heading: "Unsaved Changes";
+        message: EditorModel.unsaved_dialog_message;
+        // An empty label hides the button: a question about a form alone has nothing to save.
+        primary_label: EditorModel.unsaved_dialog_can_save ? "Save" : "";
+        primary_hint: "Save the design first, then go on.";
+        secondary_label: "Discard";
+        secondary_hint: EditorModel.unsaved_dialog_can_save
+            ? "Go on without saving. The changes since the last save are lost."
+            : "Go on. What the form holds is lost.";
+        primary => { EditorModel.unsaved_dialog_save(); }
+        secondary => { EditorModel.unsaved_dialog_discard(); }
+        cancel => { EditorModel.unsaved_dialog_cancel(); }
+    }
+
+    // Yes/No question from `gui::editor::native_io` (e.g. "not a closed solid, write
+    // anyway?"), shown here instead of as a blocking dialog on the UI thread; see
+    // `EditorModel.write_confirm_*`. Cancel alone declines.
+    if EditorModel.write_confirm_open: ConfirmActionDialog {
+        width: 100%;
+        height: 100%;
+        z: 916;
+        layer: 916;
+        heading: EditorModel.write_confirm_heading;
+        message: EditorModel.write_confirm_message;
+        primary_label: EditorModel.write_confirm_primary_label;
+        primary_hint: "Go ahead, as the question above describes.";
+        secondary_label: "";
+        show_dont_ask: EditorModel.write_confirm_show_dont_ask;
+        dont_ask <=> EditorModel.write_confirm_dont_ask;
+        primary => { EditorModel.write_confirm_accept(); }
+        cancel => {
+            EditorModel.write_confirm_open = false;
+            EditorModel.write_confirm_cancel();
+        }
+    }
+
+    // "Render this job again?": a done or cancelled job whose compute or transfer changed in the
+    // Edit Job dialog. Render Again is the primary answer (Return), Save Only the second, and
+    // Cancel goes back to the dialog. Rust closes the question when it has acted on the answer;
+    // each answer closes it here too.
+    if JobEditModel.requeue_question_open: ConfirmActionDialog {
+        width: 100%;
+        height: 100%;
+        z: 914;
+        layer: 914;
+        heading: "Render this job again?";
+        message: "The compute or transfer of this job changed. Render Again puts the job back in the queue and renders it from the start; the old result stays on disk. Save Only keeps the job as it is, with the new choice stored.";
+        primary_label: "Render Again";
+        primary_hint: "Save the change, put the job back in the queue and render it again.";
+        secondary_label: "Save Only";
+        secondary_hint: "Save the change and leave the job in its state.";
+        primary => {
+            JobEditModel.requeue_question_open = false;
+            JobEditModel.requeue_answer(2);
+        }
+        secondary => {
+            JobEditModel.requeue_question_open = false;
+            JobEditModel.requeue_answer(1);
+        }
+        cancel => {
+            JobEditModel.requeue_question_open = false;
+            JobEditModel.requeue_answer(0);
+        }
+    }
+
+    // The cutting sheet export waits for the traced RI range of the design. "Export Without
+    // Range" writes the sheet without it; Cancel (and Escape, the X, the backdrop) abandons the
+    // export and writes no file.
+    if RiFieldModel.export_waiting: ConfirmActionDialog {
+        width: 100%;
+        height: 100%;
+        z: 910;
+        layer: 910;
+        heading: "Computing the RI range...";
+        message: "The cutting sheet prints the RI range of this design. Wait for it, write the sheet without it, or cancel the export.";
+        primary_label: "";
+        secondary_label: "Export Without Range";
+        secondary_hint: "Write the cutting sheet now, without the RI range.";
+        cancel_label: "Cancel Export";
+        secondary => { RiFieldModel.skip_export_wait(); }
+        cancel => { RiFieldModel.cancel_export_wait(); }
+    }
+
+    // The one-time anchor explainer card -- see
+    // `EditorModel.anchor_explainer_open`'s own doc comment.
+    if EditorModel.anchor_explainer_open: AnchorExplainer {
+        width: 100%;
+        height: 100%;
+        z: 912;
+        layer: 912;
     }
 }

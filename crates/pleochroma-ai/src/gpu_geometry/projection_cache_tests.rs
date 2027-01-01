@@ -1,6 +1,6 @@
 //! CPU-reference regressions for the accelerated path's host policy/caching.
 //! These tests need no CUDA context; hardware parity coverage remains separate.
-use super::{Design, GpuGeometry, Projection, ProjectionMissReason, TrustRegion};
+use super::{Design, GpuGeometry, PrepareParams, Projection, ProjectionMissReason, TrustRegion};
 use pleochroma_cut_core::meet_preservation::{MeetPreservationBaseline, PreservationPolicy};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -17,23 +17,23 @@ fn prepared() -> (Design, Arc<Projection>, Arc<GpuGeometry>) {
 fn prepared_design(design: Design, free: usize) -> (Design, Arc<Projection>, Arc<GpuGeometry>) {
     let baseline = Arc::new(MeetPreservationBaseline::capture(&design).expect("valid fixture"));
     let backend = Arc::new(GpuGeometry {
-        counters: Default::default(),
+        counters: super::super::Counters::default(),
         failure: Mutex::new(None),
         unsupported: Mutex::new(BTreeMap::new()),
         solid: None,
     });
     let solved = design.solve().expect("authored fixture");
-    let projection = Projection::prepare(
-        &design,
-        &[free],
-        &BTreeSet::new(),
-        false,
-        None,
+    let projection = Projection::prepare(PrepareParams {
+        original: &design,
+        free: &[free],
+        anchors: &BTreeSet::new(),
+        vary_anchored: false,
+        only_tiers: None,
         baseline,
-        PreservationPolicy::RETARGET,
-        backend.clone(),
-        Some(&solved),
-    )
+        policy: PreservationPolicy::RETARGET,
+        backend: backend.clone(),
+        original_solved: Some(&solved),
+    })
     .expect("supported fixture");
     (design, projection, backend)
 }
@@ -43,7 +43,7 @@ fn exact_failed_request_is_counted_but_not_recomputed_and_health_precedes_cache(
     let (design, projection, backend) = prepared();
     let angle = design.tiers[2].angle_deg;
     let locked = BTreeMap::from([(2, (angle, angle))]);
-    let mut outside = design.clone();
+    let mut outside = design;
     outside.tiers[2].angle_deg += 0.1;
     for _ in 0..2 {
         assert_eq!(
@@ -68,31 +68,43 @@ fn exact_failed_request_is_counted_but_not_recomputed_and_health_precedes_cache(
 
 #[test]
 fn requested_limit_refusal_does_not_become_a_negative_original_gate_certificate() {
-    let (design, projection, backend) = prepared();
-    let (mut facts, solved) = projection
-        .baseline
-        .validate_and_solve_with(&design, projection.policy, None)
-        .expect("original certificate");
-    // A narrow requested allowance can reject an otherwise original-policy
-    // certified fact. Inject only that measured distance to isolate cache scope.
-    let mut candidate = design.clone();
-    candidate.tiers[2].angle_deg += 0.1;
-    let travel = projection.network.turn_travel(&design, &candidate);
-    let tight = projection.effective_policy(&candidate, 0.0);
-    let wide = projection.effective_policy(&candidate, travel);
-    assert!(wide.max_junction_displacement > tight.max_junction_displacement);
-    facts.shape_distance = 0.5 * (tight.max_junction_displacement + wide.max_junction_displacement);
-    projection.certificates.insert(&candidate, facts, solved);
-    assert_eq!(
-        projection.valid(&candidate, 0.0),
-        Err(ProjectionMissReason::RequestedLimitsRejected)
-    );
-    assert!(projection.certificates.rejection(&candidate).is_none());
-    assert_eq!(projection.valid(&candidate, travel), Ok(()));
-    let counts = backend.diagnostics();
-    assert_eq!(counts.original_gate_refusals, 0);
-    assert_eq!(counts.requested_limit_refusals, 1);
-    assert_eq!(counts.cpu_gate_calls, 0);
+    for order in [[0, 1], [1, 0]] {
+        let (design, projection, backend) = prepared();
+        let (mut facts, solved) = projection
+            .baseline
+            .validate_and_solve_with(&design, projection.policy, None)
+            .expect("original certificate");
+        // A narrow requested allowance can reject an otherwise original-policy
+        // certified fact. Inject only that measured distance to isolate cache scope.
+        let mut candidate = design.clone();
+        candidate.tiers[2].angle_deg += 0.1;
+        let travel = projection
+            .turn
+            .as_ref()
+            .unwrap()
+            .travel(&design, &candidate);
+        let tight = projection.effective_policy(&candidate, 0.0);
+        let wide = projection.effective_policy(&candidate, travel);
+        assert!(wide.max_junction_displacement > tight.max_junction_displacement);
+        facts.shape_distance = f64::midpoint(
+            tight.max_junction_displacement,
+            wide.max_junction_displacement,
+        );
+        projection.certificates.insert(&candidate, facts, solved);
+        let checks = [
+            (0.0, Err(ProjectionMissReason::RequestedLimitsRejected)),
+            (travel, Ok(())),
+        ];
+        for index in order {
+            let (request, expected) = checks[index];
+            assert_eq!(projection.valid(&candidate, request), expected);
+            assert!(projection.certificates.rejection(&candidate).is_none());
+        }
+        let counts = backend.diagnostics();
+        assert_eq!(counts.original_gate_refusals, 0);
+        assert_eq!(counts.requested_limit_refusals, 1);
+        assert_eq!(counts.cpu_gate_calls, 0);
+    }
 }
 
 #[test]
@@ -143,23 +155,20 @@ fn line_search_can_materialize_bounded_steps_below_one_eighth() {
     let (design, projection, _) = prepared();
     let angle = design.tiers[2].angle_deg;
     let x = [angle];
-    let limits = [5.0];
     let legal = [(angle, angle + 0.1)];
     let bounds = BTreeMap::from([(2, legal[0])]);
     let trust = || TrustRegion {
-        origin: &x,
-        limits: &limits,
         bounds: &bounds,
         legal: &legal,
     };
-    assert!(
+    assert_eq!(
         projection
             .line_candidates(&design, &x, &[1.0], trust(), 0)
-            .0
-            .is_empty()
+            .0,
+        [] as [Design; 0]
     );
     let (probes, values) = projection.line_candidates(&design, &x, &[1.0], trust(), 4);
-    assert!(!probes.is_empty());
+    assert_ne!(probes, [] as [Design; 0]);
     assert_eq!(values[0][0], angle + 0.0625);
     assert!(
         probes
@@ -176,13 +185,14 @@ fn terminal_reuses_current_rejection_even_after_negative_cache_eviction() {
         .unwrap()
         .pop()
         .unwrap();
-    let mut rejected = design.clone();
+    let mut rejected = design;
     rejected.tiers.pop();
     let reason = projection.valid(&rejected, 0.0).unwrap_err();
     assert_eq!(reason, ProjectionMissReason::OriginalGateRejected);
     for i in 0..16 {
         let mut other = rejected.clone();
-        other.tiers[0].angle_deg += (i + 1) as f64 * 0.01;
+        let delta = f64::from(i + 1) * 0.01;
+        other.tiers[0].angle_deg += delta;
         projection
             .certificates
             .insert_rejection(&other, "eviction".into());
@@ -195,9 +205,9 @@ fn terminal_reuses_current_rejection_even_after_negative_cache_eviction() {
             &probe,
             Some(reason),
             0.0,
-            ProjectionMissReason::NoFeasibleDirection
+            ProjectionMissReason::StationaryLinearization
         ),
-        Err(ProjectionMissReason::NoFeasibleDirection)
+        Err(ProjectionMissReason::StationaryLinearization)
     );
     assert_eq!(backend.diagnostics().cpu_gate_calls, before);
     backend.fail("injected infrastructure failure".into());
@@ -207,7 +217,7 @@ fn terminal_reuses_current_rejection_even_after_negative_cache_eviction() {
             &probe,
             Some(reason),
             0.0,
-            ProjectionMissReason::NoFeasibleDirection
+            ProjectionMissReason::StationaryLinearization
         ),
         Err(ProjectionMissReason::ExecutionFailure)
     );
@@ -218,18 +228,15 @@ fn improving_nonzero_residual_trial_still_uses_authoritative_gate() {
     let (design, projection, backend) = prepared();
     let angle = design.tiers[2].angle_deg;
     let x = [angle];
-    let limits = [5.0];
     let bounds = BTreeMap::from([(2, (angle - 0.1, angle + 0.1))]);
     let legal = [(angle - 0.1, angle + 0.1)];
     let trust = TrustRegion {
-        origin: &x,
-        limits: &limits,
         bounds: &bounds,
         legal: &legal,
     };
-    let (candidates, _) = projection.line_candidates(&design, &x, &[0.000001], trust, 0);
+    let (candidates, _) = projection.line_candidates(&design, &x, &[0.000_001], trust, 0);
     let candidate = &candidates[0];
-    let travel = projection.network.turn_travel(&design, candidate);
+    let travel = projection.turn.as_ref().unwrap().travel(&design, candidate);
     let rows = projection
         .batch(std::slice::from_ref(candidate), Some(travel))
         .unwrap()
@@ -243,8 +250,6 @@ fn improving_nonzero_residual_trial_still_uses_authoritative_gate() {
             .is_ok()
     );
     let trust = TrustRegion {
-        origin: &x,
-        limits: &limits,
         bounds: &bounds,
         legal: &legal,
     };
@@ -253,11 +258,13 @@ fn improving_nonzero_residual_trial_still_uses_authoritative_gate() {
     let mut deferred = vec![(unchecked, 0.0)];
     let result = projection
         .search_line(
-            &design,
-            &x,
-            &[0.000001],
-            f64::INFINITY,
-            travel,
+            super::search::LineSearchQuery {
+                seed: &design,
+                x: &x,
+                correction: &[0.000_001],
+                before: f64::INFINITY,
+                requested_travel: travel,
+            },
             trust,
             &mut deferred,
         )
@@ -278,12 +285,9 @@ fn residual_plateau_trial_is_certified_before_reporting_no_progress() {
     let angle = design.tiers[2].angle_deg;
     let correction = angle.next_up() - angle;
     let x = [angle];
-    let limits = [5.0];
     let legal = [(angle, angle + 0.1)];
     let bounds = BTreeMap::from([(2, legal[0])]);
     let trust = TrustRegion {
-        origin: &x,
-        limits: &limits,
         bounds: &bounds,
         legal: &legal,
     };
@@ -309,11 +313,13 @@ fn residual_plateau_trial_is_certified_before_reporting_no_progress() {
     let mut deferred = Vec::new();
     let result = projection
         .search_line(
-            &design,
-            &x,
-            &[correction],
-            before,
-            0.0,
+            super::search::LineSearchQuery {
+                seed: &design,
+                x: &x,
+                correction: &[correction],
+                before,
+                requested_travel: 0.0,
+            },
             trust,
             &mut deferred,
         )
@@ -322,7 +328,7 @@ fn residual_plateau_trial_is_certified_before_reporting_no_progress() {
         panic!("a plateau trial must be checked before no-progress failure");
     };
     assert!(super::super::certificate::same_state(&candidate, first));
-    assert!(deferred.is_empty());
+    assert_eq!(deferred, [] as [(Design, f64); 0]);
     let counts = backend.diagnostics();
     assert!(counts.line_trial_gates_deferred > 0);
     assert_eq!(counts.cpu_gate_calls, 1);
@@ -359,12 +365,9 @@ fn imported_slack_trial_does_not_need_lower_numeric_residuals_to_be_accepted() {
     );
     let angle = design.tiers[free].angle_deg;
     let x = [angle];
-    let limits = [5.0];
     let legal = [(angle, angle + 0.1)];
     let bounds = BTreeMap::from([(free, legal[0])]);
     let trust = TrustRegion {
-        origin: &x,
-        limits: &limits,
         bounds: &bounds,
         legal: &legal,
     };
@@ -373,11 +376,13 @@ fn imported_slack_trial_does_not_need_lower_numeric_residuals_to_be_accepted() {
     let mut deferred = Vec::new();
     let result = projection
         .search_line(
-            &design,
-            &x,
-            &[angle.next_up() - angle],
-            0.0,
-            0.0,
+            super::search::LineSearchQuery {
+                seed: &design,
+                x: &x,
+                correction: &[angle.next_up() - angle],
+                before: 0.0,
+                requested_travel: 0.0,
+            },
             trust,
             &mut deferred,
         )
@@ -408,7 +413,7 @@ fn terminal_numerical_failures_check_earlier_deferred_trials_but_fatal_errors_pr
     for reason in [
         ProjectionMissReason::InvalidLinearization,
         ProjectionMissReason::InvalidCorrection,
-        ProjectionMissReason::NoFeasibleDirection,
+        ProjectionMissReason::StationaryLinearization,
         ProjectionMissReason::NoResidualProgress,
         ProjectionMissReason::OriginalGateRejected,
     ] {
@@ -424,7 +429,7 @@ fn terminal_numerical_failures_check_earlier_deferred_trials_but_fatal_errors_pr
             )
             .expect("recover earlier feasible trial");
         assert!(super::super::certificate::same_state(&recovered, &design));
-        assert!(deferred.is_empty());
+        assert_eq!(deferred, [] as [(Design, f64); 0]);
     }
     let before = backend.diagnostics().cpu_gate_calls;
     for reason in [
@@ -448,14 +453,14 @@ fn terminal_numerical_failures_check_earlier_deferred_trials_but_fatal_errors_pr
     }
     assert_eq!(backend.diagnostics().cpu_gate_calls, before);
     backend.fail("injected infrastructure failure".into());
-    let mut deferred = vec![(design.clone(), 0.0)];
+    let mut deferred = vec![(design, 0.0)];
     assert_eq!(
         projection.certify_terminal_or_deferred(
             &rejected,
             &probe,
             Some(rejection),
             0.0,
-            ProjectionMissReason::NoFeasibleDirection,
+            ProjectionMissReason::StationaryLinearization,
             &mut deferred
         ),
         Err(ProjectionMissReason::ExecutionFailure)
@@ -465,43 +470,13 @@ fn terminal_numerical_failures_check_earlier_deferred_trials_but_fatal_errors_pr
 
 #[test]
 fn unknown_numeric_rows_still_receive_the_original_gate_before_failure() {
-    let (design, mut projection, backend) = prepared();
-    let mutable = Arc::get_mut(&mut projection).expect("one projection owner");
-    let first = mutable.network.junctions[0].basis[0];
-    mutable.network.junctions[0].basis = [first; 3];
-    let angle = design.tiers[2].angle_deg;
-    let x = [angle];
-    let limits = [5.0];
-    let legal = [(angle, angle + 0.1)];
-    let bounds = BTreeMap::from([(2, legal[0])]);
-    let trust = TrustRegion {
-        origin: &x,
-        limits: &limits,
-        bounds: &bounds,
-        legal: &legal,
+    let (design, projection, backend) = prepared();
+    let probe = super::Probe {
+        rows: None,
+        possible: true,
     };
-    let probe = projection
-        .batch(std::slice::from_ref(&design), Some(0.0))
-        .unwrap()
-        .pop()
-        .unwrap();
-    assert!(probe.rows.is_none());
-    assert!(
-        probe.possible,
-        "an unusable numeric basis is not an impossibility proof"
-    );
-    let result = projection
-        .search_line(
-            &design,
-            &x,
-            &[angle.next_up() - angle],
-            f64::INFINITY,
-            0.0,
-            trust,
-            &mut Vec::new(),
-        )
-        .expect("use the independent original gate");
-    assert!(matches!(result, super::search::LineSearch::Certified(_)));
+    let result = projection.gate_probe(&design, 0.0, &probe, super::GatePhase::Seed);
+    assert!(matches!(result, Ok(super::GateProbe::Accepted)));
     assert_eq!(backend.diagnostics().cpu_gate_calls, 1);
 }
 
@@ -517,7 +492,8 @@ fn deferred_exact_duplicates_do_not_repeat_gates_after_negative_cache_eviction()
     for index in 0..12 {
         let mut candidate = design.clone();
         candidate.tiers.pop();
-        candidate.tiers[0].angle_deg += f64::from(index) * 0.01;
+        let delta = f64::from(index) * 0.01;
+        candidate.tiers[0].angle_deg += delta;
         rejected.push(candidate);
     }
     let mut deferred = Vec::new();
@@ -560,7 +536,7 @@ fn deferred_exact_duplicates_do_not_repeat_gates_after_negative_cache_eviction()
         "the smallest residual is certified first"
     );
     assert_eq!(counts.original_gate_refusals, 0);
-    assert!(deferred.is_empty());
+    assert_eq!(deferred, [] as [(Design, f64); 0]);
 }
 
 #[test]
@@ -573,15 +549,17 @@ fn a_stalled_request_certifies_at_most_the_capped_number_of_deferred_trials() {
         .pop()
         .unwrap();
     let mut deferred = Vec::new();
-    for index in 0..12 {
+    for index in 0..4 {
         let mut candidate = design.clone();
         candidate.tiers.pop();
-        candidate.tiers[0].angle_deg += f64::from(index) * 0.01;
+        let delta = f64::from(index) * 0.01;
+        candidate.tiers[0].angle_deg += delta;
         // Encounter order is the reverse of residual order.
-        projection.defer_line_trial(&mut deferred, candidate, f64::from(12 - index));
+        projection.defer_line_trial(&mut deferred, candidate, f64::from(4 - index));
     }
     // The only feasible trial has the largest residual: past the cap, never certified.
     projection.defer_line_trial(&mut deferred, design.clone(), 100.0);
+    let mut exhaustive = deferred.clone();
     assert_eq!(
         projection.certify_terminal_or_deferred(
             &design,
@@ -591,7 +569,7 @@ fn a_stalled_request_certifies_at_most_the_capped_number_of_deferred_trials() {
             ProjectionMissReason::NoResidualProgress,
             &mut deferred
         ),
-        Err(ProjectionMissReason::NoResidualProgress)
+        Err(ProjectionMissReason::DeferredBudgetExhausted)
     );
     let counts = backend.diagnostics();
     assert_eq!(counts.cpu_gate_calls, MAX_DEFERRED_CERTIFICATIONS as u64);
@@ -599,34 +577,196 @@ fn a_stalled_request_certifies_at_most_the_capped_number_of_deferred_trials() {
         counts.original_gate_refusals,
         MAX_DEFERRED_CERTIFICATIONS as u64
     );
+    assert_eq!(counts.deferred_trials_uncertified, 1);
+    assert_eq!(counts.gpu_prefilter_refusals, 0);
+    assert_eq!(counts.arrangement_refusals, 0);
     assert_eq!(
-        counts.deferred_trials_uncertified,
-        13 - MAX_DEFERRED_CERTIFICATIONS as u64
+        counts.gate_phases["deferred_trial"].cpu_calls,
+        MAX_DEFERRED_CERTIFICATIONS as u64
     );
-    assert!(deferred.is_empty());
+    assert!(!counts.gate_phases.contains_key("final_iterate"));
+    assert_eq!(deferred, [] as [(Design, f64); 0]);
+    assert!(!ProjectionMissReason::DeferredBudgetExhausted.cacheable());
+    let control = projection
+        .certify_deferred_with_limit(&mut exhaustive, 0.0, usize::MAX)
+        .unwrap();
+    let super::search::DeferredOutcome::Accepted(candidate) = control else {
+        panic!("the exhaustive control must expose the fifth trial");
+    };
+    assert!(super::super::certificate::same_state(&candidate, &design));
+}
+
+/// P1-11: one bit of plane distance, plane count or proof metadata disables the
+/// interval comparison; the original CPU gate stays mandatory.
+#[test]
+fn one_bit_of_plane_distance_or_missing_provenance_disables_the_interval_comparison() {
+    let mut design = Design::concave_fixture();
+    design.concave_tiers.clear();
+    design.concave_tier_ids.clear();
+    let solved = super::super::network::production_surfaces(&design).expect("solved planes");
+    let direct = super::Network::surfaces_for_probe(&design).expect("direct planes");
+    assert!(super::batches::same_plane_bits(&solved, &direct));
+    let mut mismatch = direct;
+    mismatch[0].1 = mismatch[0].1.next_up();
+    assert!(!super::batches::same_plane_bits(&solved, &mismatch));
+    assert!(!super::batches::same_plane_bits(&solved, &mismatch[1..]));
+    let network = super::Network::capture(&design).expect("captured network");
+    let mut altered = network.clone();
+    assert!(network.same_proof_metadata(&altered));
+    altered.reaches[0] = Some(altered.reaches[0].unwrap_or(0.0) + 1.0);
+    assert!(
+        network.same_proof_metadata(&altered),
+        "proof parity does not cover reach metadata"
+    );
+    altered.junctions[0].bound = f64::from_bits(altered.junctions[0].bound.to_bits() + 1);
+    assert!(
+        !network.same_proof_metadata(&altered),
+        "one bit of slack disables the interval comparison"
+    );
+}
+
+/// P1-11: a stalled certification reuses the recorded rejection and records no
+/// final-iterate gate phase. Every iterate is gated when it becomes current.
+#[test]
+fn stalled_terminal_certification_records_only_deferred_gate_phases() {
+    let (design, projection, backend) = prepared();
+    let probe = projection
+        .batch(std::slice::from_ref(&design), Some(0.0))
+        .unwrap()
+        .pop()
+        .unwrap();
+    let mut deferred = Vec::new();
+    for index in 0..2 {
+        let mut candidate = design.clone();
+        candidate.tiers.pop();
+        let delta = f64::from(index) * 0.01;
+        candidate.tiers[0].angle_deg += delta;
+        projection.defer_line_trial(&mut deferred, candidate, 1.0);
+    }
+    assert_eq!(
+        projection.certify_terminal_or_deferred(
+            &design,
+            &probe,
+            Some(ProjectionMissReason::OriginalGateRejected),
+            0.0,
+            ProjectionMissReason::NoResidualProgress,
+            &mut deferred,
+        ),
+        Err(ProjectionMissReason::NoResidualProgress)
+    );
+    let phases = backend.diagnostics().gate_phases;
+    assert_eq!(phases["deferred_trial"].cpu_calls, 2);
+    assert!(!phases.contains_key("final_iterate"));
+}
+
+/// DOC-10: the projection guide's deferred-trial contract matches the production cap,
+/// worked example and diagnostic field names.
+#[test]
+fn projection_guide_maps_the_deferred_contract_to_counters() {
+    const GUIDE: &str = include_str!("../../../../apps/pleochroma-trainer/PROJECTION.md");
+    const NUMBER_WORDS: [&str; 9] = [
+        "zero", "one", "two", "three", "four", "five", "six", "seven", "eight",
+    ];
+    let cap = super::search::MAX_DEFERRED_CERTIFICATIONS;
+    assert_eq!(cap, 4, "the guide's worked example assumes a cap of four");
+    let word = NUMBER_WORDS[cap];
+    assert!(
+        GUIDE.contains(&format!(
+            "visits up to {word} and stops at the first successful certificate"
+        )),
+        "the guide must name the deferred-certification cap"
+    );
+    for sentence in [
+        "Five exact trials remain deferred",
+        "The fifth is unexamined, so the uncertified count is one",
+        "a_stalled_request_certifies_at_most_the_capped_number_of_deferred_trials",
+    ] {
+        assert!(
+            GUIDE.contains(sentence),
+            "missing guide statement: {sentence}"
+        );
+    }
+    let json = serde_json::to_value(super::super::GeometryDiagnostics::default())
+        .expect("diagnostics serialize");
+    for name in [
+        "line_trial_gates_deferred",
+        "line_trial_gates_avoided",
+        "gpu_prefilter_refusals",
+        "cpu_gate_calls",
+        "original_gate_refusals",
+        "requested_limit_refusals",
+        "deferred_trials_uncertified",
+        "residual_screened_gates",
+        "arrangement_refusals",
+        "arrangement_witnessed",
+        "arrangement_uncertain",
+        "arrangement_capacity_bypasses",
+        "arrangement_unproductive_bypasses",
+    ] {
+        assert!(json.get(name).is_some(), "diagnostics lack {name}");
+        assert!(GUIDE.contains(name), "the guide does not map {name}");
+    }
+    assert_eq!(json["residual_screened_gates"], serde_json::json!(0));
+    assert!(GUIDE.contains("deferred_trial"));
+    assert!(GUIDE.contains("deferred_budget_exhausted"));
+    assert!(!ProjectionMissReason::DeferredBudgetExhausted.cacheable());
 }
 
 #[test]
-fn the_residual_screen_keeps_accepted_rows_and_refuses_far_junctions() {
-    let (design, projection, _backend) = prepared();
-    let rows = projection
-        .batch(std::slice::from_ref(&design), None)
-        .unwrap()
-        .pop()
-        .unwrap()
-        .rows
-        .expect("the fixture's own rows");
-    assert!(
-        projection.may_pass_gate(&rows),
-        "the accepted original passes the screen"
+fn retarget_uses_immutable_cpu_reaches_scale_and_missing_reach_fallback() {
+    let (design, mut projection, _) = prepared();
+    let projection = Arc::get_mut(&mut projection).expect("one owner");
+    projection.policy = PreservationPolicy::RETARGET;
+    let mut candidate = design.clone();
+    let moved = 2;
+    candidate.tiers[moved].angle_deg += 1.0;
+    let authoritative = projection.turn.clone().unwrap();
+    assert_eq!(authoritative.travel(&design, &design), 0.0);
+    let request = authoritative.travel(&design, &candidate);
+    let expected = projection.effective_policy(&candidate, request);
+    projection.network.reaches.fill(Some(1e6));
+    projection.network.scale *= 2.0;
+    let actual = projection.effective_policy(&candidate, request);
+    assert_eq!(
+        actual.max_junction_displacement.to_bits(),
+        expected.max_junction_displacement.to_bits()
     );
-    // Push the first junction's containment row far past any acceptance bound.
-    let first = &projection.network.junctions[0];
-    let mut far = rows.clone();
-    far[first.targets.len()] = 1.0;
-    assert!(!projection.may_pass_gate(&far));
-    assert!(
-        projection.may_pass_gate(&far[1..]),
-        "rows of another shape are never screened"
+    assert_eq!(
+        actual.max_aspect_change.to_bits(),
+        expected.max_aspect_change.to_bits()
     );
+
+    let mut missing = authoritative.clone();
+    missing.reaches[moved] = None;
+    let mut explicit = missing.clone();
+    explicit.reaches[moved] = Some(explicit.half_length);
+    assert_eq!(
+        missing.travel(&design, &candidate).to_bits(),
+        explicit.travel(&design, &candidate).to_bits(),
+    );
+
+    let mut small_repair = design.clone();
+    small_repair.tiers[moved].angle_deg += 0.5;
+    let small = authoritative.travel(&design, &small_repair);
+    for seed in [small, request, request, small] {
+        let effective = projection.effective_policy(&candidate, seed);
+        let allowance = seed.min(request);
+        let expected = PreservationPolicy::RETARGET.for_turn(
+            allowance / authoritative.width,
+            allowance / authoritative.scale,
+        );
+        assert_eq!(
+            effective.max_junction_displacement.to_bits(),
+            expected.max_junction_displacement.to_bits()
+        );
+        let repaired = projection.effective_policy(&small_repair, seed);
+        let expected = PreservationPolicy::RETARGET.for_turn(
+            seed.min(small) / authoritative.width,
+            seed.min(small) / authoritative.scale,
+        );
+        assert_eq!(
+            repaired.max_junction_displacement.to_bits(),
+            expected.max_junction_displacement.to_bits()
+        );
+    }
 }

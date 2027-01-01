@@ -6,25 +6,30 @@
 //! [`super::controller`]).
 
 use super::{
-    capture_still::{self, StillArgs},
-    capture_video,
-    controller::{JobController, install, unix_now, with_controller},
-    rows::{QueueView, RowView, pick_mode_after_publish},
+    capture_still, capture_video,
+    controller::{JobController, install, with_controller},
+    rows::pick_mode_after_publish,
     script_export,
 };
 use crate::{
     MainWindow, RenderJobRow, RenderJobsModel,
     bridge::render_thread::RenderContext,
-    gui::tutorial_events::{raise, raise_weak},
+    gui::{
+        model_sync::{RowSync, kept_id, sync_rows},
+        render::render_export::request::StillArgs,
+        tutorial_events::raise_weak,
+    },
     settings::{SettingsPersister, WorkerSettings},
 };
-use pleochroma_editor::guide::viewing_events::{
-    RENDER_JOB_RESUMED, RENDER_JOBS_OPENED, RENDER_QUEUE_PAUSED, RENDER_QUEUE_STARTED,
+use pleochroma_editor::guide::viewing_events::RENDER_JOBS_OPENED;
+use pleochroma_render_jobs::{
+    rows::{QueueView, RowFlag, RowView},
+    state::JobCommand,
 };
-use pleochroma_render_jobs::state::{INTERRUPTED_NOTE, JobCommand};
 use pleochroma_vault::db::sqlite::Database;
-use slint::{ComponentHandle, Model, ModelRc, VecModel};
+use slint::ComponentHandle;
 use std::{
+    cell::Cell,
     rc::Rc,
     sync::{Arc, Mutex},
 };
@@ -33,21 +38,18 @@ use std::{
 /// into each callback.
 #[derive(Clone)]
 pub(super) struct Deps {
-    pub(super) db: Arc<Mutex<Database>>,
     pub(super) render_ctx: Arc<Mutex<RenderContext>>,
     pub(super) settings_store: Arc<SettingsPersister>,
     /// The live mesh radius a preset's camera distance is clamped against (see
-    /// `render_export::wiring::fan_out_jobs`).
+    /// `render_export::preset_maps::fan_out_jobs`).
     pub(super) mesh_bounding_radius: Arc<Mutex<f64>>,
+    /// Set while "Add to Queue" adds a video job, so a second click adds no second one.
+    pub(super) adding_video: Rc<Cell<bool>>,
 }
 
 /// Sets up the render queue: marks a job the last session left running as paused (a job
 /// another Pleochroma window still renders holds its claim and is left alone), creates
 /// the controller, wires `RenderJobsModel`, and shows the waiting jobs in the header chip.
-#[expect(
-    clippy::too_many_lines,
-    reason = "wires every `RenderJobsModel` callback of the queue window in one place"
-)]
 pub fn setup_render_jobs(
     ui: &MainWindow,
     db: &Arc<Mutex<Database>>,
@@ -55,16 +57,6 @@ pub fn setup_render_jobs(
     settings_store: &Arc<SettingsPersister>,
     mesh_bounding_radius: &Arc<Mutex<f64>>,
 ) {
-    let interrupted = db
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .interrupt_running_render_jobs(INTERRUPTED_NOTE, unix_now());
-    match interrupted {
-        Ok(0) => {}
-        Ok(count) => tracing::info!("{count} render job(s) were running when the app closed"),
-        Err(error) => tracing::warn!("Render jobs left running could not be paused: {error}"),
-    }
-
     install(Rc::new(JobController::new(
         ui.as_weak(),
         Arc::clone(db),
@@ -72,34 +64,36 @@ pub fn setup_render_jobs(
         Arc::clone(settings_store),
     )));
     let deps = Deps {
-        db: Arc::clone(db),
         render_ctx: Arc::clone(render_ctx),
         settings_store: Arc::clone(settings_store),
         mesh_bounding_radius: Arc::clone(mesh_bounding_radius),
+        adding_video: Rc::default(),
     };
 
+    wire_queue_controls(ui);
+    wire_row_commands(ui);
+    wire_add_jobs(ui, &deps);
+    wire_header_menu(ui);
+
+    // Pauses what the last session left running, then the header chip shows the waiting jobs.
+    with_controller(JobController::recover_and_list);
+}
+
+/// The window's open refresh and the queue-wide buttons: start, pause, stop after the current
+/// job, clear finished, show a result.
+fn wire_queue_controls(ui: &MainWindow) {
     let model = ui.global::<RenderJobsModel>();
     // The window asks for a refresh each time it opens, which is the moment a tutorial waits for.
     let ui_weak = ui.as_weak();
     model.on_refresh(move || {
-        with_controller(JobController::refresh);
+        with_controller(JobController::opened);
         raise_weak(&ui_weak, RENDER_JOBS_OPENED);
     });
-    let ui_weak = ui.as_weak();
-    model.on_start_queue(move || {
+    model.on_start_queue(|| {
         with_controller(JobController::start_queue);
-        // Only a queue that really started counts: no waiting job, or a picture rendering from
-        // its own dialog, leaves it off.
-        if let Some(ui) = ui_weak.upgrade()
-            && ui.global::<RenderJobsModel>().get_queue_running()
-        {
-            raise(&ui, RENDER_QUEUE_STARTED);
-        }
     });
-    let ui_weak = ui.as_weak();
-    model.on_pause_queue(move || {
+    model.on_pause_queue(|| {
         with_controller(JobController::pause_queue);
-        raise_weak(&ui_weak, RENDER_QUEUE_PAUSED);
     });
     model.on_toggle_stop_after_current(|| {
         with_controller(JobController::toggle_stop_after_current);
@@ -110,18 +104,18 @@ pub fn setup_render_jobs(
     model.on_show_result(|id| {
         with_controller(|controller| controller.show_result(i64::from(id)));
     });
-    // The row buttons: one callback each, one command each.
+}
+
+/// The row buttons: one callback each, one command each.
+fn wire_row_commands(ui: &MainWindow) {
+    let model = ui.global::<RenderJobsModel>();
     let command = |command: JobCommand| {
         move |id: i32| {
             with_controller(|controller| controller.command(i64::from(id), command));
         }
     };
     model.on_pause_job(command(JobCommand::Pause));
-    let ui_weak = ui.as_weak();
-    model.on_resume_job(move |id| {
-        with_controller(|controller| controller.command(i64::from(id), JobCommand::Resume));
-        raise_weak(&ui_weak, RENDER_JOB_RESUMED);
-    });
+    model.on_resume_job(command(JobCommand::Resume));
     model.on_restart_job(command(JobCommand::Restart));
     model.on_cancel_job(command(JobCommand::Cancel));
     model.on_delete_job(command(JobCommand::Delete));
@@ -134,7 +128,11 @@ pub fn setup_render_jobs(
         };
         with_controller(|controller| controller.command(i64::from(id), command));
     });
+}
 
+/// The Export Script and "Add to Queue" callbacks.
+fn wire_add_jobs(ui: &MainWindow, deps: &Deps) {
+    let model = ui.global::<RenderJobsModel>();
     let ui_weak = ui.as_weak();
     let deps_script = deps.clone();
     model.on_export_script(move || {
@@ -165,33 +163,27 @@ pub fn setup_render_jobs(
     );
 
     let ui_weak = ui.as_weak();
+    let deps_video = deps.clone();
     model.on_add_tilt_video_job(move |axis_index| {
         if let Some(ui) = ui_weak.upgrade() {
-            capture_video::add_tilt_video_job(&ui, &deps, axis_index);
+            capture_video::add_tilt_video_job(&ui, &deps_video, axis_index);
         }
     });
+}
 
+/// The header's Compute menu.
+fn wire_header_menu(ui: &MainWindow) {
+    let model = ui.global::<RenderJobsModel>();
     // The header's Compute menu: a bulk change of the stored jobs.
     model.on_set_waiting_compute(|index| {
         with_controller(|controller| controller.set_waiting_compute(index));
     });
-    // Esc or Cancel in the pick-a-job header: leaves pick mode without loading a view.
-    let ui_weak = ui.as_weak();
-    model.on_cancel_pick_view(move || {
-        if let Some(ui) = ui_weak.upgrade() {
-            ui.global::<RenderJobsModel>().set_pick_view_mode(false);
-        }
-    });
-
-    // The header chip shows waiting jobs from the start.
-    with_controller(JobController::refresh);
 }
 
 /// The Slint row for `row`.
 fn to_slint(row: &RowView) -> RenderJobRow {
     RenderJobRow {
         id: row.id,
-        number_text: row.number_text.as_str().into(),
         label: row.label.as_str().into(),
         kind_text: row.kind_text.as_str().into(),
         state_word: row.state_word.as_str().into(),
@@ -200,57 +192,44 @@ fn to_slint(row: &RowView) -> RenderJobRow {
         progress: row.progress,
         progress_text: row.progress_text.as_str().into(),
         error_text: row.error_text.as_str().into(),
-        can_pause: row.can_pause,
-        can_resume: row.can_resume,
-        can_restart: row.can_restart,
-        can_cancel: row.can_cancel,
-        can_delete: row.can_delete,
-        can_run_next: row.can_run_next,
-        can_move_up: row.can_move_up,
-        can_move_down: row.can_move_down,
-        can_show: row.can_show,
-        can_edit: row.can_edit,
-        has_menu: row.has_menu,
-        is_still: row.is_still,
+        can_restart: row.has(RowFlag::CanRestart),
+        can_cancel: row.has(RowFlag::CanCancel),
+        can_delete: row.has(RowFlag::CanDelete),
+        can_run_next: row.has(RowFlag::CanRunNext),
+        can_move_up: row.has(RowFlag::CanMoveUp),
+        can_move_down: row.has(RowFlag::CanMoveDown),
+        can_edit: row.has(RowFlag::CanEdit),
+        has_menu: row.has(RowFlag::HasMenu),
         compute_label: row.compute_label.as_str().into(),
         primary_action: row.primary_action,
-        show_cancel: row.show_cancel,
-        can_duplicate: row.can_duplicate,
-        can_copy: row.can_copy,
-        can_load_view: row.can_load_view,
+        show_cancel: row.has(RowFlag::ShowCancel),
+        can_duplicate: row.has(RowFlag::CanDuplicate),
+        can_copy: row.has(RowFlag::CanCopy),
+        can_load_view: row.has(RowFlag::CanLoadView),
         label_tooltip: row.label_tooltip.as_str().into(),
-        unknown_state: row.unknown_state,
     }
 }
 
-/// Shows `view`: the rows (changed rows only, so the list keeps its scroll position and a
-/// progress tick does not rebuild it), the queue line and the header chip.
+/// Brings the queue's rows up to date by job id, and forgets a held job whose row is gone.
+fn show_rows(model: &RenderJobsModel<'_>, rows: Vec<RenderJobRow>) -> RowSync {
+    let sync = sync_rows(&model.get_rows(), rows, |row| row.id, |new| model.set_rows(new));
+    model.set_held_job(kept_id(model.get_held_job(), &model.get_rows(), |row| row.id));
+    sync
+}
+
+/// Shows `view` with rows keyed by job id, the queue line and the header chip.
+/// A job that stays in order keeps its row through progress ticks and new jobs.
 pub(super) fn publish(ui: &MainWindow, view: &QueueView) {
     let model = ui.global::<RenderJobsModel>();
     let rows: Vec<RenderJobRow> = view.rows.iter().map(to_slint).collect();
-    let current = model.get_rows();
-    if let Some(vec_model) = current.as_any().downcast_ref::<VecModel<RenderJobRow>>() {
-        if vec_model.row_count() == rows.len() {
-            for (index, row) in rows.into_iter().enumerate() {
-                if vec_model.row_data(index).is_none_or(|old| old != row) {
-                    vec_model.set_row_data(index, row);
-                }
-            }
-        } else {
-            vec_model.set_vec(rows);
-        }
-    } else {
-        model.set_rows(ModelRc::new(VecModel::from(rows)));
-    }
+    show_rows(&model, rows);
     model.set_queue_running(view.queue_running);
     model.set_can_start_queue(view.can_start_queue);
     model.set_queue_status(view.queue_status.as_str().into());
-    // The whole line, for the tooltip of its elided form.
-    model.set_queue_status_tooltip(view.queue_status.as_str().into());
-    model.set_has_jobs(view.has_jobs);
+    model.set_has_jobs(view.has_jobs());
     // Pick mode ends when no job is left to pick or the window was closed another way.
     let pick = model.get_pick_view_mode();
-    if pick != pick_mode_after_publish(pick, view.has_jobs, model.get_panel_open()) {
+    if pick != pick_mode_after_publish(pick, view.has_jobs(), model.get_panel_open()) {
         model.set_pick_view_mode(false);
     }
     model.set_chip_visible(view.chip_visible);
@@ -258,8 +237,8 @@ pub(super) fn publish(ui: &MainWindow, view: &QueueView) {
     model.set_chip_progress(view.chip_progress);
 }
 
-/// Shows what the Export Script section needs: how many jobs it would write, and the remote
-/// worker it can render on (none when Settings has no worker).
+/// Shows what the Export Script section needs: how many jobs it would write, and the
+/// coordinator it can render on (none when none is set up).
 pub(super) fn publish_script_facts(
     ui: &MainWindow,
     unfinished: usize,
@@ -275,3 +254,6 @@ pub(super) fn publish_script_facts(
         model.set_script_target_index(0);
     }
 }
+
+#[cfg(test)]
+mod tests;

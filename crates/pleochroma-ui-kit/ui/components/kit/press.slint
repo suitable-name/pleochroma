@@ -1,0 +1,70 @@
+import { TooltipText } from "../../shared/tooltip.slint";
+
+// The part every hand-drawn control shares: the press area with its keys, tooltip and the reason
+// for being greyed out. Put it LAST into the control; it fills it. The control draws its own ring
+// from `held` and binds `accessible-description` to `said`.
+export component KitPress inherits Rectangle {
+    in property <bool> enabled: true;
+    // Whether Tab stops here.
+    in property <bool> reachable: true;
+    // One plain sentence: what the control does. The tooltip.
+    in property <string> hint;
+    // Why the control is greyed out, one plain sentence with its full stop. Shown instead of
+    // `hint` while `enabled` is false.
+    in property <string> reason;
+    // A click takes the keyboard: for a choice in a group, a tab or a list row.
+    in property <bool> takes_click: false;
+    // The Down arrow presses it too: for a button with a menu.
+    in property <bool> opens: false;
+    // Takes the keyboard when it is created: for the button that replaces the one pressed.
+    in property <bool> grab: false;
+    callback pressed();
+    // Whether it has the keyboard, whether the pointer is over it while it is on, and whether
+    // the pointer's button is held down on it.
+    out property <bool> held: fs.has-focus;
+    out property <bool> has_hover: touch.has-hover && root.enabled;
+    out property <bool> down: touch.pressed;
+    out property <string> said: !root.enabled && root.reason != "" ? root.reason : root.hint;
+
+    width: 100%;
+    height: 100%;
+    forward-focus: fs;
+
+    init => {
+        if root.grab && root.enabled {
+            fs.focus();
+        }
+    }
+
+    fs := FocusScope {
+        enabled: root.enabled && root.reachable;
+        focus-on-click: false;
+        key-pressed(event) => {
+            // A control switched off while it has the focus keeps it and still gets the keys.
+            if !self.enabled {
+                return reject;
+            }
+            if event.text == Key.Space || event.text == Key.Return
+                || (root.opens && event.text == Key.DownArrow)
+            {
+                root.pressed();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => {
+            if root.takes_click {
+                fs.focus();
+            }
+            root.pressed();
+        }
+    }
+    // A greyed control keeps the pointer: a row behind it would open a second tooltip.
+    if !root.enabled: TouchArea { }
+    if root.said != "": Tooltip { TooltipText { text: @markdown("\{root.said}"); } }
+}

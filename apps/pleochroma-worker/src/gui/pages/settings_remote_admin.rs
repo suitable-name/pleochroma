@@ -5,74 +5,64 @@
 //!
 //! **This computer (Security section).** "Allow other computers to monitor or manage this
 //! coordinator" is local only and off by default; it changes the setting through
-//! [`settings::update`] and raises the page's restart strip (the running coordinator reads it at
-//! start). While the coordinator accepts remote administration, "Create code" makes a monitor
+//! [`settings::update`]; the running coordinator reads it at start, so the page's restart strip
+//! shows it until the coordinator runs with the saved value (the strip is the comparison of the
+//! saved settings with what runs, not a flag). While the coordinator accepts remote
+//! administration, "Create code" makes a monitor
 //! or administrator code with the local backend's `issue_token` and shows it in a dialog in the
 //! style of the pairing dialog: the link with its code masked, a countdown, and a copy button
 //! that keeps the link out of the clipboard history and clears it when the code runs out. The
 //! list shows the Monitor and Admin entries of the status; "Remove access" is `revoke`.
 //!
-//! **A remote coordinator.** While `ShellState.remote` is on, the page shows what the remote's
-//! status tells (name, pairing, discovery) and changes it through the backend's
-//! `apply_settings`, greyed out by the signed-in access level. Network, ports and backups stay on
-//! the remote computer and are not offered.
+//! **A remote coordinator.** While `ShellState.remote` is on, the page shows the remote's saved
+//! settings from its status (name, pairing, discovery; the running value only when the remote
+//! reports no saved ones) and changes them through the backend's `apply_settings`, greyed out by
+//! the signed-in access level. Pairing and discovery take effect on the remote at once; a setting
+//! that still needs a restart is named in a note beside the Restart button, from the list the
+//! remote reports. Network, ports and backups stay on the remote computer and are not offered.
 //!
 //! A pairing link or code is never logged and never shown in full; the link is held in a wiping
 //! string.
 
 use crate::{
+    blocks::thread_start::{SystemThreads, ThreadStarter},
     control::{
         backend::{
-            CoordinatorBackend, CoordinatorState, CoordinatorStatus, IssuedToken, PeerRole,
-            SettingsPatch, TokenId,
+            CoordinatorBackend, CoordinatorState, CoordinatorStatus, Fingerprint, IssuedToken,
+            PeerRole, SettingsPatch,
         },
         status::unix_now,
     },
     gui::{
         app::{AccessRowData, ActiveBackend, AppWindow, SettingsState, ShellState},
         switcher::access_label,
-        util::{clock_text, copy_secret, mask_link},
+        util::{
+            clipboard_thread, clock_text,
+            code_life::{LiveCode, Look, clipboard_line, report_in_window, show_in_banner},
+            mask_link,
+            rows::sync_rows,
+            text::ago,
+            work::could_not_start,
+            write_queue::Writes,
+        },
     },
     settings,
 };
 use pleochroma_net::tls::fingerprint_from_hex;
-use slint::{ComponentHandle, Model, ModelRc, SharedString, Timer, TimerMode, VecModel};
-use std::{
-    cell::RefCell,
-    rc::Rc,
-    sync::Arc,
-    time::{Duration, Instant},
-};
-use zeroize::Zeroizing;
+use slint::{ComponentHandle, ModelRc, SharedString, Timer, TimerMode, VecModel};
+use std::{cell::RefCell, rc::Rc, sync::Arc, time::Duration};
 
-/// How often the page refreshes its lists and the countdown while it is shown.
+/// How often the code dialog's countdown runs.
 const TICK: Duration = Duration::from_secs(1);
 
-/// The page number of Settings in `ShellState.page`.
-const SETTINGS_PAGE: i32 = 5;
-
-/// The code that is on screen in the code dialog.
-struct LiveCode {
-    /// Names the code for cancelling.
-    id: TokenId,
-    /// The coordinator that made it, so it is cancelled there even after a switch.
-    backend: Arc<dyn CoordinatorBackend>,
-    /// The pairing link, a secret; wiped when dropped.
-    link: Zeroizing<String>,
-    /// When it stops working.
-    expires: Instant,
-    /// True when this window put the link on the clipboard.
-    copied: bool,
-}
-
 thread_local! {
-    /// The code dialog's code (UI thread only).
+    /// The code dialog's code (UI thread only); its life is the shared [`LiveCode`].
     static LIVE: RefCell<Option<LiveCode>> = const { RefCell::new(None) };
-    /// The clipboard, opened on first use.
-    static CLIPBOARD: RefCell<Option<arboard::Clipboard>> = const { RefCell::new(None) };
     /// The rows of the list of computers with access.
     static ROWS: Rc<VecModel<AccessRowData>> = Rc::new(VecModel::default());
-    /// The refresh timer; a `Timer` stops when dropped, so it lives for the UI thread.
+    /// The countdown timer of the code dialog (not a status timer: a code must run out, and
+    /// its link leave the clipboard, whichever page is shown); a `Timer` stops when dropped,
+    /// so it lives for the UI thread.
     static TIMER: RefCell<Option<Timer>> = const { RefCell::new(None) };
 }
 
@@ -146,7 +136,8 @@ pub fn wire(window: &AppWindow, backend: &ActiveBackend) {
             if let Some(window) = weak.upgrade() {
                 let name = name.trim();
                 let state = window.global::<SettingsState>();
-                if name.is_empty() || name == state.get_remote_display_name().as_str() {
+                // A blank name is sent: it takes the remote back to its computer's name.
+                if name == state.get_remote_display_name().as_str() {
                     return;
                 }
                 let patch = SettingsPatch {
@@ -161,10 +152,9 @@ pub fn wire(window: &AppWindow, backend: &ActiveBackend) {
     let timer = Timer::default();
     timer.start(TimerMode::Repeated, TICK, {
         let weak = window.as_weak();
-        let backend = backend.clone();
         move || {
             if let Some(window) = weak.upgrade() {
-                tick(&window, &backend);
+                countdown(&window);
             }
         }
     });
@@ -172,29 +162,35 @@ pub fn wire(window: &AppWindow, backend: &ActiveBackend) {
     refresh(window, backend);
 }
 
-/// Once a second: the code's countdown, and the lists while the page is shown.
-fn tick(window: &AppWindow, backend: &ActiveBackend) {
-    countdown(window);
-    if window.global::<ShellState>().get_page() == SETTINGS_PAGE {
-        refresh(window, backend);
-    }
+/// Records the live code's link as copied, as "Copy link" does (for the window checks, which
+/// have no clipboard).
+#[cfg(any(test, feature = "test-support"))]
+pub fn show_code_copied() {
+    set_copied(true);
 }
 
 /// Fills the remote administration properties from the settings and the active coordinator.
 pub fn refresh(window: &AppWindow, backend: &ActiveBackend) {
+    refresh_with(window, backend, &backend.get().status());
+}
+
+/// [`refresh`] with the status snapshot of the status feed (the Settings page takes it only
+/// while it is shown).
+pub fn refresh_with(window: &AppWindow, backend: &ActiveBackend, status: &CoordinatorStatus) {
     let state = window.global::<SettingsState>();
     let shown = backend.get();
-    let status = shown.status();
+    super::settings::show_restart(window, backend, status);
     if window.global::<ShellState>().get_remote() {
         let caps = shown.capabilities();
+        let (allow_pairing, discovery) = saved_switches(status);
         state.set_remote_name(status.name.as_str().into());
         state.set_remote_display_name(status.name.as_str().into());
-        state.set_remote_allow_pairing(status.allow_pairing);
-        state.set_remote_discovery(status.discovery);
-        state.set_remote_can_change(caps.apply_settings);
-        state.set_remote_can_restart(caps.restart);
+        state.set_remote_allow_pairing(allow_pairing);
+        state.set_remote_discovery(discovery);
+        state.set_remote_can_change(caps.apply_settings());
+        state.set_remote_can_restart(caps.restart());
         state.set_remote_note(
-            if caps.apply_settings {
+            if caps.apply_settings() {
                 ""
             } else {
                 caps.denied_reason()
@@ -203,9 +199,28 @@ pub fn refresh(window: &AppWindow, backend: &ActiveBackend) {
         );
         return;
     }
-    state.set_remote_admin(settings::current().allow_remote_admin);
+    state.set_remote_admin(settings::current().sharing.allow_remote_admin);
     state.set_remote_admin_active(status.remote_admin_enabled);
-    ROWS.with(|model| sync_rows(model, access_rows(&status, unix_now())));
+    ROWS.with(|model| {
+        sync_rows(model, access_rows(status, unix_now()), |row| {
+            row.fingerprint.clone()
+        });
+    });
+}
+
+/// The two switches of a remote coordinator's page as they are saved there: Allow pairing and
+/// Announce. The status's running values stand in only when the coordinator reports no saved
+/// settings (it runs without a settings file).
+fn saved_switches(status: &CoordinatorStatus) -> (bool, bool) {
+    status
+        .saved_settings
+        .as_ref()
+        .map_or((status.allow_pairing, status.discovery), |saved| {
+            (
+                saved.allow_pairing.unwrap_or(status.allow_pairing),
+                saved.discovery.unwrap_or(status.discovery),
+            )
+        })
 }
 
 /// The Monitor and Admin entries of the status as rows.
@@ -220,13 +235,12 @@ fn access_rows(status: &CoordinatorStatus, now: u64) -> Vec<AccessRowData> {
             seen: if d.online {
                 "Now".to_owned()
             } else {
-                d.last_seen.map_or_else(
-                    || "Never".to_owned(),
-                    |t| super::settings::ago(now.saturating_sub(t)),
-                )
+                d.last_seen
+                    .map_or_else(|| "Never".to_owned(), |t| ago(now.saturating_sub(t)))
             }
             .into(),
             online: d.online,
+            admin: d.role == PeerRole::Admin,
             fingerprint: d.fingerprint.as_str().into(),
         })
         .collect()
@@ -241,19 +255,6 @@ fn access_text(role: PeerRole) -> &'static str {
     }
 }
 
-/// Brings `model` to `rows` without resetting it when only row contents changed.
-fn sync_rows(model: &VecModel<AccessRowData>, rows: Vec<AccessRowData>) {
-    if model.row_count() == rows.len() {
-        for (i, row) in rows.into_iter().enumerate() {
-            if model.row_data(i).as_ref() != Some(&row) {
-                model.set_row_data(i, row);
-            }
-        }
-    } else {
-        model.set_vec(rows);
-    }
-}
-
 // ---------------------------------------------------------------------------------------------
 // The switch and the list
 // ---------------------------------------------------------------------------------------------
@@ -265,28 +266,41 @@ fn set_remote_admin(window: &AppWindow, backend: &ActiveBackend, value: bool) {
         // Never remote: only this computer's own coordinator can switch it.
         return;
     }
-    let before = settings::remote_admin::enabled();
-    match settings::remote_admin::set_enabled(value) {
-        Ok(()) => {
-            state.set_error(SharedString::new());
-            if before != value {
-                state.set_restart_needed(true);
-                // Switching it off must not leave remote administrators connected until the
-                // owner restarts by hand: the coordinator restarts at once. (Switching it on
-                // waits for the owner's "Restart now".)
-                if !value
-                    && matches!(
-                        backend.get().status().state,
-                        CoordinatorState::Starting | CoordinatorState::Running
-                    )
-                {
-                    super::settings::restart_shown(window, backend);
+    // The setting is a file write and the restart check reads the status: off the UI thread.
+    let (worker, shown) = (backend.clone(), backend.clone());
+    let started = backend.writes().local().run(
+        &window.as_weak(),
+        move || {
+            let before = settings::remote_admin::enabled();
+            settings::remote_admin::set_enabled(value)?;
+            // Switching it off must not leave remote administrators connected until the
+            // owner restarts by hand: the coordinator restarts at once. (Switching it on
+            // waits for the owner's "Restart now"; the strip shows it meanwhile because
+            // the running coordinator does not accept it yet.)
+            Ok(before != value
+                && !value
+                && matches!(
+                    worker.get().status().state,
+                    CoordinatorState::Starting | CoordinatorState::Running
+                ))
+        },
+        move |window, result: Result<bool, String>| {
+            let state = window.global::<SettingsState>();
+            match result {
+                Ok(restart) => {
+                    state.set_error(SharedString::new());
+                    if restart {
+                        super::settings::restart_shown(window, &shown);
+                    }
                 }
+                Err(reason) => state.set_error(reason.into()),
             }
-        }
-        Err(reason) => state.set_error(reason.into()),
+            refresh(window, &shown);
+        },
+    );
+    if let Err(e) = started {
+        state.set_error(could_not_start(&e).into());
     }
-    refresh(window, backend);
 }
 
 /// "Remove access" on a row of the list.
@@ -296,11 +310,22 @@ fn remove_access(window: &AppWindow, backend: &ActiveBackend, hex: &str) {
         state.set_error("This computer's certificate could not be read.".into());
         return;
     };
-    let backend = backend.get();
-    let weak = window.as_weak();
-    let spawned = std::thread::Builder::new()
-        .name("settings-remove-access".to_owned())
-        .spawn(move || {
+    let spawned = start_remove_access(&SystemThreads, backend.get(), fp, window.as_weak());
+    if let Err(e) = spawned {
+        state.set_error(could_not_start(&e).into());
+    }
+}
+
+/// Starts the helper thread that revokes the access of `fp` on `backend`. When the system
+/// refuses the thread nothing was revoked, and the error is the caller's to show.
+fn start_remove_access(
+    starter: &impl ThreadStarter,
+    backend: Arc<dyn CoordinatorBackend>,
+    fp: Fingerprint,
+    weak: slint::Weak<AppWindow>,
+) -> std::io::Result<()> {
+    starter
+        .start("settings-remove-access", move || {
             let result = backend.revoke(&fp);
             let _ = slint::invoke_from_event_loop(move || {
                 if let Some(window) = weak.upgrade() {
@@ -311,10 +336,8 @@ fn remove_access(window: &AppWindow, backend: &ActiveBackend, hex: &str) {
                     }
                 }
             });
-        });
-    if let Err(e) = spawned {
-        state.set_error(format!("Could not start the work: {e}").into());
-    }
+        })
+        .map(|_| ())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -334,38 +357,43 @@ fn create_code(window: &AppWindow, backend: &ActiveBackend, level: i32, typed: &
     };
     let shown = backend.get();
     let name = if typed.trim().is_empty() {
-        default_name(&shown.status())
+        DEFAULT_NAME.to_owned()
     } else {
         typed.trim().to_owned()
     };
     state.set_code_busy(true);
     state.set_code_error(SharedString::new());
-    let weak = window.as_weak();
-    let spawned = std::thread::Builder::new()
-        .name("settings-create-code".to_owned())
-        .spawn(move || {
+    let spawned = start_create_code(&SystemThreads, shown, (role, name), window.as_weak());
+    if let Err(e) = spawned {
+        state.set_code_busy(false);
+        state.set_code_error(could_not_start(&e).into());
+    }
+}
+
+/// Starts the helper thread that asks `shown` for a code of `role` named `name`. When the
+/// system refuses the thread no code was made (none is left on the coordinator that nobody
+/// sees), and the error is the caller's to show.
+fn start_create_code(
+    starter: &impl ThreadStarter,
+    shown: Arc<dyn CoordinatorBackend>,
+    (role, name): (PeerRole, String),
+    weak: slint::Weak<AppWindow>,
+) -> std::io::Result<()> {
+    starter
+        .start("settings-create-code", move || {
             let result = shown.issue_token(role, &name);
             let _ = slint::invoke_from_event_loop(move || {
                 if let Some(window) = weak.upgrade() {
                     show_code(&window, shown, role, &name, result);
                 }
             });
-        });
-    if let Err(e) = spawned {
-        state.set_code_busy(false);
-        state.set_code_error(format!("Could not start the work: {e}").into());
-    }
+        })
+        .map(|_| ())
 }
 
-/// "Computer 3": the name a code gets when none is typed.
-fn default_name(status: &CoordinatorStatus) -> String {
-    let count = status
-        .devices
-        .iter()
-        .filter(|d| matches!(d.role, PeerRole::Monitor | PeerRole::Admin))
-        .count();
-    format!("Computer {}", count + 1)
-}
+/// The base name a code gets when none is typed. The coordinator numbers a name in use
+/// ("Computer 2"), so it is sent bare and the dialog shows the name that comes back.
+const DEFAULT_NAME: &str = "Computer";
 
 /// Shows the code that was made, or why none was.
 fn show_code(
@@ -384,95 +412,118 @@ fn show_code(
             return;
         }
     };
-    let IssuedToken {
-        id,
-        link,
-        expires_at,
-        ..
-    } = issued;
-    let remaining =
-        Duration::from_secs(expires_at.saturating_sub(crate::control::status::unix_now()));
-    release_live();
-    state.set_code_for(name.into());
+    // The name the coordinator gave (it numbers a name that is in use), not the one asked for.
+    let (live, given) = LiveCode::new(backend, issued);
+    let given = if given.is_empty() {
+        name.to_owned()
+    } else {
+        given
+    };
+    let remaining = live.countdown().left();
+    release_live(window);
+    state.set_code_for(given.into());
     state.set_code_access(access_text(role).into());
-    state.set_code_link_shown(mask_link(&link).into());
+    state.set_code_link_shown(mask_link(live.link()).into());
     state.set_code_remaining(clock_text(remaining).into());
+    state.set_code_fraction(1.0);
     state.set_code_copied(false);
     state.set_code_expired(false);
-    LIVE.with(|slot| {
-        *slot.borrow_mut() = Some(LiveCode {
-            id,
-            backend,
-            link: Zeroizing::new(link),
-            expires: Instant::now() + remaining,
-            copied: false,
-        });
-    });
-    state.set_dialog(4);
+    state.set_code_clipboard_line(clipboard_line(false, false).into());
+    LIVE.with(|slot| *slot.borrow_mut() = Some(live));
+    state.set_dialog(CODE_DIALOG);
 }
 
-/// Updates the countdown of the code dialog and ends the code when it runs out.
+/// The code dialog's part of quitting the program.
+///
+/// The live code is cancelled on the coordinator that issued it (waiting a moment for the
+/// cancel to be sent) and the clipboard is cleared if it still holds the copied link. Call it
+/// on the user-interface thread before the program ends.
+pub fn shutdown() {
+    if let Some(live) = LIVE.with(|slot| slot.borrow_mut().take()) {
+        live.cancel_before_quit(std::time::Duration::from_secs(2));
+    }
+}
+
+/// Updates the countdown of the code dialog and ends the code when it runs out. A code that was
+/// used ends the dialog at once: the list of computers with access shows the new one.
 fn countdown(window: &AppWindow) {
-    let left = LIVE.with(|slot| {
-        slot.borrow()
-            .as_ref()
-            .map(|live| live.expires.saturating_duration_since(Instant::now()))
-    });
-    let Some(left) = left else {
-        return;
-    };
     let state = window.global::<SettingsState>();
     if state.get_code_expired() {
         return;
     }
-    if left.is_zero() {
-        clear_clipboard();
-        LIVE.with(|slot| {
-            if let Some(live) = slot.borrow_mut().as_mut() {
-                live.link = Zeroizing::new(String::new());
-                live.copied = false;
+    let look = LIVE.with(|slot| slot.borrow().as_ref().map(LiveCode::look));
+    match look {
+        None => {}
+        Some(Look::Claimed(_)) => {
+            if let Some(live) = LIVE.with(|slot| slot.borrow_mut().take()) {
+                live.release_claimed();
             }
-        });
-        state.set_code_expired(true);
-        state.set_code_copied(false);
-        state.set_code_remaining("0:00".into());
-        state.set_code_link_shown(SharedString::new());
-    } else {
-        state.set_code_remaining(clock_text(left).into());
+            state.set_dialog(0);
+            state.set_code_link_shown(SharedString::new());
+            state.set_code_copied(false);
+            state.set_code_expired(false);
+        }
+        Some(Look::Ended) => {
+            // The sentence "The clipboard was cleared." is true only if a copy was taken back.
+            let had_copy =
+                LIVE.with(|slot| slot.borrow_mut().as_mut().is_some_and(LiveCode::expire));
+            state.set_code_expired(true);
+            state.set_code_copied(false);
+            state.set_code_remaining("0:00".into());
+            state.set_code_fraction(0.0);
+            state.set_code_link_shown(SharedString::new());
+            state.set_code_clipboard_line(clipboard_line(true, had_copy).into());
+        }
+        Some(Look::Running(left)) => {
+            let fraction = LIVE.with(|slot| {
+                slot.borrow()
+                    .as_ref()
+                    .map_or(0.0, |live| live.countdown().fraction(left))
+            });
+            state.set_code_remaining(clock_text(left).into());
+            state.set_code_fraction(fraction);
+        }
     }
 }
 
 /// "Copy link": the link goes to the clipboard, outside its history.
 fn copy_code(window: &AppWindow) {
     let state = window.global::<SettingsState>();
-    let link = LIVE.with(|slot| slot.borrow().as_ref().map(|live| live.link.clone()));
-    let Some(link) = link.filter(|l| !l.is_empty()) else {
+    let Some(link) = LIVE.with(|slot| slot.borrow().as_ref().and_then(LiveCode::copy_source))
+    else {
         return;
     };
-    let copied = CLIPBOARD.with(|slot| {
-        let mut slot = slot.borrow_mut();
-        if slot.is_none() {
-            *slot = arboard::Clipboard::new().ok();
+    // Marked before the copy happens, so a close in between still clears the clipboard. The
+    // clipboard is used on its own thread: this handler returns first.
+    set_copied(true);
+    let started = clipboard_thread::copy_secret(&window.as_weak(), link, |window, result| {
+        let state = window.global::<SettingsState>();
+        if result.is_ok() {
+            state.set_code_copied(true);
+            state.set_code_error(SharedString::new());
+        } else {
+            set_copied(false);
+            state.set_code_error("The link could not be copied.".into());
         }
-        slot.as_mut()
-            .is_some_and(|clipboard| copy_secret(clipboard, &link).is_ok())
     });
-    if copied {
-        LIVE.with(|slot| {
-            if let Some(live) = slot.borrow_mut().as_mut() {
-                live.copied = true;
-            }
-        });
-        state.set_code_copied(true);
-        state.set_code_error(SharedString::new());
-    } else {
-        state.set_code_error("The link could not be copied.".into());
+    if let Err(e) = started {
+        set_copied(false);
+        state.set_code_error(could_not_start(&e).into());
     }
+}
+
+/// Records whether this window put the live code's link on the clipboard.
+fn set_copied(copied: bool) {
+    LIVE.with(|slot| {
+        if let Some(live) = slot.borrow_mut().as_mut() {
+            live.mark_copied(copied);
+        }
+    });
 }
 
 /// "Close" on the code dialog: the code, if unused, is cancelled and the clipboard cleared.
 fn close_code(window: &AppWindow) {
-    release_live();
+    release_live(window);
     let state = window.global::<SettingsState>();
     state.set_dialog(0);
     state.set_code_link_shown(SharedString::new());
@@ -481,96 +532,86 @@ fn close_code(window: &AppWindow) {
 }
 
 /// Cancels the code that is on screen, if any, and clears the clipboard if it holds its link.
-fn release_live() {
-    clear_clipboard();
+/// The user asked for this (closing the dialog, making another code), so a coordinator that
+/// refuses the cancel is told to the window: see [`cancel_failed`].
+fn release_live(window: &AppWindow) {
     let live = LIVE.with(|slot| slot.borrow_mut().take());
     if let Some(live) = live {
-        let LiveCode { id, backend, .. } = live;
-        std::thread::spawn(move || backend.cancel_token(id));
+        live.cancel_reporting(
+            "settings-cancel-code",
+            report_in_window(window.as_weak(), cancel_failed),
+        );
     }
 }
 
-/// Empties the clipboard if it still holds the link this page copied.
-fn clear_clipboard() {
-    let link = LIVE.with(|slot| {
-        slot.borrow()
-            .as_ref()
-            .filter(|live| live.copied)
-            .map(|live| live.link.clone())
-    });
-    let Some(link) = link else {
-        return;
-    };
-    CLIPBOARD.with(|slot| {
-        if let Some(clipboard) = slot.borrow_mut().as_mut() {
-            let holds_link = clipboard
-                .get_text()
-                .is_ok_and(|text| text.as_str() == link.as_str());
-            if holds_link {
-                let _ = clipboard.clear();
-            }
-        }
-    });
+/// Shows why the cancel the user started failed: in the code dialog's status line while a code
+/// dialog is open, else in the window's banner, where the dialog was.
+fn cancel_failed(window: &AppWindow, text: &str) {
+    let state = window.global::<SettingsState>();
+    if state.get_dialog() == CODE_DIALOG {
+        state.set_code_error(SharedString::from(text));
+    } else {
+        show_in_banner(window, text);
+    }
 }
+
+/// The value of `SettingsState.dialog` while the code dialog is shown.
+const CODE_DIALOG: i32 = 4;
 
 // ---------------------------------------------------------------------------------------------
 // A remote coordinator's settings
 // ---------------------------------------------------------------------------------------------
 
-/// Applies `patch` on the coordinator that is shown, on a helper thread.
+/// Applies `patch` on the coordinator that is shown, off the UI thread and after the changes
+/// queued before it for a remote coordinator.
 fn apply_remote(window: &AppWindow, backend: &ActiveBackend, patch: SettingsPatch) {
     let state = window.global::<SettingsState>();
     if !window.global::<ShellState>().get_remote() {
         return;
     }
     let shown = backend.get();
-    if !shown.capabilities().apply_settings {
+    if !shown.capabilities().apply_settings() {
         state.set_error(shown.capabilities().denied_reason().into());
         return;
     }
-    let weak = window.as_weak();
-    let active = backend.clone();
-    let spawned = std::thread::Builder::new()
-        .name("settings-apply-remote".to_owned())
-        .spawn(move || {
-            let result = shown.apply_settings(&patch);
-            let _ = slint::invoke_from_event_loop(move || {
-                if let Some(window) = weak.upgrade() {
-                    let state = window.global::<SettingsState>();
-                    match result {
-                        Ok(()) => state.set_error(SharedString::new()),
-                        Err(reason) => state.set_error(reason.into()),
-                    }
-                    refresh(&window, &active);
-                }
-            });
-        });
+    let spawned = start_apply_remote(
+        backend.writes().for_coordinator(&*shown),
+        shown,
+        patch,
+        (window.as_weak(), backend.clone()),
+    );
     if let Err(e) = spawned {
-        state.set_error(format!("Could not start the work: {e}").into());
+        state.set_error(could_not_start(&e).into());
     }
+}
+
+/// Starts the helper thread that applies `patch` on `shown`. When the system refuses the
+/// thread nothing was applied, and the error is the caller's to show.
+fn start_apply_remote(
+    starter: &impl Writes,
+    shown: Arc<dyn CoordinatorBackend>,
+    patch: SettingsPatch,
+    (weak, active): (slint::Weak<AppWindow>, ActiveBackend),
+) -> std::io::Result<()> {
+    starter.write("settings-apply-remote", move || {
+        let result = shown.apply_settings(&patch);
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(window) = weak.upgrade() {
+                let state = window.global::<SettingsState>();
+                match result {
+                    Ok(()) => state.set_error(SharedString::new()),
+                    Err(reason) => state.set_error(reason.into()),
+                }
+                refresh(&window, &active);
+            }
+        });
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::control::backend::{CoordinatorState, DeviceStatus};
-
-    #[test]
-    fn the_masked_link_hides_the_code() {
-        let link =
-            "pleochroma://pair?v=1&r=admin&n=Garage&a=192.168.1.5:7878&e=7879&t=GW1-SECRETSECRET";
-        let masked = mask_link(link);
-        assert!(!masked.contains("SECRET"));
-        assert!(masked.contains("a=192.168.1.5:7878"));
-        assert_eq!(mask_link("nothing"), "pleochroma://pair?…");
-    }
-
-    #[test]
-    fn the_clock_rounds_up() {
-        assert_eq!(clock_text(Duration::from_secs(180)), "3:00");
-        assert_eq!(clock_text(Duration::from_millis(500)), "0:01");
-        assert_eq!(clock_text(Duration::ZERO), "0:00");
-    }
 
     #[test]
     fn only_monitors_and_administrators_are_listed() {
@@ -591,6 +632,86 @@ mod tests {
         assert_eq!(rows[0].access.as_str(), "Full administration");
         assert_eq!(rows[1].access.as_str(), "Monitor only");
         assert_eq!(rows[1].seen.as_str(), "Never");
-        assert_eq!(default_name(&status), "Computer 3");
+        assert!(
+            rows[0].admin && !rows[1].admin,
+            "the admin flag follows the role"
+        );
+        // The badge is styled by that flag, never by the words of the access level.
+        let row = include_str!("../../../ui/pages/settings_sections.slint");
+        assert!(row.contains("fill: root.data.admin ?"));
+        assert!(!row.contains("root.data.access =="));
+    }
+
+    // A code that was used ends the dialog and is not cancelled; only the live code's
+    // own use counts. That is tested once for all three dialogs in `gui::util::code_life`.
+
+    #[test]
+    fn the_name_asked_for_is_a_base_the_coordinator_can_number() {
+        assert!(!DEFAULT_NAME.ends_with(|c: char| c.is_ascii_digit()));
+    }
+
+    /// The three helper threads of the page, when the system refuses them: each start is an
+    /// error for the page to show and the coordinator is never asked, so no access is half
+    /// removed, no code is made that nobody sees, and no setting is half applied.
+    #[test]
+    fn a_refused_page_thread_is_an_error_and_the_coordinator_is_never_asked() {
+        use crate::{blocks::thread_start::RefusingThreads, test_support::gui::FakeBackend};
+        let fake = Arc::new(FakeBackend::new(CoordinatorState::Running));
+        let shown: Arc<dyn CoordinatorBackend> = Arc::clone(&fake) as _;
+        let refusing = RefusingThreads::always();
+        let fingerprint = fingerprint_from_hex(&"ab".repeat(32)).expect("a fingerprint");
+
+        let removed = start_remove_access(
+            &refusing,
+            Arc::clone(&shown),
+            fingerprint,
+            slint::Weak::default(),
+        );
+        let made = start_create_code(
+            &refusing,
+            Arc::clone(&shown),
+            (PeerRole::Monitor, "Computer".to_owned()),
+            slint::Weak::default(),
+        );
+        let applied = start_apply_remote(
+            &refusing,
+            shown,
+            SettingsPatch::default(),
+            (
+                slint::Weak::default(),
+                ActiveBackend::new(Arc::clone(&fake) as _),
+            ),
+        );
+        for (what, outcome) in [("remove", removed), ("code", made), ("apply", applied)] {
+            let error = outcome.expect_err("the refused thread is an error");
+            assert!(
+                could_not_start(&error).starts_with("Could not start the work: "),
+                "{what}: {error}"
+            );
+        }
+        assert!(
+            fake.calls().is_empty(),
+            "the coordinator was asked: {:?}",
+            fake.calls()
+        );
+    }
+
+    #[test]
+    fn the_remote_switches_show_the_saved_value_not_the_running_one() {
+        let mut status =
+            CoordinatorStatus::minimal("Garage", "0.12.0", 49, CoordinatorState::Running);
+        status.allow_pairing = true;
+        status.discovery = true;
+        assert_eq!(
+            saved_switches(&status),
+            (true, true),
+            "no saved settings: running"
+        );
+        status.saved_settings = Some(SettingsPatch {
+            allow_pairing: Some(false),
+            discovery: Some(true),
+            ..SettingsPatch::default()
+        });
+        assert_eq!(saved_switches(&status), (false, true));
     }
 }

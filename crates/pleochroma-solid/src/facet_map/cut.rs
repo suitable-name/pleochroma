@@ -12,10 +12,29 @@
 //! the way the drawn stone does.
 
 use super::{FacetInfo, FacetMap};
-use pleochroma::geometry::meet_solver::SolvedTier;
-use pleochroma_cut_core::Design;
+use pleochroma_cut_core::{AlignedMasts, Design};
+use std::sync::Arc;
 
 impl FacetMap {
+    /// The map of the rough: the preform's own planes and nothing else, built without any
+    /// mast. This is what the stone drawn at the rough (the Cut slider at zero) is made of,
+    /// so a design that does not solve still has hover rows, a preform plane count and
+    /// preform flags for the first frame it is opened with. Every facet is a preform one,
+    /// no tier owns a facet, and `design`'s own tiers have empty orbits.
+    #[must_use]
+    pub fn for_rough(design: &Design) -> Self {
+        let count = design.preform.plane_count();
+        let empty: Arc<str> = Arc::from("");
+        Self {
+            preform_plane_count: count,
+            facets: (0..count).map(|_| FacetInfo::preform(&empty)).collect(),
+            orbits: vec![Vec::new(); design.tiers.len()],
+            flat_facet_count: count,
+            concave_hover: Vec::new(),
+            gear_teeth: design.meta.gear_teeth_abs().max(1),
+        }
+    }
+
     /// [`Self::from_design_with_tools`] for a stone drawn with only the flat tiers
     /// `visible_tiers` marks.
     ///
@@ -27,14 +46,14 @@ impl FacetMap {
     #[must_use]
     pub fn from_design_cut(
         design: &Design,
-        solved: &[SolvedTier],
+        masts: &AlignedMasts<'_>,
         placements: &[(usize, usize)],
         visible_tiers: Option<&[bool]>,
     ) -> Self {
         let Some(visible) = visible_tiers else {
-            return Self::from_design_with_tools(design, solved, placements);
+            return Self::from_design_with_tools(design, masts, placements);
         };
-        Self::from_design(design, solved)
+        Self::from_design(design, masts)
             .restricted_to(visible)
             .with_tools(design, placements)
     }
@@ -53,8 +72,12 @@ impl FacetMap {
             if !shown(info) {
                 continue;
             }
+            // Facet ids are `u32`: the map ends there (no real design gets near it).
+            let Ok(id) = u32::try_from(facets.len()) else {
+                break;
+            };
             if let Some(orbit) = info.tier_index.and_then(|tier| orbits.get_mut(tier)) {
-                orbit.push(u32::try_from(facets.len()).expect("a facet count fits u32"));
+                orbit.push(id);
             }
             facets.push(info.clone());
         }
@@ -64,6 +87,7 @@ impl FacetMap {
             facets,
             orbits,
             concave_hover: Vec::new(),
+            gear_teeth: self.gear_teeth,
         }
     }
 }

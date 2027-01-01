@@ -4,8 +4,7 @@
 // typing and arrow keys never wait for Rust. Rust (`gui::commands`) owns the list: it
 // fills `rows` when the palette opens or the query changes, and runs the command when
 // `activate` fires.
-
-import { EditorModel } from "editor.slint";
+import { KeyboardModel } from "@pleochroma-kit/components/kit/keyboard.slint";
 
 // One result line: a command's title, its category, its key combination, and -- when it
 // cannot run right now -- why. An empty `reason` means the command is available.
@@ -28,14 +27,11 @@ export global CommandPaletteModel {
     // Bumped every time Rust replaces `rows`, so the view can scroll back to the top even
     // when the highlighted row did not change.
     in property <int> generation: 0;
-    // Bumped when the palette closes, so the main window takes the keyboard focus back.
-    // A closed palette would otherwise leave no focused item.
-    in-out property <int> restore_focus_pulse: 0;
 
     // Fired once the palette has opened, so Rust fills `rows`.
     callback opened();
     // The query changed; Rust re-ranks the commands.
-    callback query_changed(string);
+    callback query_changed();
     // Run the command shown in row `index` (Enter or a click).
     callback activate(int);
 
@@ -48,12 +44,10 @@ export global CommandPaletteModel {
         root.opened();
     }
 
-    // Closes the palette. `text_focus` is reset here because the search field is removed
-    // from the window while it still has focus, which drops its own focus handler.
+    // Closes the palette and calls the keyboard home at once, so a key pressed next is not lost.
     public function close_palette() {
         root.open = false;
-        EditorModel.text_focus = false;
-        root.restore_focus_pulse += 1;
+        KeyboardModel.call_home();
     }
 
     // Moves the highlight by `delta` rows. With `wrap`, going past either end continues at
@@ -72,5 +66,5 @@ export global CommandPaletteModel {
         }
     }
 
-    changed query => { root.query_changed(root.query); }
+    changed query => { root.query_changed(); }
 }

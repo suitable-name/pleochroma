@@ -1,3 +1,4 @@
+import { Button } from "std-widgets.slint";
 import { TrainerTheme } from "theme.slint";
 import { TrainingController, StoneMetrics, LogEntry, MaterialItem, TierItem, DesignItem, ChartData } from "models.slint";
 import { UiState } from "state.slint";
@@ -20,14 +21,16 @@ export component AppWindow inherits Window {
     min-height: 720px;
     background: TrainerTheme.bg-app;
     forward-focus: keys;
+    in-out property <int> chart-tab <=> UiState.tab;
+    in property <color> reward-chart-line: TrainerTheme.accent-green;
 
     // Return focus to the shortcut scope when a dialog closes.
     private property <bool> dialog_open: dialogs.open();
     changed dialog_open => { if !root.dialog_open { keys.focus(); } }
 
     function toggle_run() {
-        if TrainingController.is_training {
-            if UiState.can_command { TrainingController.pause_training(); }
+        if TrainingController.is_training || TrainingController.run_pending {
+            if UiState.can_pause { TrainingController.pause_training(); }
         } else if UiState.can_start {
             TrainingController.start_training();
         }
@@ -47,7 +50,7 @@ export component AppWindow inherits Window {
                     return accept;
                 }
                 if e.text == "o" || e.text == "\u{f}" {
-                    if UiState.can_command { dialogs.request_load(); }
+                    if UiState.can_load_weights { dialogs.request_load(); }
                     return accept;
                 }
                 if e.text == "1" { UiState.tab = 0; return accept; }
@@ -112,6 +115,7 @@ export component AppWindow inherits Window {
                     horizontal-stretch: 1;
                     HorizontalLayout {
                         alignment: start;
+                        spacing: 8px;
                     SegmentRow {
                         height: 32px;
                         preferred-width: 440px;
@@ -135,8 +139,12 @@ export component AppWindow inherits Window {
                             activated => { UiState.tab = 2; }
                         }
                     }
+                        if UiState.tab != 2: Button {
+                            text: TrainingController.chart_recent ? "Show Full Run" : "Last 200 Iterations";
+                            clicked => { TrainingController.chart_recent = !TrainingController.chart_recent; }
+                        }
                     }
-                    if UiState.tab == 0: OverviewPanel { }
+                    if UiState.tab == 0: OverviewPanel { chart-line: root.reward-chart-line; }
                     if UiState.tab == 1: ChartsPanel { }
                     if UiState.tab == 2: ConsolePanel { }
                 }

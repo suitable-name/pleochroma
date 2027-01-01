@@ -1,0 +1,171 @@
+import { KeyboardModel, KeyboardSurface, KeyboardWatch } from "@pleochroma-kit/components/kit/keyboard.slint";
+import { KitButton } from "@pleochroma-kit/components/kit/parts.slint";
+import { LineEdit, SpinBox } from "std-widgets.slint";
+import { ShortcutScope } from "../../../ui/components/app/shortcut_scope.slint";
+import { ScrollKeys } from "../../../ui/components/scroll_keys.slint";
+import { DetailPage } from "../../../ui/components/material_reference/detail_page.slint";
+import { GuidePanel } from "../../../ui/components/guide_panel.slint";
+import { GuideModel } from "../../../ui/models/guide.slint";
+import { PlanBlock } from "../../../ui/components/rough_planner/plan_block.slint";
+
+// A field above the sticky Plan block of the Rough Planner.
+export component PlanBlockUnit inherits Window {
+    width: 320px;
+    height: 200px;
+    default-font-family: "FixedTestFont";
+
+    VerticalLayout {
+        alignment: start;
+        spacing: 8px;
+        LineEdit { accessible-label: "Name"; }
+        PlanBlock { }
+    }
+}
+
+export component ShortcutScopeUnit inherits Window {
+    in-out property <int> active_tab;
+    in property <bool> blocked;
+    in property <bool> enabled: true;
+    callback focus_search();
+
+    width: 400px;
+    height: 300px;
+    default-font-family: "FixedTestFont";
+
+    scope := ShortcutScope {
+        width: 100%;
+        height: 100%;
+        active_tab <=> root.active_tab;
+        blocked: root.blocked;
+        enabled: root.enabled;
+        focus_search() => { root.focus_search(); }
+        field := LineEdit { accessible-label: "Field"; }
+        count := SpinBox { }
+    }
+}
+
+// The Material Details page inside a scope that counts the keys the page passes on.
+export component DetailPageUnit inherits Window {
+    in property <length> unit_width: 640px;
+    in property <length> unit_height: 480px;
+    width: root.unit_width;
+    height: root.unit_height;
+    default-font-family: "FixedTestFont";
+    out property <length> scrolled: page.scrolled;
+    out property <length> view_height: page.view_height;
+    out property <int> passed_on;
+
+    KeyboardSurface {
+        layer: 0;
+        key-pressed(event) => {
+            root.passed_on += 1;
+            return accept;
+        }
+        page := DetailPage {
+            width: 100%;
+            height: 100%;
+        }
+    }
+}
+
+// What the scrolling keys answer for the last key that reached the scope.
+export component ScrollKeysUnit inherits Window {
+    in property <length> y_now;
+    in property <length> content;
+    in property <length> shown;
+    out property <bool> moved;
+    out property <bool> beside;
+    out property <length> place;
+
+    width: 100px;
+    height: 100px;
+    default-font-family: "FixedTestFont";
+
+    FocusScope {
+        init => { self.focus(); }
+        key-pressed(event) => {
+            root.moved = ScrollKeys.moves(event);
+            root.beside = ScrollKeys.moves_beside_text(event);
+            root.place = ScrollKeys.target(event, root.y_now, root.content, root.shown);
+            accept
+        }
+    }
+}
+
+export component GuidePanelUnit inherits Window {
+    width: 300px;
+    height: 400px;
+    default-font-family: "FixedTestFont";
+
+    panel := GuidePanel {
+        x: 0px;
+        y: 0px;
+        height: GuideModel.collapsed ? self.collapsed_height : root.height;
+    }
+}
+
+export component ChordUnit inherits Window {
+    in property <bool> with_shift;
+    callback answer(bool);
+
+    width: 320px;
+    height: 240px;
+    default-font-family: "FixedTestFont";
+
+    listener := FocusScope {
+        init => { self.focus(); }
+        key-pressed(event) => {
+            root.answer(KeyboardModel.chord(event, "s", root.with_shift));
+            accept
+        }
+    }
+}
+
+export component KeyboardWatchUnit inherits Window {
+    in property <bool> button_there: true;
+    in property <bool> button_shown: true;
+    callback came();
+
+    width: 320px;
+    height: 240px;
+    default-font-family: "FixedTestFont";
+
+    base := KeyboardSurface {
+        came_home => { root.came(); }
+        if root.button_there: spare := KitButton {
+            text: "Spare";
+            visible: root.button_shown;
+        }
+    }
+
+    KeyboardWatch { at_rest: base.has-focus; }
+}
+
+export component SurfacesUnit inherits Window {
+    in property <bool> high_there: true;
+    in property <bool> middle_takes: true;
+    callback high_came();
+    callback base_came();
+    callback middle_came();
+
+    width: 320px;
+    height: 240px;
+    default-font-family: "FixedTestFont";
+
+    public function focus_middle() { middle.focus(); }
+
+    if root.high_there: high := KeyboardSurface {
+        layer: 100;
+        came_home => { root.high_came(); }
+    }
+
+    base := KeyboardSurface {
+        came_home => { root.base_came(); }
+    }
+
+    middle := KeyboardSurface {
+        layer: 10;
+        takes_home: root.middle_takes;
+        came_home => { root.middle_came(); }
+    }
+}

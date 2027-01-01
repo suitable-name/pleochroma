@@ -9,7 +9,7 @@ use std::rc::Rc;
 use glam::Vec3;
 
 use super::{
-    now_ms,
+    now_ms, port,
     render_callbacks::Deferred,
     render_pool::{InFlight, Inner, MAX_AUTO_RESTARTS, SlotState},
     slot_u32,
@@ -19,6 +19,38 @@ use crate::{
     protocol::{FromWorker, PROTOCOL_VERSION, ToWorker, WorkerRole},
     render::{ChunkOutcome, partition_len},
 };
+
+/// Logs what an incomplete chunk lost and hands it on as a plain chunk result, with the number
+/// of failed solves.
+fn warn_incomplete(message: FromWorker) -> (FromWorker, u64) {
+    let FromWorker::ChunkResultIncomplete {
+        scene_id,
+        first_pixel,
+        stride,
+        sample_offset,
+        spp,
+        sums,
+        elapsed_ms,
+        pixels_failed,
+        solves_failed,
+    } = message
+    else {
+        return (message, 0);
+    };
+    port::warn(&format!(
+        "crystal boundary solves failed: {solves_failed} solves in {pixels_failed} pixels of a render chunk are missing light"
+    ));
+    let plain = FromWorker::ChunkResult {
+        scene_id,
+        first_pixel,
+        stride,
+        sample_offset,
+        spp,
+        sums,
+        elapsed_ms,
+    };
+    (plain, solves_failed)
+}
 
 impl Inner {
     /// Handles one reply from Worker `index` (spawn `spawn_id`).
@@ -51,7 +83,8 @@ impl Inner {
                 self.send_state_to(index, &mut deferred);
                 deferred.absorb(self.schedule());
             }
-            message @ FromWorker::ChunkResult { .. } => {
+            message @ (FromWorker::ChunkResult { .. }
+            | FromWorker::ChunkResultIncomplete { .. }) => {
                 slot.busy = false;
                 slot.chunk = None;
                 slot.crashes = 0;
@@ -87,6 +120,29 @@ impl Inner {
                 }
                 deferred.errors.push(message);
             }
+            FromWorker::OpticalTile { serial, image } => {
+                deferred.absorb(self.optical_tile(serial, image));
+            }
+            FromWorker::OpticalFailed { serial, error } => {
+                deferred.absorb(self.optical_failed(serial, error));
+            }
+            FromWorker::PatternStack {
+                serial,
+                flags,
+                stack,
+                half_extent,
+                half_cell_shift,
+                center,
+            } => {
+                deferred.absorb(self.pattern_stack(
+                    serial,
+                    flags,
+                    stack,
+                    half_extent,
+                    half_cell_shift,
+                    center,
+                ));
+            }
             // Pictures and solves are answered by other Workers.
             FromWorker::HdrLoaded { .. }
             | FromWorker::Progress { .. }
@@ -98,6 +154,7 @@ impl Inner {
             | FromWorker::GpuCompiled { .. }
             | FromWorker::GpuCompileFailed { .. }
             | FromWorker::FullPassResult { .. }
+            | FromWorker::FullPassResultIncomplete { .. }
             | FromWorker::GpuLost { .. } => {}
         }
         deferred
@@ -106,6 +163,8 @@ impl Inner {
     /// Merges a `ChunkResult` of the current scene (others are dropped) and schedules
     /// the Worker's next chunk.
     fn chunk_result(&mut self, message: FromWorker, deferred: &mut Deferred) {
+        // An incomplete chunk is merged like any other: its sums are the valid contributions.
+        let (message, failed_solves) = warn_incomplete(message);
         if let FromWorker::ChunkResult {
             scene_id,
             first_pixel,
@@ -127,6 +186,14 @@ impl Inner {
                 spp,
                 sums,
             );
+            if matches!(
+                outcome,
+                ChunkOutcome::Committed { .. } | ChunkOutcome::Pending
+            ) {
+                self.accumulator
+                    .borrow_mut()
+                    .add_failed_solves(scene_id, failed_solves);
+            }
             match outcome {
                 ChunkOutcome::Committed { .. } => {
                     deferred.progress = Some(Rc::clone(&self.accumulator));

@@ -120,7 +120,7 @@ fn native_lighting_counts_and_ordered_tone_compaction_match_source() {
                 )
                 .unwrap_or_else(|e| panic!("{e}"));
             assert_eq!(
-                actual[0].map(f32::to_bits),
+                actual[0].expect("expected measured rays").map(f32::to_bits),
                 [
                     reference.metrics.brilliance_pct,
                     reference.metrics.extinction_pct,
@@ -188,6 +188,44 @@ fn native_metric_reduction_reports_invalid_device_records() {
     );
 }
 
+#[test]
+#[ignore = "requires explicitly authorized NVIDIA CUDA/NVRTC execution"]
+fn native_reduction_distinguishes_all_misses_from_all_blocked_eigenmodes() {
+    let context = CudaContext::new(0).expect("CUDA context");
+    let stream = context.default_stream();
+    let mut post = Postprocess::new(&context, Arc::clone(&stream), Arc::new(Counters::default()))
+        .expect("reduce kernels");
+    let poses = prepare::pose_data(
+        &[(0.0, 90.0f32.to_radians())],
+        FanGeometry::from_extent(StoneExtent::UNMEASURED),
+        true,
+    );
+    let poses = stream.clone_htod(&poses).expect("poses");
+    let light = post.light_offset(LightingPreset::LightTent).expect("light");
+    let descriptors = [
+        0, 2, 0, 0, 0, 0, 0, 0, 0, 0, light, 2, 2, 4, 0, 0, 0, 0, 0, 0, 0, 0, light, 2,
+    ];
+    let descriptors = stream.clone_htod(&descriptors).expect("descriptors");
+    let mut raw = [0.0f32; 48];
+    raw[24] = 1.0;
+    raw[36] = 1.0;
+    let mut device = stream.clone_htod(&raw).expect("records");
+    let rows = post
+        .classify_reduce(&mut device, &poses, &descriptors, 2, 4)
+        .expect("two valid pose rows");
+    assert!(rows[0].is_none());
+    assert_eq!(
+        rows[1].expect("blocked pose is measured").map(f32::to_bits),
+        [0; 3]
+    );
+    raw[36] = 0.0;
+    let mut device = stream.clone_htod(&raw).expect("inconsistent records");
+    assert!(
+        post.classify_reduce(&mut device, &poses, &descriptors, 2, 4)
+            .is_err()
+    );
+}
+
 fn check_tone(
     context: &Arc<CudaContext>,
     stream: &Arc<cudarc::driver::CudaStream>,
@@ -231,7 +269,7 @@ fn check_tone(
     let expected = cuda
         .spectra(&[accumulator.cuda_input(material)])
         .unwrap_or_else(|e| panic!("{e}"));
-    let inputs = [input];
+    let mut inputs = [input];
     let actual = cuda
         .spectra_resident(&inputs, post.paths(), &[summary[0][4] as u32])
         .unwrap_or_else(|e| panic!("{e}"));
@@ -251,6 +289,7 @@ fn check_tone(
             .to_bits(),
         expected.returned_fraction.to_bits()
     );
+    inputs[0].alpha.clear();
     let band_spectrum = cuda
         .spectra_materials(&inputs, post.paths(), &[summary[0][4] as u32], &[material])
         .unwrap_or_else(|e| panic!("{e}"));

@@ -24,6 +24,7 @@ use pleochroma_mobile_core::{
         render_view,
     },
 };
+use pleochroma_solid::{diagram2d::DiagramFrame, preview::PickBuffer};
 use slint::{ComponentHandle, Image, Rgba8Pixel, SharedPixelBuffer, Timer};
 
 use crate::{AppWindow, ViewportModel, design::Shared};
@@ -35,6 +36,12 @@ const RETRY: Duration = Duration::from_millis(16);
 struct Runtime {
     queue: BackgroundQueue,
     worker: Arc<Mutex<RasterWorker>>,
+    /// The diagram the viewport replaced and no longer reads, on its way back to the worker:
+    /// the UI thread puts it here (never blocking on the worker) and the queue hands it to
+    /// the worker before the next job runs. One slot, so it never grows.
+    spent: Arc<Mutex<Option<DiagramFrame>>>,
+    /// The Solid pick buffer the viewport replaced, back to the worker the same way as `spent`.
+    spent_pick: Arc<Mutex<Option<PickBuffer>>>,
     generation: Generation,
     /// The key of the newest job submitted, to skip a push that changed nothing.
     last_key: Option<FrameKey>,
@@ -72,6 +79,8 @@ pub(super) fn install(window: &AppWindow, state: &Shared) {
         *cell.borrow_mut() = Some(Runtime {
             queue: BackgroundQueue::new("viewport"),
             worker: Arc::new(Mutex::new(RasterWorker::new())),
+            spent: Arc::new(Mutex::new(None)),
+            spent_pick: Arc::new(Mutex::new(None)),
             generation: Generation::default(),
             last_key: None,
             high_contrast: false,
@@ -182,12 +191,26 @@ impl Runtime {
 
     fn submit(&self, job: RasterJob) {
         let worker = Arc::clone(&self.worker);
+        let spent = Arc::clone(&self.spent);
+        let spent_pick = Arc::clone(&self.spent_pick);
         let generation = self.generation.clone();
         let weak = self.window.clone();
         self.queue.submit(move || {
             let token = job.token;
             {
                 let mut worker = worker.lock().unwrap_or_else(PoisonError::into_inner);
+                // A replaced diagram goes back before the job draws the next one.
+                let returned = spent.lock().unwrap_or_else(PoisonError::into_inner).take();
+                if let Some(diagram) = returned {
+                    worker.recycle_diagram(diagram);
+                }
+                let returned_pick = spent_pick
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take();
+                if let Some(pick) = returned_pick {
+                    worker.recycle_pick(pick);
+                }
                 worker.run(&job, &|| generation.is_current(token), &mut |frame| {
                     deliver(&weak, frame);
                 });
@@ -235,8 +258,43 @@ fn land(window: &AppWindow, frame: RasterFrame, buffer: Option<SharedPixelBuffer
         model.set_has_frame(true);
     }
     let _outcome = app.viewport.land(frame);
+    let spent = app.viewport.take_spent_diagram();
+    let spent_pick = app.viewport.take_spent_pick();
     drop(app);
+    if let Some(diagram) = spent {
+        hand_back(diagram);
+    }
+    if let Some(pick) = spent_pick {
+        hand_back_pick(pick);
+    }
     super::push(window, &state.borrow());
+}
+
+/// Puts a diagram the viewport replaced where the queue hands it to the worker before its
+/// next job. A diagram already waiting there is dropped: the slot holds one. When the
+/// runtime is busy or gone the diagram is simply dropped.
+fn hand_back(diagram: DiagramFrame) {
+    RUNTIME.with(|cell| {
+        if let Ok(guard) = cell.try_borrow()
+            && let Some(runtime) = guard.as_ref()
+        {
+            *runtime.spent.lock().unwrap_or_else(PoisonError::into_inner) = Some(diagram);
+        }
+    });
+}
+
+/// [`hand_back`] for the Solid pick buffer of a replaced frame; the same one-slot rule.
+fn hand_back_pick(pick: PickBuffer) {
+    RUNTIME.with(|cell| {
+        if let Ok(guard) = cell.try_borrow()
+            && let Some(runtime) = guard.as_ref()
+        {
+            *runtime
+                .spent_pick
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(pick);
+        }
+    });
 }
 
 /// Runs on the UI thread after a job ended: the viewport is idle again unless a newer

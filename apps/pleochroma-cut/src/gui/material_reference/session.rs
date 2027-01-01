@@ -5,8 +5,20 @@
 
 use super::prefs::ViewPrefs;
 use pleochroma_editor::material_reference::{
-    Column, DispersionScale, Filter, Origin, ReferenceRow, filter_rows, sort_rows, table_text, text,
+    Column, DispersionScale, Filter, Origin, ReferenceRow, filter_counts, filter_rows, sort_rows,
+    table_text, text,
 };
+
+/// What the table shows, from one pass over the rows.
+#[derive(Debug)]
+pub(super) struct TableView<'a> {
+    /// The rows the filter chip and the search text let through, in sort order.
+    pub(super) rows: Vec<&'a ReferenceRow>,
+    /// How many rows each filter chip would show for the search text.
+    pub(super) counts: [usize; 5],
+    /// The place of the selected material among `rows`.
+    pub(super) selected: Option<usize>,
+}
 
 /// Which page of the window is showing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,9 +73,14 @@ impl Session {
         session
     }
 
-    /// Re-sorts every row by the view's column and direction.
+    /// Re-sorts every row by the view's column, direction and dispersion scale.
     fn resort(&mut self) {
-        sort_rows(&mut self.rows, self.prefs.column, self.prefs.descending);
+        sort_rows(
+            &mut self.rows,
+            self.prefs.column,
+            self.prefs.descending,
+            self.prefs.scale,
+        );
     }
 
     /// Replaces the rows (the custom materials changed) and keeps the view and the selection.
@@ -144,10 +161,24 @@ impl Session {
         filter_rows(&self.rows, self.prefs.filter, &self.prefs.query)
     }
 
-    /// The rows the search text lets through, whatever the filter chip: what each chip would show.
+    /// The visible rows, the chip counts and the selected place, searched once.
     #[must_use]
-    pub(super) fn search_matches(&self) -> Vec<&ReferenceRow> {
-        filter_rows(&self.rows, Filter::All, &self.prefs.query)
+    pub(super) fn view(&self) -> TableView<'_> {
+        let matching = filter_rows(&self.rows, Filter::All, &self.prefs.query);
+        let counts = filter_counts(matching.iter().copied());
+        let rows: Vec<&ReferenceRow> = matching
+            .into_iter()
+            .filter(|row| self.prefs.filter.admits(row.origin))
+            .collect();
+        let selected = self.selected.as_deref().and_then(|name| {
+            rows.iter()
+                .position(|row| row.name.eq_ignore_ascii_case(name))
+        });
+        TableView {
+            rows,
+            counts,
+            selected,
+        }
     }
 
     /// The position of the selected material among the visible rows.
@@ -182,8 +213,9 @@ impl Session {
     }
 
     /// Chooses the dispersion convention.
-    pub(super) const fn set_scale(&mut self, scale: DispersionScale) {
+    pub(super) fn set_scale(&mut self, scale: DispersionScale) {
         self.prefs.scale = scale;
+        self.resort();
     }
 
     /// Selects the material called `name`. A material the filter or the search hides is brought
@@ -211,19 +243,30 @@ impl Session {
         }
     }
 
-    /// Opens the details of the visible row `index`: selects it and switches to the details
-    /// page. Returns the material's name, `None` for an index outside the table.
-    pub(super) fn open_row(&mut self, index: usize) -> Option<String> {
-        let name = self.visible().get(index)?.name.clone();
+    /// The name of the visible row `index`, `None` for an index outside the table.
+    pub(super) fn name_at(&self, index: usize) -> Option<String> {
+        Some(self.visible().get(index)?.name.clone())
+    }
+
+    /// Selects the material of the visible row `index`. Returns false outside the table, and
+    /// then nothing changes. A visible row never clears the filter or the search.
+    pub(super) fn select_row(&mut self, index: usize) -> bool {
+        let Some(name) = self.name_at(index) else {
+            return false;
+        };
         self.select(&name);
+        true
+    }
+
+    /// Switches to the details page.
+    pub(super) const fn show_details(&mut self) {
         self.page = Page::Details;
-        Some(name)
     }
 
     /// The tab-separated text of the visible rows with its header, and how many rows it holds.
     #[must_use]
     pub(super) fn copy_text(&self) -> (String, usize) {
-        let visible = self.visible();
+        let visible = self.view().rows;
         (table_text(&visible, self.prefs.scale), visible.len())
     }
 
@@ -238,11 +281,11 @@ impl Session {
         text::subtitle(self.rows.len() - own, own)
     }
 
-    /// The footer's status line.
+    /// The footer's status line for a table of `shown` rows.
     #[must_use]
-    pub(super) fn footer(&self) -> String {
+    pub(super) fn footer(&self, shown: usize) -> String {
         text::footer_text(
-            self.visible().len(),
+            shown,
             self.prefs.column,
             self.prefs.descending,
         )

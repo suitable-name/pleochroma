@@ -34,8 +34,8 @@ struct GpuTransportParams {
     studio_use_d65: u32,
     studio_model: u32,
     // `EnvironmentSource::Studio::backdrop`: radiance at exposure 1 of the lit tray below the
-    // girdle plane (`albedo * E_rig / pi`), seen by every escape and by the camera. 0.0 means
-    // As Lit, the preset's own ground.
+    // horizon of the sky axis (`albedo * E_rig / pi`), seen by every escape and by the camera.
+    // 0.0 means As Lit, the preset's own ground.
     backdrop: f32,
     // `EnvironmentSource::Studio::surface_glare`: scale of the camera path's first-surface
     // specular reflection, 1.0 for no change.
@@ -58,11 +58,15 @@ struct GpuTransportParams {
     tent_ground: f32,
     // The HDR map's yaw (`EnvRotation::cos_sin()`), read by `hdr_rot` (env_mode 2 only).
     // (1.0, 0.0) is the identity, which `hdr_world_to_map` and `hdr_map_to_world` skip.
-    // The two pad words fill the last 16-byte row (offsets 112..128).
+    // The two pad words fill the row of the yaw (offsets 112..128).
     hdr_rot_cos: f32,
     hdr_rot_sin: f32,
     _pad_hdr_rot0: u32,
     _pad_hdr_rot1: u32,
+    // `EnvironmentSource::sky_axis`: the zenith the Grading tray's dome and the zones of the
+    // contrast view are measured from, `.w` = 0. Read by
+    // `sample_studio_environment_with_rig`. At offset 128.
+    sky_axis: vec4<f32>,
 }
 
 struct DispersionParams {
@@ -78,7 +82,7 @@ struct DispersionParams {
     a_axis_and_flag: vec4<f32>,
 }
 
-// Biaxial principal-index curves, at byte offset 2720 after the zone table. See
+// Biaxial principal-index curves, at byte offset 3168 after the zone table. See
 // `renderer::buffers::GpuBiaxialCurves`. `types` is `[alpha_type, gamma_type, has, 0]` with the
 // `dispersion_model_type` discriminants. The parameters are encoded like `DispersionParams`
 // `param_a` and `param_b`.
@@ -90,7 +94,7 @@ struct GpuBiaxialCurves {
     gamma_b: vec4<f32>,
 }
 
-// Oriented-inclusion block, at byte offset 2800. See `renderer::buffers::GpuInclusionBlock`:
+// Oriented-inclusion block, at byte offset 3248. See `renderer::buffers::GpuInclusionBlock`:
 // header = [family_count, structure_flag, domain_seed, lattice_posed]; fam_dir = world direction
 // xyz and kind w; fam_params = [sigma, p, lobe, rho]; lattice = the columns of the domain map's
 // `lattice_from_world` (read when lattice_posed is nonzero); scratch_up = [up.xyz, posed] and
@@ -112,7 +116,7 @@ struct GpuGemMaterial {
     dispersion: DispersionParams,
     crystal_system: u32,
     optical_character: u32,
-    is_pleochroic: u32,
+    reserved_120: u32,
     o_ray_band_count: u32,
     e_ray_band_count: u32,
     o_ray_bands: array<AbsorptionBand, 8>,
@@ -167,10 +171,8 @@ struct FacetPlane {
 
 // The per-facet word is `surface::FacetSurface`: bits 0-1 are the kind (0 ideal, 1 frosted,
 // 2 polished with roughness, 3 ground), the rest carry the roughness and scratch parameters. The
-// kind is always masked first: the shaders test it through `surf_is_ground`, and these constants
-// only name the kind field for the Rust twin (`renderer::buffers::girdle_finish`).
-const FACET_FINISH_KIND_MASK: u32 = 3u;
-const FACET_FINISH_FROSTED: u32 = 1u;
+// kind is always masked first: the shaders test it through `surf_kind` and `surf_is_ground`
+// (`13_surface_ggx.wgsl`, which holds `FACET_FINISH_KIND_MASK`), never by comparing the whole word.
 
 // Workgroup-shared plane cache. `intersect_ray` is the hottest loop of the kernel, and every
 // thread of a workgroup re-reads the same `planes[]` on every bounce. When there are at most
@@ -182,6 +184,33 @@ const FACET_FINISH_FROSTED: u32 = 1u;
 const PLANES_SHARED_CAPACITY: u32 = 128u;
 
 var<workgroup> planes_shared: array<FacetPlane, 128>;
+
+// The absorption coefficient of the material's ordinary, extraordinary and beta band sets at
+// `lambda_nm`: optics::raytracer::spectral_absorption, the sum of `absorption_band_term` from 0.0
+// in band order over `min(count, 8u)` bands.
+fn material_absorption_o(lambda_nm: f32) -> f32 {
+    var sum: f32 = 0.0;
+    for (var i: u32 = 0u; i < min(material.o_ray_band_count, 8u); i = i + 1u) {
+        sum = sum + absorption_band_term(material.o_ray_bands[i], lambda_nm);
+    }
+    return sum;
+}
+
+fn material_absorption_e(lambda_nm: f32) -> f32 {
+    var sum: f32 = 0.0;
+    for (var i: u32 = 0u; i < min(material.e_ray_band_count, 8u); i = i + 1u) {
+        sum = sum + absorption_band_term(material.e_ray_bands[i], lambda_nm);
+    }
+    return sum;
+}
+
+fn material_absorption_beta(lambda_nm: f32) -> f32 {
+    var sum: f32 = 0.0;
+    for (var i: u32 = 0u; i < min(material.beta_ray_band_count, 8u); i = i + 1u) {
+        sum = sum + absorption_band_term(material.beta_ray_bands[i], lambda_nm);
+    }
+    return sum;
+}
 
 // Reads plane `i` from the address space that `transport_main` filled for this dispatch.
 fn plane_at(i: u32, plane_count: u32) -> FacetPlane {

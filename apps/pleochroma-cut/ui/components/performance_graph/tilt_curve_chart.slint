@@ -1,5 +1,6 @@
-import { TiltModel } from "../../models/tilt.slint";
+import { TiltModel, TiltOverlayModel } from "../../models/tilt.slint";
 import { Theme } from "../../theme.slint";
+import { LineSample } from "tilt_overlay_controls.slint";
 
 // Graph panel of `PerformanceGraphDialog`: 181 points (±90°, 1° steps). Each channel is a line
 // (`Path` `commands`; Slint has no polyline element), since bars would hide the curve.
@@ -11,6 +12,8 @@ export component TiltCurveChart inherits Rectangle {
     // pills, so it is owned there and passed straight through.
     in property <bool> extra_axes_ready: false;
     in property <bool> extra_axes_loading: false;
+    // Why there are no curves; empty when not known.
+    in property <string> problem;
     // "All axes" overlay: draws every azimuth's line for a visible channel,
     // faded except the selected one.
     in property <bool> show_all_axes: false;
@@ -21,7 +24,7 @@ export component TiltCurveChart inherits Rectangle {
     in property <bool> show_windowing: true;
     in property <bool> show_brilliance: true;
     // SVG path-data strings (`M x y L x y ...`) for all four camera azimuths,
-    // built by `curve_path::tilt_curve_path` in a 0..100 x 0..100 viewbox --
+    // built by `curve_path::full_axis_curve_path` in a 0..100 x 0..100 viewbox --
     // used by the "All axes" overlay.
     in property <[string]> graph_extinction_extra_paths;
     in property <[string]> graph_windowing_extra_paths;
@@ -41,6 +44,9 @@ export component TiltCurveChart inherits Rectangle {
     // Requests a preview for `(axis_index, tilt_deg)`. `gui::tilt::tilt_hover_preview` debounces,
     // so calling this on every hovered pixel is safe.
     callback request_tilt_hover_preview(int, float);
+    // An angle chosen by a press, a drag, a key or a screen reader. It may lie beyond the ends
+    // of the range: the host limits it.
+    callback tilt_chosen(float);
 
     // X-axis tick labels for the chart canvas's +-90 deg (tilt-from-table-up)
     // domain -- 7 ticks, evenly spaced 30 deg apart.
@@ -61,21 +67,45 @@ export component TiltCurveChart inherits Rectangle {
         let clamped: float = Math.max(-90.0, Math.min(90.0, tilt_deg));
         let shifted: float = clamped + 90.0; // 0..180, matching TILT_ANGLES_DEG's index
         let lower_idx: int = Math.max(0, Math.min(179, Math.floor(shifted)));
-        if lower_idx >= 179 {
-            return values[180];
-        }
         let frac: float = shifted - lower_idx;
         return values[lower_idx] * (1.0 - frac) + values[lower_idx + 1] * frac;
     }
 
-    // Snaps a horizontal pixel offset within the plot to the nearest whole degree
-    // across the full `-90..=+90` tilt range -- the chart's native 1 deg resolution.
+    // Maps a horizontal pixel offset within the plot to the nearest half degree across the
+    // full `-90..=+90` tilt range. The half steps fall between the measured 1 deg samples, so
+    // the readout shows the interpolation the dialog's caption promises (+89, +89.5, +90 read
+    // three different values) instead of snapping onto a measured sample.
     pure function snap_tilt_deg(mouse_x: length, plot_width: length) -> float {
         let frac: float = Math.max(0.0, Math.min(1.0, mouse_x / plot_width));
-        return Math.round(frac * 180.0) - 90.0;
+        return Math.round(frac * 360.0) / 2.0 - 90.0;
     }
 
-    height: 180px;
+    // The reading of an added curve at `tilt_deg`, or -1 where it has none: a table curve
+    // holds -1 at a tilt without a reading, and nothing is interpolated towards it.
+    pure function added_reading(values: [float], tilt_deg: float) -> float {
+        if values.length < 181 {
+            return -1.0;
+        }
+        let shifted: float = Math.max(-90.0, Math.min(90.0, tilt_deg)) + 90.0;
+        let lower_idx: int = Math.max(0, Math.min(179, Math.floor(shifted)));
+        let frac: float = shifted - lower_idx;
+        if frac == 0.0 {
+            return values[lower_idx];
+        }
+        if frac == 1.0 {
+            return values[lower_idx + 1];
+        }
+        if values[lower_idx] < 0.0 || values[lower_idx + 1] < 0.0 {
+            return -1.0;
+        }
+        return values[lower_idx] * (1.0 - frac) + values[lower_idx + 1] * frac;
+    }
+
+    // The plot grows while an added curve is on it: more lines to tell apart, and a taller
+    // hover card with a row for each.
+    property <length> plot_h: TiltOverlayModel.drawing ? 220px : 140px;
+
+    height: root.plot_h + 40px;
     background: Theme.chart-bg;
     border-radius: Theme.radius-md;
     border-width: 1px;
@@ -93,28 +123,27 @@ export component TiltCurveChart inherits Rectangle {
         alignment: center;
         Text {
             text: root.extra_axes_loading
-                ? "Sweeping ±90° across all 4 axes (181 points x 4, ~1.5s)..."
-                : "Preparing tilt sweep...";
+                ? "Sweeping ±90° across all 4 axes (181 points x 4, Linux reference ~29.5 s)..."
+                : root.problem != "" ? root.problem : "There are no curves for the stone on screen.";
+            wrap: word-wrap;
             font-size: 11px;
             color: Theme.text-muted;
             horizontal-alignment: center;
         }
     }
 
-    // Y-Axis Reference Grid Lines. `plot.y`/`plot.height` (10px/140px) are
-    // mirrored here as literals rather than referenced directly: `plot`
-    // is only instantiated `if root.extra_axes_ready`, and Slint disallows
-    // referencing a conditionally-instantiated element's geometry from an
-    // always-present sibling, so these two literals must stay in sync
-    // with `plot`'s own `y: 10px; height: 140px;` by hand.
-    Rectangle { y: 10px + 140px * 0.25; width: 100%; height: 1px; background: Theme.chart-grid; }
-    Rectangle { y: 10px + 140px * 0.50; width: 100%; height: 1px; background: Theme.chart-grid-mid; }
-    Rectangle { y: 10px + 140px * 0.75; width: 100%; height: 1px; background: Theme.chart-grid; }
+    // Y-Axis Reference Grid Lines. `plot.y` (10px) and `plot.height` (`plot_h`) are
+    // repeated here rather than referenced: `plot` is only instantiated
+    // `if root.extra_axes_ready`, and Slint disallows referencing a conditionally
+    // instantiated element's geometry from an always-present sibling.
+    Rectangle { y: 10px + root.plot_h * 0.25; width: 100%; height: 1px; background: Theme.chart-grid; }
+    Rectangle { y: 10px + root.plot_h * 0.50; width: 100%; height: 1px; background: Theme.chart-grid-mid; }
+    Rectangle { y: 10px + root.plot_h * 0.75; width: 100%; height: 1px; background: Theme.chart-grid; }
 
     Text { x: 6px; y: 10px - 4px; text: "100%"; font-size: 11px; color: Theme.text-disabled; }
-    Text { x: 6px; y: 10px + 140px * 0.25 - 4px; text: "75%"; font-size: 11px; color: Theme.text-disabled; }
-    Text { x: 6px; y: 10px + 140px * 0.50 - 4px; text: "50%"; font-size: 11px; color: Theme.text-disabled; }
-    Text { x: 6px; y: 10px + 140px * 0.75 - 4px; text: "25%"; font-size: 11px; color: Theme.text-disabled; }
+    Text { x: 6px; y: 10px + root.plot_h * 0.25 - 4px; text: "75%"; font-size: 11px; color: Theme.text-disabled; }
+    Text { x: 6px; y: 10px + root.plot_h * 0.50 - 4px; text: "50%"; font-size: 11px; color: Theme.text-disabled; }
+    Text { x: 6px; y: 10px + root.plot_h * 0.75 - 4px; text: "25%"; font-size: 11px; color: Theme.text-disabled; }
 
     // Plot area the three line series are scaled into.
     //
@@ -139,7 +168,50 @@ export component TiltCurveChart inherits Rectangle {
         x: 32px;
         y: 10px;
         width: parent.width - 44px;
-        height: 140px;
+        height: root.plot_h;
+        border-width: plot_keys.has-focus ? 2px : 0px;
+        border-color: Theme.accent-cyan-hover;
+
+        accessible-role: AccessibleRole.slider;
+        accessible-label: "Tilt Angle";
+        accessible-value-minimum: -90;
+        accessible-value-maximum: 90;
+        accessible-value-step: 1;
+        accessible-value: (Math.round(TiltModel.chosen_tilt * 10) / 10) + " degrees: brilliance "
+            + Math.round(root.interpolated_value(root.active_brilliance_values, TiltModel.chosen_tilt))
+            + " %, windowing "
+            + Math.round(root.interpolated_value(root.active_windowing_values, TiltModel.chosen_tilt))
+            + " %, extinction "
+            + Math.round(root.interpolated_value(root.active_extinction_values, TiltModel.chosen_tilt))
+            + " %";
+        accessible-action-increment => { root.tilt_chosen(TiltModel.chosen_tilt + 1); }
+        accessible-action-decrement => { root.tilt_chosen(TiltModel.chosen_tilt - 1); }
+        accessible-action-set-value(text) => {
+            if text.is-float() {
+                root.tilt_chosen(text.to-float());
+            }
+        }
+
+        // The curves the Advanced switches add, under the three rated ones. Each takes its
+        // path, color and line style from its own entry of the model.
+        for series in TiltOverlayModel.curves: Rectangle {
+            width: 100%;
+            height: 100%;
+            visible: series.shown
+                && TiltOverlayModel.channel_on(series.channel, root.show_brilliance, root.show_windowing, root.show_extinction);
+            for stroke_path[idx] in series.curve.strokes: Path {
+                property <bool> front: !root.show_all_axes || root.selected_axis_index == idx;
+                visible: root.show_all_axes || root.selected_axis_index == idx;
+                width: 100%; height: 100%; fit: fill;
+                commands: stroke_path;
+                viewbox-width: 100; viewbox-height: 100;
+                stroke: series.ink;
+                stroke-width: series.curve.dash == 5 ? 2.5px : 1.8px;
+                stroke-line-cap: series.curve.dash == 5 ? LineCap.round : LineCap.butt;
+                opacity: self.front ? 1.0 : 0.28;
+                fill: transparent;
+            }
+        }
 
         // "All axes" overlay: every azimuth's line for a visible channel,
         // faded except the selected one. Drawn only when `show_all_axes`
@@ -215,14 +287,61 @@ export component TiltCurveChart inherits Rectangle {
             background: Theme.chart-guide;
         }
 
+        // The chosen angle.
+        Rectangle {
+            x: plot.width * ((TiltModel.chosen_tilt + 90.0) / 180.0) - 1px;
+            width: 2px;
+            height: 100%;
+            background: Theme.text-primary;
+        }
+
+        // Left and Right move the choice by the 1 deg step of the measured points. It lies under
+        // `tooltip_area`, so the pointer still reaches the area.
+        plot_keys := FocusScope {
+            width: 100%;
+            height: 100%;
+            focus-on-click: false;
+            key-pressed(event) => {
+                if event.text == Key.LeftArrow {
+                    root.tilt_chosen(TiltModel.chosen_tilt - 1);
+                    return accept;
+                }
+                if event.text == Key.RightArrow {
+                    root.tilt_chosen(TiltModel.chosen_tilt + 1);
+                    return accept;
+                }
+                if event.text == Key.Home {
+                    root.tilt_chosen(-90);
+                    return accept;
+                }
+                if event.text == Key.End {
+                    root.tilt_chosen(90);
+                    return accept;
+                }
+                return reject;
+            }
+        }
+
         // Hover tooltip: a transparent `TouchArea` over the whole plot
         // reports `mouse-x`, which `snap_tilt_deg` turns into a
-        // whole-degree tilt angle and `interpolated_value` turns into a
+        // half-degree tilt angle and `interpolated_value` turns into a
         // reading for each visible channel -- INTERPOLATED, not
         // additional raytracing (see the subtitle caption above).
+        // A press or a drag chooses the angle.
         tooltip_area := TouchArea {
             width: 100%;
             height: 100%;
+            mouse-cursor: MouseCursor.pointer;
+            pointer-event(event) => {
+                if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                    plot_keys.focus();
+                    root.tilt_chosen(root.snap_tilt_deg(self.mouse-x, plot.width));
+                }
+            }
+            // Comes only while the left button is held.
+            moved => {
+                root.tilt_chosen(root.snap_tilt_deg(self.mouse-x, plot.width));
+            }
         }
 
         if tooltip_area.has-hover: Rectangle {
@@ -239,23 +358,32 @@ export component TiltCurveChart inherits Rectangle {
     // and the crosshair. It is clamped inside `plot` on both axes and flips to the cursor's left
     // near the right edge. Stacked: a tilt heading, one row per visible channel, then the mini
     // preview; the height follows the number of visible channels.
-    if tooltip_area.has-hover: tooltip_card := Rectangle {
-        property <float> tilt_deg: root.snap_tilt_deg(tooltip_area.mouse-x, plot.width);
+    // Without a pointer on the plot the card reads the chosen angle, while the plot has the
+    // keyboard.
+    if tooltip_area.has-hover || plot_keys.has-focus: tooltip_card := Rectangle {
+        property <float> tilt_deg: tooltip_area.has-hover
+            ? root.snap_tilt_deg(tooltip_area.mouse-x, plot.width)
+            : TiltModel.chosen_tilt;
         // -90..+90 domain -- same `(tilt_deg + 90) / 180` remapping as
         // the crosshair Rectangle just above.
         property <length> crosshair_x: plot.width * ((self.tilt_deg + 90.0) / 180.0);
         property <int> visible_channel_count:
             (root.show_brilliance ? 1 : 0) + (root.show_windowing ? 1 : 0) + (root.show_extinction ? 1 : 0);
-        property <length> card_w: 132px;
+        property <length> column_w: 132px;
+        // A second column, for the added curves, while any is on the chart.
+        property <length> added_w: TiltOverlayModel.drawing ? 216px : 0px;
+        property <length> card_w: self.column_w + self.added_w;
         // Heading row + one 15px row per visible channel + the 58px mini
-        // preview row, plus the VerticalLayout's own padding/spacing --
-        // generous rather than exact, so a font metrics difference can
+        // preview row (left out while the inspection is open), plus the VerticalLayout's own
+        // padding/spacing -- generous rather than exact, so a font metrics difference can
         // never clip a row.
-        property <length> card_h: 24px + (self.visible_channel_count * 15px) + 58px;
+        property <length> card_h: Math.max(24px + (self.visible_channel_count * 15px) + (TiltModel.hover_inspect ? 0px : 58px),
+            TiltOverlayModel.drawing ? added_rows.preferred-height : 0px);
         property <bool> flip: self.crosshair_x > (plot.width - self.card_w - 12px);
         x: plot.x + Math.max(0px, Math.min(plot.width - self.card_w,
             self.flip ? (self.crosshair_x - self.card_w - 10px) : (self.crosshair_x + 10px)));
-        y: plot.y + Math.max(0px, Math.min(plot.height - self.card_h, tooltip_area.mouse-y - self.card_h - 8px));
+        y: plot.y + Math.max(0px, Math.min(plot.height - self.card_h,
+            (tooltip_area.has-hover ? tooltip_area.mouse-y : plot.height / 2) - self.card_h - 8px));
         width: self.card_w;
         height: self.card_h;
         background: Theme.surface-graph-popup;
@@ -263,29 +391,43 @@ export component TiltCurveChart inherits Rectangle {
         border-width: 1px;
         border-color: Theme.border-dialog;
 
-        // Requests a mini preview for the hovered pose whenever the snapped tilt angle changes.
-        // `gui::tilt::tilt_hover_preview` debounces, so this is not one render per pixel.
-        changed tilt_deg => {
-            root.request_tilt_hover_preview(root.selected_axis_index, self.tilt_deg);
+        // The model's picture belongs to this card only if it was asked for this axis and angle.
+        property <bool> picture_is_mine: TiltModel.hover_ready
+            && TiltModel.hover_axis == root.selected_axis_index && TiltModel.hover_tilt == self.tilt_deg;
+
+        // The inspection owns the picture while it is open.
+        function ask() {
+            if !TiltModel.hover_inspect {
+                root.request_tilt_hover_preview(root.selected_axis_index, self.tilt_deg);
+            }
         }
 
-        // This mini preview traces the finished stone with the scene's
-        // captured material and lighting, like the sweep. Not a layout
-        // child (Tooltip's own requirement) -- a sibling of the
-        // VerticalLayout below, inside this Rectangle.
-        Tooltip { text: @markdown("Finished stone with the current material, finish and lighting; 2 samples per pixel."); }
+        // Asks for the picture of the card's own pose, at its creation too: a `changed` handler
+        // does not run for the first value.
+        property <string> picture_key: root.selected_axis_index + "/" + self.tilt_deg + "/" + (TiltModel.hover_inspect ? "-" : "p");
+        changed picture_key => { self.ask(); }
+        init => { self.ask(); }
 
         VerticalLayout {
+            x: 0px;
+            width: tooltip_card.column_w;
             padding: 5px;
             spacing: 2px;
+            alignment: start;
 
-            HorizontalLayout {
+            if !TiltModel.hover_inspect: HorizontalLayout {
                 alignment: center;
-                Image {
-                    source: root.tilt_hover_preview_image;
-                    opacity: TiltModel.hover_ready ? 1.0 : 0.0;
+                // The place is kept free while the picture is on its way.
+                Rectangle {
                     width: 48px;
                     height: 48px;
+                    if tooltip_card.picture_is_mine: Image {
+                        width: 100%;
+                        height: 100%;
+                        source: root.tilt_hover_preview_image;
+                        accessible-role: AccessibleRole.image;
+                        accessible-label: "Stone at This Tilt";
+                    }
                 }
             }
 
@@ -328,33 +470,63 @@ export component TiltCurveChart inherits Rectangle {
                 }
             }
         }
+
+        // One row for each added curve that is drawn and has a reading at this tilt.
+        added_rows := VerticalLayout {
+            x: tooltip_card.column_w;
+            y: 0px;
+            width: tooltip_card.added_w;
+            padding: TiltOverlayModel.drawing ? 5px : 0px;
+            alignment: start;
+            for series in TiltOverlayModel.curves: added_row := Rectangle {
+                property <float> reading: series.shown
+                    && TiltOverlayModel.channel_on(series.channel, root.show_brilliance, root.show_windowing, root.show_extinction)
+                    ? root.added_reading(series.curve.values[root.selected_axis_index], tooltip_card.tilt_deg)
+                    : -1.0;
+                height: self.reading >= 0.0 ? 14px : 0px;
+                if added_row.reading >= 0.0: HorizontalLayout {
+                    spacing: 5px;
+                    VerticalLayout {
+                        alignment: center;
+                        LineSample { ink: series.ink; dash: series.curve.dash; }
+                    }
+                    Text {
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+                        text: series.name + " " + Math.round(added_row.reading) + "%";
+                        font-size: 10px;
+                        font-weight: 600;
+                        color: Theme.text-primary;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                }
+            }
+        }
     } // end tooltip_card
     } // end chart_content
 
-    // X-Axis Angle Labels: -90° to +90° in 30° steps, evenly spaced (7
-    // ticks span the full ±90° width, so a plain `HorizontalLayout` with
-    // per-tick `horizontal-stretch: 1` places them with no position math).
-    // `x`/`width` mirror `plot`'s own `32px`/`parent.width - 44px`
-    // literally since `plot` is conditional on `root.extra_axes_ready`
-    // and this label row is not.
+    // X-Axis Angle Labels: -90° to +90° in 30° steps. Each label is anchored by its angle:
+    // its anchor point sits on the tick's x position inside the plot, which is `32px` to
+    // `parent.width - 12px` (mirrored literally since `plot` is conditional on
+    // `root.extra_axes_ready` and this label row is not). The first label starts at the plot's
+    // left edge, the last ends at its right edge and the ones between are centred on their
+    // tick, so the end labels no longer float at equal-width cell centres.
     //
     // "0°" is the shared TABLE-UP point every axis's curve passes
     // through (pitch 90 deg, camera directly overhead -- genuinely
     // azimuth-independent, unlike edge-on) and is bolded so it reads as
     // the sweep's center, not an arbitrary tick.
-    HorizontalLayout {
-        x: 32px;
-        y: 154px;
-        width: parent.width - 44px;
-        spacing: 2px;
-
-        for val[idx] in root.axis_tick_labels : Text {
-            horizontal-stretch: 1;
-            text: val;
-            font-size: 11px;
-            color: idx == 3 ? Theme.accent-cyan : Theme.text-muted;
-            font-weight: idx == 3 ? 700 : 400;
-            horizontal-alignment: center;
-        }
+    for val[idx] in root.axis_tick_labels : Text {
+        y: root.plot_h + 14px;
+        x: 32px + (root.width - 44px) * (idx / 6.0) - self.width * (idx / 6.0);
+        // A narrow chart has no room for the words between the ticks: the angle alone then, and
+        // the whole label for a screen reader.
+        text: root.width < 640px && (idx == 0 || idx == 6) ? (idx == 0 ? "-90°" : "90°")
+            : (root.width < 480px && idx == 3 ? "0°" : val);
+        accessible-label: val;
+        font-size: 11px;
+        color: idx == 3 ? Theme.accent-cyan : Theme.text-muted;
+        font-weight: idx == 3 ? 700 : 400;
     }
 }

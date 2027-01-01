@@ -8,29 +8,31 @@
 //! Every method that changes a row by id returns how many rows changed: 0 for a missing
 //! id (for example the job was deleted in another window), which is not an error here.
 //!
-//! A runner's writes name the state it believes the job is in ([`RenderJobState`]) and change
-//! nothing when the row says otherwise, so a late write after a cancel, a reset or an edit is
-//! dropped. An edit is conditional on the `revision` it was seeded from and adds 1 to it. The
+//! A runner's writes (in `guarded`) name the state, `frames_done` and `revision` it believes the
+//! row has and change nothing when the row says otherwise, so a late write after a cancel, a
+//! reset or an edit is dropped. An edit is conditional on the `revision` it was seeded from and
+//! adds 1 to it, and so does the end of a run. The
 //! stored texts of the states and kinds are the ones of [`RenderJobState::as_str`] and
 //! [`RenderJobKind::as_str`].
 //!
 //! Two windows can share one library, so a job that is rendering is held by a claim
-//! ([`Database::claim_render_job`], in `claim`): the start-up call
-//! [`Database::interrupt_running_render_jobs`] pauses only the running jobs nobody holds.
+//! ([`Database::claim_render_job`], in `claim`). The app pauses the running jobs whose claim it
+//! can take.
 
 use super::{
     Database,
     preview_axis::{tolerate_missing_table, u32_col},
-    solid_extents::texts_json,
 };
 use crate::model::render_job::{NewRenderJob, RenderJob, RenderJobMeta};
 use anyhow::{Context, Result};
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
 mod claim;
+mod guarded;
 mod words;
 
 pub use claim::RenderJobClaim;
+pub use guarded::RenderJobEnd;
 pub use words::{RenderJobKind, RenderJobState};
 
 /// The metadata columns of a list or get query, in the order [`meta_of`] reads them.
@@ -38,15 +40,33 @@ const META_COLUMNS: &str = "job_id, position, kind, label, summary, state, frame
      frames_total, output_path, result_path, error_text, created_at, updated_at, \
      started_at, finished_at, revision";
 
+/// Reads the word of column `idx` as a `T`; a word `parse` does not know is a conversion error
+/// that names it, so a get or a list fails instead of handing the caller a bare text (the same
+/// rule as `u32_col` for a count).
+fn word_col<T>(
+    row: &rusqlite::Row<'_>,
+    idx: usize,
+    parse: fn(&str) -> Option<T>,
+) -> rusqlite::Result<T> {
+    let text: String = row.get(idx)?;
+    parse(&text).ok_or_else(|| {
+        rusqlite::Error::FromSqlConversionFailure(
+            idx,
+            rusqlite::types::Type::Text,
+            format!("unknown render job word '{text}'").into(),
+        )
+    })
+}
+
 /// Reads [`META_COLUMNS`] from `row`.
 fn meta_of(row: &rusqlite::Row<'_>) -> rusqlite::Result<RenderJobMeta> {
     Ok(RenderJobMeta {
         job_id: row.get(0)?,
         position: row.get(1)?,
-        kind: row.get(2)?,
+        kind: word_col(row, 2, RenderJobKind::parse)?,
         label: row.get(3)?,
         summary: row.get(4)?,
-        state: row.get(5)?,
+        state: word_col(row, 5, RenderJobState::parse)?,
         frames_done: u32_col(row, 6)?,
         frames_total: u32_col(row, 7)?,
         output_path: row.get(8)?,
@@ -66,20 +86,22 @@ fn meta_of(row: &rusqlite::Row<'_>) -> rusqlite::Result<RenderJobMeta> {
 /// values, so the second of two edits seeded from the same row is refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExpectedRow {
-    /// The `state` column the editor saw (the text of a [`RenderJobState`]).
-    pub state: String,
+    /// The `state` column the editor saw.
+    pub state: RenderJobState,
     /// The `frames_done` column the editor saw.
     pub frames_done: u32,
-    /// The `revision` column the editor saw: how many edits the row has had.
+    /// The `revision` column the editor saw. Every rewrite of the row adds 1: an edit, and each
+    /// start, stop or restart the app writes. Equal numbers mean an untouched row; different ones
+    /// do not mean another job.
     pub revision: u32,
 }
 
 impl ExpectedRow {
     /// The row `meta` was read from.
     #[must_use]
-    pub fn from_meta(meta: &RenderJobMeta) -> Self {
+    pub const fn from_meta(meta: &RenderJobMeta) -> Self {
         Self {
-            state: meta.state.clone(),
+            state: meta.state,
             frames_done: meta.frames_done,
             revision: meta.revision,
         }
@@ -107,43 +129,107 @@ pub struct UpdatedJob {
     pub reset_progress: bool,
 }
 
+/// Refuses a row whose `revision` cannot be raised any more.
+fn refuse_exhausted_revision(expected: &ExpectedRow) -> Result<()> {
+    anyhow::ensure!(
+        expected.revision < u32::MAX,
+        "The job revision is exhausted"
+    );
+    Ok(())
+}
+
+/// The `INSERT` behind [`Database::add_render_job`] and [`Database::add_render_jobs`].
+fn insert_job(conn: &Connection, job: &NewRenderJob<'_>, now: i64) -> Result<i64> {
+    if job.label.is_empty() {
+        anyhow::bail!("a render job needs a label");
+    }
+    conn.execute(
+        "INSERT INTO render_jobs (
+             position, kind, label, summary, state, frames_done, frames_total,
+             output_path, created_at, updated_at, snapshot_version, snapshot
+         ) VALUES (
+             COALESCE((SELECT MAX(position) FROM render_jobs), 0) + 1,
+             ?1, ?2, ?3, 'queued', 0, ?4, ?5, ?6, ?6, ?7, ?8
+         )",
+        params![
+            job.kind.as_str(),
+            job.label,
+            job.summary,
+            i64::from(job.frames_total),
+            job.output_path,
+            now,
+            i64::from(job.snapshot_version),
+            job.snapshot
+        ],
+    )
+    .with_context(|| format!("Failed to insert render job '{}'", job.label))?;
+    Ok(conn.last_insert_rowid())
+}
+
+/// The `UPDATE` behind [`Database::update_render_job_at`] and
+/// [`Database::update_render_jobs_at`].
+fn update_job_at(
+    conn: &Connection,
+    id: i64,
+    expected: &ExpectedRow,
+    job: &UpdatedJob,
+    now: i64,
+) -> Result<bool> {
+    if job.label.is_empty() {
+        anyhow::bail!("a render job needs a label");
+    }
+    refuse_exhausted_revision(expected)?;
+    let changed = conn
+        .execute(
+            "UPDATE render_jobs
+             SET label = ?1, summary = ?2, output_path = ?3, frames_total = ?4,
+                 snapshot_version = ?5, snapshot = ?6,
+                 state = COALESCE(?7, state),
+                 error_text = CASE WHEN ?7 IS NULL THEN error_text ELSE NULL END,
+                 finished_at = CASE
+                     WHEN ?7 IS NULL THEN finished_at
+                     WHEN ?7 IN ('done', 'failed', 'cancelled') THEN ?12
+                     ELSE NULL
+                 END,
+                 started_at = CASE
+                     WHEN ?7 = 'running' THEN ?12
+                     WHEN ?8 = 1 THEN NULL
+                     ELSE started_at
+                 END,
+                 frames_done = CASE WHEN ?8 = 1 THEN 0 ELSE frames_done END,
+                 result_path = CASE WHEN ?8 = 1 THEN NULL ELSE result_path END,
+                 updated_at = ?12,
+                 revision = revision + 1
+             WHERE job_id = ?9 AND state = ?10 AND frames_done = ?11 AND revision = ?13",
+            params![
+                job.label,
+                job.summary,
+                job.output_path,
+                i64::from(job.frames_total),
+                i64::from(job.snapshot_version),
+                job.snapshot,
+                job.new_state.map(RenderJobState::as_str),
+                i64::from(job.reset_progress),
+                id,
+                expected.state.as_str(),
+                i64::from(expected.frames_done),
+                now,
+                i64::from(expected.revision)
+            ],
+        )
+        .with_context(|| format!("Failed to update render job {id}"))?;
+    Ok(changed > 0)
+}
+
 impl Database {
     /// Appends a job to the end of the queue in state `queued`, returning its new
     /// `job_id`. Both `created_at` and `updated_at` are `now` (Unix seconds).
     ///
     /// # Errors
     ///
-    /// Returns an error if `job.kind` is not the text of a [`RenderJobKind`], if
-    /// `job.label` is empty, or if the underlying `INSERT` fails.
+    /// Returns an error if `job.label` is empty or the underlying `INSERT` fails.
     pub fn add_render_job(&self, job: &NewRenderJob<'_>, now: i64) -> Result<i64> {
-        if RenderJobKind::parse(job.kind).is_none() {
-            anyhow::bail!("unknown render job kind '{}'", job.kind);
-        }
-        if job.label.is_empty() {
-            anyhow::bail!("a render job needs a label");
-        }
-        self.conn
-            .execute(
-                "INSERT INTO render_jobs (
-                     position, kind, label, summary, state, frames_done, frames_total,
-                     output_path, created_at, updated_at, snapshot_version, snapshot
-                 ) VALUES (
-                     COALESCE((SELECT MAX(position) FROM render_jobs), 0) + 1,
-                     ?1, ?2, ?3, 'queued', 0, ?4, ?5, ?6, ?6, ?7, ?8
-                 )",
-                params![
-                    job.kind,
-                    job.label,
-                    job.summary,
-                    i64::from(job.frames_total),
-                    job.output_path,
-                    now,
-                    i64::from(job.snapshot_version),
-                    job.snapshot
-                ],
-            )
-            .with_context(|| format!("Failed to insert render job '{}'", job.label))?;
-        Ok(self.conn.last_insert_rowid())
+        insert_job(&self.conn, job, now)
     }
 
     /// Lists every render job without its snapshot, in queue order:
@@ -196,15 +282,15 @@ impl Database {
         .with_context(|| format!("Failed to get render job for job_id: {id}"))
     }
 
-    /// Sets the state of job `id`, its `error_text` (`None` clears it) and `updated_at`.
+    /// Writes without a look at the revision. A queue uses [`Self::end_render_job_run`].
     ///
+    /// Sets the state of job `id`, its `error_text` (`None` clears it) and `updated_at`.
     /// `running` also sets `started_at` to `now`. `queued`, `paused` and `running` clear
     /// `finished_at`; `done`, `failed` and `cancelled` set it to `now`. Returns how many
     /// rows changed: 0 when the job no longer exists.
     ///
     /// The write is unconditional: a runner that finishes after the job was cancelled, reset
-    /// or edited overwrites that change. A writer that must not do so uses
-    /// [`Self::set_render_job_state_from`].
+    /// or edited overwrites that change.
     ///
     /// # Errors
     ///
@@ -212,39 +298,6 @@ impl Database {
     pub fn set_render_job_state(
         &self,
         id: i64,
-        state: RenderJobState,
-        error: Option<&str>,
-        now: i64,
-    ) -> Result<usize> {
-        self.write_render_job_state(id, None, state, error, now)
-    }
-
-    /// [`Self::set_render_job_state`], but only while the job is in one of the states `from`:
-    /// a late write of a runner thread after a cancel, a reset or an edit changes nothing.
-    /// Returns how many rows changed: 0 when the job no longer exists or is in another state.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the underlying `UPDATE` fails.
-    pub fn set_render_job_state_from(
-        &self,
-        id: i64,
-        from: &[RenderJobState],
-        state: RenderJobState,
-        error: Option<&str>,
-        now: i64,
-    ) -> Result<usize> {
-        let from_json = texts_json(from.iter().copied().map(RenderJobState::as_str));
-        self.write_render_job_state(id, Some(&from_json), state, error, now)
-    }
-
-    /// The `UPDATE` behind [`Self::set_render_job_state`] and
-    /// [`Self::set_render_job_state_from`]; `from_json` is a JSON array of the states the job
-    /// must be in, or `None` for any.
-    fn write_render_job_state(
-        &self,
-        id: i64,
-        from_json: Option<&str>,
         state: RenderJobState,
         error: Option<&str>,
         now: i64,
@@ -261,13 +314,14 @@ impl Database {
                          WHEN ?1 IN ('done', 'failed', 'cancelled') THEN ?3
                          WHEN ?1 IN ('queued', 'paused', 'running') THEN NULL
                      END
-                 WHERE job_id = ?4
-                   AND (?5 IS NULL OR state IN (SELECT value FROM json_each(?5)))",
-                params![state, error, now, id, from_json],
+                 WHERE job_id = ?4",
+                params![state, error, now, id],
             )
             .with_context(|| format!("Failed to set the state of render job {id} to '{state}'"))
     }
 
+    /// Writes without a look at the revision. A queue uses [`Self::end_render_job_run`].
+    ///
     /// Stores how many frames job `id` has finished, and `updated_at`, while the job is in
     /// `in_state`: the state the writer believes it is in. A job that was cancelled, reset or
     /// edited meanwhile keeps what it has. Returns how many rows changed: 0 when the job no
@@ -292,6 +346,8 @@ impl Database {
             .with_context(|| format!("Failed to store the progress of render job {id}"))
     }
 
+    /// Writes without a look at the revision. A queue uses [`Self::end_render_job_run`].
+    ///
     /// Stores what job `id` actually wrote (`None` clears it), and `updated_at`, while the job
     /// is in `in_state`: the state the writer believes it is in. Returns how many rows changed:
     /// 0 when the job no longer exists or is in another state.
@@ -315,26 +371,6 @@ impl Database {
             .with_context(|| format!("Failed to store the result of render job {id}"))
     }
 
-    /// Puts job `id` back in the queue from the start: state `queued`, no frames done,
-    /// and no error, result, start or finish time. Returns how many rows changed: 0
-    /// when the job no longer exists.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the underlying `UPDATE` fails.
-    pub fn reset_render_job(&self, id: i64, now: i64) -> Result<usize> {
-        self.conn
-            .execute(
-                "UPDATE render_jobs
-                 SET state = 'queued', frames_done = 0, error_text = NULL,
-                     result_path = NULL, started_at = NULL, finished_at = NULL,
-                     updated_at = ?1
-                 WHERE job_id = ?2",
-                params![now, id],
-            )
-            .with_context(|| format!("Failed to reset render job {id}"))
-    }
-
     /// Rewrites the editable columns of job `id` while its row still has the state,
     /// `frames_done` and `revision` in `expected`. Returns `false` when no row matched: the job
     /// changed, was edited by another save seeded from the same row, or was deleted meanwhile,
@@ -348,7 +384,8 @@ impl Database {
     ///
     /// # Errors
     ///
-    /// Returns an error if the label is empty or the underlying `UPDATE` fails.
+    /// Returns an error if the label is empty, the expected revision cannot be raised any more
+    /// ("The job revision is exhausted") or the underlying `UPDATE` fails.
     pub fn update_render_job_at(
         &self,
         id: i64,
@@ -356,50 +393,7 @@ impl Database {
         job: &UpdatedJob,
         now: i64,
     ) -> Result<bool> {
-        if job.label.is_empty() {
-            anyhow::bail!("a render job needs a label");
-        }
-        let changed = self
-            .conn
-            .execute(
-                "UPDATE render_jobs
-                 SET label = ?1, summary = ?2, output_path = ?3, frames_total = ?4,
-                     snapshot_version = ?5, snapshot = ?6,
-                     state = COALESCE(?7, state),
-                     error_text = CASE WHEN ?7 IS NULL THEN error_text ELSE NULL END,
-                     finished_at = CASE
-                         WHEN ?7 IS NULL THEN finished_at
-                         WHEN ?7 IN ('done', 'failed', 'cancelled') THEN ?12
-                         ELSE NULL
-                     END,
-                     started_at = CASE
-                         WHEN ?7 = 'running' THEN ?12
-                         WHEN ?8 = 1 THEN NULL
-                         ELSE started_at
-                     END,
-                     frames_done = CASE WHEN ?8 = 1 THEN 0 ELSE frames_done END,
-                     result_path = CASE WHEN ?8 = 1 THEN NULL ELSE result_path END,
-                     updated_at = ?12,
-                     revision = revision + 1
-                 WHERE job_id = ?9 AND state = ?10 AND frames_done = ?11 AND revision = ?13",
-                params![
-                    job.label,
-                    job.summary,
-                    job.output_path,
-                    i64::from(job.frames_total),
-                    i64::from(job.snapshot_version),
-                    job.snapshot,
-                    job.new_state.map(RenderJobState::as_str),
-                    i64::from(job.reset_progress),
-                    id,
-                    expected.state,
-                    i64::from(expected.frames_done),
-                    now,
-                    i64::from(expected.revision)
-                ],
-            )
-            .with_context(|| format!("Failed to update render job {id}"))?;
-        Ok(changed > 0)
+        update_job_at(&self.conn, id, expected, job, now)
     }
 
     /// Renumbers the queue: each id in `ids` gets `position = index + 1`, in one
@@ -440,94 +434,22 @@ impl Database {
             .conn
             .unchecked_transaction()
             .with_context(|| format!("Failed to start deleting render job {id}"))?;
-        if Self::table_exists(&tx, "render_job_zoning")? {
+        // Runs directly, with no look at `sqlite_master`: a file without the table (one this
+        // build has not opened for writing) has no zoning to delete.
+        tolerate_missing_table(
             tx.execute(
                 "DELETE FROM render_job_zoning WHERE job_id = ?1",
                 params![id],
-            )
-            .with_context(|| format!("Failed to delete the zoning of render job {id}"))?;
-        }
+            ),
+            0,
+        )
+        .with_context(|| format!("Failed to delete the zoning of render job {id}"))?;
         let deleted = tx
             .execute("DELETE FROM render_jobs WHERE job_id = ?1", params![id])
             .with_context(|| format!("Failed to delete render job {id}"))?;
         tx.commit()
             .with_context(|| format!("Failed to commit deleting render job {id}"))?;
         Ok(deleted)
-    }
-
-    /// Deletes every job that is `done` or `cancelled`, with the zoning stored for them, in one
-    /// transaction. Returns how many jobs were deleted.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if a `DELETE` fails; nothing is deleted then.
-    pub fn delete_finished_render_jobs(&self) -> Result<usize> {
-        let tx = self
-            .conn
-            .unchecked_transaction()
-            .context("Failed to start deleting the finished render jobs")?;
-        if Self::table_exists(&tx, "render_job_zoning")? {
-            tx.execute(
-                "DELETE FROM render_job_zoning
-                 WHERE job_id IN (
-                     SELECT job_id FROM render_jobs WHERE state IN ('done', 'cancelled')
-                 )",
-                [],
-            )
-            .context("Failed to delete the zoning of the finished render jobs")?;
-        }
-        let deleted = tx
-            .execute(
-                "DELETE FROM render_jobs WHERE state IN ('done', 'cancelled')",
-                [],
-            )
-            .context("Failed to delete the finished render jobs")?;
-        tx.commit()
-            .context("Failed to commit deleting the finished render jobs")?;
-        Ok(deleted)
-    }
-
-    /// Turns every `running` job that nobody holds into `paused` with `note` as its
-    /// `error_text`, clears its `finished_at` and sets `updated_at` to `now`. Returns how many
-    /// jobs changed.
-    ///
-    /// The app calls this at start-up: a job found running whose claim
-    /// ([`Self::claim_render_job`]) can be taken was cut off when its window closed or
-    /// crashed. A running job another window holds is left alone. For each running job the
-    /// claim is taken and dropped, so a lock file a crashed process left behind goes with it.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the underlying `SELECT` or `UPDATE` fails, or a claim file cannot
-    /// be created or locked.
-    pub fn interrupt_running_render_jobs(&self, note: &str, now: i64) -> Result<usize> {
-        let running: Vec<i64> = tolerate_missing_table(
-            self.conn
-                .prepare_cached("SELECT job_id FROM render_jobs WHERE state = 'running'")
-                .and_then(|mut stmt| {
-                    stmt.query_map([], |row| row.get(0))?
-                        .collect::<rusqlite::Result<Vec<i64>>>()
-                }),
-            Vec::new(),
-        )
-        .context("Failed to look for the running render jobs")?;
-        let mut paused = 0;
-        for id in running {
-            let Some(claim) = self.claim_render_job(id)? else {
-                continue;
-            };
-            paused += self
-                .conn
-                .execute(
-                    "UPDATE render_jobs
-                     SET state = 'paused', error_text = ?1, finished_at = NULL, updated_at = ?2
-                     WHERE job_id = ?3 AND state = 'running'",
-                    params![note, now, id],
-                )
-                .context("Failed to pause the interrupted render jobs")?;
-            drop(claim);
-        }
-        Ok(paused)
     }
 
     /// The `output_path` of every job, in queue order, so a new job's file or folder name

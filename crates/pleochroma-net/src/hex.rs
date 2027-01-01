@@ -63,6 +63,7 @@ mod tests {
         assert_eq!(decode_array::<4>(&encode(&bytes)), Some(bytes));
     }
 
+    /// `u8::from_str_radix` accepts a leading `+` per pair; the strict decoder must not.
     #[test]
     fn decode_refuses_a_sign_whitespace_and_a_wrong_length() {
         assert_eq!(decode_array::<2>("+a+b"), None);

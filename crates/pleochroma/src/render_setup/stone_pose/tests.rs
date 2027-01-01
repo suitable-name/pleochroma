@@ -30,7 +30,7 @@ fn ball() -> ToolPrimitive {
     ToolPrimitive {
         kind: 0,
         sweep_kind: 2,
-        _pad: [0; 2],
+        pad: [0; 2],
         origin: [0.3, -0.2, 0.5, 0.1],
         axis: [0.0, 1.0, 0.0, 0.0],
         profile: [0.1, 0.1, 0.2, 0.0],

@@ -1,0 +1,22 @@
+[package]
+name = "pleochroma-rules"
+version = { workspace = true }
+edition = { workspace = true }
+rust-version = { workspace = true }
+authors = { workspace = true }
+description = "Test support for the Pleochroma workspace: the source-tree rules (no lint attributes, file length, spelling, doc wording, encoding, thread spawns) that each crate's rules test calls, and the audit of the evidence ledgers."
+license = { workspace = true }
+repository = { workspace = true }
+homepage = { workspace = true }
+documentation = "https://docs.rs/pleochroma-rules"
+keywords = ["gemstone", "testing", "lint"]
+categories = ["development-tools::testing"]
+publish = { workspace = true }
+
+[dependencies]
+# The manifests of the targets an evidence ledger names (`evidence`) and the member list of the
+# root manifest (`members`).
+toml = { workspace = true }
+
+[lints]
+workspace = true

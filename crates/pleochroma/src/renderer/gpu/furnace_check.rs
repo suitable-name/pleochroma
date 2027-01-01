@@ -31,18 +31,23 @@
 
 use crate::{
     color::cie1931::cie_1931_cmf,
-    optics::raytracer::{Camera, hash_u32, integrate_channels_to_xyz, wrapped_hero_wavelengths},
+    optics::raytracer::{
+        Camera, hash_u32, integrate_channels_to_xyz, unit_from_u32, wrapped_hero_wavelengths,
+    },
     renderer::{
         buffers::GpuCameraParams,
         gpu::{
+            cie_tables::CIE_TABLES_BINDING,
             compute,
-            ulp::{ulp_distance, within_tolerance},
+            self_check_error::{InCheck, SelfCheck},
+            ulp::{UlpTally, ulp_distance},
         },
     },
 };
-use glam::Vec3;
+use glam::{DVec3, Vec3};
 
-const SHADER_SRC: &str = include_str!("../shaders/furnace.wgsl");
+/// `shaders/furnace.wgsl` with the CIE tables `build.rs` writes in front of it.
+const SHADER_SRC: &str = include_str!(concat!(env!("OUT_DIR"), "/furnace.generated.wgsl"));
 
 /// Constant spectral radiance the furnace's uniform "environment" returns for every
 /// direction and wavelength. Any nonzero value works for the analytic derivation below;
@@ -90,11 +95,18 @@ fn analytic_target(l0: f32) -> Vec3 {
     sum * (l0 / crate::color::cie1931::CIE_1931_Y_INTEGRAL_5NM)
 }
 
+/// The hero draw of the furnace estimator for a hash: `unit_from_u32`, in `[0, 1)`, the CPU twin
+/// of `unit_from_u32` in `shaders/furnace.wgsl` (the bare quotient `hash / u32::MAX` would reach
+/// exactly 1.0).
+#[must_use]
+const fn hero_draw(hash: u32) -> f32 {
+    unit_from_u32(hash)
+}
+
 /// The exact CPU reference for one `(pixel, sample)` tuple's furnace XYZ estimate.
 /// Calls the real `hash_u32`, `wrapped_hero_wavelengths`, and
 /// `integrate_channels_to_xyz` directly -- never a reimplementation. The per-tuple seed and the
-/// hero draw (`hash_u32(seed) / u32::MAX`, which can be exactly `1.0`; the comb wraps modulo
-/// the spectrum span, so `1.0` and `0.0` give the same wavelengths) are this check's own
+/// hero draw (`unit_from_u32(hash_u32(seed))`, in `[0, 1)`) are this check's own
 /// derivation, shared with `shaders/furnace.wgsl` and not the production stream salts; the
 /// per-tuple comparison pins that pair, and the production streams are covered by `rng_check`
 /// and the Tier 3 comparisons. Does not call
@@ -107,9 +119,7 @@ fn analytic_target(l0: f32) -> Vec3 {
 #[must_use]
 fn cpu_furnace_xyz(pixel: u32, sample: u32, l0: f32) -> Vec3 {
     let seed = hash_u32(pixel.wrapping_mul(0x9e37_79b9) ^ sample.wrapping_mul(0x85eb_ca6b));
-    let hero_hash = hash_u32(seed);
-    let hero_rand = (hero_hash as f32) / 4_294_967_295.0;
-    let lambdas: [f32; 8] = wrapped_hero_wavelengths(hero_rand);
+    let lambdas: [f32; 8] = wrapped_hero_wavelengths(hero_draw(hash_u32(seed)));
     let radiance = [l0; 8];
     let path_pdf = [1.0f32; 8];
     integrate_channels_to_xyz(&radiance, &lambdas, &path_pdf, 0)
@@ -133,8 +143,16 @@ pub struct FurnaceCheckResult {
     pub per_tuple_abs_floor: f32,
     /// Per tuple max ulp.
     pub per_tuple_max_ulp: u32,
+    /// Component comparisons the per-tuple check made (three per tuple: x, y and z).
+    pub per_tuple_comparisons: usize,
     /// Per tuple over budget count.
     pub per_tuple_over_budget_count: usize,
+    /// Maximum ULP over the components the absolute floor did not exempt.
+    pub per_tuple_max_genuine_ulp: u32,
+    /// Maximum ULP over every component, exempted or not.
+    pub per_tuple_max_raw_ulp: u32,
+    /// Components outside the ULP budget that only the absolute floor accepted.
+    pub per_tuple_exempted_count: usize,
     /// Per tuple argmax.
     pub per_tuple_argmax: Option<FurnaceUlpArgmax>,
 
@@ -203,13 +221,17 @@ pub const CONVERGENCE_RELATIVE_TOLERANCE: f32 = 0.01;
 
 /// Runs the furnace-anchor self-test against a live GPU.
 ///
+/// # Errors
+///
+/// A [`SelfCheckError`](crate::renderer::gpu::self_check_error::SelfCheckError) naming the check
+/// when a dispatch or a readback fails or the context recorded a GPU failure.
+///
 /// # Panics
 ///
-/// Panics if the context recorded a GPU failure, and on `wgpu` API misuse (see
-/// [`crate::renderer::gpu::layout_check::run`]'s doc comment for the same rationale).
-#[must_use]
-pub fn run(ctx: &crate::renderer::gpu::GpuContext) -> FurnaceCheckResult {
-    let camera = Camera::new(0.4, 0.3, 5.0, 40.0);
+/// On `wgpu` API misuse (see [`crate::renderer::gpu::layout_check::run`]'s doc comment for the
+/// same rationale).
+pub fn run(ctx: &crate::renderer::gpu::GpuContext) -> SelfCheck<FurnaceCheckResult> {
+    let camera = Camera::new(0.4, 0.3, 5.0, 40.0).expect("a fixed pose is a valid camera");
     let camera_params = GpuCameraParams {
         origin: camera.origin.to_array(),
         fov_tan: camera.fov_tan,
@@ -242,12 +264,14 @@ pub fn run(ctx: &crate::renderer::gpu::GpuContext) -> FurnaceCheckResult {
         wgpu::BufferUsages::UNIFORM,
     );
 
-    let gpu_persample = dispatch_furnace_samples(ctx, &camera_buf, &extra_buf, total_tuples);
-    let (per_tuple_max_ulp, per_tuple_over_budget, per_tuple_argmax, cpu_mean) =
-        compare_per_tuple(&gpu_persample, total_tuples);
+    let gpu_persample = dispatch_furnace_samples(ctx, &camera_buf, &extra_buf, total_tuples)?;
+    validate_xyz("per-tuple GPU", &gpu_persample, total_tuples)?;
+    let (per_tuple_max_ulp, tally, per_tuple_argmax, cpu_mean) =
+        compare_per_tuple(&gpu_persample, total_tuples)?;
 
-    let (run1, run2) = dispatch_furnace_accumulate_twice(ctx, &camera_buf, &extra_buf);
-    ctx.assert_no_failure("furnace_check::run");
+    let (run1, run2) = dispatch_furnace_accumulate_twice(ctx, &camera_buf, &extra_buf)?;
+    validate_xyz("first GPU sum", &run1, NUM_PIXELS as usize)?;
+    validate_xyz("second GPU sum", &run2, NUM_PIXELS as usize)?;
     let determinism_mismatches = run1
         .iter()
         .zip(run2.iter())
@@ -257,16 +281,20 @@ pub fn run(ctx: &crate::renderer::gpu::GpuContext) -> FurnaceCheckResult {
     let gpu_mean = mean_of_interleaved_component(&run1, NUM_PIXELS * NUM_SAMPLES);
 
     let target = analytic_target(L0);
-    let cpu_relative_error = componentwise_relative_error(cpu_mean, target);
-    let gpu_relative_error = componentwise_relative_error(gpu_mean, target);
+    let cpu_relative_error = componentwise_relative_error("CPU mean", cpu_mean, target)?;
+    let gpu_relative_error = componentwise_relative_error("GPU mean", gpu_mean, target)?;
 
-    FurnaceCheckResult {
+    Ok(FurnaceCheckResult {
         total_tuples,
         analytic_target: target,
         per_tuple_ulp_budget: FURNACE_ULP_BUDGET,
         per_tuple_abs_floor: FURNACE_ABS_FLOOR,
         per_tuple_max_ulp,
-        per_tuple_over_budget_count: per_tuple_over_budget,
+        per_tuple_comparisons: tally.comparisons,
+        per_tuple_over_budget_count: tally.over_budget,
+        per_tuple_max_genuine_ulp: tally.max_genuine_ulp,
+        per_tuple_max_raw_ulp: tally.max_raw_ulp,
+        per_tuple_exempted_count: tally.exempted,
         per_tuple_argmax,
         cpu_mean,
         gpu_mean,
@@ -274,7 +302,7 @@ pub fn run(ctx: &crate::renderer::gpu::GpuContext) -> FurnaceCheckResult {
         gpu_relative_error,
         determinism_mismatches,
         determinism_value_count: run1.len(),
-    }
+    })
 }
 
 /// Dispatches `furnace_samples_main` once (one thread per `(pixel, sample)` tuple,
@@ -291,7 +319,7 @@ fn dispatch_furnace_samples(
     camera_buf: &wgpu::Buffer,
     extra_buf: &wgpu::Buffer,
     total_tuples: usize,
-) -> Vec<f32> {
+) -> SelfCheck<Vec<f32>> {
     let persample_buf = compute::zeroed_buffer::<f32>(
         &ctx.device,
         "furnace persample",
@@ -308,7 +336,12 @@ fn dispatch_furnace_samples(
         &ctx.device,
         "furnace samples bind group",
         &samples_pipeline,
-        &[(0, camera_buf), (1, extra_buf), (2, &persample_buf)],
+        &[
+            (0, camera_buf),
+            (1, extra_buf),
+            (2, &persample_buf),
+            (CIE_TABLES_BINDING, &ctx.cie_tables),
+        ],
     );
     let samples_workgroups = u32::try_from(total_tuples)
         .expect("pixels times samples is small")
@@ -319,35 +352,31 @@ fn dispatch_furnace_samples(
         &samples_pipeline,
         &samples_bind_group,
         (samples_workgroups, 1, 1),
-    );
-    compute::readback(&ctx.device, &ctx.queue, &persample_buf, total_tuples * 3)
+    )
+    .in_check("furnace_check::run")?;
+    ctx.checked_readback(&persample_buf, total_tuples * 3, "furnace_check::run")
 }
 
 /// Compares every `(pixel, sample)` tuple's GPU result against
-/// [`cpu_furnace_xyz`], returning `(max_genuine_ulp, over_budget_count, argmax,
-/// cpu_mean)`. Pulled out of [`run`] to keep that function's line count down.
+/// [`cpu_furnace_xyz`], returning `(max_over_budget_ulp, tally, argmax, cpu_mean)`; the tally
+/// carries the genuine and raw maxima and the exempted count. Pulled out of [`run`] to keep that function's line count down.
 ///
 /// The CPU mean is accumulated in `f64`, like [`mean_of_interleaved_component`].
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "the f64 mean of f32 samples is returned as a Vec3 of f32, the render precision"
-)]
 fn compare_per_tuple(
     gpu_persample: &[f32],
     total_tuples: usize,
-) -> (u32, usize, Option<FurnaceUlpArgmax>, Vec3) {
+) -> SelfCheck<(u32, UlpTally, Option<FurnaceUlpArgmax>, Vec3)> {
     let mut max_ulp = 0u32;
     let mut argmax = None;
-    let mut over_budget = 0usize;
-    let mut cpu_sum = [0.0f64; 3];
+    let mut tally = UlpTally::default();
+    let mut cpu_sum = DVec3::ZERO;
     for idx in 0..total_tuples {
         let tuple = u32::try_from(idx).expect("pixels times samples is small");
         let pixel = tuple / NUM_SAMPLES;
         let sample = tuple % NUM_SAMPLES;
         let cpu_xyz = cpu_furnace_xyz(pixel, sample, L0);
-        cpu_sum[0] += f64::from(cpu_xyz.x);
-        cpu_sum[1] += f64::from(cpu_xyz.y);
-        cpu_sum[2] += f64::from(cpu_xyz.z);
+        validate_components("CPU sample", idx, cpu_xyz.to_array())?;
+        cpu_sum += cpu_xyz.as_dvec3();
         let gpu_xyz = Vec3::new(
             gpu_persample[idx * 3],
             gpu_persample[idx * 3 + 1],
@@ -359,10 +388,9 @@ fn compare_per_tuple(
             ("z", cpu_xyz.z, gpu_xyz.z),
         ] {
             let ulp = ulp_distance(cpu, gpu);
-            if within_tolerance(cpu, gpu, FURNACE_ULP_BUDGET, FURNACE_ABS_FLOOR) {
+            if !tally.add(cpu, gpu, FURNACE_ULP_BUDGET, FURNACE_ABS_FLOOR) {
                 continue;
             }
-            over_budget += 1;
             if ulp > max_ulp {
                 max_ulp = ulp;
                 argmax = Some(FurnaceUlpArgmax {
@@ -376,13 +404,8 @@ fn compare_per_tuple(
             }
         }
     }
-    let n = total_tuples as f64;
-    let cpu_mean = Vec3::new(
-        (cpu_sum[0] / n) as f32,
-        (cpu_sum[1] / n) as f32,
-        (cpu_sum[2] / n) as f32,
-    );
-    (max_ulp, over_budget, argmax, cpu_mean)
+    let cpu_mean = (cpu_sum / total_tuples as f64).as_vec3();
+    Ok((max_ulp, tally, argmax, cpu_mean))
 }
 
 /// Dispatches `furnace_accumulate_main` twice against identical input -- the
@@ -396,7 +419,7 @@ fn dispatch_furnace_accumulate_twice(
     ctx: &crate::renderer::gpu::GpuContext,
     camera_buf: &wgpu::Buffer,
     extra_buf: &wgpu::Buffer,
-) -> (Vec<f32>, Vec<f32>) {
+) -> SelfCheck<(Vec<f32>, Vec<f32>)> {
     let accumulate_pipeline = compute::create_compute_pipeline(
         &ctx.device,
         "furnace_accumulate",
@@ -407,7 +430,7 @@ fn dispatch_furnace_accumulate_twice(
 
     // Each run writes its own zero-initialised buffer: a second dispatch that never ran must not
     // read back the first run's sums as its own.
-    let run = || -> Vec<f32> {
+    let run = || -> SelfCheck<Vec<f32>> {
         let pixel_sum_buf = compute::zeroed_buffer::<f32>(
             &ctx.device,
             "furnace pixel sum",
@@ -418,7 +441,12 @@ fn dispatch_furnace_accumulate_twice(
             &ctx.device,
             "furnace accumulate bind group",
             &accumulate_pipeline,
-            &[(0, camera_buf), (1, extra_buf), (3, &pixel_sum_buf)],
+            &[
+                (0, camera_buf),
+                (1, extra_buf),
+                (3, &pixel_sum_buf),
+                (CIE_TABLES_BINDING, &ctx.cie_tables),
+            ],
         );
         compute::dispatch_and_wait(
             &ctx.device,
@@ -426,54 +454,77 @@ fn dispatch_furnace_accumulate_twice(
             &accumulate_pipeline,
             &accumulate_bind_group,
             (pixel_workgroups, 1, 1),
-        );
-        compute::readback(
-            &ctx.device,
-            &ctx.queue,
+        )
+        .in_check("furnace_check::run")?;
+        ctx.checked_readback(
             &pixel_sum_buf,
             (NUM_PIXELS as usize) * 3,
+            "furnace_check::run",
         )
     };
-    let run1 = run();
-    let run2 = run();
+    let run1 = run()?;
+    let run2 = run()?;
 
-    (run1, run2)
+    Ok((run1, run2))
 }
 
 /// Mean XYZ over `total_samples` samples, from a flat `[x0,y0,z0,x1,y1,z1,...]`
 /// per-pixel sum buffer, accumulated in `f64` to avoid the mean itself introducing
 /// extra rounding on top of what's being measured.
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "the f64 mean of f32 samples is returned as a Vec3 of f32, the render precision"
-)]
 fn mean_of_interleaved_component(flat_xyz: &[f32], total_samples: u32) -> Vec3 {
-    let mut sum = [0.0f64; 3];
+    let mut sum = DVec3::ZERO;
     for chunk in flat_xyz.as_chunks::<3>().0 {
-        sum[0] += f64::from(chunk[0]);
-        sum[1] += f64::from(chunk[1]);
-        sum[2] += f64::from(chunk[2]);
+        sum += Vec3::from_array(*chunk).as_dvec3();
     }
-    let n = f64::from(total_samples);
-    Vec3::new(
-        (sum[0] / n) as f32,
-        (sum[1] / n) as f32,
-        (sum[2] / n) as f32,
-    )
+    (sum / f64::from(total_samples)).as_vec3()
 }
 
-fn componentwise_relative_error(value: Vec3, target: Vec3) -> f32 {
-    let dx = (value.x - target.x).abs() / target.x.abs().max(1e-6);
-    let dy = (value.y - target.y).abs() / target.y.abs().max(1e-6);
-    let dz = (value.z - target.z).abs() / target.z.abs().max(1e-6);
-    dx.max(dy).max(dz)
+fn validate_components(label: &str, tuple: usize, xyz: [f32; 3]) -> SelfCheck<()> {
+    for (component, value) in xyz.into_iter().enumerate() {
+        if !value.is_finite() {
+            return Err(crate::renderer::gpu::self_check_error::SelfCheckError::new(
+                format!("furnace {label}: tuple {tuple}, component {component} is non-finite"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_xyz(label: &str, values: &[f32], tuples: usize) -> SelfCheck<()> {
+    if tuples == 0 || values.len() != tuples * 3 {
+        return Err(crate::renderer::gpu::self_check_error::SelfCheckError::new(
+            format!(
+                "furnace {label}: expected {tuples} XYZ tuples, got {} values",
+                values.len()
+            ),
+        ));
+    }
+    for (tuple, &xyz) in values.as_chunks::<3>().0.iter().enumerate() {
+        validate_components(label, tuple, xyz)?;
+    }
+    Ok(())
+}
+
+fn componentwise_relative_error(label: &str, value: Vec3, target: Vec3) -> SelfCheck<f32> {
+    validate_components(label, 0, value.to_array())?;
+    validate_components("analytic target", 0, target.to_array())?;
+    let relative = (value - target).abs() / target.abs().max(Vec3::splat(1e-6));
+    validate_components("relative error", 0, relative.to_array())?;
+    Ok(relative.max_element())
 }
 
 impl FurnaceCheckResult {
     /// Whether every compared value stayed within its budget.
     #[must_use]
     pub fn passed(&self) -> bool {
-        self.per_tuple_over_budget_count == 0
+        self.total_tuples > 0
+            && self.determinism_value_count > 0
+            && self.analytic_target.is_finite()
+            && self.cpu_mean.is_finite()
+            && self.gpu_mean.is_finite()
+            && self.cpu_relative_error.is_finite()
+            && self.gpu_relative_error.is_finite()
+            && self.per_tuple_over_budget_count == 0
             && self.cpu_relative_error <= CONVERGENCE_RELATIVE_TOLERANCE
             && self.gpu_relative_error <= CONVERGENCE_RELATIVE_TOLERANCE
             && self.determinism_mismatches == 0
@@ -487,6 +538,30 @@ mod tests {
         geometry::plane::GpuFacetPlane,
         optics::raytracer::{HitRecord, Ray, intersect_polyhedron},
     };
+
+    #[test]
+    fn furnace_rejects_invalid_xyz_before_relative_error_and_determinism() {
+        let target = Vec3::ONE;
+        assert_eq!(
+            componentwise_relative_error("reference", target, target).unwrap(),
+            0.0
+        );
+        for component in 0..3 {
+            for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                let mut bad = target;
+                bad[component] = value;
+                for (a, b) in [(target, bad), (bad, target), (bad, bad)] {
+                    let error = componentwise_relative_error("reference", a, b).unwrap_err();
+                    assert!(
+                        error
+                            .to_string()
+                            .contains(&format!("component {component}"))
+                    );
+                }
+                assert!(validate_xyz("second GPU sum", &bad.to_array(), 1).is_err());
+            }
+        }
+    }
 
     /// Pins the exact, mildly surprising CPU behavior this module's design relies on:
     /// with zero facet planes, `intersect_polyhedron` returns a `Some` sentinel hit at
@@ -508,6 +583,25 @@ mod tests {
         );
         assert_eq!(hit.normal, Vec3::ZERO);
         assert_eq!(hit.facet_idx, 0);
+    }
+
+    /// The furnace hero draw goes through `unit_from_u32`, so even the largest hash gives
+    /// a draw below one and a comb that stays inside the spectrum; the shader twin takes the
+    /// same helper and holds no bare `/ 4294967295.0` hash quotient outside it.
+    #[test]
+    fn the_furnace_hero_draw_never_reaches_one_on_either_side() {
+        let draw = hero_draw(u32::MAX);
+        assert!(draw < 1.0, "the draw for the largest hash is {draw}");
+        assert!(hero_draw(0) >= 0.0);
+        for lambda in wrapped_hero_wavelengths::<8>(draw) {
+            assert!(
+                (380.0..=780.0).contains(&lambda),
+                "lambda {lambda} left the spectrum"
+            );
+        }
+        let quotients = SHADER_SRC.matches("/ 4294967295.0").count();
+        assert_eq!(quotients, 1, "only the helper may divide by u32::MAX");
+        assert!(SHADER_SRC.contains("let hero_rand = unit_from_u32(hero_hash);"));
     }
 
     /// Sanity check on [`analytic_target`]'s derivation: a furnace with `L0 = 0` must
@@ -535,7 +629,8 @@ mod tests {
         }
         let mean = sum / (total as f32);
         let target = analytic_target(l0);
-        let rel_err = componentwise_relative_error(mean, target);
+        let rel_err =
+            componentwise_relative_error("CPU anchor", mean, target).expect("finite furnace");
         assert!(
             rel_err < CONVERGENCE_RELATIVE_TOLERANCE,
             "CPU furnace estimator mean {mean:?} should converge to analytic target {target:?} \

@@ -29,4 +29,4 @@ pub mod session;
 mod tests;
 
 pub use io::SessionIo;
-pub use session::{run, serve_connection};
+pub use session::serve_connection;

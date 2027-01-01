@@ -1,0 +1,143 @@
+// The small controls of the Gem Material Editor (`material_editor.slint`): a field caption, a
+// button with a tooltip, an optics slider and a body-color swatch.
+import { Button, Slider } from "std-widgets.slint";
+import { Theme } from "../../components/theme.slint";
+import { GuideModel } from "../../models/guide_model.slint";
+import { ValueRow } from "../../components/render_settings_panel.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
+
+// A field caption with its tooltip.
+export component Caption inherits Rectangle {
+    in property <string> text;
+    in property <string> hint;
+
+    height: caption-text.preferred-height;
+    if root.hint != "": Tooltip { TooltipText { text: @markdown("\{root.hint}"); } }
+    caption-text := Text {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        text: root.text;
+        font-size: 11px;
+        font-weight: 600;
+        color: Theme.text-secondary;
+        vertical-alignment: center;
+    }
+}
+
+// The standard button with a tooltip: the text it shows and the hint that explains it (the
+// locked hint while the guide locks design settings).
+export component TipButton inherits Rectangle {
+    in property <string> text;
+    in property <string> hint;
+    in property <bool> enabled: true;
+    in property <bool> primary: false;
+    callback clicked();
+
+    min-width: tip-button.min-width;
+    min-height: tip-button.min-height;
+    preferred-width: tip-button.preferred-width;
+    preferred-height: tip-button.preferred-height;
+
+    tip-button := Button {
+        width: parent.width;
+        height: parent.height;
+        text: root.text;
+        primary: root.primary;
+        enabled: root.enabled;
+        accessible-label: root.text;
+        accessible-description: root.hint;
+        clicked => { root.clicked(); }
+    }
+    if root.hint != "" || !root.enabled: Tooltip { TooltipText { text: root.enabled ? @markdown("\{root.hint}") : @markdown("\{GuideModel.locked-hint}"); } }
+}
+
+// One optics slider: the caption and its value on one row, the slider under it.
+export component OpticsSlider inherits VerticalLayout {
+    in property <string> label;
+    in property <string> hint;
+    in property <string> value-text;
+    in property <float> minimum;
+    in property <float> maximum;
+    in property <float> step;
+    in property <bool> enabled: true;
+    in-out property <float> value;
+    callback changed(float);
+
+    spacing: 4px;
+    Rectangle {
+        height: caption-row.preferred-height;
+        if root.hint != "": Tooltip { TooltipText { text: @markdown("\{root.hint}"); } }
+        caption-row := ValueRow {
+            label: root.label;
+            value: root.value-text;
+            active: root.enabled;
+        }
+    }
+    Slider {
+        enabled: root.enabled;
+        minimum: root.minimum;
+        maximum: root.maximum;
+        step: root.step;
+        value <=> root.value;
+        accessible-label: root.label + " " + root.value-text;
+        accessible-description: root.hint;
+        changed(value) => { root.changed(value); }
+    }
+}
+
+// One body-color swatch: a small colored chip with its name, one of a row where exactly one
+// is chosen (a radio button to a screen reader).
+export component ColorSwatch inherits Rectangle {
+    in property <string> label;
+    in property <string> hint;
+    in property <color> fill;
+    in property <color> edge: Theme.border-control;
+    in property <color> ink: Theme.text-on-primary;
+    in property <bool> chosen: false;
+    in property <bool> enabled: true;
+    callback picked();
+
+    preferred-width: 34px;
+    min-width: 0px;
+    horizontal-stretch: 1;
+    height: 26px;
+    opacity: root.enabled ? 1.0 : 0.5;
+    border-radius: Theme.radius-sm;
+    background: root.fill;
+    border-width: root.chosen ? 2px : 1px;
+    border-color: root.chosen ? Theme.accent-cyan : root.edge;
+
+    accessible-role: AccessibleRole.radio-button;
+    accessible-label: root.label + " body color";
+    accessible-description: root.hint;
+    accessible-checkable: true;
+    accessible-checked: root.chosen;
+    accessible-action-default => { if root.enabled { root.picked(); } }
+
+    swatch-focus := FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.Space || event.text == Key.Return {
+                if root.enabled { root.picked(); }
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    Text {
+        text: root.label;
+        font-size: 9px;
+        font-weight: 700;
+        color: root.ink;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.picked(); }
+    }
+    if root.hint != "": Tooltip { TooltipText { text: @markdown("\{root.hint}"); } }
+}

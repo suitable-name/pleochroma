@@ -12,8 +12,8 @@ use pleochroma::geometry::meet_solver::MeetConstraint;
 
 // --- FreshDesignSpec / Design::fresh_from_spec / Design::fresh compatibility ---
 
-/// `try_fresh` refuses what `Edit::SetSchedule` and the file reader refuse, and what cannot
-/// be a rough or a refractive index.
+/// `try_fresh` refuses what `Edit::SetSchedule` and the file reader refuse, and what
+/// cannot be a rough or a refractive index.
 #[test]
 fn try_fresh_refuses_a_gear_an_order_an_index_or_a_rough_that_cannot_be_used() {
     use crate::design::FreshDesignError;

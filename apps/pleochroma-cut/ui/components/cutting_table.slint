@@ -4,135 +4,51 @@ import { Theme } from "../theme.slint";
 import { LibraryModel } from "../models/library.slint";
 import { EditorModel } from "../models/editor.slint";
 import { GuideModel } from "../models/guide.slint";
-import { CuttingTableModel } from "../models/cutting_table.slint";
+import { CuttingTableModel, CtWheel } from "../models/cutting_table.slint";
+import { CtChip, CtStepPanel } from "cutting_table_parts.slint";
+import { KitPress } from "@pleochroma-kit/components/kit/press.slint";
 import { CuttingModeModel } from "../models/cutting_mode.slint";
 import { HelpTopics } from "../models/help.slint";
 import { HelpButton } from "help_button.slint";
 import { KitBadge, KitButton, KitIconButton, KitIcons, KitSegment, KitSegmentBar } from "kit/kit.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
 
-// One index as a small chip. Also drawn by the Design place's read-only tier list
-// (`library_tiers_view.slint`).
-export component CtChip inherits Rectangle {
-    in property <string> text;
-    in property <length> font_size: 13px;
-    height: self.font_size + 13px;
-    width: chip_text.preferred-width + 14px;
-    border-radius: 6px;
-    background: Theme.bg-input;
-    border-width: 1px;
-    border-color: Theme.border-subtle;
-    chip_text := Text {
-        x: 7px;
-        height: parent.height;
-        text: root.text;
-        font-size: root.font_size;
-        font-weight: 600;
-        color: Theme.text-primary;
-        vertical-alignment: center;
-    }
-}
-
-// The index wheel of one step as a display: the gear's ring, 0 at the top, and a dot with its number
-// at each index of the step (`indices` is the step's index text, `teeth` the gear). Not interactive.
-component CtDial inherits Rectangle {
-    in property <string> indices;
-    in property <float> teeth;
-    in property <length> dial: 150px;
-
-    width: root.dial;
-    height: root.dial;
-    accessible-role: AccessibleRole.image;
-    accessible-label: "Index Wheel: " + root.indices;
-
-    property <length> c: root.dial / 2;
-    property <length> r: root.dial / 2 - 14px;
-
-    Rectangle {
-        x: root.c - root.r;
-        y: root.c - root.r;
-        width: root.r * 2;
-        height: root.r * 2;
-        border-radius: root.r;
-        background: Theme.bg-input;
-        border-width: 1px;
-        border-color: Theme.border-medium;
-    }
-    Text {
-        x: root.c - 20px;
-        y: 0px;
-        width: 40px;
-        height: 12px;
-        text: "0";
-        font-size: 9px;
-        color: Theme.text-muted;
-        horizontal-alignment: center;
-    }
-    Text {
-        x: root.c - 30px;
-        y: root.c - 16px;
-        width: 60px;
-        text: root.teeth;
-        font-size: 18px;
-        font-weight: 700;
-        color: Theme.text-secondary;
-        horizontal-alignment: center;
-    }
-    Text {
-        x: root.c - 30px;
-        y: root.c + 6px;
-        width: 60px;
-        text: "gear";
-        font-size: 9px;
-        color: Theme.text-muted;
-        horizontal-alignment: center;
-    }
-    for chip in CuttingTableModel.split_indices(root.indices): Rectangle {
-        if chip.to-float() > 0 && root.teeth > 0: Rectangle {
-            property <angle> a: chip.to-float() / root.teeth * 360deg;
-            x: root.c + root.r * Math.sin(self.a) - 6px;
-            y: root.c - root.r * Math.cos(self.a) - 6px;
-            width: 12px;
-            height: 12px;
-            border-radius: 6px;
-            background: Theme.accent-cyan;
-        }
-        if chip.to-float() > 0 && root.teeth > 0: Text {
-            property <angle> a: chip.to-float() / root.teeth * 360deg;
-            x: root.c + root.r * 0.68 * Math.sin(self.a) - 16px;
-            y: root.c - root.r * 0.68 * Math.cos(self.a) - 7px;
-            width: 32px;
-            height: 14px;
-            text: chip;
-            font-size: 10px;
-            font-weight: 700;
-            color: Theme.text-primary;
-            horizontal-alignment: center;
-        }
-    }
+// Which design the list shows: "As edited in Design", "Saved library design".
+component SourceBadge inherits KitBadge {
+    fill: Theme.accent-cyan-surface;
+    ink: Theme.accent-cyan;
 }
 
 // The library's Cutting Instructions tab: the steps of the design, in cutting order, as cards.
 //
 // The rows are the open design as edited (`EditorModel.cutting_rows`) while the editor holds a
-// solved design, else the selected library design's saved rows. Notes are read only here; a click
-// on one opens that tier in the Design place. The three filter segments, Copy as Text, Print / PDF... and
-// Start Cut Mode sit above the list; the selected step is detailed in the panel beside it.
+// solved design, else the selected library design's saved rows. The last cell of a step is a button
+// that opens its tier in the Design place; it shows the note, which is read only here. The three
+// filter segments, Copy as Text, Print / PDF... and Start Cut Mode sit above the list; the selected
+// step is detailed in the panel beside it.
 //
 // Keyboard: Tab reaches the filter segments, the buttons and the "?" button, and then the list.
 // In the list Up and Down move a cursor from row to row (over the rows the filter shows), Home and
-// End jump to the first and last row, and Enter or Space copies the cursor row. A click on a card
-// copies it too. A screen reader hears each card as one list item ("Step 3: facet P3, angle 45.20,
+// End jump to the first and last row, and Enter or Space copies the cursor row. Tab goes on to the
+// button in the last cell of the cursor's row. A click on a card copies it too. A screen reader hears each card as one list item ("Step 3: facet P3, angle 45.20,
 // index 15, 45, ...").
 export component CuttingTableView inherits Rectangle {
     in property <[AngleItem]> angles: EditorModel.has_design && EditorModel.cutting_rows.length > 0
         ? EditorModel.cutting_rows : LibraryModel.current_angles;
     // The rows are the open design's, not the library's saved ones.
     property <bool> edited: EditorModel.has_design && EditorModel.cutting_rows.length > 0;
+    // The gear of the design the rows belong to: index 24 on a gear of 96 is 90 degrees, on a gear
+    // of 80 it is 108, so the dial must read the gear of the rows' own design.
+    property <float> dial_teeth: root.edited ? EditorModel.gear_teeth : LibraryModel.current_detail.gear.to-float();
     in-out property <int> filter_mode: 0; // 0 = All, 1 = Pavilion, 2 = Crown
-    // The row the keyboard cursor is on (its `order_idx`); -1 for none. Reset whenever another
-    // design is shown or the filter changes.
+    // The position in `angles` of the row the cursor is on; -1 for none.
+    // Reset when another list is shown (`changed angles`: another library design, or the other
+    // source), when rows come or go in the same list (`changed angle_count`: Rust changes the
+    // open design's rows in place) and when the filter changes.
     in-out property <int> cursor: -1;
     changed angles => { root.cursor = -1; }
+    property <int> angle_count: root.angles.length;
+    changed angle_count => { root.cursor = -1; }
     changed filter_mode => { root.cursor = -1; }
 
     // The step panel shows only where there is room for it beside the list.
@@ -150,17 +66,58 @@ export component CuttingTableView inherits Rectangle {
     property <string> all_name: "All Steps (" + CuttingTableModel.count_rows(root.angles, 0) + ")";
     property <string> pavilion_name: "Pavilion (" + CuttingTableModel.count_rows(root.angles, 1) + ")";
     property <string> crown_name: "Crown (" + CuttingTableModel.count_rows(root.angles, 2) + ")";
-    property <bool> can_print: EditorModel.enabled && EditorModel.has_design && GuideModel.allows_file_ops();
+    // Print and Cut Mode act on the design the list shows: the open design as edited, or
+    // the selected library design, which is loaded into the editor first (the question about
+    // unsaved changes included) and then printed or cut.
+    property <bool> library_shown: !root.edited && LibraryModel.selected_entry_id >= 0 && LibraryModel.current_angles.length > 0;
+    property <bool> can_print: GuideModel.allows_file_ops()
+        && (root.edited ? EditorModel.enabled : root.library_shown);
     property <string> cut_reason: CuttingModeModel.unavailable_reason();
+    // Why there is nothing to open, print or cut: the guide has it locked, or no steps are listed.
+    property <string> source_reason: root.library_shown ? GuideModel.locked_hint
+        : !EditorModel.has_design ? "Open a design, or select one in the library, first."
+        : root.cut_reason != "" ? root.cut_reason
+        : "The steps of this design are not ready yet.";
     property <string> print_hint: root.can_print
-        ? "Write the standard one-page cutting sheet of the open design as a PDF, ready to print."
-        : "Open a design in the Design view first.";
-    property <bool> can_cut: root.cut_reason == "" && GuideModel.allows_advanced() && !CuttingModeModel.open;
-    property <string> cut_hint: root.cut_reason != "" ? root.cut_reason : "Go through the steps one page at a time, with the stone and the index wheel.";
-    // The step the cursor is on (the panel beside the list shows it); the rows are in order.
+        ? (root.edited
+            ? "Write the standard one-page cutting sheet of the open design as a PDF, ready to print."
+            : "Open the selected library design, then write its one-page cutting sheet as a PDF. You are asked what to do with unsaved changes first.")
+        : GuideModel.allows_file_ops() ? root.source_reason : GuideModel.locked_hint;
+    property <bool> can_cut: GuideModel.allows_advanced() && !CuttingModeModel.open
+        && (root.edited ? root.cut_reason == "" : (root.library_shown && GuideModel.allows_file_ops()));
+    property <string> cut_hint: !GuideModel.allows_advanced() ? GuideModel.locked_hint
+        : root.edited
+        ? (root.cut_reason != "" ? root.cut_reason : "Go through the steps one page at a time, with the stone and the index wheel.")
+        : (root.library_shown && GuideModel.allows_file_ops()
+            ? "Open the selected library design, then go through its steps one page at a time. You are asked what to do with unsaved changes first."
+            : root.source_reason);
+    // A step of the open design opens its own tier. A saved row has no safe link to a tier of the
+    // design it opens, so the listed design is opened and shows its tiers, none selected.
+    property <bool> can_open: root.edited || (root.library_shown && GuideModel.allows_file_ops());
+    property <string> open_hint: root.edited
+        ? "Select this tier in the tier table to change its angle, indices or note."
+        : "Open the selected library design in the Design place. You are asked what to do with unsaved changes first.";
+    property <string> open_reason: root.source_reason;
+    // Which design the list shows, in words (the badge reads it at every width).
+    property <string> source_text: root.edited
+        ? "As edited in Design" + (EditorModel.is_dirty ? ", not saved" : "")
+        : "Saved library design";
+    property <string> source_short: root.edited ? (EditorModel.is_dirty ? "Edited, unsaved" : "Edited") : "Library";
+    function print_sheet() {
+        if root.edited { EditorModel.export_cutting_sheet_pdf(); } else { EditorModel.act_on_selected_design(1); }
+    }
+    function start_cut() {
+        if root.edited { CuttingModeModel.open_cutting_mode(); } else { EditorModel.act_on_selected_design(2); }
+    }
+    function open_step(row: AngleItem) {
+        if root.edited { CuttingTableModel.open_tier(row.table_row); } else { EditorModel.act_on_selected_design(3); }
+    }
+    // The step the cursor is on (the panel beside the list shows it).
+    property <bool> has_step: root.cursor >= 0 && root.cursor < root.angles.length;
     property <AngleItem> sel: root.angles[Math.max(0, root.cursor)];
+    property <CtWheel> wheel: CuttingTableModel.wheel_of(root.sel.index_list, Math.round(root.dial_teeth));
 
-    callback copy_row(int); // order_idx
+    callback copy_row(int); // a position in the list
     copy_row(idx) => { CuttingTableModel.copy_row_of(root.angles, idx); }
     callback copy_table();
     copy_table => { CuttingTableModel.copy_rows(root.angles); }
@@ -227,12 +184,10 @@ export component CuttingTableView inherits Rectangle {
                         }
                     }
                 }
-                if root.edited && root.width >= 1250px: VerticalLayout {
+                if root.width >= 1250px: VerticalLayout {
                     alignment: center;
-                    KitBadge {
-                        text: "As edited in Design" + (EditorModel.is_dirty ? ", not saved" : "");
-                        fill: Theme.accent-cyan-surface;
-                        ink: Theme.accent-cyan;
+                    SourceBadge {
+                        text: root.source_text;
                     }
                 }
                 Rectangle { horizontal-stretch: 1; min-width: 0px; }
@@ -243,11 +198,11 @@ export component CuttingTableView inherits Rectangle {
                     clicked => { root.copy_table(); }
                 }
                 if !root.two_rows: KitButton {
-                    text: "Print / PDF…";
+                    text: "Print / PDF...";
                     icon: KitIcons.export;
                     enabled: root.can_print;
                     hint: root.print_hint;
-                    clicked => { EditorModel.export_cutting_sheet_pdf(); }
+                    clicked => { root.print_sheet(); }
                 }
                 if !root.two_rows: KitButton {
                     text: "Start Cut Mode";
@@ -255,7 +210,7 @@ export component CuttingTableView inherits Rectangle {
                     kind: 1;
                     enabled: root.can_cut;
                     hint: root.cut_hint;
-                    clicked => { CuttingModeModel.open_cutting_mode(); }
+                    clicked => { root.start_cut(); }
                 }
                 VerticalLayout {
                     alignment: center;
@@ -265,10 +220,23 @@ export component CuttingTableView inherits Rectangle {
                     }
                 }
             }
+            // The source of the list on a line of its own where the header row has no room for
+            // its badge (under 1250px and not in `two_rows`, whose row carries it).
+            if !root.two_rows && root.width < 1250px: HorizontalLayout {
+                height: 22px;
+                SourceBadge {
+                    text: root.source_text;
+                }
+                Rectangle { horizontal-stretch: 1; min-width: 0px; }
+            }
             // The same three buttons on a row of their own (`two_rows`).
             if root.two_rows: HorizontalLayout {
                 spacing: 10px;
-                alignment: end;
+                alignment: stretch;
+                SourceBadge {
+                    text: root.icon_buttons ? root.source_short : root.source_text;
+                }
+                Rectangle { horizontal-stretch: 1; min-width: 0px; }
                 if !root.icon_buttons: KitButton {
                     text: "Copy as Text";
                     icon: KitIcons.copy;
@@ -282,18 +250,18 @@ export component CuttingTableView inherits Rectangle {
                     clicked => { root.copy_table(); }
                 }
                 if !root.icon_buttons: KitButton {
-                    text: "Print / PDF…";
+                    text: "Print / PDF...";
                     icon: KitIcons.export;
                     enabled: root.can_print;
                     hint: root.print_hint;
-                    clicked => { EditorModel.export_cutting_sheet_pdf(); }
+                    clicked => { root.print_sheet(); }
                 }
                 if root.icon_buttons: KitIconButton {
                     d: KitIcons.export;
-                    label: "Print / PDF…";
+                    label: "Print / PDF...";
                     enabled: root.can_print;
                     hint: root.print_hint;
-                    clicked => { EditorModel.export_cutting_sheet_pdf(); }
+                    clicked => { root.print_sheet(); }
                 }
                 KitButton {
                     text: "Start Cut Mode";
@@ -301,7 +269,7 @@ export component CuttingTableView inherits Rectangle {
                     kind: 1;
                     enabled: root.can_cut;
                     hint: root.cut_hint;
-                    clicked => { CuttingModeModel.open_cutting_mode(); }
+                    clicked => { root.start_cut(); }
                 }
             }
 
@@ -316,7 +284,7 @@ export component CuttingTableView inherits Rectangle {
                 Text { width: 74px; text: "FACET"; font-size: 11px; font-weight: 700; color: Theme.text-muted; vertical-alignment: center; }
                 Text { width: 96px; text: "ANGLE"; font-size: 11px; font-weight: 700; color: Theme.text-muted; vertical-alignment: center; }
                 Text { horizontal-stretch: 3; min-width: 0px; text: "INDICES"; font-size: 11px; font-weight: 700; color: Theme.text-muted; vertical-alignment: center; overflow: elide; }
-                Text { horizontal-stretch: 2; min-width: 0px; text: "NOTES · CLICK TO OPEN IN EDIT"; font-size: 11px; font-weight: 700; color: Theme.text-muted; vertical-alignment: center; overflow: elide; }
+                Text { horizontal-stretch: 2; min-width: 0px; text: "NOTES · OPEN IN DESIGN"; font-size: 11px; font-weight: 700; color: Theme.text-muted; vertical-alignment: center; overflow: elide; }
             }
 
             if root.angles.length == 0: VerticalLayout {
@@ -330,7 +298,7 @@ export component CuttingTableView inherits Rectangle {
                     alignment: center;
                     Image { source: @image-url("../icons/ruler.svg"); colorize: Theme.text-muted; width: 32px; height: 32px; }
                 }
-                Text { text: "No cutting instructions recorded for this diagram"; font-size: 13px; color: Theme.text-muted; horizontal-alignment: center; }
+                Text { text: "No cutting instructions recorded for this design"; font-size: 13px; color: Theme.text-muted; horizontal-alignment: center; }
             }
 
             if root.angles.length > 0: Rectangle {
@@ -338,23 +306,29 @@ export component CuttingTableView inherits Rectangle {
                 table_focus := FocusScope {
                     accessible-role: AccessibleRole.list;
                     accessible-label: "Cutting Instruction Steps";
-                    accessible-description: "Up and Down move between steps. Enter copies the step you are on.";
+                    accessible-description: "Up and Down move between steps. Enter copies the step you are on. Tab reaches its Open in Design button.";
 
                     key-pressed(event) => {
                         if event.text == Key.DownArrow {
                             root.cursor = CuttingTableModel.step_row(root.angles, root.cursor, 1, root.filter_mode);
+                            // The button of the old row can no longer be reached: the ring
+                            // follows the cursor.
+                            self.focus();
                             return accept;
                         }
                         if event.text == Key.UpArrow {
                             root.cursor = CuttingTableModel.step_row(root.angles, root.cursor, -1, root.filter_mode);
+                            self.focus();
                             return accept;
                         }
                         if event.text == Key.Home {
                             root.cursor = CuttingTableModel.step_row(root.angles, root.cursor, -1000000, root.filter_mode);
+                            self.focus();
                             return accept;
                         }
                         if event.text == Key.End {
                             root.cursor = CuttingTableModel.step_row(root.angles, root.cursor, 1000000, root.filter_mode);
+                            self.focus();
                             return accept;
                         }
                         if (event.text == Key.Return || event.text == Key.Space) && root.cursor >= 0 {
@@ -366,146 +340,177 @@ export component CuttingTableView inherits Rectangle {
 
                     table_scroll := ScrollView {
                         VerticalLayout {
-                            spacing: 6px;
+                            spacing: 0px;
 
-                            for row[pos] in root.angles: Rectangle {
-                                // Pavilion/Crown filtering, driven by `AngleItem.side`
-                                // (-1 pavilion, 1 crown, 0 neither) so the filter never has to
-                                // reparse the formatted angle text. A row that does not match the
-                                // active filter collapses to zero height and `visible: false`
-                                // rather than being excluded from the `for`, since Slint has no
-                                // way to skip a repeater iteration outright.
-                                property <bool> row_shown: root.filter_mode == 0
-                                    || (root.filter_mode == 1 && row.side < 0)
-                                    || (root.filter_mode == 2 && row.side > 0);
-                                // A concave tier is ONE card of two lines: the facet line above and its
-                                // tool line (`AngleItem.second_line`) under it.
-                                property <bool> has_second_line: row.second_line != "";
+                            // A slot around the card: the room between two cards belongs to the
+                            // shown row, so a hidden one takes none.
+                            for row[pos] in root.angles: row_slot := Rectangle {
+                                // A row the filter leaves out has no height. It stays in the list,
+                                // so the positions of the others do not change.
+                                property <bool> row_shown: CuttingTableModel.row_shown(row.side, root.filter_mode);
                                 // The keyboard cursor is on this row.
-                                property <bool> is_cursor: root.cursor == row.order_idx;
+                                property <bool> is_cursor: root.cursor == pos;
                                 // Keep the cursor row inside the scrolled area.
                                 changed is_cursor => {
                                     if self.is_cursor && self.row_shown {
                                         if self.y < -table_scroll.content-y {
                                             table_scroll.content-y = -self.y;
-                                        } else if self.y + self.height > -table_scroll.content-y + table_scroll.visible-height {
-                                            table_scroll.content-y = -(self.y + self.height - table_scroll.visible-height);
+                                        } else if self.y + card.height > -table_scroll.content-y + table_scroll.visible-height {
+                                            table_scroll.content-y = -(self.y + card.height - table_scroll.visible-height);
                                         }
                                     }
                                 }
-                                height: self.row_shown ? (self.has_second_line ? 90px : 64px) : 0px;
+                                // The room to the next card belongs to a card that shows.
+                                height: self.row_shown ? card.height + 6px : 0px;
                                 visible: self.row_shown;
-                                clip: true;
-                                border-radius: 10px;
-                                background: self.is_cursor ? Theme.surface-selected : (row_touch.has-hover ? Theme.bg-card-hover : Theme.surface-raised);
-                                border-width: self.is_cursor && table_focus.has-focus ? 2px : 1px;
-                                border-color: self.is_cursor ? Theme.accent-cyan : Theme.border-subtle;
 
-                                accessible-role: AccessibleRole.list-item;
-                                accessible-label: "Step " + (row.order_idx + 1) + ": facet " + row.code
-                                    + (row.facet != "" && row.code != row.facet ? " (was " + row.facet + ")" : "")
-                                    + ", angle " + row.angle
-                                    + (row.index_val != "" ? ", index " + row.index_val : "")
-                                    + (row.notes != "" ? ", " + row.notes : "")
-                                    + (row.second_line != "" ? ", " + row.second_line : "");
-                                accessible-description: "Click or press Enter to copy this row.";
-                                accessible-item-selectable: true;
-                                accessible-item-selected: self.is_cursor;
-                                accessible-item-index: pos;
-                                accessible-item-count: root.angles.length;
-                                accessible-action-default => { root.copy_row(pos); }
+                                card := Rectangle {
+                                    y: 0px;
+                                    width: 100%;
+                                    // A concave tier is ONE card of two lines: the facet line above
+                                    // and its tool line (`AngleItem.second_line`) under it.
+                                    property <bool> has_second_line: row.second_line != "";
+                                    height: self.has_second_line ? 90px : 64px;
+                                    clip: true;
+                                    border-radius: 10px;
+                                    background: row_slot.is_cursor ? Theme.surface-selected : (row_touch.has-hover ? Theme.bg-card-hover : Theme.surface-raised);
+                                    border-width: row_slot.is_cursor && table_focus.has-focus ? 2px : 1px;
+                                    border-color: row_slot.is_cursor ? Theme.accent-cyan : Theme.border-subtle;
 
-                                row_touch := TouchArea {
-                                    mouse-cursor: MouseCursor.pointer;
-                                    clicked => {
-                                        root.cursor = row.order_idx;
+                                    accessible-role: AccessibleRole.list-item;
+                                    accessible-label: "Step " + (row.order_idx + 1) + ": facet " + row.code
+                                        + (row.facet != "" && row.code != row.facet ? " (was " + row.facet + ")" : "")
+                                        + ", angle " + row.angle
+                                        + (row.index_val != "" ? ", index " + row.index_val : "")
+                                        + (row.notes != "" ? ", " + row.notes : "")
+                                        + (row.second_line != "" ? ", " + row.second_line : "");
+                                    accessible-description: "Click or press Enter to copy this row.";
+                                    accessible-item-selectable: true;
+                                    accessible-item-selected: row_slot.is_cursor;
+                                    accessible-item-index: pos;
+                                    accessible-item-count: root.angles.length;
+                                    accessible-action-default => {
+                                        root.cursor = pos;
                                         root.copy_row(pos);
                                     }
-                                }
-                                Tooltip { text: @markdown("Click to copy this row."); }
 
-                                VerticalLayout {
-                                    HorizontalLayout {
-                                        height: 64px;
-                                        padding-left: 14px;
-                                        padding-right: 14px;
-                                        spacing: 14px;
+                                    row_touch := TouchArea {
+                                        mouse-cursor: MouseCursor.pointer;
+                                        clicked => {
+                                            root.cursor = pos;
+                                            root.copy_row(pos);
+                                        }
+                                    }
+                                    Tooltip { TooltipText { text: @markdown("Click to copy this row."); } }
 
-                                        Text { width: 30px; text: row.order_idx + 1; font-size: 14px; color: Theme.text-muted; horizontal-alignment: right; vertical-alignment: center; accessible-role: AccessibleRole.none; }
-                                        // The side of the stone, as a stripe (the code's letter says it too).
-                                        VerticalLayout {
-                                            alignment: center;
-                                            Rectangle {
-                                                width: 4px;
-                                                height: 34px;
-                                                border-radius: 2px;
-                                                background: row.side < 0 ? Theme.accent-purple : (row.side > 0 ? Theme.accent-cyan : Theme.text-muted);
+                                    VerticalLayout {
+                                        HorizontalLayout {
+                                            height: 64px;
+                                            padding-left: 14px;
+                                            padding-right: 14px;
+                                            spacing: 14px;
+
+                                            Text { width: 30px; text: row.order_idx + 1; font-size: 14px; color: Theme.text-muted; horizontal-alignment: right; vertical-alignment: center; accessible-role: AccessibleRole.none; }
+                                            // The side of the stone, as a stripe (the code's letter says it too).
+                                            VerticalLayout {
+                                                alignment: center;
+                                                Rectangle {
+                                                    width: 4px;
+                                                    height: 34px;
+                                                    border-radius: 2px;
+                                                    background: row.side < 0 ? Theme.accent-purple : (row.side > 0 ? Theme.accent-cyan : Theme.text-muted);
+                                                }
                                             }
-                                        }
-                                        // The standard code (`P1`, `G1`, `C1`, `T`). A row whose
-                                        // original label differs (a catalogue row with 123/ABC labels)
-                                        // also shows it, small, as "was 3".
-                                        VerticalLayout {
-                                            width: 74px;
-                                            alignment: center;
-                                            Text { text: row.code; font-size: 18px; font-weight: 800; color: Theme.text-primary; overflow: elide; accessible-role: AccessibleRole.none; }
-                                            if row.facet != "" && row.code != row.facet: Text { text: "was " + row.facet; font-size: 11px; color: Theme.text-muted; overflow: elide; accessible-role: AccessibleRole.none; }
-                                        }
-                                        Text { width: 96px; text: row.angle; font-size: 22px; font-weight: 800; color: Theme.accent-amber; vertical-alignment: center; accessible-role: AccessibleRole.none; }
-                                        // The indices as chips; those that do not fit are clipped.
-                                        Rectangle {
-                                            horizontal-stretch: 3;
-                                            min-width: 0px;
-                                            clip: true;
-                                            HorizontalLayout {
-                                                spacing: 5px;
-                                                alignment: start;
-                                                for chip in CuttingTableModel.split_indices(row.index_val): VerticalLayout {
-                                                    alignment: center;
-                                                    CtChip { text: chip; }
+                                            // The standard code (`P1`, `G1`, `C1`, `T`). A row whose
+                                            // original label differs (a catalogue row with 123/ABC
+                                            // labels) also shows it, small, as "was 3".
+                                            VerticalLayout {
+                                                width: 74px;
+                                                alignment: center;
+                                                Text { text: row.code; font-size: 18px; font-weight: 800; color: Theme.text-primary; overflow: elide; accessible-role: AccessibleRole.none; }
+                                                if row.facet != "" && row.code != row.facet: Text { text: "was " + row.facet; font-size: 11px; color: Theme.text-muted; overflow: elide; accessible-role: AccessibleRole.none; }
+                                            }
+                                            Text { width: 96px; text: row.angle; font-size: 22px; font-weight: 800; color: Theme.accent-amber; vertical-alignment: center; accessible-role: AccessibleRole.none; }
+                                            // The indices as chips. 16 or more, or no room for all of
+                                            // them: one text that ends in "..."; its tooltip and the
+                                            // step panel hold the whole list.
+                                            index_room := Rectangle {
+                                                horizontal-stretch: 3;
+                                                min-width: 0px;
+                                                clip: true;
+                                                if CuttingTableModel.shown_as_text(row.index_list, index_room.width, 13px): Rectangle {
+                                                    width: 100%;
+                                                    height: 100%;
+                                                    Tooltip { TooltipText { text: @markdown("\{row.index_val}"); } }
+                                                    Text {
+                                                        width: 100%;
+                                                        height: 100%;
+                                                        text: row.index_val;
+                                                        font-size: 12px;
+                                                        font-weight: 700;
+                                                        color: Theme.text-primary;
+                                                        overflow: elide;
+                                                        vertical-alignment: center;
+                                                        accessible-role: AccessibleRole.text;
+                                                        accessible-label: "Index List: " + row.index_val;
+                                                    }
+                                                }
+                                                if !CuttingTableModel.shown_as_text(row.index_list, index_room.width, 13px): HorizontalLayout {
+                                                    spacing: 5px;
+                                                    alignment: start;
+                                                    for chip in CuttingTableModel.split_indices(row.index_list): VerticalLayout {
+                                                        alignment: center;
+                                                        CtChip { text: chip; }
+                                                    }
+                                                }
+                                            }
+                                            // The way to the step's tier: the note, or the words where
+                                            // there is none.
+                                            note_cell := Rectangle {
+                                                horizontal-stretch: 2;
+                                                min-width: 0px;
+                                                border-radius: 6px;
+                                                border-width: note_press.held ? 2px : 0px;
+                                                border-color: Theme.accent-cyan-hover;
+                                                accessible-role: button;
+                                                accessible-label: "Open " + row.code + " in Design";
+                                                accessible-description: (row.notes != "" ? row.notes + ". " : "") + note_press.said;
+                                                accessible-enabled: root.can_open;
+                                                accessible-action-default => { if root.can_open { root.open_step(row); } }
+                                                Text {
+                                                    x: 4px;
+                                                    width: parent.width - 8px;
+                                                    height: 100%;
+                                                    text: row.notes != "" ? row.notes : "Open in Design";
+                                                    color: row.notes != "" ? Theme.text-secondary : Theme.text-muted;
+                                                    font-size: 13px;
+                                                    overflow: elide;
+                                                    vertical-alignment: center;
+                                                    accessible-role: none;
+                                                }
+                                                note_press := KitPress {
+                                                    enabled: root.can_open;
+                                                    reachable: row_slot.is_cursor;
+                                                    hint: root.open_hint;
+                                                    reason: root.open_reason;
+                                                    pressed => { root.open_step(row); }
                                                 }
                                             }
                                         }
-                                        // The note, read only; a click opens that tier in the Design place.
-                                        Rectangle {
-                                            horizontal-stretch: 2;
-                                            min-width: 0px;
+                                        // The tool line, indented to sit under the facet name.
+                                        if row.second_line != "": HorizontalLayout {
+                                            height: 26px;
+                                            padding-left: 62px;
+                                            padding-right: 14px;
                                             Text {
-                                                width: 100%;
-                                                height: 100%;
-                                                text: row.notes;
-                                                font-size: 13px;
-                                                color: Theme.text-secondary;
+                                                horizontal-stretch: 1;
+                                                text: row.second_line;
+                                                font-size: 12px;
+                                                color: Theme.accent-cyan;
                                                 overflow: elide;
                                                 vertical-alignment: center;
                                                 accessible-role: AccessibleRole.none;
                                             }
-                                            if row.notes != "": Rectangle {
-                                                accessible-role: AccessibleRole.button;
-                                                accessible-label: "Open " + row.code + " in Design";
-                                                accessible-description: row.notes;
-                                                accessible-action-default => { CuttingTableModel.open_tier(row.code); }
-                                                TouchArea {
-                                                    mouse-cursor: MouseCursor.pointer;
-                                                    clicked => { CuttingTableModel.open_tier(row.code); }
-                                                }
-                                                Tooltip { text: @markdown("Open this tier in Design."); }
-                                            }
-                                        }
-                                    }
-                                    // The tool line, indented to sit under the facet name.
-                                    if row.second_line != "": HorizontalLayout {
-                                        height: 26px;
-                                        padding-left: 62px;
-                                        padding-right: 14px;
-                                        Text {
-                                            horizontal-stretch: 1;
-                                            text: row.second_line;
-                                            font-size: 12px;
-                                            color: Theme.accent-cyan;
-                                            overflow: elide;
-                                            vertical-alignment: center;
-                                            accessible-role: AccessibleRole.none;
                                         }
                                     }
                                 }
@@ -534,7 +539,7 @@ export component CuttingTableView inherits Rectangle {
             accessible-role: AccessibleRole.groupbox;
             accessible-label: "Selected Step";
 
-            if root.cursor < 0 || root.angles.length == 0: Text {
+            if !root.has_step: Text {
                 x: 18px;
                 y: 18px;
                 width: parent.width - 36px;
@@ -543,61 +548,24 @@ export component CuttingTableView inherits Rectangle {
                 color: Theme.text-muted;
                 wrap: word-wrap;
             }
-            if root.cursor >= 0 && root.angles.length > 0: VerticalLayout {
-                padding: 18px;
-                spacing: 14px;
-                alignment: start;
+            if root.has_step: ScrollView {
+                width: parent.width;
+                height: parent.height;
+                content-width: self.width;
+                content-height: step_panel.preferred-height;
 
-                HorizontalLayout {
-                    spacing: 10px;
-                    Text { text: "Step " + (root.sel.order_idx + 1); font-size: 13px; color: Theme.text-muted; vertical-alignment: center; }
-                    Rectangle { horizontal-stretch: 1; }
-                    VerticalLayout {
-                        alignment: center;
-                        KitBadge {
-                            text: root.sel.side < 0 ? "Pavilion" : (root.sel.side > 0 ? "Crown" : "Girdle");
-                            fill: root.sel.side < 0 ? Theme.badge-purple-bg : (root.sel.side > 0 ? Theme.accent-cyan-surface : Theme.bg-elevated);
-                            ink: root.sel.side < 0 ? Theme.badge-purple-text : (root.sel.side > 0 ? Theme.accent-cyan : Theme.text-secondary);
-                        }
-                    }
-                }
-                Text { text: root.sel.code; font-size: 34px; font-weight: 800; color: Theme.text-primary; }
-                Text { text: root.sel.angle; font-size: 44px; font-weight: 800; color: Theme.accent-amber; }
-                Text { text: "INDICES"; font-size: 11px; font-weight: 700; color: Theme.text-muted; }
-                Rectangle {
-                    height: 80px;
-                    clip: true;
-                    HorizontalLayout {
-                        spacing: 6px;
-                        alignment: start;
-                        for chip in CuttingTableModel.split_indices(root.sel.index_val): VerticalLayout {
-                            alignment: start;
-                            CtChip { text: chip; font_size: 18px; }
-                        }
-                    }
-                }
-                if LibraryModel.current_detail.gear.to-float() > 0 && root.sel.index_val != "" && root.height >= 620px: HorizontalLayout {
-                    alignment: center;
-                    CtDial {
-                        indices: root.sel.index_val;
-                        teeth: LibraryModel.current_detail.gear.to-float();
-                    }
-                }
-                if root.sel.second_line != "": Text { text: root.sel.second_line; font-size: 13px; color: Theme.accent-cyan; wrap: word-wrap; }
-                if root.sel.notes != "": Text { text: root.sel.notes; font-size: 14px; color: Theme.text-secondary; wrap: word-wrap; }
-                HorizontalLayout {
-                    spacing: 8px;
-                    KitButton {
-                        text: "Open in Design";
-                        hint: "Select this tier in the Tiers tab of the Design view to change its angle, indices or note.";
-                        clicked => { CuttingTableModel.open_tier(root.sel.code); }
-                    }
-                    KitButton {
-                        text: "Copy Step";
-                        icon: KitIcons.copy;
-                        hint: "Copy this step to the clipboard.";
-                        clicked => { root.copy_row(root.cursor); }
-                    }
+                step_panel := CtStepPanel {
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width;
+                    height: self.preferred-height;
+                    step: root.sel;
+                    wheel: root.wheel;
+                    can_open: root.can_open;
+                    open_hint: root.open_hint;
+                    open_reason: root.open_reason;
+                    open => { root.open_step(root.sel); }
+                    copy => { root.copy_row(root.cursor); }
                 }
             }
         }

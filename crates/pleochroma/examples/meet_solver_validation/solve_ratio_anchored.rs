@@ -4,14 +4,14 @@
 //! masts, because most catalogued designs have no `.asc` file and so no recorded masts.
 
 use pleochroma::geometry::{
-    meet_solver::{MeetConstraint, apply_ratio_anchors, meet_tier_inputs_from_asc},
+    meet_solver::{MeetConstraint, MeetTierInput, apply_ratio_anchors, meet_tier_inputs_from_asc},
     stone_metrics::ExternalProportions,
 };
 use pleochroma_formats::asc;
 
 use crate::{
     scoring::{classify_named_resolution, score_solved_tiers, solve_plain, solve_verified},
-    types::{AscRow, ConstraintKind, DesignResult},
+    types::{AscRow, ConstraintKind, DesignResult, KindsPresent},
 };
 
 /// Report B: the production ratio-anchoring path.
@@ -22,7 +22,7 @@ use crate::{
 ///
 /// A block whose ratio is missing (a partial diagram) falls back to its tier-0 mast, as in
 /// `solve_one`, so every design stays solvable. The fallback is recorded in
-/// `DesignResult::fully_ratio_anchored`. Every anchor tier, whichever path supplied it, is
+/// `Anchoring::fully_ratio_anchored`. Every anchor tier, whichever path supplied it, is
 /// excluded from scoring: an anchor is given, not solved.
 pub fn solve_one_ratio_anchored(row: &AscRow) -> DesignResult {
     solve_one_ratio_anchored_impl(row, false)
@@ -37,6 +37,25 @@ pub fn solve_one_ratio_anchored_verified(row: &AscRow) -> DesignResult {
     solve_one_ratio_anchored_impl(row, true)
 }
 
+/// Gives every block that still has no scale reference its first tier's recorded mast; returns
+/// which tiers were anchored this way.
+fn anchor_unanchored_blocks(tiers: &mut [MeetTierInput], schedule: &asc::AscSchedule) -> Vec<bool> {
+    use pleochroma::geometry::meet_solver::{Block, classify_blocks};
+    let mut fallback_anchored: Vec<bool> = vec![false; tiers.len()];
+    let blocks = classify_blocks(tiers);
+    for block in [Block::Crown, Block::Pavilion, Block::Girdle] {
+        let members: Vec<usize> = (0..tiers.len()).filter(|&i| blocks[i] == block).collect();
+        let has_anchor = members
+            .iter()
+            .any(|&i| matches!(tiers[i].constraint, MeetConstraint::ScaleReference(_)));
+        if let (false, Some(&first)) = (has_anchor, members.first()) {
+            tiers[first].constraint = MeetConstraint::ScaleReference(schedule.tiers[first].mast);
+            fallback_anchored[first] = true;
+        }
+    }
+    fallback_anchored
+}
+
 fn solve_one_ratio_anchored_impl(row: &AscRow, verified: bool) -> DesignResult {
     let mut out = DesignResult::default();
 
@@ -46,6 +65,10 @@ fn solve_one_ratio_anchored_impl(row: &AscRow, verified: bool) -> DesignResult {
     };
     out.parse_ok = true;
     if schedule.tiers.is_empty() {
+        out.worst_err = pleochroma::observation::Observation::unavailable(
+            pleochroma::observation::ObservationReason::NoGeometry,
+            0,
+        );
         return out;
     }
 
@@ -65,9 +88,7 @@ fn solve_one_ratio_anchored_impl(row: &AscRow, verified: bool) -> DesignResult {
             _ => None,
         })
         .collect();
-    out.has_meet_named = original_kinds.contains(&ConstraintKind::MeetNamed);
-    out.has_meet_existing = original_kinds.contains(&ConstraintKind::MeetExisting);
-    out.has_scale_reference = original_kinds.contains(&ConstraintKind::ScaleReference);
+    out.kinds = KindsPresent::of(&original_kinds);
 
     apply_ratio_anchors(&mut tiers, row.cw_ratio, row.pw_ratio);
 
@@ -83,33 +104,12 @@ fn solve_one_ratio_anchored_impl(row: &AscRow, verified: bool) -> DesignResult {
     // Any block that still has no anchor at all (its ratio was `None`, or it had no
     // tiers for `apply_ratio_anchors` to pick from) falls back to its own tier-0
     // real mast, same convention as `solve_one`, so the design stays solvable.
-    let mut fallback_anchored: Vec<bool> = vec![false; tiers.len()];
-    let mut fully_ratio_anchored = true;
-    {
-        use pleochroma::geometry::meet_solver::classify_blocks;
-        let blocks = classify_blocks(&tiers);
-        for block in [
-            pleochroma::geometry::meet_solver::Block::Crown,
-            pleochroma::geometry::meet_solver::Block::Pavilion,
-            pleochroma::geometry::meet_solver::Block::Girdle,
-        ] {
-            let members: Vec<usize> = (0..tiers.len()).filter(|&i| blocks[i] == block).collect();
-            let has_anchor = members
-                .iter()
-                .any(|&i| matches!(tiers[i].constraint, MeetConstraint::ScaleReference(_)));
-            if let (false, Some(&first)) = (has_anchor, members.first()) {
-                tiers[first].constraint =
-                    MeetConstraint::ScaleReference(schedule.tiers[first].mast);
-                fallback_anchored[first] = true;
-                fully_ratio_anchored = false;
-            }
-        }
-    }
-    out.fully_ratio_anchored = fully_ratio_anchored;
+    let fallback_anchored = anchor_unanchored_blocks(&mut tiers, &schedule);
+    out.anchoring.fully_ratio_anchored = !fallback_anchored.contains(&true);
 
     let named_resolution = classify_named_resolution(&tiers, &original_named_names);
 
-    let (solved, facts) = if verified {
+    let result = if verified {
         let targets = ExternalProportions {
             vol_w3: row.volume,
             lw: row.lw_ratio,
@@ -126,16 +126,21 @@ fn solve_one_ratio_anchored_impl(row: &AscRow, verified: bool) -> DesignResult {
                 ratio_anchored[i] && blocks[i] != pleochroma::geometry::meet_solver::Block::Girdle
             })
             .collect();
-        let (solved, facts, report) =
-            solve_verified(schedule.gear_teeth_abs(), &tiers, &targets, &adjustable);
-        out.verify = Some(report);
-        (solved, facts)
+        solve_verified(schedule.gear_teeth_abs(), &tiers, &targets, &adjustable)
+            .map(|(solved, report)| (solved, Some(report)))
     } else {
-        solve_plain(schedule.gear_teeth_abs(), &tiers)
+        solve_plain(schedule.gear_teeth_abs(), &tiers).map(|solved| (solved, None))
     };
-    // The solver returns one entry per tier, in input order.
-    debug_assert_eq!(solved.len(), schedule.tiers.len());
-    debug_assert_eq!(facts.len(), solved.len());
+    let (solved, facts) = match result {
+        Ok((result, report)) => {
+            out.verify = report;
+            result
+        }
+        Err(error) => {
+            out.solve_error = Some(error);
+            (Vec::new(), Vec::new())
+        }
+    };
 
     score_solved_tiers(
         &schedule,

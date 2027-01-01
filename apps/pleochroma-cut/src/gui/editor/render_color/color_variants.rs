@@ -4,7 +4,8 @@
 //! * **Save as Variant**: the editor's per-direction colors are saved as a variant of the
 //!   design's material in the vault (`gui::optics::color_variant_store`), and the design then
 //!   uses it as one undoable edit. A refusal (a blank name, a color the material does not
-//!   accept, a vault failure) is shown as an error toast and nothing changes.
+//!   accept, a vault failure) is shown as an error toast and nothing changes. The editor stays
+//!   open and locked until the library has answered, and closes only on a stored color.
 //! * **Update**: a design holds a snapshot of the saved variant it picked. When that variant
 //!   was edited since, the Stone tab shows "Variant Changed" with an update action, which
 //!   copies the stored color into the design (one undoable edit).
@@ -12,13 +13,18 @@
 //!   the variant whose face-up color is closest to it (CIEDE2000). The material's own color
 //!   is a candidate too.
 //!
-//! The decisions are pure functions ([`nearest_entry`], [`updated_selection`], [`persist`]),
-//! so they are unit-testable without a window. [`setup`] wires them to the Slint callbacks.
+//! The name "Save as Variant..." starts with avoids the labels the material already has.
+//!
+//! The decisions are pure functions ([`nearest_entry`], [`nearest_selection`], [`update_of`],
+//! [`persist`]), so they are unit-testable without a window. [`setup`] wires them to the Slint
+//! callbacks. The library is reached over the vault desk (`gui::vault_desk`).
 
+use crate::gui::messages::MessageKind;
 use std::{
-    cell::RefCell,
+    borrow::Cow,
+    cell::{Cell, RefCell},
     rc::Rc,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, Mutex},
 };
 
 use pleochroma::{
@@ -29,7 +35,7 @@ use pleochroma::{
             AbsorptionUnit, GemMaterial,
             variants::{
                 ColorVariant, MATERIAL_DEFAULT_LABEL, VariantProvenance, built_in_variants,
-                face_up_swatch, face_up_swatch_path,
+                face_up_swatch,
             },
         },
     },
@@ -39,35 +45,42 @@ use pleochroma_cut_core::{
     material::{VariantChoice, color::swatch_path_units},
 };
 use pleochroma_editor::{
-    lch_color::{self, LchSolve, axis_rows},
+    lch_color,
     material::{
         ColorEntry, legacy_color_on_pleochroic_host, listed_variants, selection_with_entry,
     },
 };
 use pleochroma_vault::db::sqlite::Database;
-use slint::{ComponentHandle, SharedString};
-use tracing::warn;
+use slint::ComponentHandle;
 
-use super::{MaterialEdit, SharedAxes, lock_axes};
+use super::{ColorTicket, MaterialEdit, SharedAxes, lock_axes};
+
+mod save;
+
 use crate::{
-    BodyColorEditorModel, EditorModel, MainWindow,
+    BodyColorEditorModel, EditorModel, MainWindow, ViewportModel,
     bridge::render_thread::RenderContext,
     gui::{
-        editor::{body_color_combo::host_material, state::EditorState},
-        optics::color_variant_store::{
-            delete_user_color_variant, load_user_color_variant, save_user_color_variant,
-            saved_variants, suggested_label,
+        background::{self, Question},
+        editor::{
+            BUSY_EDIT_TEXT, body_color_combo::host_material, state::EditorState,
+            view::refresh_body_colors,
         },
-        rough_colour::material_zones::registered_vault,
-        show_toast,
+        optics::color_variant_store::{
+            on_saved_variants_change, save_user_color_variant, suggested_label,
+            user_color_variants,
+        },
+        show_toast, vault_desk,
     },
 };
-
-/// The sentence for a design that cannot be read right now (an edit is in progress).
-const BUSY: &str = "The design is busy right now. Try again in a moment.";
+use save::{VariantPorts, save_design_variant, update_stale_variant};
 
 /// The sentence for a missing vault (the main window registers it at start).
 const NO_VAULT: &str = "The saved colors are not available right now.";
+
+/// What "Nearest Variant" says when the design changed while the library was read.
+const NEAREST_STALE: &str =
+    "The color of this design changed meanwhile. Press Nearest Variant again.";
 
 /// The oriented face-up D65 lab color of `tensor` (in `unit`) on `host` in a stone
 /// `stone_width_mm` wide (`variants::face_up_swatch`, the color the combo chip shows).
@@ -80,50 +93,32 @@ fn face_up_lab(
     face_up_swatch(tensor, unit, stone_width_mm, host).lab
 }
 
-/// A stone width as the `f32` the face-up path functions take.
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "a stone width in millimeters is a small value; f32 is the precision the render uses"
-)]
-const fn width_f32(stone_width_mm: f64) -> f32 {
-    stone_width_mm as f32
-}
-
 /// The entry of `host` whose face-up color is closest (CIEDE2000) to `legacy_lab`, with its
 /// label and its distance.
 ///
 /// The candidates are the material's own color and `variants` (the combo's built-in and saved
 /// variants, [`listed_variants`]). Each is seen face-up in a stone `stone_width_mm` wide, in
 /// its own unit ([`face_up_lab`]), the same stone the legacy color is read for ([`legacy_lab`]).
-/// `None` only without any candidate, which never happens: the material's own color is one.
 fn nearest_entry(
     host: &GemMaterial,
     variants: &[ColorVariant],
     legacy_lab: [f64; 3],
     stone_width_mm: f64,
-) -> Option<(ColorEntry, String, f64)> {
-    let default = (
+) -> (ColorEntry, String, f64) {
+    let own = face_up_lab(host, &host.absorption, host.absorption_unit, stone_width_mm);
+    let mut best = (
         ColorEntry::MaterialDefault,
         MATERIAL_DEFAULT_LABEL.to_owned(),
-        face_up_lab(host, &host.absorption, host.absorption_unit, stone_width_mm),
+        delta_e_2000(legacy_lab, own),
     );
-    let others = variants.iter().map(|variant| {
-        (
-            ColorEntry::Variant {
-                key: variant.key.clone(),
-            },
-            variant.label.clone(),
-            face_up_lab(host, &variant.absorption, variant.unit, stone_width_mm),
-        )
-    });
-    let mut best: Option<(ColorEntry, String, f64)> = None;
-    for (entry, label, lab) in std::iter::once(default).chain(others) {
+    for variant in variants {
+        let lab = face_up_lab(host, &variant.absorption, variant.unit, stone_width_mm);
         let distance = delta_e_2000(legacy_lab, lab);
-        if best
-            .as_ref()
-            .is_none_or(|(_, _, nearest)| distance < *nearest)
-        {
-            best = Some((entry, label, distance));
+        if distance < best.2 {
+            let entry = ColorEntry::Variant {
+                key: variant.key.clone(),
+            };
+            best = (entry, variant.label.clone(), distance);
         }
     }
     best
@@ -136,14 +131,13 @@ fn nearest_entry(
 /// It is read for the same stone as the candidates of [`nearest_entry`], so the nearest
 /// variant does not depend on the stone size by accident.
 fn legacy_lab(material: &MaterialSelection, stone_width_mm: f64) -> Option<[f64; 3]> {
-    let width = width_f32(stone_width_mm);
+    let width = pleochroma::cast::f64_to_f32(stone_width_mm);
     let has_bands = material
         .body_color_bands_override
         .as_ref()
         .is_some_and(|rows| !rows.is_empty());
     if has_bands {
-        let path_mm = face_up_swatch_path(AbsorptionUnit::PerMm, width);
-        return lch_color::lch_from_material(material, path_mm).map(lch_to_lab);
+        return lch_color::lch_from_material(material, stone_width_mm).map(lch_to_lab);
     }
     let triple = material.body_color_override?;
     let tensor = AbsorptionTensor::isotropic(legacy_rgb_bands(triple));
@@ -154,21 +148,31 @@ fn legacy_lab(material: &MaterialSelection, stone_width_mm: f64) -> Option<[f64;
     )
 }
 
-/// `material` with the stored color of `stored` copied in, when `material` holds a snapshot of
-/// that variant. `None` for another key or no variant, or when the snapshot is already current
-/// (no undo step is added).
-fn updated_selection(
-    material: &MaterialSelection,
-    stored: &ColorVariant,
-) -> Option<MaterialSelection> {
-    let held = material.color_variant_override.as_ref()?;
-    if held.key != stored.key {
-        return None;
+/// What "Update" finds in the design for the saved variant `stored`.
+#[derive(Debug, Clone, PartialEq)]
+enum Update {
+    /// The design takes this selection, which holds the stored color.
+    Copy(Box<MaterialSelection>),
+    /// The design's copy already is the stored color (no undo step is added).
+    Current,
+    /// The design holds no variant, or one with another key.
+    OtherColor,
+}
+
+/// What "Update" does to `material` with the stored color of `stored`.
+fn update_of(material: &MaterialSelection, stored: &ColorVariant) -> Update {
+    let held = material.color_variant_override.as_ref();
+    if held.is_none_or(|held| held.key != stored.key) {
+        return Update::OtherColor;
     }
     let next = material
         .clone()
         .with_color_variant(Some(VariantChoice::from_variant(stored)));
-    (next != *material).then_some(next)
+    if next == *material {
+        Update::Current
+    } else {
+        Update::Copy(Box::new(next))
+    }
 }
 
 /// Saves the editor's colors `choice` as a variant of `host` called `name` in `vault`. Returns
@@ -179,7 +183,7 @@ fn updated_selection(
 /// The sentence to show the cutter: a blank name, a color the material does not accept, or a
 /// vault failure.
 fn persist(
-    vault: &Mutex<Database>,
+    vault: &Database,
     host: &GemMaterial,
     name: &str,
     choice: &VariantChoice,
@@ -194,10 +198,7 @@ fn persist(
         reference_path_mm: choice.reference_path_mm,
         provenance: VariantProvenance::User,
     };
-    let key = {
-        let guard = vault.lock().unwrap_or_else(PoisonError::into_inner);
-        save_user_color_variant(&guard, &variant).map_err(|error| error.to_string())?
-    };
+    let key = save_user_color_variant(vault, &variant).map_err(|error| error.to_string())?;
     Ok(VariantChoice {
         key,
         label,
@@ -211,127 +212,207 @@ fn design_snapshot(
     state: &Rc<RefCell<EditorState>>,
     render_ctx: &Arc<Mutex<RenderContext>>,
 ) -> Result<(MaterialSelection, GemMaterial, f64), String> {
-    let st = state.try_borrow().map_err(|_| BUSY.to_owned())?;
+    let st = state.try_borrow().map_err(|_| BUSY_EDIT_TEXT.to_owned())?;
     let ctx = RenderContext::lock(render_ctx);
-    let host = host_material(&st.design, &ctx.custom_materials);
+    let host = host_material(&st.design, &ctx.custom_materials).map(Cow::into_owned);
     drop(ctx);
     let host = host.ok_or_else(|| "This design's material could not be resolved.".to_owned())?;
     let width = lch_color::stone_width_mm(st.design.girdle_diameter_mm);
     Ok((st.design.material.clone(), host, width))
 }
 
-/// The labels the host's variants already carry: the built-in ones and the saved ones.
-fn taken_labels(host_name: &str) -> Vec<String> {
+/// The labels the host's variants already carry: the built-in ones and those of `saved`.
+fn taken_labels(host_name: &str, saved: &[ColorVariant]) -> Vec<String> {
     built_in_variants(host_name)
         .into_iter()
-        .chain(saved_variants(host_name))
+        .chain(saved.iter().cloned())
         .map(|variant| variant.label)
         .collect()
 }
 
-/// Saves `choice` as a variant of `host` called `name`, then hands the saved choice to `apply`
-/// (the design edit). When `apply` refuses, the saved color is removed again, so a retry does
-/// not leave a second variant with the same name.
-fn save_then_apply(
-    vault: &Mutex<Database>,
-    host: &GemMaterial,
-    name: &str,
-    choice: &VariantChoice,
-    apply: impl FnOnce(VariantChoice) -> Result<(), String>,
-) -> Result<(), String> {
-    let chosen = persist(vault, host, name, choice)?;
-    let key = chosen.key.clone();
-    apply(chosen).inspect_err(|_| {
-        let guard = vault.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Err(error) = delete_user_color_variant(&guard, &key) {
-            warn!("The refused color '{key}' could not be removed again: {error:#}");
+/// Opens the name row on a name that no variant of `host_name` carries. Without the saved list
+/// only the built-in labels are avoided; the library refuses a taken name when it is saved.
+fn land_suggestion(
+    ui: &MainWindow,
+    families: &[&'static str],
+    host_name: &str,
+    saved: Result<Vec<ColorVariant>, String>,
+) {
+    let taken = taken_labels(host_name, &saved.unwrap_or_default());
+    let model = ui.global::<BodyColorEditorModel>();
+    // The field selects its text when it appears, so the name is set first.
+    model.set_variant_name(suggested_label(families, &taken).into());
+    model.set_naming(true);
+}
+
+/// "Save as Variant...": reads the saved variants of the design's material, then opens the name
+/// row. The suggestion starts from the coarse color of the first direction.
+fn suggest_name(ui: &MainWindow, ports: &VariantPorts) {
+    let families: Vec<&'static str> = lock_axes(&ports.axes)
+        .lch
+        .iter()
+        .filter_map(|row| lch_color::color_family(*row))
+        .collect();
+    let host_name = match design_snapshot(&ports.state, &ports.render_ctx) {
+        Ok((_, host, _)) => host.name,
+        Err(message) => {
+            show_toast(ui, &message, MessageKind::Error);
+            return;
         }
-    })
-}
-
-/// "Save as Variant": the editor's finished rows are saved for the design's material, then used
-/// on the design as one undoable edit. If the design refuses the edit, nothing is saved
-/// ([`save_then_apply`]).
-fn save_design_variant(
-    state: &Rc<RefCell<EditorState>>,
-    render_ctx: &Arc<Mutex<RenderContext>>,
-    edit: &MaterialEdit,
-    axes: &SharedAxes,
-    name: &str,
-) -> Result<(), String> {
-    let (host_known, rank, width, solves) = {
-        let editor = lock_axes(axes);
-        (
-            editor.host_known,
-            editor.rank,
-            editor.stone_width_mm,
-            editor.solves.clone(),
-        )
     };
-    if !host_known {
-        return Err(
-            "Choose this design's material first: a variant belongs to a material.".to_owned(),
-        );
-    }
-    let solves: Vec<LchSolve> = solves.into_iter().flatten().collect();
-    if solves.is_empty() || solves.len() != axis_rows(rank).len() {
-        return Err("Wait for the color to finish matching, then save it.".to_owned());
-    }
-    let choice = lch_color::custom_choice(rank, &solves, width)
-        .ok_or_else(|| "The colors of the directions could not be combined.".to_owned())?;
-    let (_, host, _) = design_snapshot(state, render_ctx)?;
-    let vault = registered_vault().ok_or_else(|| NO_VAULT.to_owned())?;
-    save_then_apply(&vault, &host, name, &choice, |chosen| {
-        edit(&|material| lch_color::recoloured_with_choice(material, chosen.clone()))
+    let wanted = host_name.clone();
+    vault_desk::read(
+        ui,
+        ports.naming.ask(),
+        move |vault| {
+            vault.read(|db| user_color_variants(db, &wanted).map_err(|error| format!("{error:#}")))
+        },
+        move |ui: &MainWindow, answer| {
+            let saved = background::settled(answer, "The saved colors could not be read");
+            land_suggestion(ui, &families, &host_name, saved);
+        },
+    );
+}
+
+/// What the read of "Nearest Variant" found.
+struct Nearest {
+    /// The closest candidate.
+    entry: ColorEntry,
+    /// Its label.
+    label: String,
+    /// The variants it was chosen from.
+    variants: Vec<ColorVariant>,
+}
+
+/// The candidate of `host` closest to `lab` in a stone `width_mm` wide, from the saved variants
+/// of `db`. Runs on the desk's reader.
+///
+/// # Errors
+///
+/// The saved colors could not be read.
+fn read_nearest(
+    db: &Database,
+    host: &GemMaterial,
+    lab: [f64; 3],
+    width_mm: f64,
+) -> Result<Nearest, String> {
+    let saved = user_color_variants(db, &host.name)
+        .map_err(|error| format!("The saved colors could not be read: {error:#}"))?;
+    let variants = listed_variants(host, &saved);
+    let (entry, label, _) = nearest_entry(host, &variants, lab, width_mm);
+    Ok(Nearest {
+        entry,
+        label,
+        variants,
     })
 }
 
-/// "Update": copies the stored color of the saved variant the design holds a snapshot of into
-/// the design. Returns the variant's label.
-fn update_stale_variant(
-    state: &Rc<RefCell<EditorState>>,
-    edit: &MaterialEdit,
-) -> Result<String, String> {
-    let key = state
-        .try_borrow()
-        .map_err(|_| BUSY.to_owned())?
-        .design
-        .material
-        .color_variant_override
-        .as_ref()
-        .map(|choice| choice.key.clone())
-        .ok_or_else(|| "This design does not use a saved color.".to_owned())?;
-    let vault = registered_vault().ok_or_else(|| NO_VAULT.to_owned())?;
-    let stored = {
-        let guard = vault.lock().unwrap_or_else(PoisonError::into_inner);
-        load_user_color_variant(&guard, &key).map_err(|error| error.to_string())?
+/// The selection `found` gives the design's `current` one, which must still be the one the
+/// question was asked for.
+fn nearest_selection(
+    current: &MaterialSelection,
+    asked_for: &MaterialSelection,
+    found: &Nearest,
+) -> Result<MaterialSelection, &'static str> {
+    if current != asked_for {
+        return Err(NEAREST_STALE);
     }
-    .ok_or_else(|| "The saved color no longer exists. The design keeps its own copy.".to_owned())?;
-    edit(&|material| updated_selection(material, &stored))?;
-    Ok(stored.label)
+    Ok(selection_with_entry(
+        current.clone(),
+        &found.entry,
+        current,
+        &found.variants,
+    ))
 }
 
-/// "Nearest Variant": the legacy color of the design replaced by the nearest variant of its
-/// material. Returns the label of the one used.
-fn convert_to_nearest(
-    state: &Rc<RefCell<EditorState>>,
-    render_ctx: &Arc<Mutex<RenderContext>>,
-    edit: &MaterialEdit,
+/// Uses `found` on the design as one undoable edit, when the design is still the stone `bound`
+/// and holds the selection `asked_for`. Returns the label of the variant.
+fn apply_nearest(
+    ports: &VariantPorts,
+    asked_for: &MaterialSelection,
+    bound: &ColorTicket,
+    found: Result<Nearest, String>,
 ) -> Result<String, String> {
-    let (material, host, width) = design_snapshot(state, render_ctx)?;
+    let found = found?;
+    let now = ColorTicket::now(&ports.state, &ports.render_ctx)?;
+    if bound.refusal(&now).is_some() {
+        return Err(NEAREST_STALE.to_owned());
+    }
+    let refused = Cell::new(None);
+    (ports.edit)(&|current| match nearest_selection(current, asked_for, &found) {
+        Ok(next) => Some(next),
+        Err(sentence) => {
+            refused.set(Some(sentence));
+            None
+        }
+    })?;
+    match refused.get() {
+        Some(sentence) => Err(sentence.to_owned()),
+        None => Ok(found.label),
+    }
+}
+
+/// Applies the answer of "Nearest Variant" and says what it came to.
+fn land_nearest(
+    ui: &MainWindow,
+    ports: &VariantPorts,
+    asked_for: &MaterialSelection,
+    bound: &ColorTicket,
+    found: Result<Nearest, String>,
+) {
+    match apply_nearest(ports, asked_for, bound, found) {
+        Ok(label) => show_toast(
+            ui,
+            &format!("This design now uses the color variant '{label}'."),
+            MessageKind::Success,
+        ),
+        Err(message) => show_toast(ui, &message, MessageKind::Error),
+    }
+}
+
+/// "Nearest Variant": checks what needs no library, then reads the saved variants over the vault
+/// desk; [`land_nearest`] replaces the legacy color of the design.
+///
+/// # Errors
+///
+/// The sentence for a refusal that needs no library.
+fn request_nearest(ui: &MainWindow, ports: &Rc<VariantPorts>) -> Result<(), String> {
+    let (material, host, width) = design_snapshot(&ports.state, &ports.render_ctx)?;
     if !legacy_color_on_pleochroic_host(&material, &host) {
         return Err("This design has no single legacy color to replace.".to_owned());
     }
     let lab = legacy_lab(&material, width)
         .ok_or_else(|| "The legacy color of this design could not be read.".to_owned())?;
-    let variants = listed_variants(&host, &saved_variants(&host.name));
-    let (entry, label, _) = nearest_entry(&host, &variants, lab, width)
-        .ok_or_else(|| "This material has no variant to choose from.".to_owned())?;
-    edit(&|current| {
-        let next = selection_with_entry(current.clone(), &entry, current, &variants);
-        (next != *current).then_some(next)
-    })?;
-    Ok(label)
+    let bound = ColorTicket::now(&ports.state, &ports.render_ctx)?;
+    let done_ports = Rc::clone(ports);
+    vault_desk::read(
+        ui,
+        ports.nearest.ask(),
+        move |vault| vault.read(|db| read_nearest(db, &host, lab, width)),
+        move |ui: &MainWindow, answer| {
+            let found = background::settled(answer, "The nearest variant could not be found");
+            land_nearest(ui, &done_ports, &material, &bound, found);
+        },
+    );
+    Ok(())
+}
+
+/// Refreshes what shows a saved list: the Stone tab, the toolbar and the Material Reference.
+/// While the design is being edited the next panel refresh shows the list.
+fn show_landed_list(
+    ui: &MainWindow,
+    state: &Rc<RefCell<EditorState>>,
+    render_ctx: &Arc<Mutex<RenderContext>>,
+) {
+    let Ok(st) = state.try_borrow() else {
+        return;
+    };
+    if st.has_design {
+        refresh_body_colors(ui, render_ctx, &st);
+    }
+    drop(st);
+    ui.global::<ViewportModel>().invoke_render_color_refresh();
+    crate::gui::material_reference::materials_changed();
 }
 
 /// Registers "Save as Variant...", the suggested name, "Update" and "Nearest Variant".
@@ -341,84 +422,70 @@ pub(super) fn setup(
     render_ctx: &Arc<Mutex<RenderContext>>,
     edit: &MaterialEdit,
     axes: &SharedAxes,
+    opening: Question,
+    naming: Question,
 ) {
     let editor = ui.global::<BodyColorEditorModel>();
 
-    // The suggested name starts from the coarse color of the first direction and is unique
-    // among the material's labels.
-    let (state_name, ctx_name, axes_name) =
-        (Rc::clone(state), Arc::clone(render_ctx), Arc::clone(axes));
-    editor.on_suggest_variant_name(move || {
-        let families: Vec<&'static str> = lock_axes(&axes_name)
-            .lch
-            .iter()
-            .map(|row| lch_color::color_family(*row))
-            .collect();
-        let taken = design_snapshot(&state_name, &ctx_name)
-            .map_or_default(|(_, host, _)| taken_labels(&host.name));
-        SharedString::from(suggested_label(&families, &taken))
-    });
+    // A list that lands after the first look shows without another edit.
+    let (list_state, list_ctx) = (Rc::clone(state), Arc::clone(render_ctx));
+    on_saved_variants_change(move |ui, _| show_landed_list(ui, &list_state, &list_ctx));
 
-    let (state_save, ctx_save, edit_save, axes_save, weak) = (
-        Rc::clone(state),
-        Arc::clone(render_ctx),
-        Rc::clone(edit),
-        Arc::clone(axes),
-        ui.as_weak(),
-    );
-    editor.on_save_variant_requested(move |name| {
-        let Some(ui) = weak.upgrade() else {
-            return false;
-        };
-        match save_design_variant(
-            &state_save,
-            &ctx_save,
-            &edit_save,
-            &axes_save,
-            name.as_str(),
-        ) {
-            Ok(()) => true,
-            Err(message) => {
-                show_toast(&ui, &message, "error");
-                false
-            }
+    // The library is reached over the vault desk, never in these callbacks: a callback checks
+    // what needs no library and returns. The read or write runs on the desk's threads, and
+    // its landing changes the design and says what came of it.
+    let ports = Rc::new(VariantPorts {
+        state: Rc::clone(state),
+        render_ctx: Arc::clone(render_ctx),
+        edit: Rc::clone(edit),
+        axes: Arc::clone(axes),
+        update: Question::default(),
+        opening,
+        naming,
+        nearest: Question::default(),
+    });
+    let (ports_name, weak) = (Rc::clone(&ports), ui.as_weak());
+    editor.on_suggest_variant_name(move || {
+        if let Some(ui) = weak.upgrade() {
+            suggest_name(&ui, &ports_name);
         }
     });
 
-    let (state_update, edit_update, weak) = (Rc::clone(state), Rc::clone(edit), ui.as_weak());
+    let (ports_save, weak) = (Rc::clone(&ports), ui.as_weak());
+    editor.on_save_variant_requested(move |name| {
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
+        if let Err(message) = save_design_variant(&ui, &ports_save, name.as_str()) {
+            show_toast(&ui, &message, MessageKind::Error);
+        }
+    });
+
+    let (ports_update, weak) = (Rc::clone(&ports), ui.as_weak());
     ui.global::<EditorModel>()
         .on_update_body_color_variant(move || {
             let Some(ui) = weak.upgrade() else {
                 return;
             };
-            match update_stale_variant(&state_update, &edit_update) {
-                Ok(label) => show_toast(
-                    &ui,
-                    &format!("Updated this design to the saved color '{label}'."),
-                    "success",
-                ),
-                Err(message) => show_toast(&ui, &message, "error"),
+            if !crate::gui::editor::drain_pending_edits(&ui) {
+                return;
+            }
+            if let Err(message) = update_stale_variant(&ui, &ports_update) {
+                show_toast(&ui, &message, MessageKind::Error);
             }
         });
 
-    let (state_near, ctx_near, edit_near, weak) = (
-        Rc::clone(state),
-        Arc::clone(render_ctx),
-        Rc::clone(edit),
-        ui.as_weak(),
-    );
+    let (ports_near, weak) = (Rc::clone(&ports), ui.as_weak());
     ui.global::<EditorModel>()
         .on_convert_to_nearest_variant(move || {
             let Some(ui) = weak.upgrade() else {
                 return;
             };
-            match convert_to_nearest(&state_near, &ctx_near, &edit_near) {
-                Ok(label) => show_toast(
-                    &ui,
-                    &format!("This design now uses the color variant '{label}'."),
-                    "success",
-                ),
-                Err(message) => show_toast(&ui, &message, "error"),
+            if !crate::gui::editor::drain_pending_edits(&ui) {
+                return;
+            }
+            if let Err(message) = request_nearest(&ui, &ports_near) {
+                show_toast(&ui, &message, MessageKind::Error);
             }
         });
 }
@@ -426,15 +493,31 @@ pub(super) fn setup(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gui::optics::color_variant_store::user_color_variants;
+    use crate::gui::optics::color_variant_store::{BLANK_NAME, load_user_color_variant};
     use pleochroma::optics::absorption::AbsorptionBand;
     use pleochroma_cut_core::material::{CUSTOM_VARIANT_KEY, CUSTOM_VARIANT_LABEL};
+
+    mod reads;
 
     fn sapphire() -> MaterialSelection {
         MaterialSelection {
             name: Some("Sapphire".to_owned()),
             ..MaterialSelection::none()
         }
+    }
+
+    #[test]
+    fn a_landed_list_waits_while_the_design_is_being_edited() {
+        pleochroma_cut_ui_units::on_ui_thread(|| {
+            let ui = MainWindow::new().expect("the window is built");
+            let state = Rc::new(RefCell::new(EditorState::fresh()));
+            let ctx = Arc::new(Mutex::new(RenderContext::default()));
+            let held = state.borrow_mut();
+            show_landed_list(&ui, &state, &ctx);
+            drop(held);
+            show_landed_list(&ui, &state, &ctx);
+            crate::gui::window_local::release_all();
+        });
     }
 
     /// A pleochroic uniaxial tensor with one energy band per ray of the given peaks.
@@ -467,8 +550,8 @@ mod tests {
         }
     }
 
-    fn memory_vault() -> Mutex<Database> {
-        Mutex::new(Database::new(Some(":memory:")).expect("in-memory vault"))
+    fn memory_vault() -> Database {
+        Database::new(Some(":memory:")).expect("in-memory vault")
     }
 
     #[test]
@@ -479,8 +562,7 @@ mod tests {
         let variants = [dark.clone(), pale.clone()];
         // A legacy color that is exactly the pale variant's face-up color picks it.
         let lab = face_up_lab(&host, &pale.absorption, pale.unit, 7.0);
-        let (entry, label, distance) =
-            nearest_entry(&host, &variants, lab, 7.0).expect("a candidate");
+        let (entry, label, distance) = nearest_entry(&host, &variants, lab, 7.0);
         assert_eq!(
             entry,
             ColorEntry::Variant {
@@ -491,7 +573,7 @@ mod tests {
         assert!(distance < 1e-9, "{distance}");
         // Exactly the dark one's color picks the dark one.
         let lab = face_up_lab(&host, &dark.absorption, dark.unit, 7.0);
-        let (entry, _, _) = nearest_entry(&host, &variants, lab, 7.0).expect("a candidate");
+        let (entry, _, _) = nearest_entry(&host, &variants, lab, 7.0);
         assert_eq!(
             entry,
             ColorEntry::Variant {
@@ -505,11 +587,11 @@ mod tests {
         let host = GemMaterial::sapphire();
         let variants = [saved("user.dark", "Dark", 3.0, 3.0)];
         let lab = face_up_lab(&host, &host.absorption, host.absorption_unit, 7.0);
-        let (entry, label, _) = nearest_entry(&host, &variants, lab, 7.0).expect("a candidate");
+        let (entry, label, _) = nearest_entry(&host, &variants, lab, 7.0);
         assert_eq!(entry, ColorEntry::MaterialDefault);
         assert_eq!(label, "Material Default");
         // With no variants at all the material's own color is the only choice.
-        let (only, _, _) = nearest_entry(&host, &[], [50.0, 0.0, 0.0], 7.0).expect("a candidate");
+        let (only, _, _) = nearest_entry(&host, &[], [50.0, 0.0, 0.0], 7.0);
         assert_eq!(only, ColorEntry::MaterialDefault);
     }
 
@@ -557,8 +639,7 @@ mod tests {
         let legacy = sapphire().with_body_color(Some([0.2, 0.4, 2.8]));
         assert!(legacy_color_on_pleochroic_host(&legacy, &host));
         let lab = face_up_lab(&host, &variant.absorption, variant.unit, 7.0);
-        let (entry, _, _) =
-            nearest_entry(&host, std::slice::from_ref(&variant), lab, 7.0).expect("a candidate");
+        let (entry, _, _) = nearest_entry(&host, std::slice::from_ref(&variant), lab, 7.0);
         let next = selection_with_entry(legacy.clone(), &entry, &legacy, &[variant]);
         assert_eq!(next.body_color_override, None);
         assert_eq!(
@@ -573,23 +654,31 @@ mod tests {
         ));
     }
 
+    /// The selection "Update" would give `material`.
+    fn copied(material: &MaterialSelection, stored: &ColorVariant) -> MaterialSelection {
+        match update_of(material, stored) {
+            Update::Copy(next) => *next,
+            other => panic!("expected a copy, got {other:?}"),
+        }
+    }
+
     #[test]
-    fn update_copies_the_stored_color_only_into_a_snapshot_of_that_variant() {
+    fn an_update_tells_a_copy_from_nothing_to_do() {
         let before = saved("user.1", "Mine", 0.6, 0.3);
         let design = sapphire().with_color_variant(Some(VariantChoice::from_variant(&before)));
         // Current: nothing to update.
-        assert_eq!(updated_selection(&design, &before), None);
+        assert_eq!(update_of(&design, &before), Update::Current);
         let edited = saved("user.1", "Mine", 1.5, 0.3);
-        let next = updated_selection(&design, &edited).expect("an update");
+        let next = copied(&design, &edited);
         assert_eq!(
             next.color_variant_override.as_ref().map(|c| &c.absorption),
             Some(&edited.absorption)
         );
         assert_eq!(next.name, design.name, "nothing but the color changes");
         // A rename alone (same tensor) refreshes the label the design shows.
-        let mut renamed = before;
+        let mut renamed = before.clone();
         renamed.label = "Deeper".to_owned();
-        let next = updated_selection(&design, &renamed).expect("a rename is an update");
+        let next = copied(&design, &renamed);
         assert_eq!(
             next.color_variant_override
                 .as_ref()
@@ -598,8 +687,8 @@ mod tests {
         );
         // Another variant's key, or no variant, is never touched.
         let other = saved("user.2", "Other", 1.5, 0.3);
-        assert_eq!(updated_selection(&design, &other), None);
-        assert_eq!(updated_selection(&sapphire(), &edited), None);
+        assert_eq!(update_of(&design, &other), Update::OtherColor);
+        assert_eq!(update_of(&sapphire(), &before), Update::OtherColor);
     }
 
     #[test]
@@ -617,7 +706,7 @@ mod tests {
             "the saved variant keeps the stone width the colors were solved for"
         );
         // It is stored under that key, for the host's material, and the design can use it.
-        let stored = load_user_color_variant(&vault.lock().unwrap(), &chosen.key)
+        let stored = load_user_color_variant(&vault, &chosen.key)
             .expect("read")
             .expect("stored");
         assert_eq!(stored.material, "Sapphire");
@@ -633,7 +722,7 @@ mod tests {
 
     /// Whether `stored` differs from the design's snapshot (the combo's stale rule).
     fn variant_is_stale_for_test(design: &MaterialSelection, stored: &ColorVariant) -> bool {
-        updated_selection(design, stored).is_some()
+        matches!(update_of(design, stored), Update::Copy(_))
     }
 
     #[test]
@@ -642,7 +731,7 @@ mod tests {
         let host = GemMaterial::sapphire();
         let blank = persist(&vault, &host, "   ", &custom_choice(tensor(0.6, 0.3)))
             .expect_err("a blank name");
-        assert_eq!(blank, "Give the color a name before saving it");
+        assert_eq!(blank, BLANK_NAME);
         // A single color for a pleochroic host does not fit it.
         let flat = custom_choice(AbsorptionTensor::isotropic(vec![AbsorptionBand::energy(
             540.0, 3000.0, 0.6,
@@ -651,49 +740,12 @@ mod tests {
         assert!(refused.contains("does not fit Sapphire"), "{refused}");
     }
 
-    /// The design edit comes with the save. When the design refuses the edit, nothing stays
-    /// saved, so a retry does not leave a second variant with the same name.
-    #[test]
-    fn a_refused_design_edit_saves_nothing() {
-        let vault = memory_vault();
-        let host = GemMaterial::sapphire();
-        let choice = custom_choice(tensor(0.6, 0.3));
-        let stored = |vault: &Mutex<Database>| {
-            user_color_variants(&vault.lock().unwrap(), "Sapphire")
-                .expect("read")
-                .len()
-        };
-        let refused = save_then_apply(&vault, &host, "Rosewater", &choice, |_| {
-            Err("The design is busy right now.".to_owned())
-        })
-        .expect_err("the edit was refused");
-        assert_eq!(refused, "The design is busy right now.");
-        assert_eq!(stored(&vault), 0, "the refused color was taken back");
-        // A retry once the edit works saves exactly one.
-        let mut applied = None;
-        save_then_apply(&vault, &host, "Rosewater", &choice, |chosen| {
-            applied = Some(chosen);
-            Ok(())
-        })
-        .expect("saved and applied");
-        assert_eq!(stored(&vault), 1);
-        assert_eq!(applied.expect("applied").label, "Rosewater");
-        // A refusal of the store itself (a blank name) never reaches the design.
-        let mut reached = false;
-        let blank = save_then_apply(&vault, &host, " ", &choice, |_| {
-            reached = true;
-            Ok(())
-        });
-        assert!(blank.is_err() && !reached);
-    }
-
     #[test]
     fn the_suggested_name_avoids_the_labels_the_material_already_has() {
-        let taken = taken_labels("Sapphire");
+        let mine = saved("user.1", "Harness Mine", 0.6, 0.3);
+        let taken = taken_labels("Sapphire", &[mine]);
+        assert!(taken.iter().any(|label| label == "Harness Mine"));
         assert!(taken.iter().any(|label| label == "Material Default"));
-        let suggestion = suggested_label(&["Blue"], &["Blue".to_owned()]);
-        assert_eq!(suggestion, "Blue 2");
-        // Without a vault there are no saved labels, only the built-in ones.
-        assert_eq!(taken_labels("No Such Material"), [] as [String; 0]);
+        assert_eq!(taken_labels("No Such Material", &[]), [] as [String; 0]);
     }
 }

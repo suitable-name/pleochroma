@@ -6,7 +6,8 @@
 //! design that is open, and the shot is cropped to the dialog's card.
 
 use crate::{
-    kit::{Rect, Sc, card_rect, find_inherits, rect_of},
+    frame::{Pane, ScreenRect, card_rect, find_inherits},
+    kit::{NEUTRAL_RENDER_CACHE, Sc},
     nav::{CROWN_TIER, FVS, STUDIO},
     support::{ElementHandle, app::pump},
 };
@@ -14,24 +15,22 @@ use pleochroma_cut::{
     CommandPaletteModel, EditorModel, PreferencesModel, RemoteAvailabilityItem, RemoteWorkerModel,
     SweepModel, TemplateGalleryModel, ViewportModel, WorkerItem,
 };
+use pleochroma_cut_test_support::screen_rect::Rect;
 use slint::{ComponentHandle, Model};
 use uiprobe::screenshot::Shot;
 
-/// The path cache folder the Preferences shot shows: the app's Linux default, without a user name.
-const NEUTRAL_RENDER_CACHE: &str = "~/.config/pleochroma-cut/render_cache";
-
 /// The built-in pattern note of the Color Pattern section (Ametrine), which marks the section.
-const ZONE_CHECKBOX: &str = "Built-in pattern. Save the material under a new name to change it.";
+const ZONE_NOTE: &str = "Built-in pattern. Save the material under a new name to change it.";
 /// The heading of the material dialog's Color Pattern section.
 const ZONES_HEADING: &str = "Color Pattern";
-/// The heading that ends the zone list.
+/// The heading that ends the Color Pattern section.
 const BODY_COLOR_HEADING: &str = "Gem Body Color & Transmission:";
 /// Room above the zone heading in the cropped picture, in logical pixels.
 const ZONES_MARGIN: f32 = 12.0;
 /// Height from the top of the Color Pattern section to the built-in note, in logical pixels.
-const ZONES_ABOVE_CHECKBOX: f32 = 48.0;
-/// Accessible label of the first body color swatch, the end of the zone list when the heading
-/// has no label.
+const ZONES_ABOVE_NOTE: f32 = 48.0;
+/// Accessible label of the first body color swatch, the end of the Color Pattern section when the
+/// heading has no label.
 const FIRST_SWATCH: &str = "Clear";
 /// Room between the body color heading and the first swatch, in logical pixels.
 const SWATCH_HEADING_ROOM: f32 = 30.0;
@@ -54,7 +53,7 @@ pub fn wait_component(sc: &Sc<'_, '_>, name: &str) -> Result<(), String> {
 
 /// Captures the window and keeps the card of the dialog `name`.
 pub fn card_shot(sc: &Sc<'_, '_>, name: &str) -> Result<Shot, String> {
-    let shot = sc.snap_main()?;
+    let shot = sc.snap_aside()?;
     Ok(card_rect(&sc.view(), name)?.crop(&shot))
 }
 
@@ -65,19 +64,18 @@ pub fn scroll_to_label(
     component: &str,
     label: &str,
 ) -> Result<ElementHandle, String> {
+    if let Some(found) = sc.view().try_find(label) {
+        return Ok(found);
+    }
+    let ui = sc.ui();
+    let pane = Pane::largest_in(&ui, "MainWindow", component)?;
+    // Less than the height of the area, so nothing is passed over between two looks.
+    let step = (pane.rect().h * 0.8).clamp(40.0, WHEEL_STEP);
     for _ in 0..40 {
+        pane.wheel(step);
         if let Some(found) = sc.view().try_find(label) {
             return Ok(found);
         }
-        let view = sc.view();
-        let root = find_inherits(&view, component)
-            .ok_or_else(|| format!("the dialog {component} is not on screen"))?;
-        let area = root
-            .query_descendants()
-            .match_inherits("ScrollView")
-            .find_first();
-        area.as_ref().unwrap_or(&root).scroll(0.0, -WHEEL_STEP);
-        pump(150);
     }
     Err(format!("{label:?} did not come into view in {component}"))
 }
@@ -85,33 +83,20 @@ pub fn scroll_to_label(
 /// Opens the Gem Material Editor over the Design place with `material` chosen.
 pub fn open_material_editor(sc: &Sc<'_, '_>, material: &str) -> Result<(), String> {
     sc.select_design(STUDIO)?;
-    sc.show_design();
+    sc.show_design()?;
     let name = sc.choose_material(material)?;
     let ui = sc.ui();
     let viewport = ui.global::<ViewportModel>();
-    // The dialog fills its fields (and the zone list) when the selected material changes: make
-    // sure the selection is the chosen one.
-    let options: Vec<String> = viewport
-        .get_material_options()
-        .iter()
-        .map(String::from)
-        .collect();
-    let index = options
-        .iter()
-        .position(|option| *option == name)
-        .and_then(|index| i32::try_from(index).ok());
-    if let Some(index) = index.filter(|index| viewport.get_selected_material_index() != *index) {
-        viewport.set_selected_material_index(index);
-    }
+    // The dialog fills its fields (and the color strip) from the material on the view.
     pump(600);
-    viewport.set_material_editor_open(true);
+    viewport.invoke_open_material_editor();
     wait_component(sc, "MaterialEditorDialog")?;
     // A library row's planes load in the background and, when they land, put the row's own
     // material back on the viewport, which can be after the pick above. Keep re-picking until
-    // the choice holds for a while; the selection change refills the dialog's zone list. The
+    // the choice holds for a while; the selection change refills the dialog's color strip. The
     // editor's design keeps the material it was given, so only a library row is picked again.
     let mut held = 0;
-    let _ = Sc::wait(10, || {
+    let kept = Sc::wait(10, || {
         pump(100);
         if viewport.get_traced_material_name().as_str() == name {
             held += 1;
@@ -119,15 +104,12 @@ pub fn open_material_editor(sc: &Sc<'_, '_>, material: &str) -> Result<(), Strin
             held = 0;
             if viewport.get_view_owner() != 1 {
                 viewport.invoke_library_material_chosen(name.as_str().into());
-                if let Some(index) = index {
-                    viewport.set_selected_material_index(index);
-                }
             }
         }
         held >= 15
     });
     pump(300);
-    if viewport.get_traced_material_name().as_str() == name {
+    if kept && viewport.get_traced_material_name().as_str() == name {
         Ok(())
     } else {
         Err(format!("the viewport did not keep the material {name:?}"))
@@ -146,14 +128,17 @@ pub fn new_design_dialog(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
     wait_component(sc, "NewDesignDialog")?;
     // The worker draws the cards' solid thumbnails after the dialog opens.
     let gallery = ui.global::<TemplateGalleryModel>();
-    let drawn = Sc::wait(60, || {
-        [gallery.get_shapes(), gallery.get_variants()]
+    sc.until_done("the pictures of the New Design cards", || {
+        let cards: Vec<_> = [gallery.get_shapes(), gallery.get_variants()]
             .iter()
-            .all(|cards| cards.iter().all(|card| card.has_thumbnail))
-    });
-    if !drawn {
-        sc.note("new design dialog: not every template thumbnail was drawn in 60 s".to_owned());
-    }
+            .flat_map(|cards| cards.iter())
+            .collect();
+        let drawn = cards.iter().filter(|card| card.has_thumbnail).count();
+        (
+            drawn == cards.len(),
+            format!("{drawn} of {} cards with a picture", cards.len()),
+        )
+    })?;
     pump(300);
     card_shot(sc, "NewDesignDialog")
 }
@@ -168,49 +153,42 @@ pub fn material_editor(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
     card_shot(sc, "MaterialEditorDialog")
 }
 
-/// `material_zones.png`: the material dialog with the Zones list of the built-in Ametrine.
+/// `material_zones.png`: the material dialog scrolled to the Color Pattern section of the
+/// built-in Ametrine.
 ///
 /// # Errors
 ///
-/// As [`material_editor`], or the zone list does not appear.
+/// As [`material_editor`], or the Color Pattern section does not appear.
 pub fn material_zones(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
     open_material_editor(sc, "Ametrine")?;
-    scroll_to_label(sc, "MaterialEditorDialog", ZONE_CHECKBOX)?;
-    // Scroll on in small steps while the zone heading above the check box stays inside the
-    // card, so the rows below it come into view too. A step that hides the check box is
+    scroll_to_label(sc, "MaterialEditorDialog", ZONE_NOTE)?;
+    // Scroll on in small steps while the zone heading above the note stays inside the
+    // card, so the rows below it come into view too. A step that hides the note is
     // taken back.
     let step = WHEEL_STEP / 6.0;
+    let ui = sc.ui();
+    let pane = Pane::largest_in(&ui, "MainWindow", "MaterialEditorDialog")?;
     for _ in 0..8 {
         let view = sc.view();
         let card = card_rect(&view, "MaterialEditorDialog")?;
         let Some(check) = view
-            .try_find(ZONE_CHECKBOX)
+            .try_find(ZONE_NOTE)
             .map(|element| Rect::of(&element))
         else {
             break;
         };
-        if check.y - ZONES_ABOVE_CHECKBOX - step < card.y + ZONES_MARGIN {
+        if check.y - ZONES_ABOVE_NOTE - step < card.y + ZONES_MARGIN {
             break;
         }
-        let Some(root) = find_inherits(&view, "MaterialEditorDialog") else {
-            break;
-        };
-        let area = root
-            .query_descendants()
-            .match_inherits("ScrollView")
-            .find_first();
-        let target = area.as_ref().unwrap_or(&root);
-        target.scroll(0.0, -step);
-        pump(200);
-        if sc.view().try_find(ZONE_CHECKBOX).is_none() {
-            target.scroll(0.0, step);
-            pump(200);
+        pane.wheel(step);
+        if sc.view().try_find(ZONE_NOTE).is_none() {
+            pane.wheel(-step);
             break;
         }
     }
     // Only the Zones block: the dialog's name and optics fields above it are the editor's
     // new-material template, not Ametrine's values, and would mislabel the picture.
-    let shot = sc.snap_main()?;
+    let shot = sc.snap_aside()?;
     let view = sc.view();
     let card = card_rect(&view, "MaterialEditorDialog")?;
     let root = find_inherits(&view, "MaterialEditorDialog")
@@ -228,12 +206,12 @@ pub fn material_zones(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
     let top = labelled(ZONES_HEADING)
         .map_or_else(
             || {
-                view.try_find(ZONE_CHECKBOX)
+                view.try_find(ZONE_NOTE)
                     .map(|element| Rect::of(&element))
                     .ok_or_else(|| {
-                        format!("the Color Pattern section has no {ZONE_CHECKBOX:?} note")
+                        format!("the Color Pattern section has no {ZONE_NOTE:?} note")
                     })
-                    .map(|check| check.y - ZONES_ABOVE_CHECKBOX)
+                    .map(|check| check.y - ZONES_ABOVE_NOTE)
             },
             |heading| Ok::<f32, String>(heading.y - ZONES_MARGIN),
         )?
@@ -244,7 +222,7 @@ pub fn material_zones(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
         .unwrap_or(card.y + card.h)
         .min(card.y + card.h);
     if bottom <= top {
-        return Err("the zone list is not on screen".to_owned());
+        return Err("the Color Pattern section is not on screen".to_owned());
     }
     Ok(shot.crop_logical(card.x, top, card.w, bottom - top))
 }
@@ -337,7 +315,7 @@ pub fn angle_sweep_two_tiers(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
     // A click on the map selects the pair under the pointer.
     sweep.invoke_heat_pointer(0.7, 0.3, 1);
     pump(1000);
-    let shot = sc.snap_main()?;
+    let shot = sc.snap_aside()?;
     Ok(card_rect(&sc.view(), "SweepDialog")?.crop(&shot))
 }
 
@@ -349,10 +327,6 @@ pub fn angle_sweep_two_tiers(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
 /// The dialog does not appear.
 pub fn remote_coordinator(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
     sc.select_design(STUDIO)?;
-    // A still page behind the popup: a live render would change pixels between the two
-    // captures and widen the popup's box.
-    sc.show_tab(1);
-    let before = sc.snap_main()?;
     let ui = sc.ui();
     let remote = ui.global::<RemoteWorkerModel>();
     remote.invoke_open_dialog();
@@ -366,62 +340,13 @@ pub fn remote_coordinator(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
         preview_scale_percent: 50,
         export_transfer_index: 0,
     });
+    remote.set_endpoint_name(REMOTE_NAME.into());
     remote.set_configured(true);
     remote.set_availability(RemoteAvailabilityItem {
         configured: true,
         reachable_render_capable: true,
     });
     pump(800);
-    let after = sc.snap_main()?;
-    let view = sc.view();
-    let header = rect_of(&view, "HeaderToolbar")?;
-    let window = Rect::of(&view.root);
-    // Everything below the header: the header's own dimmed backdrop changes too.
-    let top = header.y + header.h;
-    let height = window.h - top;
-    popup_in(
-        &before.crop_logical(0.0, top, window.w, height),
-        &after.crop_logical(0.0, top, window.w, height),
-    )
-}
-
-/// The popup that opened between `before` and `after` (two crops of the same region). A
-/// `PopupWindow`'s content is a separate item tree the element queries do not reach, so the
-/// popup is found by the pixels it changed. Other parts of the window can change a few pixels
-/// in the meantime (a scroll bar fading, a hover), so only the columns where at least half as
-/// many pixels changed as in the busiest column count, and the popup is the rightmost run of
-/// them (the header aligns it to the window's right edge); its rows are those that changed
-/// inside that run.
-pub fn popup_in(before: &Shot, after: &Shot) -> Result<Shot, String> {
-    if before.width() != after.width() || before.height() != after.height() {
-        return Err("the window changed size while the popup opened".to_owned());
-    }
-    let changed = |x: u32, y: u32| before.pixel(x, y) != after.pixel(x, y);
-    let counts: Vec<u32> = (0..after.width())
-        .map(|x| {
-            let rows = (0..after.height()).filter(|&y| changed(x, y)).count();
-            u32::try_from(rows).unwrap_or(u32::MAX)
-        })
-        .collect();
-    let busiest = counts.iter().copied().max().unwrap_or(0);
-    if busiest == 0 {
-        return Err("the popup did not open".to_owned());
-    }
-    let busy = |x: u32| counts.get(x as usize).is_some_and(|&n| n * 2 >= busiest);
-    let right = (0..after.width())
-        .rev()
-        .find(|&x| busy(x))
-        .ok_or("the popup did not open")?;
-    let left = (0..=right)
-        .rev()
-        .take_while(|&x| busy(x))
-        .last()
-        .unwrap_or(right);
-    let rows: Vec<u32> = (0..after.height())
-        .filter(|&y| (left..=right).any(|x| changed(x, y)))
-        .collect();
-    let (Some(&top), Some(&bottom)) = (rows.first(), rows.last()) else {
-        return Err("the popup did not open".to_owned());
-    };
-    Ok(after.crop(left, top, right - left + 1, bottom - top + 1))
+    wait_component(sc, "RemoteWorkerDialog")?;
+    card_shot(sc, "RemoteWorkerDialog")
 }

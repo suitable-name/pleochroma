@@ -18,8 +18,16 @@ use crate::{
     commands::{key_values, list_block},
     format::{Align, count_noun, fixed, table},
 };
-use pleochroma::{color::metrics::PATTERN_MODEL_VERSION, geometry::meet_solver::Block};
-use pleochroma_cut_core::explore::{ExploreOptions, GateFailureKind, Path, ScoredOn, Weakness};
+use pleochroma::{
+    color::metrics::{FIGURE_MODEL_VERSION, PATTERN_MODEL_VERSION},
+    geometry::meet_solver::Block,
+};
+use pleochroma_cut_core::explore::{
+    ExploreOptions, GateFailureKind, Path, ScoredOn, Switch, Weakness,
+};
+use pleochroma_editor::explore_view::observations::{
+    finalist_coverage_text, has_measured_base, observation_status_text,
+};
 use std::{collections::BTreeMap, fmt::Write as _};
 
 /// The decimals of a severity or a utility.
@@ -34,11 +42,11 @@ const fn yes_no(on: bool) -> &'static str {
 fn options_line(options: &ExploreOptions) -> String {
     let mut line = format!(
         "add facets {}, remove or merge {}, table and crown {}, keep outline {}, keep meets {}",
-        yes_no(options.add_facets),
-        yes_no(options.remove_or_merge),
-        yes_no(options.change_table_and_crown),
-        yes_no(options.keep_outline),
-        yes_no(options.keep_meet_points),
+        yes_no(options.switches.is_on(Switch::AddFacets)),
+        yes_no(options.switches.is_on(Switch::RemoveOrMerge)),
+        yes_no(options.switches.is_on(Switch::ChangeTableAndCrown)),
+        yes_no(options.switches.is_on(Switch::KeepOutline)),
+        yes_no(options.switches.is_on(Switch::KeepMeetPoints)),
     );
     if let Some(block) = options.block {
         let word = match block {
@@ -82,7 +90,7 @@ fn header(run: &Run<'_>) -> String {
     } else {
         String::new()
     };
-    key_values(&[
+    let mut block = key_values(&[
         ("Design", format!("{} ({})", run.name, run.file)),
         ("Material", run.material.to_string()),
         (
@@ -101,7 +109,14 @@ fn header(run: &Run<'_>) -> String {
         ("Options", options_line(&args.options)),
         ("Rated tilt", format!("to \u{b1}{rated}\u{b0}")),
         ("Light", lighting_name(run.config.lighting).to_string()),
-        ("Scored on", scored_on_text(&run.result.scored_on)),
+        (
+            "Scored on",
+            if has_measured_base(run.result) {
+                scored_on_text(&run.result.scored_on)
+            } else {
+                "no finalist scores".to_owned()
+            },
+        ),
         (
             "Model",
             format!(
@@ -110,7 +125,13 @@ fn header(run: &Run<'_>) -> String {
             ),
         ),
         ("Result", result_sentence(run.result)),
-    ])
+        (
+            "Base observation",
+            observation_status_text(run.result.observations.base),
+        ),
+    ]);
+    let _ = writeln!(block, "Figure model {FIGURE_MODEL_VERSION}");
+    block
 }
 
 /// `text` with every line indented by two spaces.
@@ -415,7 +436,7 @@ fn tried_block(run: &Run<'_>) -> String {
             "Seeds",
             "Not cut",
             "Too sensitive",
-            "Worse",
+            "Other",
             "Shown",
             "Note",
         ],
@@ -446,18 +467,28 @@ fn tried_block(run: &Run<'_>) -> String {
 /// The text report.
 pub(super) fn report(run: &Run<'_>) -> String {
     let mut text = header(run);
-    text.push('\n');
-    text.push_str(&base_block(run));
-    text.push('\n');
-    text.push_str(&weakness_block(run));
-    let paths = paths_block(run);
-    if !paths.is_empty() {
+    if has_measured_base(run.result) {
         text.push('\n');
-        text.push_str(&paths);
+        text.push_str(&base_block(run));
+        text.push('\n');
+        text.push_str(&weakness_block(run));
+        let paths = paths_block(run);
+        if !paths.is_empty() {
+            text.push('\n');
+            text.push_str(&paths);
+        }
+        text.push('\n');
+        text.push_str(&tried_block(run));
     }
-    text.push('\n');
-    text.push_str(&tried_block(run));
+    let coverage: Vec<_> = run
+        .result
+        .observations
+        .finalist_batches
+        .iter()
+        .map(finalist_coverage_text)
+        .collect();
     for block in [
+        list_block("Finalist observations", &coverage),
         list_block("Designs written", &run.written),
         list_block("Notes", &run.notes),
     ] {

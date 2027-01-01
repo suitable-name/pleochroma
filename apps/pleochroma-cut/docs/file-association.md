@@ -2,8 +2,7 @@
 
 This note is for whoever packages Pleochroma Cut. The program already opens a
 design given on its command line; registering the `.psdd` file type with
-the operating system is what makes a double-click do that. Nothing here is
-installed by the program itself.
+the operating system is what makes a double-click do that. The Windows installer (`wix/main.wxs`) and the Microsoft Store package (`msix/AppxManifest.xml` in the workspace root) register the type. So does the macOS app bundle (`scripts/package-macos.sh`). The program itself registers nothing; a copy without the installer and a Linux package need the steps below.
 
 ## What the Program Does
 
@@ -14,14 +13,14 @@ pleochroma-cut <path>
 opens `<path>` in the editor once the window is up. The first argument that is not
 a flag (anything starting with `-`, such as `--log`) is the file. A `.psdd`
 design file, a `.asc`, a `.gem` and a `.gcs` all work;
-a file is recognised by its content, not only its name. A
+a file is recognized by its content, not only its name. A
 path with spaces must reach the program as one argument, which is what both
 registrations below do.
 
 A file given this way opens instead of the "Recover Unsaved Work?" /
-"Reopen Last Design?" offer. There is no single-instance forwarding: every launch
+"Reopen Last Design?" offer. On Windows and Linux there is no single-instance forwarding: every launch
 starts its own window, so a second double-click opens a second window rather than
-handing the file to one that is already running.
+handing the file to one that is already running. Several files opened together start the program once for each file; both Windows registrations are written so.
 
 The file type's identifiers:
 
@@ -32,6 +31,8 @@ The file type's identifiers:
 | Description | Pleochroma design file |
 
 ## Windows
+
+The installer and the Store package do this for you. The keys below are for a copy of the program without either. When both are installed, Windows asks once which one opens `.psdd` files.
 
 Register per user under `HKEY_CURRENT_USER\Software\Classes` (no administrator
 rights needed; an installer running per machine can write the same keys under
@@ -48,16 +49,16 @@ Windows Registry Editor Version 5.00
 @="Pleochroma design file"
 
 [HKEY_CURRENT_USER\Software\Classes\Pleochroma.Design\DefaultIcon]
-@="C:\\Program Files\\Pleochroma\\pleochroma-cut.exe,0"
+@="C:\\Program Files\\pleochroma-cut\\bin\\pleochroma-cut.exe,0"
 
 [HKEY_CURRENT_USER\Software\Classes\Pleochroma.Design\shell\open\command]
-@="\"C:\\Program Files\\Pleochroma\\pleochroma-cut.exe\" \"%1\""
+@="\"C:\\Program Files\\pleochroma-cut\\bin\\pleochroma-cut.exe\" \"%1\""
 ```
 
 The `"%1"` in the open command is what passes the double-clicked file as the
-argument, quoted so a path with spaces stays one argument. After writing the keys,
-Explorer picks the association up on its next refresh (or run
-`assoc .psdd` to check it; signing out and in always works).
+argument, quoted so a path with spaces stays one argument.
+
+Explorer picks the association up on its next refresh; signing out and in always works. To check the keys, run `reg query HKCU\Software\Classes\.psdd /ve`: it must print `Pleochroma.Design`. (`assoc` lists machine-wide types only and does not see these keys.)
 
 To remove the association, delete the `.psdd` and `Pleochroma.Design` keys.
 
@@ -108,8 +109,18 @@ xdg-mime default pleochroma-cut.desktop application/vnd.pleochroma.design+toml
 ```
 
 The `<magic>` rule matches the first line a design file starts with
-(`format = "pleochroma-design"`), so a design file is recognised even if it was
+(`format = "pleochroma-design"`), so a design file is recognized even if it was
 renamed. Drop that element if you only want the `*.psdd` name match.
+
+## macOS
+
+The app bundle registers `.psdd` and offers the program for `.asc`, `.gem` and `.gcs` files
+under **Open With**. Finder knows this once the app was moved to Applications and opened. A
+double-click then opens the design. macOS keeps one instance of an app, so a design that is
+opened while the program runs goes into the same window, after the question about unsaved
+changes; of several files the first one opens. A design can also be named on the command line:
+
+    open -n -a "Pleochroma Cut" --args "/full/path/to/design.psdd"
 
 ## Check
 

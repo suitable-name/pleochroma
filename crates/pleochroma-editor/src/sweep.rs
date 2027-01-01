@@ -5,24 +5,28 @@
 //! to it (the tiers whose angles follow a relation are re-evaluated on the clone, like
 //! every real edit), the clone is solved, checked and scored, and the figures come back
 //! as a table. The score is the same cheap one Optimize searches with (table-up
-//! brilliance, windowing, extinction, fire and scintillation under the lighting the
-//! caller names), plus the yield and the manufacturability count; the tilt-averaged
-//! figures (the Tilt Performance averages over four axes and 181 angles, about 1.4 s a
-//! row) are opt-in.
+//! brilliance, windowing, extinction, fire and scintillation under the grading tray),
+//! plus the yield and the manufacturability count. Tilt Performance averages are opt-in.
+//! Each row adds a 721-pose sweep, about 29.5 s on the 16-thread Linux reference run.
+//! When several row workers are active, each traces its own row on one thread.
 //!
 //! - [`plan_sweep`] turns a [`SweepRange`] into the angles to try and refuses what
-//!   cannot be swept (a driven, flat or vertical tier, a range too flat or too steep,
-//!   more than [`MAX_SWEEP_STEPS`] angles). It never solves, so a dialog can call it on
-//!   every keystroke.
+//!   cannot be swept (a driven, flat or vertical tier, a range too flat or too steep, a
+//!   step below [`MIN_SWEEP_STEP_DEG`], more than [`MAX_SWEEP_STEPS`] angles). It never
+//!   solves, so a dialog can call it on every keystroke.
 //! - [`sweep_tier_angle`] runs the plan: pure, cancellable (a [`SweepOutcome`] with the
 //!   rows finished so far and `cancelled` set), parallel over the angles (the rows come
 //!   back in angle order whatever the number of workers). The current angle is always a
-//!   row, so there is a baseline to compare to.
+//!   row, and it is scored first, so a stopped sweep keeps its baseline.
 //! - [`sweep_csv`] writes the rows as CSV (angles as magnitudes, like the table);
 //!   [`best_flags`], [`chart_path`] and [`nearest_row`] are what a table and a chart need
 //!   on top of the rows.
 //! - [`apply_sweep_angle`] makes a row's angle the tier's real angle, as one undo step
 //!   (the relations follow in the same step).
+//! - [`dialog`]: what the Angle Sweep dialog shows and decides (form, rows, readout, texts),
+//!   for the desktop and the browser.
+//! - [`dialog2d`]: what the Two Tiers mode shows and decides.
+//! - [`heatmap`]: the heat map and its legend as RGBA pixels.
 //!
 //! # Magnitudes and signs
 //!
@@ -33,64 +37,105 @@
 //! signed convention: a pavilion row carries its negative angle, because that is what
 //! [`apply_sweep_angle`] and the design file take.
 //!
-//! The work runs on threads natively; on `wasm32-unknown-unknown`, which cannot spawn
-//! one, it runs inline in the same order, so the result is identical either way.
+//! The work runs on threads natively: the calling thread is always one worker and up to
+//! `workers - 1` more are started best effort, so a thread the OS refuses leaves the work
+//! to the others. On `wasm32-unknown-unknown`, which cannot spawn one, it runs inline in
+//! the same order, so the result is identical either way. A panic in a worker stops the
+//! sweep and is raised again on the calling thread.
 //!
 //! The stone is scored with the tools of its concave tiers (the stone the Compare window
 //! draws): the table-up figures and the tilt averages are those of the carved stone. A
-//! design without concave tiers is scored exactly as it always was.
+//! design without concave tiers is measured on its flat facets.
 
 mod chart;
 mod csv;
+pub mod dialog;
+pub mod dialog2d;
 mod form;
+pub mod heatmap;
 mod metric;
 mod rows;
 mod score;
+#[cfg(test)]
+pub(crate) mod test_support;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod tests_concave;
 #[cfg(test)]
+mod tests_figures;
+#[cfg(test)]
+mod tests_material;
+#[cfg(test)]
+mod tests_plan;
+#[cfg(test)]
+mod tests_run;
+#[cfg(test)]
+mod tests_scheduling;
+#[cfg(test)]
+mod tests_supplied;
+#[cfg(test)]
 mod tests_two_tier;
+#[cfg(test)]
+mod tests_workers;
 mod two_tier;
+mod workers;
 
 pub use chart::{
     chart_path, chart_x_percent, current_x_percent, hover_text, nearest_row, series_range_text,
 };
 pub use csv::sweep_csv;
+pub use dialog::{
+    CSV_COPIED, Checked, DASH_PX, DEFAULT_PLOT_PX, DEFAULT_SHOWN, DESIGN_MOVED_ON, Fields, GAP_PX,
+    NOTHING_TO_SWEEP, Opening, Pick, READOUT_HINT, RowStep, SAVE_CSV_TITLE, SweepCellView,
+    SweepColumnView,
+    SweepDialog, SweepLegendView, SweepPathView, SweepRowView, TIER_GONE, TierChoice, USE_LABEL,
+    angle_used_text, axis_labels, chart_x, check, choice_label, column_views, columns_of,
+    combo_index_of, csv_file_name, dash_path, default_choice, default_fields, finished_status,
+    followed, form_notice, is_dashed, left_out_notice, legend_views, open, path_views, readout,
+    refine_combos, result_title, retier, running_status, status_label, table_views, tier_choices,
+    use_label, use_refusal,
+};
+pub use dialog2d::{
+    Checked2d, HeatView, NO_CHANGE, NOT_SHOWN, Pick2d, READOUT_HINT_2D, REFINE_TIMES_FINER,
+    Readout, STOPPING, SWEEP_STOPPED_UNEXPECTEDLY, SavedForm, TILT_CONFIRM_CELLS, TwoTierDialog,
+    axis_fields, axis_label, cell_figures, center_of, check_2d, csv_file_name_2d, csv_saved_text,
+    default_b_choice, default_fields_2d, figure_label, figures_of,
+    heat_view, legend_texts, needs_tilt_confirm, pair_used_text, refusal_text, tilt_question,
+};
 pub use form::{
-    DEFAULT_SWEEP_HALF_RANGE_DEG, DEFAULT_SWEEP_STEP_DEG, default_range, estimate_seconds,
-    format_angle_input, format_duration_estimate, parse_sweep_range, plan_summary,
+    DEFAULT_SWEEP_HALF_RANGE_DEG, DEFAULT_SWEEP_STEP_DEG, HALF_RANGE_2D_DEG, RANGE_FLOOR_2D_DEG,
+    default_down_tier, default_range, default_range_2d, default_sweep_tier, estimate_seconds,
+    format_angle_input, format_duration_estimate, nudged_angle, parse_sweep_range, plan_summary,
+};
+pub use heatmap::{
+    CellFigure, MAX_MAP_HEIGHT, MAX_MAP_WIDTH, Pixels, best_index, cell_at, legend_pixels, plateau,
+    render, value_range,
 };
 pub use metric::{BestFlags, SweepMetric, best_flags, best_flags_of};
-pub use score::{Cancelled, score_design};
+pub use score::{
+    Cancelled, NoStoneReason, ScoreOutcome, ScoredDesign, score_design, score_design_with_profiles,
+    score_prepared_design_with_profiles,
+};
 pub use two_tier::{
-    MAX_SWEEP_CELLS, Sweep2dCell, Sweep2dError, Sweep2dOutcome, Sweep2dPlan, apply_sweep_angles,
-    estimate_seconds_2d, plan_sweep_2d, refine_around, sweep_two_tier_angles, sweep2d_csv,
+    MAX_SWEEP_CELLS, Sweep2dCell, Sweep2dError, Sweep2dOutcome, Sweep2dPlan, SweepApplyError,
+    apply_sweep_angles, estimate_seconds_2d, plan_sweep_2d, refine_around, sweep_two_tier_angles,
+    sweep2d_csv,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub use workers::MAX_WORKERS;
+pub use workers::default_worker_count;
 
-use crate::{
-    EditChange, EditorSession, retarget::plan::tier_display_name, session::SessionEditError,
-};
-// The tests reach these through `super::*`.
-#[cfg(test)]
-use crate::metric_deltas::measure_tilt_average_geom;
+use crate::{EditChange, EditorSession, material_lookup::StoneMaterial, session::SessionEditError};
 use pleochroma::{
-    color::metrics::AsetAreaShares,
+    color::metrics::{ActiveEnergy, AsetAreaShares, FaceAppearance, HeadLadder, LightBudget},
     geometry::stone_metrics::measure_solid,
-    optics::{materials::GemMaterial, raytracer::EnvironmentSource},
 };
-#[cfg(test)]
-use pleochroma::{color::metrics::evaluate_gem_optical_metrics_geom, geometry::StoneGeometry};
-#[cfg(test)]
-use pleochroma_cut_core::volumetric_yield;
-use pleochroma_cut_core::{Design, Edit, EditError, design::snap_noise};
-use rows::{note_lost_girdles, set_swept_angle};
-use score::score_clone;
-use std::{
-    fmt,
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
-};
+use pleochroma_cut_core::{ConstraintTier, Design, Edit, EditError, design::snap_noise};
+use rows::{note_lost_girdles, set_angles};
+use score::{Place, SweepInputs, score_clone};
+use std::{fmt, sync::atomic::AtomicBool};
+use workers::{active_workers, run_claimed, tilt_threads_for};
 
 /// The most angles one sweep takes, the current one included.
 pub const MAX_SWEEP_STEPS: usize = 200;
@@ -102,15 +147,18 @@ pub const MIN_SWEEP_ANGLE_DEG: f64 = 0.1;
 /// than this is a girdle tier and has no angle to sweep.
 pub const MAX_SWEEP_ANGLE_DEG: f64 = 89.9;
 
+/// The smallest step a sweep takes, degrees.
+///
+/// It is the step a free drag sets an angle by (`manipulate::drag::FREE_ANGLE_STEP_DEG`)
+/// and the precision every swept angle is shown with (the table cell, the chart label and
+/// the "Use" button), so a finer step would give rows that read the same.
+pub const MIN_SWEEP_STEP_DEG: f64 = 0.01;
+
 /// A tier closer to flat than this is a table or a culet.
 const FLAT_TIER_DEG: f64 = 1e-9;
 
-/// A grid angle this close to the current angle is the current angle.
+/// The nearest grid angle within this distance of the current angle is the current angle.
 const CURRENT_MATCH_DEG: f64 = 1e-4;
-
-/// Most worker threads a sweep starts, whatever the machine has.
-#[cfg(not(target_arch = "wasm32"))]
-const MAX_WORKERS: usize = 16;
 
 /// Why a sweep cannot start.
 #[derive(Debug, Clone, PartialEq)]
@@ -143,6 +191,11 @@ pub enum SweepError {
     BadNumber(String),
     /// The step is zero, negative or not a number.
     StepNotPositive,
+    /// The step is below what a sweep takes, so its rows would read the same.
+    StepTooSmall {
+        /// The smallest step a sweep takes, in degrees.
+        min: f64,
+    },
     /// An end of the range is too flat or too steep to sweep.
     OutOfBounds {
         /// The angle, in degrees.
@@ -176,6 +229,7 @@ impl fmt::Display for SweepError {
             ),
             Self::BadNumber(message) => f.write_str(message),
             Self::StepNotPositive => f.write_str("The step must be more than 0."),
+            Self::StepTooSmall { min } => write!(f, "The step must be at least {min} degrees."),
             Self::OutOfBounds { value } => write!(
                 f,
                 "An angle of {:.2} degrees is outside what a sweep takes: between \
@@ -204,7 +258,7 @@ pub struct SweepRange {
     pub from_deg: f64,
     /// The other end; either may be the larger.
     pub to_deg: f64,
-    /// The distance between angles, more than 0.
+    /// The distance between angles; a sweep takes at least [`MIN_SWEEP_STEP_DEG`].
     pub step_deg: f64,
 }
 
@@ -217,6 +271,9 @@ pub struct SweepPlan {
     pub tier_name: String,
     /// Its angle now, signed as the tier stores it.
     pub current_deg: f64,
+    /// The step the range was made with, in degrees: the distance between grid angles. The
+    /// current angle may sit between two, added as its own row.
+    pub step_deg: f64,
     /// Every angle to try, the current one among them, from the flattest to the steepest
     /// (ascending magnitude). Signed as the tier stores them: a pavilion tier's are
     /// negative, so they run `-39`, `-40`, `-41`.
@@ -225,14 +282,15 @@ pub struct SweepPlan {
     pub current_row: usize,
 }
 
-/// What a sweep is scored under and how it runs.
+/// Which figures to compute and how many workers to run.
 #[derive(Debug, Clone, Copy)]
 pub struct SweepOptions {
-    /// Also average the tilt performance over all four axes and 181 angles (about
-    /// 1.4 s of work per row).
+    /// Also average tilt performance over four axes and 181 angles per axis, sharing
+    /// the table-up pose for a total of 721 traces per row.
     pub tilt_average: bool,
-    /// How many worker threads to use; `0` and `1` run inline. A `wasm32` build
-    /// always runs inline.
+    /// How many workers to run: `0` and `1` run everything on the calling thread. The
+    /// calling thread is always one worker; the others are started best effort. A
+    /// `wasm32` build always runs on the calling thread alone.
     pub workers: usize,
 }
 
@@ -243,15 +301,6 @@ impl Default for SweepOptions {
             workers: default_worker_count(),
         }
     }
-}
-
-/// The stone's material and the light it is scored under.
-#[derive(Clone, Copy)]
-pub struct SweepScene<'a> {
-    /// The material of the stone.
-    pub material: &'a GemMaterial,
-    /// The lighting of the score.
-    pub environment: EnvironmentSource<'a>,
 }
 
 /// The tilt performance averaged over the four axes and the 181 angles.
@@ -274,7 +323,7 @@ pub struct RowMetrics {
     pub windowing_pct: f32,
     /// Table-up extinction, percent (lower is better).
     pub extinction_pct: f32,
-    /// The fire index (higher is more fire).
+    /// Fire, percent of the light on the face (higher is more fire).
     pub fire_index: f32,
     /// Scintillation, percent.
     pub scintillation_pct: f32,
@@ -290,6 +339,23 @@ pub struct RowMetrics {
     /// The Zones (ASET-style) shares and Contrast of the table-up view; `None` when the
     /// measurement did not trace them.
     pub aset: Option<AsetAreaShares>,
+    /// Brilliance, Glare, Brightness and head shadow of the table-up view; `None` in a row
+    /// that is not a rating of a stone, as for the three groups below.
+    pub active_energy: Option<ActiveEnergy>,
+    /// Where all the light of the table-up view goes.
+    pub budget: Option<LightBudget>,
+    /// The lit, window and extinct shares of the face, the head's part among them.
+    pub appearance: Option<FaceAppearance>,
+    /// Brilliance and Glare at the head angles of the ladder, and the comparison skies.
+    pub ladder: Option<HeadLadder>,
+    /// The share of the light on the face that Fire could not judge, in percent; `None`
+    /// where Fire and Scintillation were not asked for, as for the two figures below.
+    pub fire_unpaired_pct: Option<f32>,
+    /// The mean spread of the returned light in degrees; `None` also where no returned light
+    /// has a spread.
+    pub fire_spread_deg: Option<f32>,
+    /// The mean difference in lightness between opposite views of the rock, 0 to 100.
+    pub rock_difference: Option<f32>,
 }
 
 /// One angle of a sweep.
@@ -302,7 +368,8 @@ pub struct SweepRow {
     pub is_current: bool,
     /// The figures; `None` when the angle does not give a stone (see `notes`).
     pub metrics: Option<RowMetrics>,
-    /// Plain-English remarks: why the row is invalid, or what to watch at this angle.
+    /// Plain-English remarks: why the row is invalid, or what to watch at this angle,
+    /// including a concave tool that misses the stone or sits inside it.
     pub notes: Vec<String>,
 }
 
@@ -353,58 +420,78 @@ impl SweepOutcome {
     }
 }
 
-/// How many worker threads a sweep uses unless told otherwise: one fewer than the
-/// machine has (the window keeps one), at least 1 and at most 16. Always 1 on `wasm32`.
-#[cfg(not(target_arch = "wasm32"))]
-#[must_use]
-pub fn default_worker_count() -> usize {
-    std::thread::available_parallelism()
-        .map_or(1, |cores| cores.get().saturating_sub(1).max(1))
-        .min(MAX_WORKERS)
+/// Why a sweep cannot take a tier, before the tier's name is read for a message.
+enum SweepRefusal {
+    /// The position is not in the design.
+    NoSuchTier {
+        /// The index asked for.
+        tier: usize,
+        /// How many tiers the design has.
+        tier_count: usize,
+    },
+    /// The tier's angle follows a relation.
+    Driven {
+        /// Its relation as a cutter reads it.
+        relation: String,
+    },
+    /// The tier is a table or a culet.
+    Flat,
+    /// The tier is a girdle tier (vertical).
+    Vertical,
 }
 
-/// How many worker threads a sweep uses unless told otherwise: `wasm32` cannot spawn
-/// one.
-#[cfg(target_arch = "wasm32")]
-#[must_use]
-pub const fn default_worker_count() -> usize {
-    1
-}
-
-/// Why the tier at `tier` cannot be swept whatever the range: it is not in the design, its
-/// angle follows a relation, or it is flat (a table or a culet) or vertical (a girdle).
-fn tier_refusal(design: &Design, tier: usize) -> Option<SweepError> {
+/// The tier at `tier` when a sweep can take it whatever the range, or why it cannot: it is
+/// not in the design, its angle follows a relation, or it is flat (a table or a culet) or
+/// vertical (a girdle). Reads no tier name.
+fn sweep_refusal(design: &Design, tier: usize) -> Result<&ConstraintTier, SweepRefusal> {
     let Some(swept) = design.tiers.get(tier) else {
-        return Some(SweepError::NoSuchTier {
+        return Err(SweepRefusal::NoSuchTier {
             tier,
             tier_count: design.tiers.len(),
         });
     };
-    let name = tier_display_name(design, tier);
     if let Some(relation) = design.relation_text(tier) {
-        return Some(SweepError::Driven {
-            tier: name,
-            relation,
-        });
+        return Err(SweepRefusal::Driven { relation });
     }
     let magnitude = swept.angle_deg.abs();
     if magnitude < FLAT_TIER_DEG {
-        return Some(SweepError::Flat { tier: name });
+        return Err(SweepRefusal::Flat);
     }
     if magnitude > MAX_SWEEP_ANGLE_DEG {
-        return Some(SweepError::Vertical { tier: name });
+        return Err(SweepRefusal::Vertical);
     }
-    None
+    Ok(swept)
+}
+
+/// The tier at `tier` when a sweep can take it whatever the range, or why it cannot as a
+/// [`SweepError`]. Only a refusal computes the tier's name.
+fn sweepable_tier(design: &Design, tier: usize) -> Result<&ConstraintTier, SweepError> {
+    sweep_refusal(design, tier).map_err(|refusal| match refusal {
+        SweepRefusal::NoSuchTier { tier, tier_count } => {
+            SweepError::NoSuchTier { tier, tier_count }
+        }
+        SweepRefusal::Driven { relation } => SweepError::Driven {
+            tier: crate::tier_label::shown_tier_name(design, tier),
+            relation,
+        },
+        SweepRefusal::Flat => SweepError::Flat {
+            tier: crate::tier_label::shown_tier_name(design, tier),
+        },
+        SweepRefusal::Vertical => SweepError::Vertical {
+            tier: crate::tier_label::shown_tier_name(design, tier),
+        },
+    })
 }
 
 /// The tiers of `design` a sweep can take (positions, ascending).
 ///
 /// These are the ones with a free angle on the crown or the pavilion. A table, a culet, a
-/// girdle tier and a tier whose angle follows a relation are left out.
+/// girdle tier and a tier whose angle follows a relation are left out. Listing the tiers
+/// computes no tier names: only a refusal names the tier it refuses.
 #[must_use]
 pub fn sweepable_tiers(design: &Design) -> Vec<usize> {
     (0..design.tiers.len())
-        .filter(|&tier| tier_refusal(design, tier).is_none())
+        .filter(|&tier| sweep_refusal(design, tier).is_ok())
         .collect()
 }
 
@@ -416,13 +503,14 @@ pub fn sweepable_tiers(design: &Design) -> Vec<usize> {
 /// first, each cleaned of float noise (`41.1`, not `41.099999999999994`), and each given
 /// the tier's own side of the girdle (a pavilion tier's angles come out negative, as the
 /// design stores them). The tier's current angle is added when the grid misses it, so the
-/// table always has the design as it is to compare to; a grid angle within 0.0001 degrees
-/// of it is the current row.
+/// table always has the design as it is to compare to; the nearest grid angle within
+/// 0.0001 degrees of it is the current row.
 ///
 /// # Errors
 ///
 /// [`SweepError::NoSuchTier`], [`SweepError::Driven`] (the tier follows a relation),
 /// [`SweepError::Flat`], [`SweepError::Vertical`], [`SweepError::StepNotPositive`],
+/// [`SweepError::StepTooSmall`] for a step below [`MIN_SWEEP_STEP_DEG`],
 /// [`SweepError::OutOfBounds`] for an end of the range, and [`SweepError::TooManySteps`]
 /// for more than [`MAX_SWEEP_STEPS`] angles.
 pub fn plan_sweep(
@@ -430,19 +518,16 @@ pub fn plan_sweep(
     tier: usize,
     range: SweepRange,
 ) -> Result<SweepPlan, SweepError> {
-    if let Some(refusal) = tier_refusal(design, tier) {
-        return Err(refusal);
-    }
-    let Some(swept) = design.tiers.get(tier) else {
-        return Err(SweepError::NoSuchTier {
-            tier,
-            tier_count: design.tiers.len(),
-        });
-    };
-    let name = tier_display_name(design, tier);
+    let swept = sweepable_tier(design, tier)?;
+    let name = crate::tier_label::shown_tier_name(design, tier);
     let current_deg = swept.angle_deg;
     if !(range.step_deg.is_finite() && range.step_deg > 0.0) {
         return Err(SweepError::StepNotPositive);
+    }
+    if range.step_deg < MIN_SWEEP_STEP_DEG {
+        return Err(SweepError::StepTooSmall {
+            min: MIN_SWEEP_STEP_DEG,
+        });
     }
     for end in [range.from_deg, range.to_deg] {
         if !end.is_finite() || !(MIN_SWEEP_ANGLE_DEG..=MAX_SWEEP_ANGLE_DEG).contains(&end.abs()) {
@@ -461,12 +546,7 @@ pub fn plan_sweep(
     // The count is worked out in floating point first: a tiny step over a wide range
     // must be refused before anything is allocated.
     let grid_count = ((high - low) / range.step_deg + 1e-9).floor() + 1.0;
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "grid_count is a floored count >= 1 (high >= low, step > 0); `as` saturates for an absurd count, which the cap below refuses"
-    )]
-    let grid_steps = grid_count as usize;
+    let grid_steps = pleochroma::cast::f64_to_usize(grid_count);
     if grid_count >= (MAX_SWEEP_STEPS + 1) as f64 {
         return Err(SweepError::TooManySteps {
             steps: grid_steps,
@@ -478,7 +558,14 @@ pub fn plan_sweep(
         .collect();
     let current_row = if let Some(found) = magnitudes
         .iter()
-        .position(|magnitude| (magnitude - current_magnitude).abs() < CURRENT_MATCH_DEG)
+        .enumerate()
+        .filter(|(_, magnitude)| (**magnitude - current_magnitude).abs() < CURRENT_MATCH_DEG)
+        .min_by(|(_, a), (_, b)| {
+            (**a - current_magnitude)
+                .abs()
+                .total_cmp(&(**b - current_magnitude).abs())
+        })
+        .map(|(index, _)| index)
     {
         magnitudes[found] = current_magnitude;
         found
@@ -504,6 +591,7 @@ pub fn plan_sweep(
         tier,
         tier_name: name,
         current_deg,
+        step_deg: range.step_deg,
         angles,
         current_row,
     })
@@ -513,55 +601,57 @@ pub fn plan_sweep(
 struct Shared<'a> {
     design: &'a Design,
     plan: &'a SweepPlan,
-    scene: &'a SweepScene<'a>,
+    material: &'a StoneMaterial,
     options: &'a SweepOptions,
     /// The rough's volume, for the yield.
     preform_volume: Option<f64>,
     cancel: &'a AtomicBool,
-    progress: &'a (dyn Fn(usize, usize) + Sync),
-    /// The next angle (index into `plan.angles`) to claim.
-    next: AtomicUsize,
-    /// How many rows are finished.
-    done: AtomicUsize,
+    /// The threads a row's tilt average gets (see [`tilt_threads_for`]).
+    tilt_threads: Option<usize>,
 }
 
-/// What one angle came to.
-enum Step {
-    Row(SweepRow),
-    Cancelled,
-}
-
-/// Sweeps the tier of `plan`: every angle of the plan is solved and scored on its own
-/// clone of `design`.
+/// Sweeps the tier of `plan`, solving and scoring each angle on its own clone of `design`.
+///
+/// Resolve `material` once before the sweep. Each row sizes
+/// absorption using its own solved planes and the design's physical girdle width.
 ///
 /// The rows are in the plan's angle order (flattest first) whatever `options.workers` is,
 /// and a row is a pure function of its angle, so the result does not depend on the
-/// number of workers. `progress(done, total)` is called after each finished row, from
-/// whichever worker finished it. Setting `cancel` stops the sweep: the rows finished
+/// number of workers. The current angle is scored first, so a stopped sweep keeps its
+/// baseline row as soon as one row is finished. `progress(done, total)` is called after
+/// each finished row, from whichever worker finished it. Setting `cancel` stops the sweep: the rows finished
 /// so far come back with [`SweepOutcome::cancelled`] set, and a solve or tilt sweep in
-/// flight is abandoned at its next check.
+/// flight is abandoned at its next check. The calling thread is always one of the
+/// workers. One native sweep worker may use the tracer's pool for tilt averaging. With
+/// several sweep workers, each traces its own rows inline. On `wasm32`, both loops run
+/// inline. A panic in a worker stops the sweep and is raised again on the calling thread.
 #[must_use]
 pub fn sweep_tier_angle(
     design: &Design,
     plan: &SweepPlan,
-    scene: &SweepScene<'_>,
+    material: &StoneMaterial,
     options: &SweepOptions,
     cancel: &AtomicBool,
     progress: &(dyn Fn(usize, usize) + Sync),
 ) -> SweepOutcome {
+    let workers = active_workers(plan.angles.len(), options.workers);
     let shared = Shared {
         design,
         plan,
-        scene,
+        material,
         options,
         preform_volume: measure_solid(&design.preform.planes()).map(|solid| solid.volume),
         cancel,
-        progress,
-        next: AtomicUsize::new(0),
-        done: AtomicUsize::new(0),
+        tilt_threads: tilt_threads_for(workers),
     };
-    let workers = options.workers.clamp(1, plan.angles.len().max(1));
-    let mut found = run_workers(&shared, workers);
+    let mut found = run_claimed(
+        plan.angles.len(),
+        workers,
+        Some(plan.current_row),
+        cancel,
+        progress,
+        &|index| evaluate_step(&shared, index),
+    );
     found.sort_by_key(|(index, _)| *index);
     let mut rows: Vec<SweepRow> = found.into_iter().map(|(_, row)| row).collect();
     note_lost_girdles(&mut rows);
@@ -576,81 +666,38 @@ pub fn sweep_tier_angle(
     }
 }
 
-/// Runs the claim loop on `workers` scoped threads and gathers what they finished.
-#[cfg(not(target_arch = "wasm32"))]
-fn run_workers(shared: &Shared<'_>, workers: usize) -> Vec<(usize, SweepRow)> {
-    if workers <= 1 {
-        return claim_rows(shared);
-    }
-    std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(workers);
-        for _ in 0..workers {
-            handles.push(scope.spawn(|| claim_rows(shared)));
-        }
-        let mut found = Vec::new();
-        for handle in handles {
-            found.extend(handle.join().expect("a sweep worker must not panic"));
-        }
-        found
-    })
-}
-
-/// The `wasm32` arm of [`run_workers`]: no thread to spawn, the same loop inline.
-#[cfg(target_arch = "wasm32")]
-fn run_workers(shared: &Shared<'_>, _workers: usize) -> Vec<(usize, SweepRow)> {
-    claim_rows(shared)
-}
-
-/// One worker: claims the next angle until none is left or the sweep is cancelled.
-fn claim_rows(shared: &Shared<'_>) -> Vec<(usize, SweepRow)> {
-    let total = shared.plan.angles.len();
-    let mut finished = Vec::new();
-    loop {
-        if shared.cancel.load(Ordering::Relaxed) {
-            break;
-        }
-        let index = shared.next.fetch_add(1, Ordering::Relaxed);
-        let Some(&angle_deg) = shared.plan.angles.get(index) else {
-            break;
-        };
-        let is_current = index == shared.plan.current_row;
-        match evaluate_step(shared, angle_deg, is_current) {
-            Step::Row(row) => finished.push((index, row)),
-            Step::Cancelled => break,
-        }
-        let done = shared.done.fetch_add(1, Ordering::Relaxed) + 1;
-        (shared.progress)(done, total);
-    }
-    finished
-}
-
-/// Solves and scores one angle on a clone of the design.
-fn evaluate_step(shared: &Shared<'_>, angle_deg: f64, is_current: bool) -> Step {
+/// Solves and scores the angle at `index` on a clone of the design; `None` when the sweep
+/// was cancelled.
+fn evaluate_step(shared: &Shared<'_>, index: usize) -> Option<SweepRow> {
+    let angle_deg = *shared.plan.angles.get(index)?;
     let mut row = SweepRow {
         angle_deg,
-        is_current,
+        is_current: index == shared.plan.current_row,
         metrics: None,
         notes: Vec::new(),
     };
     let mut scratch = shared.design.clone();
-    if let Err(message) = set_swept_angle(&mut scratch, shared.plan.tier, angle_deg) {
+    if let Err(message) = set_angles(&mut scratch, &[(shared.plan.tier, angle_deg)]) {
         row.notes.push(message);
-        return Step::Row(row);
+        return Some(row);
     }
     match score_clone(
         &scratch,
-        shared.scene,
+        shared.material,
         shared.options,
-        shared.preform_volume,
-        None,
+        SweepInputs {
+            preform_volume: shared.preform_volume,
+            tilt_threads: shared.tilt_threads,
+            place: Place::Angle,
+        },
         shared.cancel,
         &mut row.notes,
     ) {
         Ok(metrics) => {
             row.metrics = metrics;
-            Step::Row(row)
+            Some(row)
         }
-        Err(Cancelled) => Step::Cancelled,
+        Err(Cancelled) => None,
     }
 }
 

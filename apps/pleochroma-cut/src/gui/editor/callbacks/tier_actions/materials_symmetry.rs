@@ -1,6 +1,8 @@
-//! The design settings panel's material combo/RI-override, the inferred-material
-//! guess "Set material" action, and Symmetry/Mirror Apply (with its live preview).
+//! The explicit material actions, the inferred-material guess "Set material" action, and
+//! Symmetry/Mirror Apply (with its live preview). The Stone tab's material row is in
+//! `material_row`.
 
+use crate::gui::messages::MessageKind;
 use std::{
     cell::RefCell,
     collections::BTreeSet,
@@ -10,32 +12,39 @@ use std::{
 
 use pleochroma::optics::materials::GemMaterial;
 use pleochroma_cut_core::{
-    CrystalAxisPlan, CrystalOrientation, Design, Edit, MaterialSelection, PreformSpec,
+    CrystalAxisPlan, CrystalOrientation, Design, Edit, PreformSpec, material::VariantChoice,
 };
-use pleochroma_editor::loading::eval_number;
-use slint::{ComponentHandle, Model, SharedString};
+use pleochroma_editor::{
+    loading::eval_number,
+    material_pick::{material_pick_edit, material_pick_edits, named_material},
+    rough_planner::hand_off::{PlannedStone, planned_stone_edits},
+};
+use slint::{ComponentHandle, SharedString};
 
+use super::misc::refresh_after_size_edit;
+
+mod material_row;
+pub(in crate::gui::editor) use material_row::setup_material_row_callbacks;
 use crate::{
     EditorModel, MainWindow, ViewportModel,
-    bridge::render_thread::RenderContext,
+    bridge::render_thread::{PlanesOwner, RenderContext},
     gui::{
         editor::{
-            body_color_combo, guide,
+            BUSY_EDIT_TEXT, drain_pending_edits, guide,
             state::{EditorState, tiers_incomplete_under_proposed_symmetry},
             view::{
                 SolidLastSolved, refresh_editor_panel_finish_only, refresh_editor_panel_stale,
                 submit_preview_replan,
             },
         },
-        render::{material::ExplicitApply, render_body_color},
+        render::{
+            material::{ExplicitApply, VIEW_FOLLOWS_DESIGN},
+            render_body_color,
+        },
         show_toast,
         solid_preview::preview_state::SolidPreviewState,
     },
 };
-
-// The RI rule for a plain material pick lives in `pleochroma_editor::loading`. It is re-exported
-// here for `super::tests`.
-pub(super) use pleochroma_editor::loading::ri_override_for_material_pick;
 
 /// The Symmetry Order field: a positive whole number, or arithmetic that works out to one
 /// (`4*2`). `None` for anything else (text that is no number, a fraction, zero, a negative
@@ -50,13 +59,8 @@ fn symmetry_order_from_text(text: &str) -> Option<u32> {
     if !((value - whole).abs() < 1e-9 && (1.0..=f64::from(u32::MAX)).contains(&whole)) {
         return None;
     }
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "whole is an integer checked to lie in 1..=u32::MAX just above"
-    )]
-    let order = whole as u32;
-    Some(order)
+    // `whole` is an integer checked to lie in 1..=u32::MAX just above.
+    Some(pleochroma::cast::f64_to_u32(whole))
 }
 
 /// The message the design's own edit gives when it refuses `edit` (a gear or a symmetry order
@@ -71,167 +75,71 @@ pub(super) fn edit_refusal(design: &Design, edit: Edit) -> Option<String> {
         .map(|error| error.to_string())
 }
 
-/// The design settings panel's material combo, RI override field and color combo. Applies
-/// [`Edit::SetMaterial`] via [`body_color_combo::material_for_apply`], against the option list
-/// the user saw (`EditorModel.material_combo_options`, pushed on every refresh). The color combo
-/// is authoritative: its index becomes the selection's `body_color_override` (`0` = the
-/// material's own color; the trailing "Custom..." entry, present only for a triple that matches no
-/// preset, keeps the design's own triple).
-///
-/// While the design has a color pattern its color is the pattern's: the combo is greyed beside it,
-/// so its row is not applied (`material_for_apply` keeps the color and the pattern as they are).
-pub(in crate::gui::editor) fn setup_apply_design_material_callback(
-    ui: &MainWindow,
-    state: &Rc<RefCell<EditorState>>,
-    render_ctx: &Arc<Mutex<RenderContext>>,
-    preview_state: &Arc<SolidPreviewState>,
-    solid_last_solved: &SolidLastSolved,
-) {
-    setup_apply_named_material_callback(ui, state, render_ctx, preview_state, solid_last_solved);
-    let state = Rc::clone(state);
-    let render_ctx = Arc::clone(render_ctx);
-    let preview_state = Arc::clone(preview_state);
-    let solid_last_solved = Arc::clone(solid_last_solved);
-    let ui_weak = ui.as_weak();
-    ui.global::<EditorModel>().on_apply_design_material(
-        move |combo_index: i32, ri_override_text: SharedString, body_color_index: i32| {
-            let Some(ui) = ui_weak.upgrade() else {
-                return;
-            };
-            let options: Vec<String> = ui
-                .global::<EditorModel>()
-                .get_material_combo_options()
-                .iter()
-                .map(|s| s.to_string())
-                .collect();
-            let mut st = state.borrow_mut();
-            match body_color_combo::material_for_apply(
-                combo_index,
-                &ri_override_text,
-                &options,
-                &st.design.material,
-                body_color_index,
-            ) {
-                Ok(mut material) => {
-                    // A plain pick (no typed RI override) must not silently change the exported
-                    // I line, nor pin the outgoing material's RI onto the incoming one.
-                    if material.refractive_index_override.is_none() {
-                        material.refractive_index_override = ri_override_for_material_pick(
-                            material.name.as_deref(),
-                            st.design.material.name.as_deref(),
-                            st.design.meta.refractive_index,
-                        );
-                    }
-                    // A zoned material's colour is its zones: the colour combo is greyed
-                    // beside it, so its (stale) pick must not be saved on the design.
-                    {
-                        let zoned = render_ctx.lock().is_ok_and(|ctx| {
-                            names_zoned_material(&ctx.custom_materials, material.name.as_deref())
-                        });
-                        if zoned {
-                            clear_colour_fields(&mut material);
-                        }
-                    }
-                    let edit = material_pick_edit(&st.design, material);
-                    match st.apply(edit) {
-                        Ok(()) => {
-                            // A material change never moves a mast: a solved design stays solved.
-                            refresh_editor_panel_finish_only(&ui, &render_ctx, &mut st);
-                            // A pending Load Selected suggestion describes the material the design
-                            // had at load time, so an explicit pick clears it.
-                            ui.global::<EditorModel>()
-                                .set_material_suggestion_name("".into());
-                            ui.global::<EditorModel>()
-                                .set_material_suggestion_text("".into());
-                            // The guide's "Pick a real material" step completes here.
-                            guide::check_progress(&ui, &st);
-                            submit_preview_replan(
-                                &ui,
-                                &render_ctx,
-                                &preview_state,
-                                &solid_last_solved,
-                                &st,
-                                BTreeSet::new(),
-                                false,
-                            );
-                        }
-                        Err(e) => show_toast(&ui, &e.to_string(), "error"),
-                    }
-                }
-                Err(e) => show_toast(&ui, &e, "error"),
-            }
-        },
-    );
+/// What a Symmetry Order that is no positive whole number is refused with.
+const UNREADABLE_ORDER_TEXT: &str = "Symmetry order must be a positive whole number.";
+
+/// What the confirm strip says about a proposed symmetry.
+#[derive(Debug, PartialEq, Eq)]
+enum SymmetryPreview {
+    /// The design has this symmetry already.
+    Unchanged,
+    /// It cannot be applied, and why.
+    Refused(String),
+    /// It can be applied, and what that does to the tiers.
+    Effect(String),
 }
 
-/// The edit a pick in the material combo makes: the material and, when the pick changes the
-/// material to one whose look is a design effect (precious opal's play-of-color, labradorite's
-/// schiller, moonstone's adularescence, white opal's milky body), that effect switched on in the
-/// same undo step (`StoneRenderEffects::with_material_look`). The look the stone got from the
-/// material it leaves is switched off in that step too, as long as it was not changed since
-/// (`StoneRenderEffects::without_material_look`): the list applies every entry the arrow keys
-/// pass, and a sapphire must not keep the schiller of the labradorite above it. The refresh after
-/// the edit pushes the effects to the Stone tab's controls and the render context.
-fn material_pick_edit(design: &Design, material: MaterialSelection) -> Edit {
-    let look = if material.name == design.material.name {
-        None
-    } else {
-        let left = design
-            .material
-            .name
-            .as_deref()
-            .map_or(design.render_effects, |old| {
-                design.render_effects.without_material_look(old)
-            });
-        let next = material
-            .name
-            .as_deref()
-            .and_then(|name| left.with_material_look(name))
-            .unwrap_or(left);
-        (next != design.render_effects).then_some(next)
-    };
-    let set = Edit::SetMaterial {
-        material: Box::new(material),
-    };
-    match look {
-        Some(effects) => Edit::Batch(vec![set, Edit::SetRenderEffects { effects }]),
-        None => set,
+/// The sentence for the count of tiers a symmetry change would leave as incomplete orbits.
+fn incomplete_text(incomplete: usize) -> String {
+    match incomplete {
+        0 => "No tiers would become incomplete orbits.".to_string(),
+        1 => "1 tier would become incomplete orbits.".to_string(),
+        _ => format!("{incomplete} tiers would become incomplete orbits."),
     }
 }
 
-/// The selection `current` becomes when the material called `name` is chosen by an explicit
-/// action (Save & Apply, the planner's "Use Color"): the new name, the RI rule of a plain
-/// material pick (`ri_override_for_material_pick`), and no body-colour override, since the
-/// chosen material brings its own colour. The specific-gravity override stays.
-fn named_material(current: &MaterialSelection, legacy_ri: f64, name: &str) -> MaterialSelection {
-    let mut material = current.clone();
-    material.name = Some(name.to_string());
-    material.refractive_index_override =
-        ri_override_for_material_pick(Some(name), current.name.as_deref(), legacy_ri);
-    clear_colour_fields(&mut material);
-    material
+/// A dry run of Apply Symmetry with the typed `order_text` and `mirror`.
+fn symmetry_preview(design: &Design, order_text: &str, mirror: bool) -> SymmetryPreview {
+    let Some(symmetry_order) = symmetry_order_from_text(order_text) else {
+        return SymmetryPreview::Refused(UNREADABLE_ORDER_TEXT.to_string());
+    };
+    if symmetry_order == design.meta.symmetry_order && mirror == design.meta.mirror {
+        return SymmetryPreview::Unchanged;
+    }
+    // An order the edit refuses is never counted over: the orbit count below grows with the
+    // square of the order.
+    let edit = Edit::SetSchedule {
+        gear_teeth: design.meta.gear_teeth,
+        symmetry_order,
+        mirror,
+    };
+    if let Some(message) = edit_refusal(design, edit) {
+        return SymmetryPreview::Refused(message);
+    }
+    SymmetryPreview::Effect(incomplete_text(tiers_incomplete_under_proposed_symmetry(
+        design,
+        symmetry_order,
+        mirror,
+    )))
 }
 
-/// Drops every body-colour field of `material` (triple, bands, path scale, color variant and
-/// the stone's own color pattern): the chosen material brings its own colour. Shared by the
-/// explicit "use this material" path and the Stone tab's material combo when it picks a zoned
-/// material.
-fn clear_colour_fields(material: &mut MaterialSelection) {
-    material.body_color_override = None;
-    material.body_color_bands_override = None;
-    material.absorption_path_scale_override = None;
-    material.color_variant_override = None;
-    material.color_pattern_override = None;
+/// Puts `preview` on the confirm strip and answers whether there is a change to show: an
+/// unchanged pair clears the strip.
+fn show_symmetry_preview(ui: &MainWindow, preview: &SymmetryPreview) -> bool {
+    let (text, refused, shown) = match preview {
+        SymmetryPreview::Unchanged => ("", false, false),
+        SymmetryPreview::Refused(reason) => (reason.as_str(), true, true),
+        SymmetryPreview::Effect(effect) => (effect.as_str(), false, true),
+    };
+    let editor = ui.global::<EditorModel>();
+    editor.set_symmetry_preview_text(text.into());
+    editor.set_symmetry_preview_refused(refused);
+    shown
 }
 
-/// Whether `name` is a custom material with colour zones in `materials`. Its colour is its
-/// zones, so a body-colour override picked beside it must not be stored on the design.
-fn names_zoned_material(materials: &[GemMaterial], name: Option<&str>) -> bool {
-    name.is_some_and(|name| {
-        materials
-            .iter()
-            .any(|m| m.zoning.is_some() && m.name.eq_ignore_ascii_case(name))
-    })
+/// The list of the cutter's own materials a pick is read against.
+fn pick_catalog(render_ctx: &Mutex<RenderContext>) -> Arc<Vec<GemMaterial>> {
+    RenderContext::custom_catalog(render_ctx)
 }
 
 /// What one explicit "use this" action asks of the design on the bench
@@ -240,7 +148,7 @@ fn names_zoned_material(materials: &[GemMaterial], name: Option<&str>) -> bool {
 pub(super) struct ExplicitChoice<'a> {
     /// The material to use, by name (the design's material becomes `named_material` of it).
     pub(super) name: Option<&'a str>,
-    /// The design's girdle diameter in millimetres; only a positive, finite width counts.
+    /// The design's girdle width in millimetres; only a positive, finite width counts.
     pub(super) width_mm: Option<f64>,
     /// The preform to give the design (the Rough Planner's planned piece of rough).
     pub(super) preform: Option<&'a PreformSpec>,
@@ -252,58 +160,43 @@ pub(super) struct ExplicitChoice<'a> {
     /// sheet. Written together with `orientation` (a stone that arrives with its axis replaces
     /// any record an earlier hand-off left; `None` clears it); ignored without `orientation`.
     pub(super) axis_plan: Option<&'a CrystalAxisPlan>,
+    /// The color variant to give the material (the Material Reference's route). Read only
+    /// together with `name`.
+    pub(super) variant: Option<&'a VariantChoice>,
+    /// What the render and the material list take once the design has taken the choice (the
+    /// planner's adopted color). It never runs when the apply is refused.
+    pub(super) install: Option<&'a dyn Fn()>,
 }
 
-/// The edits one explicit "use this material / width / preform" action makes to `design`, in
-/// the order material, girdle diameter, preform, preform offset; empty when the design has all
-/// of it already.
-///
-/// * the material when `name` is given and the selection [`named_material`] makes of it differs
-///   from the design's;
-/// * the girdle diameter when `width_mm` is given, positive and finite, and differs (bit for
-///   bit) from the design's;
-/// * the preform when given and different, and, when a preform is given at all, the preform's
-///   vertical offset reset to `0` if the design has one: a planned piece is positioned by its
-///   own planes, so an offset left over from the design's old preform would shift it.
+/// The edits one explicit "use this material / width / preform" action makes to `design`: the
+/// material edit when `name` is given and the selection [`named_material`] makes of it differs
+/// from the design's, then the planned stone's edits (girdle width, preform, preform offset,
+/// crystal axis and rule record) as [`planned_stone_edits`] gives them. Empty when the design
+/// has all of it already.
 pub(super) fn explicit_edits(
     design: &Design,
     name: Option<&str>,
-    width_mm: Option<f64>,
-    preform: Option<&PreformSpec>,
+    stone: &PlannedStone,
 ) -> Vec<Edit> {
     let mut edits = Vec::new();
     if let Some(name) = name {
         let material = named_material(&design.material, design.meta.refractive_index, name);
         if material != design.material {
-            edits.push(Edit::SetMaterial {
-                material: Box::new(material),
-            });
+            edits.extend(material_pick_edits(design, material));
         }
     }
-    let width = width_mm.filter(|width| width.is_finite() && *width > 0.0);
-    if width.is_some() && width.map(f64::to_bits) != design.girdle_diameter_mm.map(f64::to_bits) {
-        edits.push(Edit::SetGirdleDiameterMm {
-            girdle_diameter_mm: width,
-        });
-    }
-    if let Some(preform) = preform {
-        if *preform != design.preform {
-            edits.push(Edit::SetPreform {
-                preform: preform.clone(),
-            });
-        }
-        if design.preform_y_offset != 0.0 {
-            edits.push(Edit::SetPreformYOffset { y_offset: 0.0 });
-        }
-    }
+    edits.extend(planned_stone_edits(design, stone));
     edits
 }
 
 /// An explicit "use this material / width / preform" action as ONE undoable design edit, never a
-/// hidden preview: the material when `choice.name` is given and differs, the girdle diameter when
+/// hidden preview: the material when `choice.name` is given and differs, the girdle width when
 /// `choice.width_mm` is given, positive and differs, the preform when given and differs (with the
 /// preform's vertical offset reset to 0, since a planned piece is positioned by its own planes).
 /// See [`explicit_edits`].
+///
+/// Every route runs through here and in the same order: the design is asked first, and the
+/// picture, the panel and `choice.install` change only after it took the edit.
 ///
 /// Returns the same [`ExplicitApply`] codes as `EditorModel.apply_named_material`: `Library` when
 /// the editor holds no design, `Busy` when the design could not be borrowed (refusal toasted,
@@ -321,38 +214,52 @@ pub(super) fn apply_explicit_edits(
     choice: &ExplicitChoice<'_>,
 ) -> ExplicitApply {
     let Ok(mut st) = state.try_borrow_mut() else {
-        show_toast(
-            ui,
-            "The design is busy right now. Try again in a moment.",
-            "error",
-        );
+        show_toast(ui, BUSY_EDIT_TEXT, MessageKind::Error);
         return ExplicitApply::Busy;
     };
     if !st.has_design {
         return ExplicitApply::Library;
     }
-    let mut edits = explicit_edits(&st.design, choice.name, choice.width_mm, choice.preform);
-    edits.extend(super::planned_stone::orientation_edit(
+    let stone = PlannedStone {
+        entry_id: 0,
+        title: String::new(),
+        preform: choice.preform.cloned(),
+        girdle_mm: choice.width_mm.unwrap_or(0.0),
+        orientation: choice.orientation.copied(),
+        axis_plan: choice.axis_plan.cloned(),
+        result_number: 0,
+        stone_number: 0,
+    };
+    let mut edits = explicit_edits(
         &st.design,
-        choice.orientation,
-    ));
-    edits.extend(super::planned_stone::plan_edit(
-        &st.design,
-        choice.orientation,
-        choice.axis_plan,
-    ));
-    // An explicit apply ends a running preview: the picture shows the design again.
-    let was_previewing = !ui.global::<ViewportModel>().get_viewport_material_linked();
-    if was_previewing {
-        ui.global::<ViewportModel>()
-            .set_viewport_material_linked(true);
-        render_body_color::clear_view_color(render_ctx);
+        choice.name.filter(|_| choice.variant.is_none()),
+        &stone,
+    );
+    if let (Some(name), Some(variant)) = (choice.name, choice.variant) {
+        let mut material =
+            named_material(&st.design.material, st.design.meta.refractive_index, name);
+        material.color_variant_override = Some(variant.clone());
+        if material != st.design.material {
+            let steps = material_pick_edits(&st.design, material);
+            edits.splice(0..0, steps);
+        }
     }
+    let install = || {
+        if let Some(install) = choice.install {
+            install();
+        }
+    };
+    // The explicit "use this material" asks for that material in the picture, also when the
+    // design has it already; a width or preform alone leaves a preview alone.
+    let names_material = choice.name.is_some();
+    let before = st.design.material.clone();
     if edits.is_empty() {
-        // The design already has it; only a preview that just ended needs the picture
-        // put back on the design's material.
-        if was_previewing {
-            refresh_editor_panel_stale(ui, render_ctx, &st, &BTreeSet::new());
+        install();
+        if names_material && end_material_preview(ui, render_ctx) {
+            guide::check_progress(ui, &st);
+            // The resync borrows the editor state itself.
+            drop(st);
+            ui.global::<EditorModel>().invoke_resync_render_material();
         }
         return ExplicitApply::Design;
     }
@@ -361,16 +268,15 @@ pub(super) fn apply_explicit_edits(
     } else {
         Edit::Batch(edits)
     };
-    let finish_only = edit.keeps_masts(&st.design);
+    #[cfg(feature = "ui-harness")]
+    let edit = crate::harness_support::material_edit_or_fault(edit);
+    let finish_only = edit.keeps_masts();
     match st.apply(edit) {
         Ok(()) => {
-            // Neither a material, a girdle diameter nor a preform moves a tier's own mast. Only
-            // a finish-only apply (a material alone) keeps a solved design solved.
-            if finish_only {
-                refresh_editor_panel_finish_only(ui, render_ctx, &mut st);
-            } else {
-                refresh_editor_panel_stale(ui, render_ctx, &st, &BTreeSet::new());
+            if names_material || st.design.material != before {
+                end_material_preview(ui, render_ctx);
             }
+            install();
             if choice.name.is_some() {
                 // A Load Selected suggestion banner describes the material the design HAD;
                 // this explicit pick must not leave that offer to overwrite it.
@@ -379,28 +285,89 @@ pub(super) fn apply_explicit_edits(
                 ui.global::<EditorModel>()
                     .set_material_suggestion_text("".into());
             }
-            guide::check_progress(ui, &st);
-            submit_preview_replan(
+            refresh_after_explicit_edit(
                 ui,
                 render_ctx,
                 preview_state,
                 solid_last_solved,
-                &st,
-                BTreeSet::new(),
-                false,
+                &mut st,
+                finish_only,
             );
+            guide::check_progress(ui, &st);
         }
-        Err(e) => show_toast(ui, &e.to_string(), "error"),
+        Err(e) => {
+            show_toast(ui, &e.to_string(), MessageKind::Error);
+            return ExplicitApply::Busy;
+        }
     }
     ExplicitApply::Design
 }
 
+/// The refresh of an applied explicit edit. A material alone keeps the solve. A width or a preform
+/// can move the masts of tiers cut to a size.
+fn refresh_after_explicit_edit(
+    ui: &MainWindow,
+    render_ctx: &Arc<Mutex<RenderContext>>,
+    preview_state: &Arc<SolidPreviewState>,
+    solid_last_solved: &SolidLastSolved,
+    st: &mut EditorState,
+    finish_only: bool,
+) {
+    if finish_only {
+        refresh_editor_panel_finish_only(ui, render_ctx, st);
+        submit_preview_replan(
+            ui,
+            render_ctx,
+            preview_state,
+            solid_last_solved,
+            st,
+            BTreeSet::new(),
+            false,
+        );
+    } else {
+        refresh_after_size_edit(ui, render_ctx, preview_state, solid_last_solved, st);
+    }
+}
+
+/// Ends the material preview after an edit or explicit pick of the design's material: the view
+/// follows the design again, its view color is cleared and a toast says so. Returns whether it
+/// did. Call it before the panel refresh, whose material sync reads the link.
+///
+/// Nothing changes while the view already follows the design, or while the viewport holds a
+/// library design's or a render job's stone: that preview is not the editor design's to end.
+pub(super) fn end_material_preview(
+    ui: &MainWindow,
+    render_ctx: &Arc<Mutex<RenderContext>>,
+) -> bool {
+    let model = ui.global::<ViewportModel>();
+    let linked = model.get_viewport_material_linked();
+    let owner = RenderContext::lock(render_ctx).planes_owner;
+    if !preview_ends(linked, owner) {
+        return false;
+    }
+    model.set_viewport_material_linked(true);
+    render_body_color::clear_view_color(render_ctx);
+    show_toast(ui, VIEW_FOLLOWS_DESIGN, MessageKind::Info);
+    true
+}
+
+/// Whether a material edit of the editor's design ends a preview: there is one (`linked` is
+/// false) and the viewport's planes are not a library row's or a render job's.
+const fn preview_ends(linked: bool, owner: PlanesOwner) -> bool {
+    !linked
+        && !matches!(
+            owner,
+            PlanesOwner::Catalogue { .. } | PlanesOwner::Job { .. }
+        )
+}
+
 /// `EditorModel.apply_named_material`: an explicit "use this material" action as ONE undoable
-/// design edit (the material, plus the girdle diameter when the caller gives one), never as a
+/// design edit (the material, plus the girdle width when the caller gives one), never as a
 /// hidden preview. Returns an [`ExplicitApply`] code: `Library` when no editable design is on the
 /// viewport (a library design is shown, so the caller uses the library view selection instead),
-/// `Busy` when the design could not be borrowed (refusal toasted, nothing applied). The work is
-/// [`apply_explicit_edits`].
+/// `Busy` when the waiting edits could not be settled or the design could not be borrowed (the
+/// reason is on screen, nothing applied). `Job` while a render job's view shows: nothing is
+/// applied, and `apply_explicit_material` tells the cutter. The work is [`apply_explicit_edits`].
 fn setup_apply_named_material_callback(
     ui: &MainWindow,
     state: &Rc<RefCell<EditorState>>,
@@ -408,6 +375,7 @@ fn setup_apply_named_material_callback(
     preview_state: &Arc<SolidPreviewState>,
     solid_last_solved: &SolidLastSolved,
 ) {
+    register_reference_variant(state, render_ctx, preview_state, solid_last_solved);
     let state = Rc::clone(state);
     let render_ctx = Arc::clone(render_ctx);
     let preview_state = Arc::clone(preview_state);
@@ -418,8 +386,15 @@ fn setup_apply_named_material_callback(
             let Some(ui) = ui_weak.upgrade() else {
                 return ExplicitApply::Library.code();
             };
-            if !ui.global::<ViewportModel>().get_shows_editor_design() {
-                return ExplicitApply::Library.code();
+            let viewport = ui.global::<ViewportModel>();
+            if let Some(answer) = ExplicitApply::for_picture(
+                viewport.get_view_owner(),
+                viewport.get_shows_editor_design(),
+            ) {
+                return answer.code();
+            }
+            if !drain_pending_edits(&ui) {
+                return ExplicitApply::Busy.code();
             }
             let choice = ExplicitChoice {
                 name: Some(name.as_str()),
@@ -427,6 +402,8 @@ fn setup_apply_named_material_callback(
                 preform: None,
                 orientation: None,
                 axis_plan: None,
+                variant: None,
+                install: None,
             };
             apply_explicit_edits(
                 &ui,
@@ -441,10 +418,56 @@ fn setup_apply_named_material_callback(
     );
 }
 
+fn register_reference_variant(
+    state: &Rc<RefCell<EditorState>>,
+    render_ctx: &Arc<Mutex<RenderContext>>,
+    preview_state: &Arc<SolidPreviewState>,
+    solid_last_solved: &SolidLastSolved,
+) {
+    let state = Rc::clone(state);
+    let render_ctx = Arc::clone(render_ctx);
+    let preview_state = Arc::clone(preview_state);
+    let solid_last_solved = Arc::clone(solid_last_solved);
+    crate::gui::material_reference::install_variant_apply(move |ui, name, variant| {
+        if !ui.global::<ViewportModel>().get_shows_editor_design() {
+            return ExplicitApply::Library;
+        }
+        if !drain_pending_edits(ui) {
+            return ExplicitApply::Busy;
+        }
+        let choice = ExplicitChoice {
+            name: Some(name),
+            width_mm: None,
+            preform: None,
+            orientation: None,
+            axis_plan: None,
+            variant,
+            install: None,
+        };
+        apply_explicit_edits(
+            ui,
+            &state,
+            &render_ctx,
+            &preview_state,
+            &solid_last_solved,
+            &choice,
+        )
+    });
+}
+
+/// The edit "Set Material" on a guess makes: only the name changes, through the shared material
+/// transition, so the confirmed material's look switches on in the same undo step, as in the
+/// browser.
+fn guessed_material_edit(design: &Design, name: &str) -> Edit {
+    let mut material = design.material.clone();
+    material.name = Some(name.to_owned());
+    material_pick_edit(design, material)
+}
+
 /// "Set material" on an inferred-material guess, which is shown as a guess and never as a fact.
 /// Writes `name` into the design's [`pleochroma_cut_core::MaterialSelection`] as one undoable
-/// `Edit::SetMaterial`. Only the name changes: the specific gravity and RI override are kept.
-/// Once a name is set, `view::inspector::refresh_design_settings` stops guessing, so the guess
+/// edit ([`guessed_material_edit`]). Only the name changes: the specific gravity and RI
+/// override are kept. Once a name is set, `view::inspector::refresh_design_settings` stops guessing, so the guess
 /// label disappears and the next save writes the confirmed name.
 pub(in crate::gui::editor) fn setup_material_guess_set_callback(
     ui: &MainWindow,
@@ -463,16 +486,26 @@ pub(in crate::gui::editor) fn setup_material_guess_set_callback(
             let Some(ui) = ui_weak.upgrade() else {
                 return;
             };
-            let mut st = state.borrow_mut();
-            let mut material = st.design.material.clone();
-            material.name = Some(name.to_string());
-            match st.apply(Edit::SetMaterial {
-                material: Box::new(material),
-            }) {
+            if !drain_pending_edits(&ui) {
+                return;
+            }
+            let Ok(mut st) = state.try_borrow_mut() else {
+                show_toast(&ui, BUSY_EDIT_TEXT, MessageKind::Warning);
+                return;
+            };
+            // The name the design has already: no edit, no undo step and no new picture.
+            if st.design.material.name.as_deref() == Some(name.as_str()) {
+                return;
+            }
+            let before = st.design.material.clone();
+            let edit = guessed_material_edit(&st.design, &name);
+            match st.apply(edit) {
                 Ok(()) => {
+                    let followed =
+                        st.design.material != before && end_material_preview(&ui, &render_ctx);
                     // A material name change never moves a mast: a solved design stays solved.
                     refresh_editor_panel_finish_only(&ui, &render_ctx, &mut st);
-                    // same reasoning as `setup_apply_design_material_callback`'s
+                    // same reasoning as the material row's
                     // matching clear -- this is a second path that sets the design's
                     // material directly, so a stale Load Selected suggestion banner
                     // must not survive it either.
@@ -489,18 +522,23 @@ pub(in crate::gui::editor) fn setup_material_guess_set_callback(
                         BTreeSet::new(),
                         false,
                     );
-                    show_toast(&ui, &format!("Material set to {name}."), "success");
+                    // One toast: the end of a preview has told its own.
+                    if !followed {
+                        show_toast(&ui, &format!("Material set to {name}."), MessageKind::Success);
+                    }
                 }
-                Err(e) => show_toast(&ui, &e.to_string(), "error"),
+                Err(e) => show_toast(&ui, &e.to_string(), MessageKind::Error),
             }
         });
 }
 
 /// The design settings panel's Symmetry/Mirror "Apply": a wholesale [`Edit::SetSchedule`] that
 /// keeps the current gear. Gear changes go through [`setup_gear_apply_callback`], which needs the
-/// remap confirmation. Also registers [`EditorModel::on_request_symmetry_preview`], a dry run of
-/// the same change that counts the tiers which would become incomplete orbits as the Symmetry
-/// Order is typed or Mirror is toggled, before Apply is clicked.
+/// remap confirmation. It answers `true` when the design has the asked symmetry afterwards; the
+/// present symmetry makes no edit. Also registers
+/// [`EditorModel::on_request_symmetry_preview`], a dry run of the same change that says why it
+/// cannot be applied, or counts the tiers which would become incomplete orbits, as the Symmetry
+/// Order is entered or Mirror is toggled, before Apply is clicked.
 pub(in crate::gui::editor) fn setup_apply_symmetry_callback(
     ui: &MainWindow,
     state: &Rc<RefCell<EditorState>>,
@@ -518,17 +556,24 @@ pub(in crate::gui::editor) fn setup_apply_symmetry_callback(
     ui.global::<EditorModel>().on_apply_symmetry(
         move |symmetry_order_text: SharedString, mirror: bool| {
             let Some(ui) = ui_weak.upgrade() else {
-                return;
+                return false;
             };
+            if !drain_pending_edits(&ui) {
+                return false;
+            }
             let Some(symmetry_order) = symmetry_order_from_text(&symmetry_order_text) else {
-                show_toast(
-                    &ui,
-                    "Symmetry order must be a positive whole number.",
-                    "error",
-                );
-                return;
+                show_toast(&ui, UNREADABLE_ORDER_TEXT, MessageKind::Error);
+                return false;
             };
-            let mut st = state.borrow_mut();
+            let Ok(mut st) = state.try_borrow_mut() else {
+                show_toast(&ui, BUSY_EDIT_TEXT, MessageKind::Warning);
+                return false;
+            };
+            if symmetry_preview(&st.design, &symmetry_order_text, mirror)
+                == SymmetryPreview::Unchanged
+            {
+                return true;
+            }
             let gear_teeth = st.design.meta.gear_teeth;
             match st.apply(Edit::SetSchedule {
                 gear_teeth,
@@ -554,310 +599,33 @@ pub(in crate::gui::editor) fn setup_apply_symmetry_callback(
                         BTreeSet::new(),
                         true,
                     );
+                    true
                 }
-                Err(e) => show_toast(&ui, &e.to_string(), "error"),
+                Err(e) => {
+                    show_toast(&ui, &e.to_string(), MessageKind::Error);
+                    false
+                }
             }
         },
     );
 
     let ui_weak_preview = ui.as_weak();
     ui.global::<EditorModel>().on_request_symmetry_preview(
-        move |symmetry_order_text: SharedString, mirror: bool| {
+        move |symmetry_order_text: SharedString, mirror: bool| -> bool {
             let Some(ui) = ui_weak_preview.upgrade() else {
-                return;
+                return false;
             };
-            // An unparsable/zero symmetry order can never be applied (see the
-            // real `on_apply_symmetry` handler's own validation above) -- no
-            // preview to show rather than a stale or misleading one.
-            let Some(symmetry_order) = symmetry_order_from_text(&symmetry_order_text) else {
-                ui.global::<EditorModel>()
-                    .set_symmetry_preview_text(String::new().into());
-                return;
+            // While the design is in use the last preview stays, and the proposal with it; the
+            // next change asks again.
+            let Ok(st) = state_preview.try_borrow() else {
+                return true;
             };
-            let st = state_preview.borrow();
-            // An order the edit refuses is never counted over: the orbit count below grows with
-            // the square of the order.
-            if let Some(message) = edit_refusal(
-                &st.design,
-                Edit::SetSchedule {
-                    gear_teeth: st.design.meta.gear_teeth,
-                    symmetry_order,
-                    mirror,
-                },
-            ) {
-                ui.global::<EditorModel>()
-                    .set_symmetry_preview_text(message.into());
-                return;
-            }
-            let incomplete =
-                tiers_incomplete_under_proposed_symmetry(&st.design, symmetry_order, mirror);
-            let text = if incomplete == 0 {
-                "No tiers would become incomplete orbits.".to_string()
-            } else {
-                let plural = if incomplete == 1 { "" } else { "s" };
-                format!("{incomplete} tier{plural} would become incomplete orbits.")
-            };
-            ui.global::<EditorModel>()
-                .set_symmetry_preview_text(text.into());
+            let preview = symmetry_preview(&st.design, &symmetry_order_text, mirror);
+            drop(st);
+            show_symmetry_preview(&ui, &preview)
         },
     );
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{material_pick_edit, named_material, symmetry_order_from_text};
-    use crate::gui::editor::{body_color_combo::material_for_apply, state::EditorState};
-    use pleochroma_cut_core::{
-        Edit, MaterialSelection,
-        material::pattern::{ColorPattern, PatternAxis, TemplateId, template},
-    };
-
-    /// A stone-level color pattern, standing for the one a previous material left behind.
-    fn stone_pattern() -> ColorPattern {
-        template(TemplateId::Bicolor, PatternAxis::TABLE_NORMAL)
-    }
-
-    /// A color variant, standing for one the previous material carried.
-    fn stone_variant() -> pleochroma_cut_core::material::VariantChoice {
-        pleochroma_cut_core::material::VariantChoice {
-            key: "sapphire.yellow".to_string(),
-            label: "Yellow".to_string(),
-            absorption: pleochroma::optics::absorption::AbsorptionTensor::uniaxial(
-                vec![pleochroma::optics::absorption::AbsorptionBand::new(
-                    450.0, 20.0, 0.04,
-                )],
-                vec![pleochroma::optics::absorption::AbsorptionBand::new(
-                    450.0, 20.0, 0.01,
-                )],
-            ),
-            unit: pleochroma::optics::materials::AbsorptionUnit::PerMm,
-            reference_path_mm: 7.0,
-        }
-    }
-
-    /// Every way the Stone tab and the explicit actions choose a material is a design edit:
-    /// the material combo (every entry) and the named-material path (Save & Apply, Use
-    /// Color). Each changes `design.material` through `apply`, and one `undo` puts the design
-    /// back, so nothing ever changes only the picture (a "silent unlink"). The one remaining
-    /// non-edit path, "Preview as...", is pinned by the source scan in
-    /// `tests/parameter_panels.rs`.
-    #[test]
-    fn every_path_that_chooses_a_design_material_is_an_undoable_edit() {
-        let mut state = EditorState::fresh();
-        let options = state.material_combo_options(&[]);
-        assert!(options.len() > 2, "the combo lists the built-in materials");
-        let original = state.design.material.clone();
-
-        let mut applied = 0;
-        for index in 0..options.len() {
-            let index = i32::try_from(index).expect("a small index");
-            let Ok(material) = material_for_apply(index, "", &options, &original, 0) else {
-                continue;
-            };
-            if material == original {
-                continue;
-            }
-            state
-                .apply(Edit::SetMaterial {
-                    material: Box::new(material.clone()),
-                })
-                .expect("a combo pick applies");
-            assert!(state.design.material == material, "combo entry {index}");
-            assert!(state.undo().expect("undoes"), "combo entry {index} undoes");
-            assert!(state.design.material == original, "combo entry {index}");
-            applied += 1;
-        }
-        assert!(applied > 0, "at least one entry changes the material");
-
-        let named = named_material(&original, state.design.meta.refractive_index, "Ruby");
-        state
-            .apply(Edit::SetMaterial {
-                material: Box::new(named),
-            })
-            .expect("an explicit apply applies");
-        assert_eq!(state.design.material.name.as_deref(), Some("Ruby"));
-        assert!(state.undo().expect("undoes"));
-        assert_eq!(state.design.material, original);
-    }
-
-    #[test]
-    fn an_explicit_material_replaces_the_name_and_the_colour_and_keeps_the_gravity() {
-        let current = MaterialSelection {
-            name: Some("Sapphire".to_string()),
-            specific_gravity_override: Some(4.0),
-            refractive_index_override: Some(1.77),
-            body_color_override: Some([0.2, 0.4, 2.8]),
-            body_color_bands_override: Some(vec![[460.0, 45.0, 0.25]]),
-            absorption_path_scale_override: Some(2.0),
-            color_pattern_override: Some(stone_pattern()),
-            color_variant_override: Some(stone_variant()),
-        };
-        let next = named_material(&current, 1.77, "Ruby color");
-        assert_eq!(next.color_pattern_override, None);
-        assert_eq!(next.color_variant_override, None);
-        assert_eq!(next.name.as_deref(), Some("Ruby color"));
-        assert_eq!(next.specific_gravity_override, Some(4.0));
-        assert_eq!(next.body_color_override, None);
-        assert_eq!(next.body_color_bands_override, None);
-        assert_eq!(next.absorption_path_scale_override, None);
-        // The outgoing material's RI is never pinned onto the incoming one.
-        assert_eq!(next.refractive_index_override, None);
-    }
-
-    /// Picking precious opal (or labradorite, moonstone) switches its look on in the same undo
-    /// step as the material; picking it again, or a material without a look, is the plain edit.
-    #[test]
-    fn a_pick_of_a_material_whose_look_is_an_effect_switches_it_on_in_one_undo_step() {
-        let mut state = EditorState::fresh();
-        let original_effects = state.design.render_effects;
-        let mut opal = state.design.material.clone();
-        opal.name = Some("Precious Opal (White)".to_string());
-        let edit = material_pick_edit(&state.design, opal.clone());
-        assert!(matches!(edit, Edit::Batch(ref steps) if steps.len() == 2));
-        state.apply(edit).expect("the pick applies");
-        assert_eq!(
-            state.design.material.name.as_deref(),
-            Some("Precious Opal (White)")
-        );
-        assert!(
-            state.design.render_effects.structure.is_some(),
-            "play-of-color on"
-        );
-        assert!(state.undo().expect("undoes"));
-        assert_eq!(
-            state.design.render_effects, original_effects,
-            "one undo puts both back"
-        );
-
-        let mut sapphire = state.design.material.clone();
-        sapphire.name = Some("Sapphire".to_string());
-        assert!(matches!(
-            material_pick_edit(&state.design, sapphire),
-            Edit::SetMaterial { .. }
-        ));
-        state
-            .apply(material_pick_edit(&state.design, opal.clone()))
-            .expect("the pick applies");
-        assert!(
-            matches!(
-                material_pick_edit(&state.design, opal),
-                Edit::SetMaterial { .. }
-            ),
-            "the same material again switches nothing on"
-        );
-    }
-
-    /// Leaving a material whose look is an effect takes the untouched look away in the same undo
-    /// step, so the next material does not keep it; a look the cutter changed stays.
-    #[test]
-    fn a_pick_away_from_a_material_takes_its_untouched_look_with_it() {
-        let mut state = EditorState::fresh();
-        let original_effects = state.design.render_effects;
-        let named = |state: &EditorState, name: &str| {
-            let mut material = state.design.material.clone();
-            material.name = Some(name.to_string());
-            material
-        };
-        let labradorite = named(&state, "Labradorite");
-        state
-            .apply(material_pick_edit(&state.design, labradorite))
-            .expect("the pick applies");
-        assert!(
-            state.design.render_effects.structure.is_some(),
-            "schiller on"
-        );
-
-        let sapphire = named(&state, "Sapphire");
-        let edit = material_pick_edit(&state.design, sapphire);
-        assert!(matches!(edit, Edit::Batch(ref steps) if steps.len() == 2));
-        state.apply(edit).expect("the pick applies");
-        assert_eq!(
-            state.design.render_effects, original_effects,
-            "the sapphire does not keep the schiller"
-        );
-        assert!(state.undo().expect("undoes"));
-        assert!(
-            state.design.render_effects.structure.is_some(),
-            "one undo brings the labradorite and its schiller back"
-        );
-
-        // A changed look is the cutter's own: it stays on the next material.
-        let mut changed = state.design.render_effects;
-        changed.inclusion_sigma_s += 0.25;
-        state
-            .apply(Edit::SetRenderEffects { effects: changed })
-            .expect("the change applies");
-        let sapphire = named(&state, "Sapphire");
-        state
-            .apply(material_pick_edit(&state.design, sapphire))
-            .expect("the pick applies");
-        assert_eq!(
-            state.design.render_effects.inclusion_sigma_s.to_bits(),
-            changed.inclusion_sigma_s.to_bits(),
-            "the haze the cutter set stays"
-        );
-    }
-
-    /// Picking a zoned material from the combo drops the colour combo's override (the same
-    /// helper `named_material` uses); a plain material of the same list does not count as zoned.
-    #[test]
-    fn a_zoned_material_pick_clears_the_colour_fields() {
-        use super::{clear_colour_fields, names_zoned_material};
-        use pleochroma::optics::{
-            absorption::AbsorptionTensor,
-            materials::GemMaterial,
-            zoning::{ZoneAbsorption, ZonedAbsorption},
-        };
-        let zoning = ZonedAbsorption::new(ZoneAbsorption::per_mm(AbsorptionTensor::isotropic(
-            Vec::new(),
-        )));
-        let mut zoned = GemMaterial::diamond().with_zoning(zoning);
-        zoned.name = "Rough color".to_string();
-        let mut plain = GemMaterial::diamond();
-        plain.name = "Plain custom".to_string();
-        let list = vec![zoned, plain];
-        assert!(names_zoned_material(&list, Some("rough COLOR")));
-        assert!(!names_zoned_material(&list, Some("Plain custom")));
-        assert!(!names_zoned_material(&list, Some("Sapphire")));
-        assert!(!names_zoned_material(&list, None));
-
-        let mut material = MaterialSelection {
-            name: Some("Rough color".to_string()),
-            specific_gravity_override: Some(4.0),
-            refractive_index_override: None,
-            body_color_override: Some([0.2, 0.4, 2.8]),
-            body_color_bands_override: Some(vec![[460.0, 45.0, 0.25]]),
-            absorption_path_scale_override: Some(2.0),
-            color_pattern_override: Some(stone_pattern()),
-            color_variant_override: Some(stone_variant()),
-        };
-        clear_colour_fields(&mut material);
-        assert_eq!(material.color_pattern_override, None);
-        assert_eq!(material.color_variant_override, None);
-        assert_eq!(material.body_color_override, None);
-        assert_eq!(material.body_color_bands_override, None);
-        assert_eq!(material.absorption_path_scale_override, None);
-        assert_eq!(material.specific_gravity_override, Some(4.0));
-    }
-
-    #[test]
-    fn a_plain_whole_number_reads_as_before() {
-        assert_eq!(symmetry_order_from_text("8"), Some(8));
-        assert_eq!(symmetry_order_from_text("  4 "), Some(4));
-        assert_eq!(symmetry_order_from_text("1"), Some(1));
-    }
-
-    #[test]
-    fn arithmetic_that_works_out_to_a_whole_number_is_accepted() {
-        assert_eq!(symmetry_order_from_text("4*2"), Some(8));
-        assert_eq!(symmetry_order_from_text("(3 + 1) * 2"), Some(8));
-        assert_eq!(symmetry_order_from_text("24 / 4"), Some(6));
-    }
-
-    #[test]
-    fn zero_fractions_negatives_and_text_are_refused() {
-        for text in ["0", "-4", "4.5", "9 / 2", "0 * 5", "abc", "", "4 +", "1e12"] {
-            assert_eq!(symmetry_order_from_text(text), None, "{text:?}");
-        }
-    }
-}
+mod tests;

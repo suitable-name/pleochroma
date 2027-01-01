@@ -1,15 +1,17 @@
-//! The Design settings dialog's compact custom-material editor: the typed fields turned
-//! into a [`GemMaterial`] and the [`CustomMaterialSnapshot`] a design file carries for it.
+//! The custom-material form fields turned into a [`GemMaterial`] and the
+//! [`CustomMaterialSnapshot`] a design file carries for it.
 //!
-//! The desktop keeps custom materials in its database; the browser has none, so a custom
-//! material lives in the page's catalogue (the render and material combos offer it) and in
-//! the design's own `.psdd` file (`[material.custom]`), which is how it survives a reload of
-//! the tab and a save. The fields are the ones that decide the optics -- refractive index,
-//! dispersion (the F-C spread), birefringence, an optional specific gravity for the carat
-//! estimate and a body color -- and the crystal system and optical character are derived
-//! from the birefringence exactly as `GemMaterial::new_custom` does. The desktop's fuller
-//! editor (crystal system and optical character pickers, biaxial data, templates) is not
-//! mirrored.
+//! It also reads the stored default orientation out of such a snapshot.
+//!
+//! The mobile app's custom-material form builds its material from the typed fields here: the
+//! fields are the ones that decide the optics -- refractive index, dispersion (the F-C
+//! spread), birefringence, an optional specific gravity for the carat estimate and a body
+//! color -- and the crystal system and optical character are derived from the birefringence
+//! exactly as `GemMaterial::new_custom` does. A custom material also lives in the page's
+//! catalogue and in the design's own `.psdd` file (`[material.custom]`), which carries it
+//! with the design; the browser keeps the cutter's library in `IndexedDB`
+//! (`custom_material_store`) and its Gem Material Editor saves through
+//! `pleochroma_editor::material_editor`.
 
 use pleochroma::optics::materials::GemMaterial;
 use pleochroma_editor::material::body_color_from_index;

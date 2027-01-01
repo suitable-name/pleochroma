@@ -5,17 +5,13 @@
 //! orbit units while detach/reattach operate per occurrence.
 
 use super::model::{
-    OrbitUnit, expected_orbit, mirror_indices, orbit_units, ring_distance, rotate_indices,
+    OrbitUnit, SAME_POSITION_EPSILON, expected_orbit, mirror_indices, orbit_units, ring_distance,
+    rotate_indices,
 };
 use crate::{
     design::{Design, TierFrosting, TierSurface},
     edit::{Edit, EditError, EditRefusal},
 };
-
-/// Two index-wheel positions closer than this on the gear ring are the same occurrence. This
-/// is the crate's one rule for "the same position": position `0` and position `gear_teeth_abs`
-/// are the same tooth.
-const SAME_POSITION_EPSILON: f64 = 1e-6;
 
 /// `true` iff `a` and `b` are the same index-wheel occurrence, within
 /// [`SAME_POSITION_EPSILON`]. Index values live on the gear ring (size
@@ -419,7 +415,8 @@ impl Design {
         {
             steps.push(Edit::SetTierSurface {
                 index: tier_index,
-                surface: surface.with_positions_mapped(&map),
+                surface: surface
+                    .with_positions_mapped_on_gear(f64::from(self.meta.gear_teeth_abs()), &map),
             });
         }
         for (owner, pick) in &self.tier_meet_picks {
@@ -475,9 +472,27 @@ impl Design {
             };
             steps.push(Edit::SetTierSurface {
                 index: tier_index,
-                surface: kept.normalised(),
+                surface: kept.normalised_on_gear(f64::from(gear)),
             });
         }
         steps
+    }
+}
+
+#[cfg(test)]
+mod ring_position_tests {
+    use super::same_index;
+
+    /// The orbit edit builders decide "the same occurrence" with the shared
+    /// `ring_distance` and `SAME_POSITION_EPSILON`: just inside the epsilon (also across the wrap)
+    /// is one position, just outside is two; without a gear the plain linear rule holds.
+    #[test]
+    fn the_orbit_edit_uses_the_shared_same_position_verdict() {
+        assert!(same_index(0.0, 5e-7, 100));
+        assert!(same_index(0.0, 100.0 - 5e-7, 100));
+        assert!(!same_index(0.0, 2e-6, 100));
+        assert!(!same_index(0.0, 100.0 - 2e-6, 100));
+        assert!(same_index(0.0, 5e-7, 0));
+        assert!(!same_index(0.0, 2e-6, 0));
     }
 }

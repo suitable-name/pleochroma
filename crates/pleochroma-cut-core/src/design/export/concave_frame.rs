@@ -17,20 +17,15 @@
 //!
 //! The geometry is `f64` throughout; [`primitive_for`] narrows to `f32` exactly
 //! once, like `to_halfspace_f64` does for planes in the opposite direction. The one
-//! exception is the frame normal `n` ([`dop_frame`]): it is built with the very
+//! exception is the frame normal `n` ([`try_dop_frame`]): it is built with the very
 //! `f32` arithmetic the flat facet normals use, so a concave tier on the same
 //! (φ, index) as a flat facet gets that facet's normal bit for bit.
-
-#![expect(
-    clippy::many_single_char_names,
-    reason = "frame algebra (u, v, n, x, y, z) follows the derivation in plan §4.4; longer names would hide the formulas"
-)]
 
 use core::cmp::Ordering;
 
 use glam::{DVec3, Vec3};
 use pleochroma::geometry::{
-    cuts::StandardGemCuts,
+    cuts::{GearAngleError, StandardGemCuts},
     plane::tier_is_crown_side,
     stone_metrics::SolidMetrics,
     tool::{ToolPrimitive, ToolSweep},
@@ -142,25 +137,28 @@ pub type DopFrame = (DVec3, DVec3, DVec3);
 /// (`−sign(φ)·Y`) onto the facet plane, so it points down the slope, and
 /// `v = n × u`. The tuple is `(u, v, n)`.
 ///
-/// `index` and `gear_reference_angle` are passed separately because the flat path
-/// narrows each to `f32` before adding them in `StandardGemCuts::index_to_azimuth`;
-/// doing the same here (and the same `f32` sin/cos and normalisation as
-/// `StandardGemCuts::from_asc_schedule`) makes `n` equal the flat facet's normal
-/// exactly. `u` and `v` are then built from `n` in `f64`, so `(u, v)` is
-/// orthonormal while `n` carries the flat normal's `f32` rounding (about `6e-8`
-/// off unit length). φ must satisfy `0 < |φ| < 90`, which `ConcaveTier::validate`
-/// guarantees; outside that range `u` falls back to `+X` rather than a NaN.
-#[must_use]
-pub fn dop_frame(
+/// `n` uses the flat path's checked azimuth and its f32 trigonometry.
+/// `u` and `v` use the resulting rounded normal in f64.
+///
+/// # Errors
+///
+/// Returns an error when the supplied gear, angle or position cannot resolve a frame.
+pub fn try_dop_frame(
     angle_deg: f64,
     index: f64,
-    gear_reference_angle: f64,
+    gear_index_offset: f64,
     gear_teeth: i32,
-) -> DopFrame {
-    let gear = narrow(f64::from(gear_teeth.unsigned_abs().max(1)));
+) -> Result<DopFrame, GearAngleError> {
     let theta = narrow(angle_deg.abs()).to_radians();
+    if !theta.is_finite() {
+        return Err(GearAngleError::NonFiniteAngle);
+    }
     let (sin_theta, cos_theta) = (theta.sin(), theta.cos());
-    let phi = StandardGemCuts::index_to_azimuth(narrow(index), gear, narrow(gear_reference_angle));
+    let phi = StandardGemCuts::schedule_index_to_azimuth(
+        index,
+        gear_teeth.unsigned_abs(),
+        gear_index_offset,
+    )?;
     let (sin_phi, cos_phi) = (phi.sin(), phi.cos());
     let crown = tier_is_crown_side(angle_deg);
     let n_flat = Vec3::new(
@@ -177,7 +175,18 @@ pub fn dop_frame(
     let n_unit = n.normalize_or(DVec3::Y);
     let girdle_ward = if crown { DVec3::NEG_Y } else { DVec3::Y };
     let u = (girdle_ward - n_unit * girdle_ward.dot(n_unit)).normalize_or(DVec3::X);
-    (u, n_unit.cross(u), n)
+    Ok((u, n_unit.cross(u), n))
+}
+
+/// The frame of a fixture dop, for tests.
+///
+/// # Panics
+///
+/// Panics when the arguments are not a valid dop (see [`try_dop_frame`]).
+#[cfg(test)]
+#[must_use]
+pub fn dop_frame(angle_deg: f64, index: f64, gear_index_offset: f64, gear_teeth: i32) -> DopFrame {
+    try_dop_frame(angle_deg, index, gear_index_offset, gear_teeth).expect("valid dop fixture")
 }
 
 /// Orders two points by `x`, then `y`, then `z`, with `f64::total_cmp`.
@@ -193,7 +202,7 @@ fn lexicographic(a: &DVec3, b: &DVec3) -> Ordering {
 /// Vertices within `1e-6 · width` of the best `p · n` are tied. `V0` takes the
 /// lexicographically smallest `(x, y, z)` of them (by `f64::total_cmp`); it reads only `n`.
 /// `V1` takes the smallest `p · u` of the tied vertices, then, among those within the same
-/// tolerance of that `p · u`, the smallest `p · v`, with `(u, v, n)` = `dop` ([`dop_frame`]);
+/// tolerance of that `p · u`, the smallest `p · v`, with `(u, v, n)` = `dop` ([`try_dop_frame`]);
 /// the rule depends only on the placement's own frame, so two placements that are the same
 /// facet turned about the girdle axis take the corresponding corner. A last tie goes to the
 /// lexicographically smallest `(x, y, z)`.
@@ -208,29 +217,36 @@ pub fn support_vertex_in(
     width: f64,
 ) -> Option<DVec3> {
     let (u, v, n) = dop;
-    let best = vertices.iter().map(|p| p.dot(n)).max_by(f64::total_cmp)?;
+    let best = vertices
+        .iter()
+        .map(|point| point.dot(n))
+        .max_by(f64::total_cmp)?;
     let eps = SUPPORT_TIE_REL_EPS * width.abs();
     let tied: Vec<DVec3> = vertices
         .iter()
         .copied()
-        .filter(|p| p.dot(n) >= best - eps)
+        .filter(|point| point.dot(n) >= best - eps)
         .collect();
     if frame == ConcaveFrame::V0 {
         return tied.into_iter().min_by(lexicographic);
     }
-    let along_u = tied.iter().map(|p| p.dot(u)).min_by(f64::total_cmp)?;
+    let along_u = tied
+        .iter()
+        .map(|point| point.dot(u))
+        .min_by(f64::total_cmp)?;
     tied.into_iter()
-        .filter(|p| p.dot(u) <= along_u + eps)
-        .min_by(|a, b| {
-            a.dot(v)
-                .total_cmp(&b.dot(v))
-                .then_with(|| lexicographic(a, b))
+        .filter(|point| point.dot(u) <= along_u + eps)
+        .min_by(|first, second| {
+            first
+                .dot(v)
+                .total_cmp(&second.dot(v))
+                .then_with(|| lexicographic(first, second))
         })
 }
 
 /// Support point of the convex polytope `planes` (`n · x ≤ m`) under `frame`.
 ///
-/// It is given in the dop frame `dop` ([`dop_frame`]), whose third vector is the direction
+/// It is given in the dop frame `dop` ([`try_dop_frame`]), whose third vector is the direction
 /// pressed along: the first point a tool pressed along `−n` would touch.
 ///
 /// `None` when the planes do not bound a solid. The resolver measures the stone once for every
@@ -256,8 +272,8 @@ pub fn contact_point_in(
 #[must_use]
 pub fn tool_centre(c0: DVec3, width: f64, frame: DopFrame, displacement: [f64; 3]) -> DVec3 {
     let (u, v, n) = frame;
-    let [x, y, z] = displacement;
-    c0 + width * (u * x + v * y - n * z)
+    let [along_u, along_v, depth] = displacement;
+    c0 + width * (u * along_u + v * along_v - n * depth)
 }
 
 /// Tool axis: `cos θ·u + sin θ·v`, or `−n` for a plunged `CON`.
@@ -277,16 +293,15 @@ pub fn tool_axis(tier: &ConcaveTier, frame: DopFrame) -> DVec3 {
 }
 
 /// The one `f64 -> f32` narrowing of the resolver.
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "the kernel works in f32; the resolver is f64 and narrows once, here"
-)]
-const fn narrow(x: f64) -> f32 {
-    x as f32
+///
+/// The kernel works in `f32`; the resolver is `f64` and narrows once, here. It goes through
+/// `DVec3::as_vec3`, the same round-to-nearest conversion as an `as` cast, bit for bit.
+pub(super) fn narrow(value: f64) -> f32 {
+    DVec3::splat(value).as_vec3().x
 }
 
-const fn narrow3(v: DVec3) -> Vec3 {
-    Vec3::new(narrow(v.x), narrow(v.y), narrow(v.z))
+fn narrow3(v: DVec3) -> Vec3 {
+    v.as_vec3()
 }
 
 /// Builds the primitive for one placement from the resolved centre, axis and stone width.
@@ -356,4 +371,39 @@ pub fn primitive_for(tier: &ConcaveTier, centre: DVec3, axis: DVec3, width: f64)
         tool = tool.with_sweep(ToolSweep::AlongAxis, narrow(half_stroke), Vec3::ZERO);
     }
     tool
+}
+
+#[cfg(test)]
+mod gear_tests {
+    use super::*;
+    use pleochroma_formats::asc::{AscSchedule, AscTier};
+
+    #[test]
+    fn dop_frames_match_asc_normals_at_ordinary_and_wide_periodic_positions() {
+        let turns = f64::from(96) * 2.0_f64.powi(24);
+        for (index, offset) in [(12.0, -2.0), (12.0 + turns, -2.0 - turns), (-84.0, -2.0)] {
+            let schedule = AscSchedule {
+                gear_teeth: 96,
+                gear_index_offset: offset,
+                tiers: vec![AscTier::new(-42.0, 0.6, "", vec![index])],
+                ..Default::default()
+            };
+            let planes =
+                StandardGemCuts::try_from_asc_schedule(&schedule).expect("resolvable gear");
+            let (_, _, n) = try_dop_frame(-42.0, index, offset, 96).expect("resolvable dop frame");
+            assert_eq!(n, planes[0].to_halfspace_f64().0);
+        }
+        assert_eq!(
+            try_dop_frame(-42.0, 0.0, 0.0, 0),
+            Err(GearAngleError::ToothCount { teeth: 0 }),
+        );
+        assert_eq!(
+            try_dop_frame(-42.0, 0.0, 1e38, 96),
+            Err(GearAngleError::IndexPrecision),
+        );
+        assert_eq!(
+            try_dop_frame(f64::MAX, 0.0, 0.0, 96),
+            Err(GearAngleError::NonFiniteAngle),
+        );
+    }
 }

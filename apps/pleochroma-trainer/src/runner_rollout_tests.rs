@@ -4,6 +4,47 @@ use super::*;
 use crate::runner::tests::fixture_runner_with;
 use pleochroma_ai::env::{StepInfo, StepRejection};
 
+#[test]
+fn pause_preserves_completed_ppo_steps_and_prevents_an_unadmitted_update() {
+    for (pause_at, completed) in [(3, 1), (6, 2)] {
+        let mut runner = fixture_runner_with(|cfg| {
+            cfg.algo = Algorithm::Ppo;
+            cfg.rollout_size = 2;
+            cfg.label_every = 2;
+            cfg.ppo.mini_batch_size = 2;
+            cfg.ppo.epochs_per_batch = 1;
+        });
+        let initial = runner.net.clone();
+        let updates = runner.updater.update_count().unwrap();
+        let mut polls = 0;
+        let interrupted = runner
+            .iterate(&mut || {
+                polls += 1;
+                polls < pause_at
+            })
+            .unwrap();
+        assert!(interrupted.is_none());
+        assert_eq!(polls, pause_at);
+        assert_eq!(runner.stats.total_steps, completed);
+        assert_eq!(runner.label_phases, [completed % 2]);
+        assert_eq!(runner.stats.iteration, 0);
+        assert!(!runner.needs_resync());
+        assert_eq!(runner.slots.len(), 1);
+        assert_eq!(runner.buffer.steps, [] as [TrajectoryStep; 0]);
+        assert_eq!(runner.updater.update_count().unwrap(), updates);
+        assert_eq!(runner.net, initial);
+
+        let next = runner
+            .iterate(&mut || true)
+            .unwrap()
+            .expect("resumed update");
+        assert_eq!(next.steps, 2);
+        assert_eq!(runner.stats.iteration, 1);
+        assert_eq!(runner.stats.total_steps, completed + next.steps);
+        assert!(runner.updater.update_count().unwrap() > updates);
+    }
+}
+
 fn pending_step(runner: &TrainingRunner) -> PendingStep {
     let observation = &runner.slots[0].obs;
     let tiers = observation.tiers.len();
@@ -32,6 +73,7 @@ fn batched_respawn_preserves_the_worker_cycle_after_initial_and_later_fallbacks(
         outcome.step.terminated = true;
         let respawn = runner
             .finish_step(0, pending, outcome, &mut rollout)
+            .unwrap()
             .unwrap();
         assert_eq!(rollout.finished.last().unwrap().entry, selected);
         runner.respawn_slots(vec![respawn]).unwrap();
@@ -91,6 +133,7 @@ fn cached_labels_keep_telemetry_without_repeating_replay_and_stalled_slots_resta
         assert!(
             runner
                 .finish_step(0, pending, outcome, &mut rollout)
+                .unwrap()
                 .is_none()
         );
     }
@@ -109,6 +152,7 @@ fn cached_labels_keep_telemetry_without_repeating_replay_and_stalled_slots_resta
     assert!(
         runner
             .finish_step(0, pending, outcome, &mut rollout)
+            .unwrap()
             .is_none()
     );
     assert_eq!(runner.slots[0].rejected_steps, 0);
@@ -118,7 +162,9 @@ fn cached_labels_keep_telemetry_without_repeating_replay_and_stalled_slots_resta
         let mut outcome = rejected(&runner, false, false);
         outcome.step.info.rejection = Some(StepRejection::PreservationViolation);
         outcome.step.info.unchanged = false;
-        let respawn = runner.finish_step(0, pending, outcome, &mut rollout);
+        let respawn = runner
+            .finish_step(0, pending, outcome, &mut rollout)
+            .unwrap();
         assert_eq!(respawn.is_some(), index == 2);
         if let Some(respawn) = respawn {
             runner.respawn_slots(vec![respawn]).unwrap();
@@ -134,6 +180,7 @@ fn cached_labels_keep_telemetry_without_repeating_replay_and_stalled_slots_resta
     assert!(
         runner
             .finish_step(0, pending, outcome, &mut rollout)
+            .unwrap()
             .is_none()
     );
     assert_eq!(
@@ -165,7 +212,8 @@ fn a_labelled_step_moves_as_the_unlabelled_one_and_caches_the_pre_step_label() {
         &labelled.progress,
         0,
         limits(),
-    );
+    )
+    .unwrap();
     let pending = moving_step(&plain, false);
     let (without, _) = step_slot(
         &mut plain.slots[0],
@@ -174,7 +222,8 @@ fn a_labelled_step_moves_as_the_unlabelled_one_and_caches_the_pre_step_label() {
         &plain.progress,
         0,
         limits(),
-    );
+    )
+    .unwrap();
     assert!(with_label.fresh_label);
     let label = with_label.label.as_ref().expect("a fresh label");
     assert!(without.label.is_none() && !without.fresh_label);
@@ -208,6 +257,7 @@ fn disabled_limit_and_ppo_do_not_restart_and_normal_ends_are_not_stalls() {
             assert!(
                 runner
                     .finish_step(0, pending, outcome, &mut rollout)
+                    .unwrap()
                     .is_none()
             );
         }
@@ -228,6 +278,7 @@ fn disabled_limit_and_ppo_do_not_restart_and_normal_ends_are_not_stalls() {
     assert!(
         runner
             .finish_step(0, pending, outcome, &mut rollout)
+            .unwrap()
             .is_some()
     );
     assert_eq!(rollout.diagnostics.stalled_episodes, 0);

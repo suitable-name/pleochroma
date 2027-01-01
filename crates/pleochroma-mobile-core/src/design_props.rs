@@ -53,6 +53,10 @@ mod tests;
 mod tests_axis;
 #[cfg(test)]
 mod tests_hdr_turn;
+#[cfg(test)]
+mod tests_material_pick;
+#[cfg(test)]
+mod tests_specific_gravity;
 
 use std::sync::Mutex;
 
@@ -84,8 +88,8 @@ pub use materials::{
 };
 pub use number_entry::{NumberEntry, NumberView};
 pub use stone::{
-    AXIS_AZIMUTH_RANGE_DEG, AXIS_TILT_RANGE_DEG, EDGE_ROUNDING_RANGE, StoneView, set_crystal_axis,
-    set_edge_rounding, set_frosted_girdle, set_inclusion_haze, set_stone_width, stone_view,
+    EDGE_ROUNDING_RANGE, StoneView, set_crystal_axis, set_edge_rounding, set_frosted_girdle,
+    set_inclusion_haze, set_stone_width, stone_view,
 };
 
 /// The surface-glare scale a fresh settings file starts with: unscaled (100 %). The same
@@ -103,9 +107,6 @@ pub struct PropsState {
     /// snapshot the next save must carry while the design's material is that one, and the
     /// specific gravity the carat estimate reads. Kept in step with [`Self::custom_materials`].
     pub custom_snapshots: Vec<(String, CustomMaterialSnapshot)>,
-    /// Recipe changes that belong to history steps (opening a variant with another
-    /// definition of a custom material), so Undo and Redo bring the recipe along.
-    pub recipe_steps: Vec<crate::recipe_steps::RecipeStep>,
     /// Whether the render material follows the design's own (see the module docs). On by
     /// default, as on the web.
     pub link_material: bool,
@@ -119,7 +120,6 @@ impl Default for PropsState {
         Self {
             custom_materials: Vec::new(),
             custom_snapshots: Vec::new(),
-            recipe_steps: Vec::new(),
             link_material: true,
             checks_cache: Mutex::new(None),
         }
@@ -163,6 +163,12 @@ impl PropsState {
         Ok(())
     }
 
+    /// Takes the material called exactly `name` out of the session, with its snapshot.
+    pub(crate) fn forget_custom(&mut self, name: &str) {
+        self.custom_materials.retain(|known| known.name != name);
+        self.custom_snapshots.retain(|(known, _)| known != name);
+    }
+
     /// The custom material called `name` (ignoring case), if there is one.
     #[must_use]
     pub fn find_custom(&self, name: &str) -> Option<&GemMaterial> {
@@ -182,17 +188,15 @@ impl PropsState {
     }
 
     /// The `(name, specific gravity)` pairs of the custom materials that have one, in the
-    /// shape the yield and carat helpers take.
+    /// shape the yield and carat helpers take
+    /// ([`pleochroma_editor::material_lookup::custom_specific_gravity`]).
     #[must_use]
     pub fn custom_specific_gravity(&self) -> Vec<(String, f64)> {
-        self.custom_snapshots
-            .iter()
-            .filter_map(|(name, snapshot)| {
-                snapshot
-                    .specific_gravity
-                    .map(|specific_gravity| (name.clone(), specific_gravity))
-            })
-            .collect()
+        pleochroma_editor::material_lookup::custom_specific_gravity(
+            self.custom_snapshots
+                .iter()
+                .map(|(name, snapshot)| (name.as_str(), snapshot)),
+        )
     }
 
     /// Forgets the remembered checks so the next [`checks`] call rebuilds them (use after
@@ -242,4 +246,40 @@ pub(crate) fn parse_optional_positive(label: &str, text: &str) -> Result<Option<
 )]
 pub(crate) const fn narrow(value: f64) -> f32 {
     value as f32
+}
+
+#[cfg(test)]
+mod custom_identity {
+    use super::{CustomMaterialInput, add_custom_material, material_identity};
+    use crate::{app_state::AppState, platform_mock::MockPlatform};
+    use pleochroma_cut_core::templates::TEMPLATES;
+    use pleochroma_editor::EditorSession;
+    use std::sync::Arc;
+
+    #[test]
+    fn a_phone_custom_material_has_no_recorded_crystal_system() {
+        let mut state = AppState::new(Arc::new(MockPlatform::default()));
+        let template = &TEMPLATES[0];
+        let spec = template.fresh_spec(template.default_material_selection());
+        state.session = EditorSession::from_template(spec, 1);
+        for (name, birefringence, character) in [
+            ("Glass Z", "", "isotropic"),
+            ("My Stone", "0.01", "uniaxial (+)"),
+        ] {
+            let form = CustomMaterialInput {
+                name: name.to_owned(),
+                ri: "1.62".to_owned(),
+                birefringence: birefringence.to_owned(),
+                ..CustomMaterialInput::default()
+            };
+            assert_eq!(add_custom_material(&mut state, &form), Ok(true));
+            let identity = material_identity(&state);
+            assert_eq!(
+                identity.family,
+                format!("Not recorded \u{b7} {character} \u{b7} custom")
+            );
+            assert_eq!(identity.mohs, "");
+            assert_eq!(identity.toughness, "");
+        }
+    }
 }

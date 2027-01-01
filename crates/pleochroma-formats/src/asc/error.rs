@@ -14,12 +14,13 @@ pub enum AscParseError {
     /// `content` was empty or contained only whitespace.
     EmptyInput,
     /// A `g` (gear) line had fewer than the two required fields (tooth count,
-    /// reference angle). `text` is the offending line, trimmed.
+    /// index offset). `text` is the offending line, trimmed.
     GearLineMissingFields { line: usize, text: String },
     /// The `g` line's tooth-count field did not parse as a number.
     GearTeethNotNumeric { line: usize, token: String },
-    /// The `g` line's reference-angle field did not parse as a number.
-    GearReferenceAngleNotNumeric { line: usize, token: String },
+    /// The `g` line's index-offset field (the wheel's offset in teeth) did not parse as a
+    /// number.
+    GearIndexOffsetNotNumeric { line: usize, token: String },
     /// A `y` (symmetry) line had fewer than the two required fields (order, mirror
     /// flag). `text` is the offending line, trimmed.
     SymmetryLineMissingFields { line: usize, text: String },
@@ -69,12 +70,21 @@ pub enum AscParseError {
     /// An `a` record's mast-distance field did not parse as a number.
     MastNotNumeric { line: usize, token: String },
     /// A field that must be finite (an `a` record's angle, mast, or an index-wheel
-    /// position; the `I` (refractive index) line; or the `g` line's reference angle)
+    /// position; the `I` (refractive index) line; or the `g` line's index offset)
     /// parsed to `NaN` or an infinity. These fields feed the meet solver and stone
     /// measurement directly, where a non-finite value silently poisons a result
     /// (e.g. a "converged" solve with a `NaN` mast) instead of failing loudly, so
     /// they are rejected here instead.
     NonFiniteValue {
+        line: usize,
+        field: &'static str,
+        token: String,
+        value: f64,
+    },
+    /// A field that [`Self::NonFiniteValue`] covers parsed to a finite number beyond 1e6 in
+    /// magnitude. Such a value overflows to an infinity or `NaN` in the first product
+    /// downstream (an index angle, a mast squared), so it is rejected like one.
+    ValueTooLarge {
         line: usize,
         field: &'static str,
         token: String,
@@ -106,97 +116,116 @@ impl AscParseError {
     /// one bound serves both. The `.gem`/`.gcs` converters substitute a default beyond
     /// it, so their text always parses.
     pub const MAX_GEAR_TEETH: u32 = 720;
+
+    /// The one-based input line, or `None` for errors about the entire schedule.
+    #[must_use]
+    pub const fn line(&self) -> Option<usize> {
+        match self {
+            Self::GearLineMissingFields { line, .. }
+            | Self::GearTeethNotNumeric { line, .. }
+            | Self::GearIndexOffsetNotNumeric { line, .. }
+            | Self::SymmetryLineMissingFields { line, .. }
+            | Self::SymmetryOrderNotNumeric { line, .. }
+            | Self::RefractiveIndexMissing { line }
+            | Self::RefractiveIndexNotNumeric { line, .. }
+            | Self::NotWholeNumber { line, .. }
+            | Self::GearTeethZero { line }
+            | Self::GearTeethTooLarge { line, .. }
+            | Self::MirrorFlagInvalid { line, .. }
+            | Self::TierRecordTooShort { line, .. }
+            | Self::AngleNotNumeric { line, .. }
+            | Self::MastNotNumeric { line, .. }
+            | Self::NonFiniteValue { line, .. }
+            | Self::ValueTooLarge { line, .. }
+            | Self::SymmetryOrderZero { line }
+            | Self::SymmetryOrderTooLarge { line, .. }
+            | Self::RefractiveIndexOutOfRange { line, .. } => Some(*line),
+            Self::EmptyInput
+            | Self::MissingGearLine
+            | Self::MissingSymmetryLine
+            | Self::MissingRefractiveIndexLine
+            | Self::NoTierRecords => None,
+        }
+    }
+
+    /// The parser's explanation without the line prefix added by [`Display`](fmt::Display).
+    #[must_use]
+    pub fn message(&self) -> String {
+        match self {
+            Self::EmptyInput => "empty input".to_owned(),
+            Self::GearLineMissingFields { text, .. } => {
+                format!("'g' (gear) line needs a tooth count and an index offset, got {text:?}")
+            }
+            Self::GearTeethNotNumeric { token, .. } => {
+                format!("gear tooth count {token:?} is not numeric")
+            }
+            Self::GearIndexOffsetNotNumeric { token, .. } => {
+                format!("gear index offset {token:?} is not a number of teeth")
+            }
+            Self::SymmetryLineMissingFields { text, .. } => {
+                format!("'y' (symmetry) line needs an order and a mirror flag, got {text:?}")
+            }
+            Self::SymmetryOrderNotNumeric { token, .. } => {
+                format!("symmetry order {token:?} is not numeric")
+            }
+            Self::RefractiveIndexMissing { .. } => {
+                "'I' (refractive index) line has no value".to_owned()
+            }
+            Self::RefractiveIndexNotNumeric { token, .. } => {
+                format!("refractive index {token:?} is not numeric")
+            }
+            Self::NotWholeNumber {
+                field,
+                token,
+                value,
+                ..
+            } => format!("{field} {token:?} must be a whole number in range, got {value}"),
+            Self::GearTeethZero { .. } => "'g' (gear) tooth count must not be zero".to_owned(),
+            Self::GearTeethTooLarge { teeth, .. } => format!(
+                "'g' (gear) tooth count {teeth} exceeds the limit of {} teeth",
+                Self::MAX_GEAR_TEETH
+            ),
+            Self::MirrorFlagInvalid { token, .. } => {
+                format!("'y' (symmetry) line's mirror flag {token:?} is neither 'y' nor 'n'")
+            }
+            Self::MissingGearLine => "missing required 'g' (gear teeth) header line".to_owned(),
+            Self::MissingSymmetryLine => "missing required 'y' (symmetry) header line".to_owned(),
+            Self::MissingRefractiveIndexLine => {
+                "missing required 'I' (refractive index) header line".to_owned()
+            }
+            Self::NoTierRecords => "no valid 'a' (facet tier) records found".to_owned(),
+            Self::TierRecordTooShort { field_count, .. } => format!(
+                "'a' record needs at least an angle and a mast distance, got {field_count} field(s)"
+            ),
+            Self::AngleNotNumeric { token, .. } => format!("angle {token:?} is not numeric"),
+            Self::MastNotNumeric { token, .. } => format!("mast distance {token:?} is not numeric"),
+            Self::NonFiniteValue {
+                field,
+                token,
+                value,
+                ..
+            } => format!("{field} {token:?} must be finite, got {value}"),
+            Self::ValueTooLarge { field, token, .. } => {
+                format!("{field} {token:?} is beyond 1e6 in magnitude")
+            }
+            Self::SymmetryOrderZero { .. } => "'y' (symmetry) order must not be zero".to_owned(),
+            Self::SymmetryOrderTooLarge { order, .. } => format!(
+                "'y' (symmetry) order {order} exceeds the limit of {}",
+                Self::MAX_GEAR_TEETH
+            ),
+            Self::RefractiveIndexOutOfRange { value, .. } => {
+                format!("refractive index {value} must be greater than 1.0")
+            }
+        }
+    }
 }
 
 impl fmt::Display for AscParseError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::EmptyInput => write!(f, "empty input"),
-            Self::GearLineMissingFields { line, text } => write!(
-                f,
-                "line {line}: 'g' (gear) line needs a tooth count and a reference angle, got {text:?}"
-            ),
-            Self::GearTeethNotNumeric { line, token } => {
-                write!(f, "line {line}: gear tooth count {token:?} is not numeric")
-            }
-            Self::GearReferenceAngleNotNumeric { line, token } => write!(
-                f,
-                "line {line}: gear reference angle {token:?} is not numeric"
-            ),
-            Self::SymmetryLineMissingFields { line, text } => write!(
-                f,
-                "line {line}: 'y' (symmetry) line needs an order and a mirror flag, got {text:?}"
-            ),
-            Self::SymmetryOrderNotNumeric { line, token } => {
-                write!(f, "line {line}: symmetry order {token:?} is not numeric")
-            }
-            Self::RefractiveIndexMissing { line } => {
-                write!(f, "line {line}: 'I' (refractive index) line has no value")
-            }
-            Self::RefractiveIndexNotNumeric { line, token } => {
-                write!(f, "line {line}: refractive index {token:?} is not numeric")
-            }
-            Self::NotWholeNumber {
-                line,
-                field,
-                token,
-                value,
-            } => write!(
-                f,
-                "line {line}: {field} {token:?} must be a whole number in range, got {value}"
-            ),
-            Self::GearTeethZero { line } => {
-                write!(f, "line {line}: 'g' (gear) tooth count must not be zero")
-            }
-            Self::GearTeethTooLarge { line, teeth } => write!(
-                f,
-                "line {line}: 'g' (gear) tooth count {teeth} exceeds the limit of {} teeth",
-                Self::MAX_GEAR_TEETH
-            ),
-            Self::MirrorFlagInvalid { line, token } => write!(
-                f,
-                "line {line}: 'y' (symmetry) line's mirror flag {token:?} is neither 'y' nor 'n'"
-            ),
-            Self::MissingGearLine => write!(f, "missing required 'g' (gear teeth) header line"),
-            Self::MissingSymmetryLine => {
-                write!(f, "missing required 'y' (symmetry) header line")
-            }
-            Self::MissingRefractiveIndexLine => {
-                write!(f, "missing required 'I' (refractive index) header line")
-            }
-            Self::NoTierRecords => write!(f, "no valid 'a' (facet tier) records found"),
-            Self::TierRecordTooShort { line, field_count } => write!(
-                f,
-                "line {line}: 'a' record needs at least an angle and a mast distance, got {field_count} field(s)"
-            ),
-            Self::AngleNotNumeric { line, token } => {
-                write!(f, "line {line}: angle {token:?} is not numeric")
-            }
-            Self::MastNotNumeric { line, token } => {
-                write!(f, "line {line}: mast distance {token:?} is not numeric")
-            }
-            Self::NonFiniteValue {
-                line,
-                field,
-                token,
-                value,
-            } => write!(
-                f,
-                "line {line}: {field} {token:?} must be finite, got {value}"
-            ),
-            Self::SymmetryOrderZero { line } => {
-                write!(f, "line {line}: 'y' (symmetry) order must not be zero")
-            }
-            Self::SymmetryOrderTooLarge { line, order } => write!(
-                f,
-                "line {line}: 'y' (symmetry) order {order} exceeds the limit of {}",
-                Self::MAX_GEAR_TEETH
-            ),
-            Self::RefractiveIndexOutOfRange { line, value } => write!(
-                f,
-                "line {line}: refractive index {value} must be greater than 1.0"
-            ),
+        if let Some(line) = self.line() {
+            write!(f, "line {line}: ")?;
         }
+        f.write_str(&self.message())
     }
 }
 

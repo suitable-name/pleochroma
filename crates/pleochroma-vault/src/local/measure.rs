@@ -233,6 +233,8 @@ mod tests {
         assert_eq!(format!("{flat:?}"), format!("{:?}", detail_with_rows()));
     }
 
+    /// A NaN width stops the whole step, and a non-finite length or volume with a finite
+    /// width writes no "NaN" or "inf" text.
     #[test]
     fn a_figure_that_is_not_a_finite_number_is_never_stored_as_text() {
         let mut nan_width = detail_with_rows();

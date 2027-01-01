@@ -21,16 +21,19 @@
 // 2. `wavefront_bounce`, called once per bounce round over the CURRENT active list:
 //    each invocation loads one ray's state, recomputes that ray's material-derived
 //    hoisted constants (`transport_hoist_ray_constants`) fresh from its own stored
-//    `lambdas` -- see that function's own doc comment for why this is cheap-enough and
+//    `ray_lambdas` (loaded into `RAY_LAMBDAS`) -- see that function's own doc comment for why this is cheap-enough and
 //    bit-identical -- calls the SAME `transport_bounce_step`
 //    (`shaders/transport_bounce/`) the megakernel's loop calls, and either writes
 //    the ray's state back (still alive) or finalizes it via `transport_finalize_ray`
 //    (miss or Russian-roulette death) and clears its alive flag.
 // 3. `wavefront_compact_scan` + `wavefront_compact_scatter`: order-preserving stream
 //    compaction of the active list by alive flag -- see their own doc comments for the
-//    two-pass block-prefix-sum this uses and why it stays deterministic.
-// 4. Repeat 2-3 until the active count reaches zero or `params.max_bounces` bounce
-//    rounds have run.
+//    two-pass block-prefix-sum this uses and why it stays deterministic. Between the two,
+//    `wavefront_compact_offsets` sums the per-workgroup counts on the device, and after the
+//    scatter `wavefront_round_advance` opens the next round (active count, bounce index and
+//    the indirect dispatch arguments), so the host waits for none of it.
+// 4. Repeat 2-3 `max_bounces` times, all in one command buffer; once no ray is left the
+//    indirect dispatches cover zero workgroups.
 // 5. `wavefront_finalize_survivors`, over whatever remains of the active list after
 //    step 4's loop ends by exhausting the bounce budget (NOT by every ray dying): mirrors
 //    the megakernel's own unconditional tail -- a ray that survives every bounce without
@@ -75,11 +78,10 @@
 // Deliberately NOT stored per-ray (see `transport_hoist_ray_constants`'s own doc
 // comment): the material-derived hoisted constants (`c_axis`, `is_anisotropic`,
 // `is_biaxial`, the biaxial axis frame, hero indices, the four per-channel
-// dispersion/absorption arrays, the studio rig directions) -- `wavefront_bounce`
-// recomputes them fresh every bounce from `ray_lambdas`/`material` instead, trading a
-// modest amount of recomputed ALU (a handful of dispersion evaluations and band
-// summations per bounce) for a meaningfully smaller ray-state buffer and simpler
-// generate/bounce kernels. Revisit if profiling shows this recomputation dominates.
+// dispersion/absorption arrays, the studio rig directions). `wavefront_bounce` runs the whole
+// bounce and builds all of them from `ray_lambdas`/`material` (`HOIST_ALL`); the sorted and
+// event wavefront kernels build only the parts their reachable code reads (`HOIST_INDICES`,
+// `HOIST_ALPHAS`), which keeps the ray-state buffer small.
 // The observer direction is the exception: it is stored in the `.w` lanes of `ray_origin`,
 // `ray_dir` and `ray_k` (bindings 16-18), so no bounce regenerates the camera ray.
 struct WavefrontParams {
@@ -89,7 +91,10 @@ struct WavefrontParams {
     workgroup_count: u32,
 }
 
-@group(0) @binding(15) var<uniform> wf_params: WavefrontParams;
+// A storage buffer, not a uniform: the device itself advances `active_count`, `workgroup_count`
+// and `bounce` between rounds (`wavefront_round_advance`), so no host write sits between the
+// kernels of a chunk. Every kernel but `wavefront_round_advance` only reads it.
+@group(0) @binding(15) var<storage, read_write> wf_params: WavefrontParams;
 
 // Bindings 16-18 hold the ray's origin, direction and wave vector in `.xyz`. Their `.w`
 // lanes carry the observer direction (the reversed camera ray direction): `ray_origin.w`,
@@ -125,16 +130,19 @@ struct WavefrontParams {
 // input.
 @group(0) @binding(31) var<storage, read_write> compact_local_offset: array<u32>;
 // One entry per workgroup: that workgroup's total alive-ray count --
-// `wavefront_compact_scan`'s output. The host reads this back, computes its EXCLUSIVE
-// prefix sum on the CPU (a simple, deterministic sequential loop over
-// `wf_params.workgroup_count` entries -- see `renderer::gpu::frame`'s host loop), and
-// uploads the result as `compact_block_offset` below. The same readback also gives the
-// host this round's total survivor count (the last workgroup's offset plus its own
-// count) for the "stop early when the live count hits zero" check.
+// `wavefront_compact_scan`'s output. `wavefront_compact_offsets` computes its EXCLUSIVE
+// prefix sum on the device (a simple, deterministic sequential loop over
+// `wf_params.workgroup_count` entries) into `compact_block_offset` below, and the total, this
+// round's survivor count, into `wf_indirect[3]`; no host readback is involved.
 @group(0) @binding(32) var<storage, read_write> compact_block_alive_count: array<u32>;
-// The host-computed exclusive prefix sum of `compact_block_alive_count` -- see that
-// binding's own doc comment.
-@group(0) @binding(33) var<storage, read> compact_block_offset: array<u32>;
+// The exclusive prefix sum of `compact_block_alive_count`, written by
+// `wavefront_compact_offsets` and read by `wavefront_compact_scatter`.
+@group(0) @binding(33) var<storage, read_write> compact_block_offset: array<u32>;
+// Four words, touched only by the two round kernels: the indirect dispatch arguments of the
+// coming round (`x` workgroups of 64, then 1, 1) in words 0-2, and the survivor count of the round
+// just compacted in word 3. `wavefront_bounce`, the scan, the scatter and the finalize are
+// dispatched indirectly over words 0-2, so a round with no live ray dispatches no workgroup.
+@group(0) @binding(36) var<storage, read_write> wf_indirect: array<u32>;
 // The interior direction `ray_pending_light_mis`'s phase pdf was evaluated
 // at -- see `transport_bounce_step`'s own doc comment on its matching
 // `pending_light_mis_dir` parameter (`shaders/transport_bounce/`). `vec4` (not
@@ -169,6 +177,8 @@ const RAY_FLAG_IS_EXTRAORDINARY: u32 = 0x2u;
 const RAY_FLAG_HAVE_PREV_PLANE_NORMAL: u32 = 0x4u;
 const RAY_FLAG_PATH_ESCAPED: u32 = 0x8u;
 const RAY_FLAG_ALIVE: u32 = 0x10u;
+// The flag word from this bit up holds the path's lost-light word (`CRYSTAL_LOST`, 24 bits).
+const RAY_FLAG_LOST_SHIFT: u32 = 5u;
 
 // ---------------------------------------------------------------------------------
 // 1. wavefront_generate
@@ -201,7 +211,7 @@ fn wavefront_generate(@builtin(global_invocation_id) gid: vec3<u32>) {
         ray_path_pdf[idx * 8u + k] = 1.0;
         ray_split_radiance[idx * 8u + k] = 0.0;
         ray_compat[idx * 8u + k] = 0xFFu;
-        ray_lambdas[idx * 8u + k] = gen.lambdas[k];
+        ray_lambdas[idx * 8u + k] = RAY_LAMBDAS[k];
     }
     ray_pending_light_mis[idx] = 0.0;
     ray_pending_light_mis_dir[idx] = vec4<f32>(0.0, 0.0, 0.0, 0.0);
@@ -249,14 +259,13 @@ fn wavefront_bounce(
     }
     let ray_idx = active_ray_indices[active_pos];
 
-    var lambdas = array<f32, 8>();
     for (var k: u32 = 0u; k < NUM_CHANNELS; k = k + 1u) {
-        lambdas[k] = ray_lambdas[ray_idx * 8u + k];
+        RAY_LAMBDAS[k] = ray_lambdas[ray_idx * 8u + k];
     }
     let seed0 = ray_seed[ray_idx];
     // See `transport_hoist_ray_constants`'s own doc comment: recomputed fresh every
-    // bounce round from this ray's own stored `lambdas`, rather than stored.
-    let rc = transport_hoist_ray_constants(lambdas);
+    // bounce round from this ray's own stored wavelengths, rather than stored.
+    let rc = transport_hoist_ray_constants(HOIST_ALL);
     // Binds the ray's estimator (`collect_bind`); it must come before
     // `transport_bounce_step`.
     collect_bind(params.write_debug_buffers);
@@ -277,18 +286,14 @@ fn wavefront_bounce(
     var is_extraordinary = (flags & RAY_FLAG_IS_EXTRAORDINARY) != 0u;
     var have_prev_plane_normal = (flags & RAY_FLAG_HAVE_PREV_PLANE_NORMAL) != 0u;
     var path_escaped = (flags & RAY_FLAG_PATH_ESCAPED) != 0u;
+    CRYSTAL_LOST = flags >> RAY_FLAG_LOST_SHIFT;
 
-    var stokes = array<vec4<f32>, 8>();
-    var radiance = array<f32, 8>();
-    var path_pdf = array<f32, 8>();
-    var split_radiance = array<f32, 8>();
-    var compat = array<u32, 8>();
     for (var k: u32 = 0u; k < NUM_CHANNELS; k = k + 1u) {
-        stokes[k] = ray_stokes[ray_idx * 8u + k];
-        radiance[k] = ray_radiance[ray_idx * 8u + k];
-        path_pdf[k] = ray_path_pdf[ray_idx * 8u + k];
-        split_radiance[k] = ray_split_radiance[ray_idx * 8u + k];
-        compat[k] = ray_compat[ray_idx * 8u + k];
+        RAY_STOKES[k] = ray_stokes[ray_idx * 8u + k];
+        RAY_RADIANCE[k] = ray_radiance[ray_idx * 8u + k];
+        RAY_PATH_PDF[k] = ray_path_pdf[ray_idx * 8u + k];
+        RAY_SPLIT_RADIANCE[k] = ray_split_radiance[ray_idx * 8u + k];
+        RAY_COMPAT[k] = ray_compat[ray_idx * 8u + k];
     }
     var pending_light_mis = ray_pending_light_mis[ray_idx];
     var pending_light_mis_dir = ray_pending_light_mis_dir[ray_idx].xyz;
@@ -297,20 +302,18 @@ fn wavefront_bounce(
     // One bounce of the SAME shared body `transport_main`'s loop calls -- see
     // `transport_bounce_step`'s own doc comment (`shaders/transport_bounce/`).
     let status = transport_bounce_step(
-        wf_params.bounce, seed0, &lambdas, rc.c_axis, rc.birefringence_delta, rc.is_anisotropic, rc.is_biaxial,
-        rc.biax_ax0, rc.biax_ax1, rc.biax_ax2, rc.n_o_hero_seed, rc.n_beta_hero, rc.n_alpha_hero, rc.n_gamma_hero,
-        rc.n_e_hero_seed, rc.n_o_hoisted, rc.alpha_o_hoisted, rc.alpha_e_hoisted, rc.alpha_beta_hoisted,
-        rc.studio_key_dir, rc.studio_fill_dir, rc.studio_sin_lp, observer,
-        &stokes, &radiance, &path_pdf, &current_origin, &current_dir, &current_k,
+        wf_params.bounce, seed0, rc, observer,
+        &current_origin, &current_dir, &current_k,
         &inside_gem, &is_extraordinary, &prev_plane_normal, &have_prev_plane_normal,
-        &split_radiance, &compat, &nee_xyz, &path_escaped, &pending_light_mis, &pending_light_mis_dir,
+        &nee_xyz, &path_escaped, &pending_light_mis, &pending_light_mis_dir,
     );
 
     if (status == BOUNCE_STATUS_TERMINATE) {
         // Mirrors `transport_main`'s own unconditional tail call at the natural end of
         // its bounce loop -- writes `out_xyz`/the debug buffers at `ray_idx`, the same
         // slot the megakernel would have used for this (pixel, sample) tuple.
-        transport_finalize_ray(ray_idx, lambdas, &radiance, split_radiance, path_pdf, compat, path_escaped, nee_xyz);
+        CRYSTAL_TAIL_TUPLES = wf_params.chunk_rays;
+        transport_finalize_ray(ray_idx, path_escaped, nee_xyz);
         ray_flags[ray_idx] = flags & ~RAY_FLAG_ALIVE;
         return;
     }
@@ -333,13 +336,13 @@ fn wavefront_bounce(
     if (path_escaped) {
         new_flags = new_flags | RAY_FLAG_PATH_ESCAPED;
     }
-    ray_flags[ray_idx] = new_flags;
+    ray_flags[ray_idx] = new_flags | (CRYSTAL_LOST << RAY_FLAG_LOST_SHIFT);
     for (var k: u32 = 0u; k < NUM_CHANNELS; k = k + 1u) {
-        ray_stokes[ray_idx * 8u + k] = stokes[k];
-        ray_radiance[ray_idx * 8u + k] = radiance[k];
-        ray_path_pdf[ray_idx * 8u + k] = path_pdf[k];
-        ray_split_radiance[ray_idx * 8u + k] = split_radiance[k];
-        ray_compat[ray_idx * 8u + k] = compat[k];
+        ray_stokes[ray_idx * 8u + k] = RAY_STOKES[k];
+        ray_radiance[ray_idx * 8u + k] = RAY_RADIANCE[k];
+        ray_path_pdf[ray_idx * 8u + k] = RAY_PATH_PDF[k];
+        ray_split_radiance[ray_idx * 8u + k] = RAY_SPLIT_RADIANCE[k];
+        ray_compat[ray_idx * 8u + k] = RAY_COMPAT[k];
     }
     ray_pending_light_mis[ray_idx] = pending_light_mis;
     ray_pending_light_mis_dir[ray_idx] = vec4<f32>(pending_light_mis_dir, 0.0);
@@ -351,12 +354,13 @@ fn wavefront_bounce(
 //    each ray's current alive flag, via a deterministic two-pass block prefix sum.
 //    `wavefront_compact_scan` computes, per workgroup, each ray's LOCAL exclusive
 //    prefix count of alive predecessors within that same workgroup plus the
-//    workgroup's own total; the host then computes the EXCLUSIVE prefix sum of every
-//    workgroup's total (a trivial sequential CPU loop over
-//    `wf_params.workgroup_count` values) and uploads it as `compact_block_offset`;
+//    workgroup's own total; `wavefront_compact_offsets` then computes the EXCLUSIVE prefix sum
+//    of every workgroup's total (a trivial sequential loop over
+//    `wf_params.workgroup_count` values, one invocation) into `compact_block_offset`;
 //    `wavefront_compact_scatter` then writes each alive ray to
-//    `compact_block_offset[workgroup] + compact_local_offset[active_pos]`. Two
-//    dispatches plus one small CPU pass rather than a single-dispatch global atomic
+//    `compact_block_offset[workgroup] + compact_local_offset[active_pos]`, and
+//    `wavefront_round_advance` opens the next round. Four dispatches, none of them waited for
+//    by the host, rather than a single-dispatch global atomic
 //    counter, deliberately: an atomic counter gives a valid COUNT but a
 //    scheduling-dependent (non-reproducible) ORDER, and reproducible ordering is worth
 //    keeping even though (see this file's header comment) no ray's OWN result depends
@@ -421,6 +425,45 @@ fn wavefront_compact_scatter(@builtin(global_invocation_id) gid: vec3<u32>) {
     active_ray_indices_next[dest] = ray_idx;
 }
 
+// The exclusive prefix sum of the per-workgroup alive counts of the round just scanned, one
+// invocation: `compact_block_offset[i]` is the sum of the counts before workgroup `i`, and the
+// total (the survivor count of the round) goes to `wf_indirect[3]`. `wf_params` still describes
+// the round that was just run, which `wavefront_compact_scatter` needs next, so it is only read.
+@compute @workgroup_size(1)
+fn wavefront_compact_offsets() {
+    let blocks = wf_params.workgroup_count;
+    var running: u32 = 0u;
+    for (var i: u32 = 0u; i < blocks; i = i + 1u) {
+        let count = compact_block_alive_count[i];
+        compact_block_offset[i] = running;
+        running = running + count;
+    }
+    wf_indirect[3] = running;
+}
+
+// Opens the next round once `wavefront_compact_scatter` has filled `active_ray_indices_next`:
+// the survivors become the active list's size, the bounce index advances, and the indirect
+// arguments cover the survivors only (zero workgroups when none is left). The host copies
+// `active_ray_indices_next` over `active_ray_indices` between this kernel's pass and the next
+// round's.
+@compute @workgroup_size(1)
+fn wavefront_round_advance() {
+    let survivors = wf_indirect[3];
+    let groups = (survivors + 63u) / 64u;
+    // The survival curve: words 4.. hold the survivors of every round, read once by the host
+    // after the submission has finished.
+    let log_word = 4u + wf_params.bounce;
+    if (log_word < arrayLength(&wf_indirect)) {
+        wf_indirect[log_word] = survivors;
+    }
+    wf_params.active_count = survivors;
+    wf_params.workgroup_count = groups;
+    wf_params.bounce = wf_params.bounce + 1u;
+    wf_indirect[0] = groups;
+    wf_indirect[1] = 1u;
+    wf_indirect[2] = 1u;
+}
+
 // ---------------------------------------------------------------------------------
 // 5. wavefront_finalize_survivors -- see this file's header comment, step 5. Mirrors
 //    `transport_main`'s unconditional tail for a ray that survives every bounce
@@ -439,21 +482,18 @@ fn wavefront_finalize_survivors(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let ray_idx = active_ray_indices[active_pos];
 
-    var radiance = array<f32, 8>();
-    var path_pdf = array<f32, 8>();
-    var split_radiance = array<f32, 8>();
-    var compat = array<u32, 8>();
-    var lambdas = array<f32, 8>();
     for (var k: u32 = 0u; k < NUM_CHANNELS; k = k + 1u) {
-        radiance[k] = ray_radiance[ray_idx * 8u + k];
-        path_pdf[k] = ray_path_pdf[ray_idx * 8u + k];
-        split_radiance[k] = ray_split_radiance[ray_idx * 8u + k];
-        compat[k] = ray_compat[ray_idx * 8u + k];
-        lambdas[k] = ray_lambdas[ray_idx * 8u + k];
+        RAY_RADIANCE[k] = ray_radiance[ray_idx * 8u + k];
+        RAY_PATH_PDF[k] = ray_path_pdf[ray_idx * 8u + k];
+        RAY_SPLIT_RADIANCE[k] = ray_split_radiance[ray_idx * 8u + k];
+        RAY_COMPAT[k] = ray_compat[ray_idx * 8u + k];
+        RAY_LAMBDAS[k] = ray_lambdas[ray_idx * 8u + k];
     }
     let path_escaped = (ray_flags[ray_idx] & RAY_FLAG_PATH_ESCAPED) != 0u;
     let nee_xyz = ray_nee_xyz[ray_idx].xyz;
 
-    transport_finalize_ray(ray_idx, lambdas, &radiance, split_radiance, path_pdf, compat, path_escaped, nee_xyz);
+    CRYSTAL_LOST = ray_flags[ray_idx] >> RAY_FLAG_LOST_SHIFT;
+    CRYSTAL_TAIL_TUPLES = wf_params.chunk_rays;
+    transport_finalize_ray(ray_idx, path_escaped, nee_xyz);
     ray_flags[ray_idx] = ray_flags[ray_idx] & ~RAY_FLAG_ALIVE;
 }

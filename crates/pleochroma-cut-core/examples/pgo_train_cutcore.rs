@@ -27,20 +27,24 @@
 //! Every design also runs what the editor asks of a solved design on each refresh
 //! (`check_manufacturability`, `Design::yield_report`, `Design::stone_proportions`), the concave
 //! fixture runs `check_concave_tools`, and the templates run in their own rough
-//! ([`templates::TemplateSpec::preform`]). Not trained here: the rough planner, the cutting
-//! sheet, the edit history, and the projection repair of a meet-preserving Optimize (these
-//! templates carry no preservation baseline). Code they reach has no profile counts and is
-//! optimised as cold code (`scripts/pgo-build.ps1` says so for the planner).
+//! ([`templates::TemplateSpec::preform`]). Each design also builds its cutting sheet and runs
+//! one edit-history round (apply, undo, redo), and one rough-plan run covers the planner on a
+//! small block rough with two candidate designs of fixed proportions. Not trained here: the
+//! projection repair of a meet-preserving Optimize (these templates carry no preservation
+//! baseline), the shaped and zoned planners, and the planner with a measured design. Code they
+//! reach has no profile counts and is optimised as cold code.
 
 use pleochroma::{
     geometry::meet_solver::{self, Block, MeetConstraint},
     optics::materials::GemMaterial,
 };
 use pleochroma_cut_core::{
-    Design, Edit, OptimizeConfig, PreformSpec, SearchHooks, catalogue_asc, free_tier_indices,
-    manufacturability,
+    Design, Edit, History, OptimizeConfig, PreformSpec, SearchHooks, catalogue_asc,
+    free_tier_indices, manufacturability,
     native::{DesignExtras, design_from_str, design_to_string},
-    optimize_design, resolve_after_edit, templates,
+    optimize_design, resolve_after_edit,
+    rough_plan::{CandidateDesign, PlanSettings, RoughBlock, plan_rough},
+    templates,
 };
 use pleochroma_vault::test_designs::{self, TestDesign};
 use std::time::Instant;
@@ -87,6 +91,42 @@ fn pick_adoptable_free_tier(design: &Design) -> Option<usize> {
             && (1e-9..89.5).contains(&t.angle_deg.abs())
             && counts.iter().any(|&(block, n)| block == *b && n >= 2)
     })
+}
+
+/// The cutting sheet the editor prints from the solved masts, and one edit-history round
+/// (apply a move, undo it, redo it).
+///
+/// # Panics
+///
+/// If the sheet or a history step fails.
+fn train_sheet_and_history(
+    name: &str,
+    design: &Design,
+    solved: &[meet_solver::SolvedTier],
+    checksum: &mut f64,
+) {
+    let sheet = design
+        .try_cutting_sheet(solved)
+        .unwrap_or_else(|e| panic!("{name}: try_cutting_sheet failed: {e}"));
+    *checksum += (sheet.rows.len() + sheet.header.len()) as f64;
+    if design.tiers.len() >= 2 {
+        let mut working = design.clone();
+        let mut history = History::new();
+        let from = working.tiers.len() - 1;
+        let edit = Edit::MoveTier { from, to: from - 1 };
+        history
+            .apply(&mut working, edit)
+            .unwrap_or_else(|e| panic!("{name}: History::apply failed: {e}"));
+        let undone = history
+            .undo(&mut working)
+            .unwrap_or_else(|e| panic!("{name}: History::undo failed: {e}"));
+        assert!(undone, "{name}: History::undo had nothing to undo");
+        let redone = history
+            .redo(&mut working)
+            .unwrap_or_else(|e| panic!("{name}: History::redo failed: {e}"));
+        assert!(redone, "{name}: History::redo had nothing to redo");
+        *checksum += working.tiers.len() as f64;
+    }
 }
 
 /// Runs the full pipeline (see this file's module doc comment) against one design,
@@ -180,10 +220,12 @@ fn train_one_design(
         *checksum += proportions.table_percent.unwrap_or(0.0);
     }
 
+    train_sheet_and_history(name, design, &solved, checksum);
+
     let material = GemMaterial::diamond();
     // Enough evaluations for the coordinate search and the polish stage to run, so the
-    // candidate evaluation and the projection repair the applications run by the thousand get
-    // counts.
+    // candidate evaluation the applications run by the thousand gets counts (the projection
+    // repair of a meet-preserving run does not: these designs carry no preservation baseline).
     let config = OptimizeConfig {
         max_evaluations: 40,
         polish_start_step_deg: Some(0.5),
@@ -211,6 +253,45 @@ fn main() {
         let design = Design::new(spec.preform.clone(), spec.schedule_meta(), spec.tiers());
         train_one_design(spec.name, &design, None, true, &mut checksum);
     }
+
+    // One rough-plan run: a small block rough and two candidate designs of fixed proportions
+    // (the planner takes the measured width, length, height and volume of a design, not the
+    // design itself).
+    let rough = RoughBlock {
+        x_mm: 14.0,
+        y_mm: 14.0,
+        z_mm: 10.0,
+    };
+    let settings = PlanSettings {
+        max_designs: 2,
+        max_stones: 0,
+        kerf_mm: 0.2,
+        allowance_mm: 0.1,
+        skin_mm: 0.1,
+        min_width_mm: 3.0,
+        specific_gravity: 3.5,
+    };
+    let candidates = [
+        CandidateDesign {
+            entry_id: 1,
+            width: 1.0,
+            length: 1.0,
+            height: 0.62,
+            volume: 0.42,
+            orientation: None,
+        },
+        CandidateDesign {
+            entry_id: 2,
+            width: 1.0,
+            length: 1.5,
+            height: 0.7,
+            volume: 0.8,
+            orientation: None,
+        },
+    ];
+    let layouts = plan_rough(&rough, &settings, &candidates, &mut |_| true)
+        .expect("the rough plan is not cancelled");
+    checksum += layouts.len() as f64;
 
     // A design with concave tools, for the concave-tool check the editor runs on it.
     let concave = Design::concave_fixture();

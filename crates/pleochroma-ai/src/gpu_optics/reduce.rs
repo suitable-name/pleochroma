@@ -17,6 +17,11 @@ pub(super) fn reduce(
     with_tone: bool,
     modes: usize,
 ) -> Result<PoseResult, OpticalError> {
+    if !matches!(modes, 1 | 2) || !records.len().is_multiple_of(12 * modes) {
+        return Err(OpticalError::Runtime(
+            "invalid CUDA ray record layout".into(),
+        ));
+    }
     let mut total = 0u32;
     let (mut windowed, mut extinct, mut returned) = (0.0f32, 0.0f32, 0.0f32);
     let mut tone = if material.absorption.is_pleochroic {
@@ -26,15 +31,23 @@ pub(super) fn reduce(
     };
     let (mut doubling_angle, mut doubling_weight) = (0.0f32, 0.0f32);
     for ray in records.chunks_exact(12 * modes) {
-        if ray[0] == 0.0 {
+        let entered = ray[0] > 0.0;
+        let modes_records = ray.as_chunks::<12>().0;
+        if modes_records.iter().any(|record| {
+            record.iter().any(|value| !value.is_finite())
+                || ![0.0, 1.0, 2.0, 3.0, 4.0].contains(&record[0])
+                || (record[0] > 0.0) != entered
+        }) {
+            return Err(OpticalError::Runtime(
+                "invalid CUDA ray or eigenmode record".into(),
+            ));
+        }
+        if !entered {
             continue;
         }
         total += 1;
         let mut pair = [None, None];
-        for (mode, record) in ray.as_chunks::<12>().0.iter().enumerate() {
-            if record.iter().any(|v| !v.is_finite()) {
-                return Err(OpticalError::Runtime("non-finite CUDA ray record".into()));
-            }
+        for (mode, record) in modes_records.iter().enumerate() {
             if with_tone {
                 tone.count_total();
             }

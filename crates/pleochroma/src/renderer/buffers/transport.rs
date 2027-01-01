@@ -24,16 +24,18 @@ use crate::{
 ///
 /// # Layout
 ///
-/// The struct is 128 bytes in eight 16-byte rows. The `offset_of!`/`size_of!` asserts after the
+/// The struct is 144 bytes in nine 16-byte rows. The `offset_of!`/`size_of!` asserts after the
 /// `impl` blocks pin every offset. `white_balance` (`vec3<f32>`) starts a row at offset 48, so
-/// it needs no padding. The last four rows hold the lighting model, the head-shadow cone, the
-/// light-tent parameters and the HDR map's yaw (`hdr_rot_cos`, `hdr_rot_sin`) with two pad words.
+/// it needs no padding. The five rows after it hold the lighting model, the head-shadow cone,
+/// the light-tent parameters, the HDR map's yaw (`hdr_rot_cos`, `hdr_rot_sin`) with two pad
+/// words, and the sky axis.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct GpuTransportParams {
     /// Number of pixels in the dispatch.
     pub num_pixels: u32,
-    /// Maximum number of internal bounces per path.
+    /// Maximum number of internal bounces per path; written only by [`Self::new`], which limits
+    /// it to the tracer maximum.
     pub max_bounces: u32,
     /// Index of the first sample this dispatch traces.
     pub sample_offset: u32,
@@ -71,7 +73,7 @@ pub struct GpuTransportParams {
     /// Which environment model to sample -- see [`studio_model`].
     pub studio_model: u32,
     /// Radiance (at exposure 1) of the lit tray that every escape and every camera ray sees
-    /// below the girdle plane (`0.0`: the preset's own ground) -- mirrors
+    /// below the horizon of the sky (`0.0`: the preset's own ground) -- mirrors
     /// `EnvironmentSource::Studio::backdrop`.
     pub backdrop: f32,
     /// Scale of the stone's first-surface specular reflection, `0.0..=1.0` (`1.0`:
@@ -113,10 +115,49 @@ pub struct GpuTransportParams {
     pub hdr_rot_cos: f32,
     /// Sine of the HDR map's yaw (`EnvRotation::cos_sin()[1]`); see [`Self::hdr_rot_cos`].
     pub hdr_rot_sin: f32,
-    /// Pad word completing the last 16-byte row; always zero.
+    /// Pad word completing the row of the yaw; always zero.
     _pad_hdr_rot0: u32,
-    /// Pad word completing the last 16-byte row; always zero.
+    /// Pad word completing the row of the yaw; always zero.
     _pad_hdr_rot1: u32,
+    /// The zenith of the sky the two viewer lightings are measured from
+    /// (`EnvironmentSource::sky_axis`), a unit vector in `.xyz`; `.w` is zero. Never a zero
+    /// vector: [`Self::new`] sets [`Self::TABLE_UP_SKY_AXIS`] and every uniform built from
+    /// zero sets it before use. Offset 128.
+    pub sky_axis: [f32; 4],
+}
+
+/// The analytic studio rig's light as [`GpuTransportParams::new`] takes it: the five fields
+/// `studio_temp_k`, `studio_spot_mult`, `studio_exposure`, `studio_light_yaw` and
+/// `studio_light_pitch`.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct StudioLight {
+    /// Color temperature of the light, in kelvin.
+    pub temp_k: f32,
+    /// Spot multiplier.
+    pub spot_mult: f32,
+    /// Exposure.
+    pub exposure: f32,
+    /// Azimuth of the key light.
+    pub yaw: f32,
+    /// Pitch of the key light.
+    pub pitch: f32,
+}
+
+impl StudioLight {
+    /// All five fields zero: the light of a dispatch whose environment is not the studio rig.
+    pub const NONE: Self = Self::new(0.0, 0.0, 0.0, 0.0, 0.0);
+
+    /// The light with the given temperature, spot multiplier, exposure, yaw and pitch.
+    #[must_use]
+    pub const fn new(temp_k: f32, spot_mult: f32, exposure: f32, yaw: f32, pitch: f32) -> Self {
+        Self {
+            temp_k,
+            spot_mult,
+            exposure,
+            yaw,
+            pitch,
+        }
+    }
 }
 
 /// `studio_model` discriminants for [`GpuTransportParams`].
@@ -163,29 +204,28 @@ impl GpuTransportParams {
     /// Bit of [`Self::write_debug_buffers`] that turns the exit-collection estimator on
     /// (`PARAMS_COLLECT_BIT` in `shaders/transport_physics/01_prelude_polarization.wgsl`).
     pub const COLLECT_BIT: u32 = 4;
+    /// The sky axis of a lighting that is measured from the table: `+y`, with a zero fourth
+    /// component (see [`Self::sky_axis`]).
+    pub const TABLE_UP_SKY_AXIS: [f32; 4] = [0.0, 1.0, 0.0, 0.0];
 
+    /// Creates a new value from its components; `studio` is the analytic rig's light.
     #[must_use]
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "one parameter per GpuTransportParams field, in field order, because \
-                  that field order is itself the #[repr(C)] layout spectral_transport.wgsl's \
-                  uniform buffer binds against; bundling them into a context struct here \
-                  would just re-introduce this exact struct one level removed"
-    )]
-    /// Creates a new value from its components.
     pub const fn new(
         num_pixels: u32,
         max_bounces: u32,
         sample_offset: u32,
         env_mode: u32,
         l0: f32,
-        studio_temp_k: f32,
-        studio_spot_mult: f32,
-        studio_exposure: f32,
-        studio_light_yaw: f32,
-        studio_light_pitch: f32,
+        studio: StudioLight,
         white_balance: [f32; 3],
     ) -> Self {
+        let StudioLight {
+            temp_k: studio_temp_k,
+            spot_mult: studio_spot_mult,
+            exposure: studio_exposure,
+            yaw: studio_light_yaw,
+            pitch: studio_light_pitch,
+        } = studio;
         Self {
             num_pixels,
             // `Ord::min` is not `const`.
@@ -222,6 +262,7 @@ impl GpuTransportParams {
             hdr_rot_sin: 0.0,
             _pad_hdr_rot0: 0,
             _pad_hdr_rot1: 0,
+            sky_axis: Self::TABLE_UP_SKY_AXIS,
         }
     }
 
@@ -283,6 +324,20 @@ impl GpuTransportParams {
                 .with_hdr_exposure(1.0)
                 .with_hdr_rotation(EnvRotation::IDENTITY),
         }
+    }
+
+    /// Returns a copy with the sky axis of `environment` (see [`Self::sky_axis`]): the
+    /// description's own, `+y` for an HDR map. It does not turn the lighting; the frame's host
+    /// does (`FrameScene::lit_for_viewer`). Every production dispatch builds its uniform with
+    /// this beside [`Self::with_tent_of`].
+    #[must_use]
+    pub const fn with_sky_axis_of(
+        mut self,
+        environment: crate::optics::raytracer::EnvironmentSource<'_>,
+    ) -> Self {
+        let axis = environment.sky_axis();
+        self.sky_axis = [axis.x, axis.y, axis.z, 0.0];
+        self
     }
 
     /// Returns a copy covering pixels `[pixel_offset, pixel_offset + num_pixels)` of a larger
@@ -430,5 +485,6 @@ const _: () = {
     assert!(offset_of!(GpuTransportParams, hdr_rot_sin) == 116);
     assert!(offset_of!(GpuTransportParams, _pad_hdr_rot0) == 120);
     assert!(offset_of!(GpuTransportParams, _pad_hdr_rot1) == 124);
-    assert!(size_of::<GpuTransportParams>() == 128);
+    assert!(offset_of!(GpuTransportParams, sky_axis) == 128);
+    assert!(size_of::<GpuTransportParams>() == 144);
 };

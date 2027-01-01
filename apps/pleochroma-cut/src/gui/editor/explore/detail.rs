@@ -1,39 +1,49 @@
 //! The detail page of one path (Advanced): its figures, regions, maps and sheet changes.
 //!
 //! The page is filled at once from what is at hand (the stored figures: the Figures groups, the
-//! region bars). What needs the stone is made once per shown path on a worker thread, off the UI
-//! thread: the rows of the sheet (two solves), the two rock maps of the path and, once per result,
-//! of the base design (a rock stack each, under the grading tray), and, when the "Tilt Average
-//! Range" is wider than the run's range, the tilt profile to 90 degrees of the path and, once, of
-//! the base. Until the profile arrives its group reads "Measuring…". The values come back through
-//! the event loop and the page is filled again.
+//! region bars). What needs the stone is made on one worker thread, off the UI thread, for the
+//! page on screen (the newest request wins): the rows of the sheet (two solves), the two rock
+//! maps of the path and, once per result, of the base design (a rock stack each, under the
+//! grading tray), and, when the "Tilt Average Range" is wider than the run's range, the tilt
+//! profile to 90 degrees of the path and, once, of the base. Until the profile arrives its group
+//! reads "Measuring...". Each part comes back through the event loop as soon as it is made and the
+//! page is filled again.
 
 use super::{
-    rows::{figure_group, region_bar, sheet_row, step_row},
-    state::{DetailCache, PathExtra, StoredRun, visible_indices, with_panel},
+    rows::{region_bar, sheet_row},
+    state::{Asks, DetailCache, MapPair, Next, StoredRun, with_panel},
     view::{DetailData, push_detail},
 };
-use crate::{MainWindow, PathsModel, bridge::pixel_buffer::rgba_image};
+use crate::{
+    MainWindow,
+    gui::{
+        latest_worker::{LatestWorker, Turn},
+        thread_start::refusal_sentence,
+    },
+};
 use pleochroma::{
     color::metrics::{
         PatternRequest, TiltWindow, evaluate_pattern_stack_finished,
         evaluate_tilt_window_finished_threaded,
     },
     optics::materials::GemMaterial,
-    renderer::{PatternLayer, pattern_map_rgba},
 };
-use pleochroma_cut_core::{Design, explore::SensedStone, optimize::canonical_environment};
+use pleochroma_cut_core::{AlignedMasts, Design, explore::SensedStone};
 use pleochroma_editor::explore_view::{
     FigureInputs, SheetChangeRowView, figure_groups, region_bars, step_rows,
     text::{counter_text, path_title},
+    visible_indices,
 };
-use slint::{ComponentHandle, Image, ModelRc, SharedPixelBuffer, VecModel};
+use slint::{ComponentHandle, Image};
 use std::{
-    sync::{Arc, atomic::AtomicBool},
-    thread,
+    cell::OnceCell,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
-/// The edge of a map, in pixels (blueprint 2.7: 4 px per cell at grid 64).
+/// The edge of a map, in pixels (4 px per cell at grid 64).
 pub(super) const MAP_EDGE: u32 = 256;
 
 /// The path a card shows, within the shown run.
@@ -80,204 +90,259 @@ pub(super) fn title_of(selected: &Selected) -> String {
     path_title(&path.chain, path.family)
 }
 
-/// What a worker is asked for.
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "four independent asks of one job: base maps, base profile, path profile, contrast"
-)]
-struct DetailJob {
+/// What the worker is asked for.
+pub(super) struct DetailJob {
     run: Arc<StoredRun>,
     path_id: u32,
     path_design: Design,
-    base_maps: bool,
-    base_wide: bool,
-    path_wide: bool,
-    high_contrast: bool,
+    /// The parts asked for; each is tracked on its own.
+    asks: Asks,
 }
 
-/// What a worker returns.
-struct DetailOut {
-    run_key: u64,
-    path_id: u32,
-    sheet: Vec<SheetChangeRowView>,
-    maps: Option<[Vec<u8>; 2]>,
-    wide: Option<TiltWindow>,
-    base_maps: Option<[Vec<u8>; 2]>,
-    base_wide: Option<TiltWindow>,
+/// One part of the answer.
+pub(super) enum Part {
+    /// The rows of "What changes on the sheet".
+    Sheet(Vec<SheetChangeRowView>),
+    /// The path's rock maps.
+    Maps(MapPair),
+    /// The base design's rock maps.
+    BaseMaps(MapPair),
+    /// The path's tilt profile to 90 degrees.
+    Wide(TiltWindow),
+    /// The base design's tilt profile to 90 degrees.
+    BaseWide(TiltWindow),
+    /// These parts could not be made.
+    Failed(Asks),
 }
 
-/// The image of a map's RGBA bytes; an empty image for a map that is not there.
-fn map_image(rgba: Option<&Vec<u8>>) -> Image {
-    let Some(rgba) = rgba else {
-        return Image::default();
-    };
-    if rgba.len() != (MAP_EDGE * MAP_EDGE * 4) as usize {
-        return Image::default();
-    }
-    rgba_image(SharedPixelBuffer::clone_from_slice(
-        rgba, MAP_EDGE, MAP_EDGE,
-    ))
+/// The solved stone of `design`, `None` when it does not solve.
+fn stone_of(design: &Design) -> Option<SensedStone> {
+    let solved = design.solve().ok()?;
+    let masts = AlignedMasts::try_new(design, &solved).ok()?;
+    let planes = design.planes_from_aligned(&masts);
+    Some(SensedStone::of(design, masts.as_slice(), &planes))
 }
 
-/// The maps of one stone and its wide profile; `None` parts for what was not asked for or failed.
-fn measure(
+/// The stone of `design`, solved once per cell.
+fn solved_once<'a>(
+    cell: &'a OnceCell<Option<SensedStone>>,
     design: &Design,
-    material: &GemMaterial,
-    want_maps: bool,
-    want_wide: bool,
-    high_contrast: bool,
-) -> (Option<[Vec<u8>; 2]>, Option<TiltWindow>) {
-    let Ok(solved) = design.solve() else {
-        return (None, None);
-    };
-    let planes = design.planes_from_solved(&solved);
-    let stone = SensedStone::of(design, &solved, &planes);
-    let maps = want_maps
-        .then(|| {
-            let stack = evaluate_pattern_stack_finished(
-                stone.finished(),
-                material,
-                canonical_environment(),
-                &PatternRequest::rock(),
-                None,
-                &|| false,
-            )?;
-            let map = |layer| pattern_map_rgba(&stack, layer, MAP_EDGE, high_contrast);
-            Some([
-                map(PatternLayer::StaticWhenRocked),
-                map(PatternLayer::ViewerReflection),
-            ])
-        })
-        .flatten();
-    let never = AtomicBool::new(false);
-    let wide = want_wide
-        .then(|| {
-            evaluate_tilt_window_finished_threaded(
-                stone.finished(),
-                material,
-                canonical_environment(),
-                None,
-                90,
-                &never,
-            )
-        })
-        .flatten();
-    (maps, wide)
+) -> Option<&'a SensedStone> {
+    cell.get_or_init(|| stone_of(design)).as_ref()
 }
 
-/// The worker's whole job.
-fn work(job: &DetailJob) -> DetailOut {
-    let material = &*job.run.material;
-    let sheet =
-        pleochroma_editor::explore_view::sheet_change_rows(&job.run.design, &job.path_design);
-    let (maps, wide) = measure(
-        &job.path_design,
+/// The rock maps of `stone`.
+fn maps_for(stone: &SensedStone, material: &GemMaterial, flag: &AtomicBool) -> Option<MapPair> {
+    let stack = evaluate_pattern_stack_finished(
+        stone.finished(),
         material,
-        true,
-        job.path_wide,
-        job.high_contrast,
-    );
-    let (base_maps, base_wide) = if job.base_maps || job.base_wide {
-        measure(
+        &PatternRequest::rock(),
+        None,
+        &|| flag.load(Ordering::Relaxed),
+    )?;
+    MapPair::paint(&stack)
+}
+
+/// The tilt profile of `stone` to 90 degrees.
+fn wide_for(stone: &SensedStone, material: &GemMaterial, flag: &AtomicBool) -> Option<TiltWindow> {
+    evaluate_tilt_window_finished_threaded(stone.finished(), material, None, 90, flag)
+}
+
+/// Posts `part`, or that `asked` could not be made; a replaced job is not a failure.
+fn deliver(part: Option<Part>, asked: u8, superseded: &dyn Fn() -> bool, post: &dyn Fn(Part)) {
+    match part {
+        Some(part) => post(part),
+        None if !superseded() => post(Part::Failed(Asks::none().with(asked))),
+        None => {}
+    }
+}
+
+/// The worker's whole job, part by part. It stops before the next part once it is replaced.
+fn work(
+    job: &DetailJob,
+    superseded: &dyn Fn() -> bool,
+    flag: &AtomicBool,
+    post: &dyn Fn(Part),
+) {
+    let material = &*job.run.material;
+    let asks = job.asks;
+    let (path_stone, base_stone) = (OnceCell::new(), OnceCell::new());
+    if asks.has(Asks::PATH) {
+        if superseded() {
+            return;
+        }
+        post(Part::Sheet(pleochroma_editor::explore_view::sheet_change_rows(
             &job.run.design,
-            material,
-            job.base_maps,
-            job.base_wide,
-            job.high_contrast,
-        )
-    } else {
-        (None, None)
-    };
-    DetailOut {
-        run_key: job.run.key,
-        path_id: job.path_id,
-        sheet,
-        maps,
-        wide,
-        base_maps,
-        base_wide,
+            &job.path_design,
+        )));
+        if superseded() {
+            return;
+        }
+        let maps = solved_once(&path_stone, &job.path_design)
+            .and_then(|stone| maps_for(stone, material, flag));
+        deliver(maps.map(Part::Maps), Asks::PATH, superseded, post);
+    }
+    if asks.has(Asks::BASE_MAPS) {
+        if superseded() {
+            return;
+        }
+        let maps = solved_once(&base_stone, &job.run.design)
+            .and_then(|stone| maps_for(stone, material, flag));
+        deliver(maps.map(Part::BaseMaps), Asks::BASE_MAPS, superseded, post);
+    }
+    if asks.has(Asks::PATH_WIDE) {
+        if superseded() {
+            return;
+        }
+        let wide = solved_once(&path_stone, &job.path_design)
+            .and_then(|stone| wide_for(stone, material, flag));
+        deliver(wide.map(Part::Wide), Asks::PATH_WIDE, superseded, post);
+    }
+    if asks.has(Asks::BASE_WIDE) {
+        if superseded() {
+            return;
+        }
+        let wide = solved_once(&base_stone, &job.run.design)
+            .and_then(|stone| wide_for(stone, material, flag));
+        deliver(wide.map(Part::BaseWide), Asks::BASE_WIDE, superseded, post);
     }
 }
 
-/// Starts the worker of `job`; the answer lands in [`land`].
-fn spawn(ui: &MainWindow, job: DetailJob) {
-    let ui_weak = ui.as_weak();
-    let started = thread::Builder::new()
-        .name("paths-detail".to_owned())
-        .spawn(move || {
-            let out = work(&job);
-            let _ = ui_weak.upgrade_in_event_loop(move |ui| land(&ui, out));
-        });
-    if started.is_err() {
-        tracing::warn!("The detail of a path could not be started.");
-    }
+/// The one worker of the detail pages; its thread starts with the first request.
+fn detail_worker(ui: &MainWindow) -> LatestWorker<DetailJob> {
+    let (answers, deaths) = (ui.as_weak(), ui.as_weak());
+    LatestWorker::new(
+        "paths-detail",
+        |job: &DetailJob| (job.run.id, job.path_id),
+        move |job: DetailJob, turn: &Turn| {
+            let (run_id, path_id) = (job.run.id, job.path_id);
+            let post = |part: Part| {
+                let _ = answers
+                    .upgrade_in_event_loop(move |ui| land(&ui, run_id, path_id, part));
+            };
+            work(&job, &|| turn.superseded(), turn.flag(), &post);
+        },
+        move |(run_id, path_id): (u64, u32), _why: &str| {
+            let _ = deaths.upgrade_in_event_loop(move |ui| land_died(&ui, run_id, path_id));
+        },
+    )
 }
 
-/// The worker's answer: kept for the session of the result, and shown when its page is open.
-fn land(ui: &MainWindow, out: DetailOut) {
-    let kept = with_panel(|panel| {
-        if panel.detail.run_key != out.run_key {
-            return false;
-        }
-        panel.detail.paths.insert(
-            out.path_id,
-            PathExtra {
-                sheet: out.sheet,
-                maps: out.maps.unwrap_or_default(),
-                wide: out.wide.map(Arc::new),
-            },
-        );
-        if out.base_maps.is_some() {
-            panel.detail.base_maps = out.base_maps;
-        }
-        if out.base_wide.is_some() {
-            panel.detail.base_wide = out.base_wide.map(Arc::new);
-        }
-        true
+/// Hands `job` to the worker. A refused start is kept as the page's note.
+fn submit(ui: &MainWindow, job: DetailJob) {
+    let (run_id, path_id, asks) = (job.run.id, job.path_id, job.asks);
+    let refused = with_panel(|panel| {
+        panel
+            .detail_worker
+            .get_or_insert_with(|| detail_worker(ui))
+            .submit(job)
+            .err()
     });
-    if kept && ui.global::<PathsModel>().get_detail_open() {
-        fill(ui);
+    if let Some(refused) = refused {
+        // A worker that never ran must not leave its parts marked as asked, or the page would
+        // read "Measuring..." for good.
+        let why = refusal_sentence("This page could not be measured", &refused.error);
+        with_panel(|panel| panel.detail.lose(run_id, path_id, asks, &why));
+    }
+}
+
+/// The line of a page whose parts did not come back.
+const PAGE_LOST_NOTE: &str = "This page could not be measured. Close it and open it again to retry.";
+
+/// The note of a tilt average whose wide trace did not run or did not finish.
+const WIDE_LOST_NOTE: &str = "Not measured. Close this page and open it again to retry.";
+
+/// Parts that did not come: they are asked again by the next fill, and the page is shown
+/// without them.
+fn land_failed(ui: &MainWindow, run_id: u64, path_id: u32, asks: Asks) {
+    land(ui, run_id, path_id, Part::Failed(asks));
+}
+
+/// The worker panicked on the job of `path_id`: what had not arrived is lost.
+fn land_died(ui: &MainWindow, run_id: u64, path_id: u32) {
+    let waiting = with_panel(|panel| {
+        if panel.detail.run_id == run_id {
+            panel.detail.waiting_for(path_id)
+        } else {
+            Asks::none()
+        }
+    });
+    land_failed(ui, run_id, path_id, waiting);
+}
+
+/// Keeps one part for the session of the result; `false` for a part of another run.
+fn keep(cache: &mut DetailCache, run_id: u64, path_id: u32, part: Part) -> bool {
+    if cache.run_id != run_id {
+        return false;
+    }
+    match part {
+        Part::Sheet(rows) => cache.paths.entry(path_id).or_default().sheet = rows,
+        Part::Maps(maps) => {
+            cache.paths.entry(path_id).or_default().maps = Some(maps);
+            cache.arrived(path_id, Asks::PATH);
+        }
+        Part::BaseMaps(maps) => {
+            cache.base_maps = Some(maps);
+            cache.arrived(path_id, Asks::BASE_MAPS);
+        }
+        Part::Wide(wide) => {
+            cache.paths.entry(path_id).or_default().wide = Some(Arc::new(wide));
+            cache.arrived(path_id, Asks::PATH_WIDE);
+        }
+        Part::BaseWide(wide) => {
+            cache.base_wide = Some(Arc::new(wide));
+            cache.arrived(path_id, Asks::BASE_WIDE);
+        }
+        Part::Failed(asks) => return cache.lose(run_id, path_id, asks, PAGE_LOST_NOTE),
+    }
+    true
+}
+
+/// A part of the worker's answer: kept, and shown when a page is open. The page is shown
+/// again without asking, so a part that failed is not tried in a loop.
+pub(super) fn land(ui: &MainWindow, run_id: u64, path_id: u32, part: Part) {
+    let kept = with_panel(|panel| keep(&mut panel.detail, run_id, path_id, part));
+    if kept && with_panel(|panel| panel.detail_open) {
+        show(ui);
     }
 }
 
 /// Starts what the page of `selected` still needs, once.
 fn ask(ui: &MainWindow, selected: &Selected, display_wide: bool) {
     let path = &selected.run.result.paths[selected.path_index];
-    let job = with_panel(|panel| {
-        if panel.detail.run_key != selected.run.key {
-            panel.detail = DetailCache {
-                run_key: selected.run.key,
-                ..DetailCache::default()
-            };
+    let next = with_panel(|panel| {
+        if panel.detail.run_id != selected.run.id {
+            panel.reset_detail(DetailCache::for_run(selected.run.id));
         }
-        if !panel.detail.asked.insert(path.id.0) {
-            return None;
-        }
-        Some(DetailJob {
-            run: Arc::clone(&selected.run),
-            path_id: path.id.0,
-            path_design: path.design.clone(),
-            base_maps: panel.detail.base_maps.is_none(),
-            base_wide: display_wide && panel.detail.base_wide.is_none(),
-            path_wide: display_wide,
-            high_contrast: crate::gui::preferences::high_contrast_enabled(),
-        })
+        panel.detail.next(path.id.0, display_wide)
     });
-    if let Some(job) = job {
-        spawn(ui, job);
+    match next {
+        Next::Idle => with_panel(|panel| panel.cancel_detail()),
+        Next::Keep => {}
+        Next::Ask(asks) => submit(
+            ui,
+            DetailJob {
+                run: Arc::clone(&selected.run),
+                path_id: path.id.0,
+                path_design: path.design.clone(),
+                asks,
+            },
+        ),
     }
 }
 
 /// The two pairs of maps in the order of the model: base static, path static, base reflection,
 /// path reflection.
-fn maps_of(base: Option<&[Vec<u8>; 2]>, path: Option<&[Vec<u8>; 2]>) -> [Image; 4] {
-    let pick = |maps: Option<&[Vec<u8>; 2]>, layer: usize| {
-        map_image(
-            maps.and_then(|maps| maps.get(layer))
-                .filter(|rgba| !rgba.is_empty()),
+fn maps_of(base: Option<&MapPair>, path: Option<&MapPair>, high_contrast: bool) -> [Image; 4] {
+    let images = |maps: Option<&MapPair>| {
+        maps.map_or_else(
+            || [Image::default(), Image::default()],
+            |maps| maps.images(high_contrast),
         )
     };
-    [pick(base, 0), pick(path, 0), pick(base, 1), pick(path, 1)]
+    let [base_static, base_reflection] = images(base);
+    let [path_static, path_reflection] = images(path);
+    [base_static, path_static, base_reflection, path_reflection]
 }
 
 /// Fills the page for the selected card, and asks for what it still needs.
@@ -285,14 +350,47 @@ pub(super) fn fill(ui: &MainWindow) {
     let Some(selected) = selected() else {
         return;
     };
+    let display_wide = display_is_wide(&selected);
+    ask(ui, &selected, display_wide);
+    show(ui);
+}
+
+/// Shows the open page again in the palette asked for, asking for nothing; nothing without an
+/// open page.
+pub(super) fn show_open(ui: &MainWindow, high_contrast: bool) {
+    if with_panel(|panel| panel.page_shown()) {
+        show_in(ui, high_contrast);
+    }
+}
+
+/// Whether the display range of the "Tilt Average Range" is wider than the run's.
+fn display_is_wide(selected: &Selected) -> bool {
+    let display = u16::from(crate::gui::preferences::display_tilt_window_deg());
+    display > selected.run.result.tilt_rating_range_deg
+}
+
+/// Shows the page for the selected card from what is kept, asking for nothing.
+fn show(ui: &MainWindow) {
+    show_in(ui, crate::gui::preferences::high_contrast_enabled());
+}
+
+/// [`show`] in the palette asked for.
+fn show_in(ui: &MainWindow, high_contrast: bool) {
+    let Some(selected) = selected() else {
+        return;
+    };
     let result = &selected.run.result;
     let path = &result.paths[selected.path_index];
     let display = u16::from(crate::gui::preferences::display_tilt_window_deg());
-    let display_wide = display > result.tilt_rating_range_deg;
-    ask(ui, &selected, display_wide);
-    let (extra, base_maps, base_wide) = with_panel(|panel| {
-        let valid = panel.detail.run_key == selected.run.key;
+    let (wide_lost, note, extra, base_maps, base_wide) = with_panel(|panel| {
+        let valid = panel.detail.run_id == selected.run.id;
         (
+            valid && panel.detail.wide_lost(path.id.0),
+            if valid {
+                panel.detail.lost_note(path.id.0).to_owned()
+            } else {
+                String::new()
+            },
             valid
                 .then(|| panel.detail.paths.get(&path.id.0).cloned())
                 .flatten(),
@@ -307,7 +405,14 @@ pub(super) fn fill(ui: &MainWindow) {
         base_wide: base_wide.as_deref(),
         path_wide: extra.as_ref().and_then(|extra| extra.wide.as_deref()),
     };
-    let groups = figure_groups(&inputs);
+    let mut groups = figure_groups(&inputs);
+    // A wide trace that will not come must not leave its group reading "Measuring...".
+    if wide_lost {
+        for group in groups.iter_mut().filter(|group| group.measuring) {
+            group.measuring = false;
+            WIDE_LOST_NOTE.clone_into(&mut group.note);
+        }
+    }
     let regions = region_bars(&result.base.figures, &path.figures);
     let sheet = extra
         .as_ref()
@@ -316,23 +421,20 @@ pub(super) fn fill(ui: &MainWindow) {
         counter: counter_text(selected.card + 1, selected.count),
         has_previous: selected.card > 0,
         has_next: selected.card + 1 < selected.count,
-        groups: ModelRc::new(VecModel::from(
-            groups.iter().map(figure_group).collect::<Vec<_>>(),
-        )),
-        regions: ModelRc::new(VecModel::from(
-            regions.iter().map(region_bar).collect::<Vec<_>>(),
-        )),
-        sheet: ModelRc::new(VecModel::from(
-            sheet.iter().map(sheet_row).collect::<Vec<_>>(),
-        )),
-        steps: ModelRc::new(VecModel::from(
-            step_rows(result, path)
-                .iter()
-                .map(step_row)
-                .collect::<Vec<_>>(),
-        )),
-        maps: maps_of(base_maps.as_ref(), extra.as_ref().map(|extra| &extra.maps)),
+        groups,
+        regions: regions.iter().map(region_bar).collect(),
+        sheet: sheet.iter().map(sheet_row).collect(),
+        steps: step_rows(result, path),
+        maps: maps_of(
+            base_maps.as_ref(),
+            extra.as_ref().and_then(|extra| extra.maps.as_ref()),
+            high_contrast,
+        ),
         path_label: title_of(&selected),
+        note,
     };
     push_detail(ui, &data);
 }
+
+#[cfg(test)]
+mod tests;

@@ -56,7 +56,7 @@
 //!   noisy estimator, and a blurred facet edge destroys the crisp cut look.
 //! - **Path signature** (optional, [`GBuffers::path_sig`]): a second hard match on the
 //!   hash of the facets the centre ray meets inside the stone. Inside one crown facet the
-//!   reflection pattern is the map of those interior regions; colour alone cannot tell it
+//!   reflection pattern is the map of those interior regions; color alone cannot tell it
 //!   from speckle, geometry can. A pure early return, so with `None` the filter is
 //!   bit-identical to the filter without the term.
 //! - **Normal**: `max(0, dot(n_p, n_q))^normal_power` (SVGF-style cosine-power weight),
@@ -111,7 +111,7 @@ mod pass;
 use super::tonemap::effective_thread_count;
 use glam::Vec3;
 use pass::{SharedColors, TapConstants, par_chunks_mut, run_passes, unit_normal_or_zero};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// The auxiliary ("guide") buffers the filter needs alongside the noisy color buffer,
 /// one entry per pixel, row-major (`index = y * width + x`).
@@ -216,6 +216,19 @@ pub struct AtrousDenoiser {
     /// Scratch buffer for the per-call pre-normalised normal buffer -- see
     /// [`Self::denoise_into_with_threads`] and `pass::unit_normal_or_zero`.
     normal_n: Vec<Vec3>,
+    /// The raw normal each `normal_n` texel was normalised from (bit patterns), so a frame
+    /// whose guide normals did not change skips the normalisation. Invariant: texel `i` of
+    /// `normal_n` is `unit_normal_or_zero` of texel `i` here (both start at zero).
+    normal_src: SharedColors,
+    /// How many texels the last call normalised again (the rest came from the cache).
+    normals_recomputed: usize,
+}
+
+/// Whether `a` and `b` hold the same bit patterns (so NaNs and signed zeros are told apart).
+const fn same_bits(a: Vec3, b: Vec3) -> bool {
+    a.x.to_bits() == b.x.to_bits()
+        && a.y.to_bits() == b.y.to_bits()
+        && a.z.to_bits() == b.z.to_bits()
 }
 
 impl AtrousDenoiser {
@@ -226,6 +239,8 @@ impl AtrousDenoiser {
         Self {
             buffers: [SharedColors::new(), SharedColors::new()],
             normal_n: Vec::new(),
+            normal_src: SharedColors::new(),
+            normals_recomputed: 0,
         }
     }
 
@@ -236,6 +251,7 @@ impl AtrousDenoiser {
         if self.normal_n.len() != len {
             self.normal_n.clear();
             self.normal_n.resize(len, Vec3::ZERO);
+            self.normal_src.resize(len);
         }
     }
 
@@ -339,31 +355,29 @@ impl AtrousDenoiser {
             output.extend_from_slice(inputs.color);
             return !cancel.load(Ordering::Relaxed);
         };
-        // Every path below overwrites all `len` texels (`copy_to`, the identity copy, or
-        // the copy-plus-zero-tail fallback), so a same-length buffer is left as it is
-        // rather than zero-filled first.
-        if output.len() != len {
-            output.clear();
-            output.resize(len, Vec3::ZERO);
-        }
-
-        if len == 0 {
-            return !cancel.load(Ordering::Relaxed);
-        }
-
-        // Any missing/short guide buffer -> we cannot safely index it per pixel, so
-        // degrade to an identity copy rather than panicking or reading out of bounds.
+        // Any missing/short guide buffer -> we cannot safely index it per pixel, so degrade to an
+        // identity copy of `color` rather than panicking or reading out of bounds. The buffers
+        // are checked before `output` is sized, so dimensions that do not match them never
+        // allocate `width * height` texels.
         let buffers_ok = inputs.color.len() == len
             && inputs.depth.len() == len
             && inputs.normal.len() == len
             && inputs.facet_id.len() == len
             && inputs.path_sig.is_none_or(|sig| sig.len() == len);
         if !buffers_ok {
-            let n = inputs.color.len().min(len);
-            output[..n].copy_from_slice(&inputs.color[..n]);
-            for v in &mut output[n..] {
-                *v = Vec3::ZERO;
-            }
+            output.clear();
+            output.extend_from_slice(inputs.color);
+            return !cancel.load(Ordering::Relaxed);
+        }
+
+        // Every path below overwrites all `len` texels (`copy_to` or the identity copy), so a
+        // same-length buffer is left as it is rather than zero-filled first.
+        if output.len() != len {
+            output.clear();
+            output.resize(len, Vec3::ZERO);
+        }
+
+        if len == 0 {
             return !cancel.load(Ordering::Relaxed);
         }
 
@@ -383,20 +397,32 @@ impl AtrousDenoiser {
             return false;
         }
 
-        // Pre-normalise the normal buffer once per call rather than up to 250 times
-        // (25 taps x up to 8 passes) per pixel -- see `unit_normal_or_zero` and
-        // `TapConstants::normal_n`. `buffers_ok` above already guarantees
-        // `inputs.normal.len() == len`.
+        // Pre-normalise the normal buffer rather than up to 250 times (25 taps x up to 8
+        // passes) per pixel -- see `unit_normal_or_zero` and `TapConstants::normal_n`. The
+        // guide normals are the same frame after frame, so a texel is normalised again only
+        // when its raw normal differs bit for bit from the one `normal_src` holds for it.
+        // `buffers_ok` above already guarantees `inputs.normal.len() == len`.
         let normals = inputs.normal;
+        let normal_src = &self.normal_src;
+        let recomputed = AtomicUsize::new(0);
         let normalised = par_chunks_mut(&mut self.normal_n, num_threads, &|start, chunk| {
+            let mut redone = 0_usize;
+            let mut complete = true;
             for (step, (dst, &src_n)) in chunk.iter_mut().zip(&normals[start..]).enumerate() {
                 if step % 1024 == 0 && cancel.load(Ordering::Relaxed) {
-                    return false;
+                    complete = false;
+                    break;
                 }
-                *dst = unit_normal_or_zero(src_n);
+                if !same_bits(normal_src.load(start + step), src_n) {
+                    *dst = unit_normal_or_zero(src_n);
+                    normal_src.store(start + step, src_n);
+                    redone += 1;
+                }
             }
-            true
+            recomputed.fetch_add(redone, Ordering::Relaxed);
+            complete
         });
+        self.normals_recomputed = recomputed.into_inner();
         if !normalised {
             return false;
         }
@@ -433,7 +459,7 @@ mod tests {
     use super::{pass::cos_pow, *};
 
     /// Deterministic xorshift32 PRNG, matching the one in
-    /// `crates/pleochroma/tests/denoise_tests.rs` (kept separate rather than shared since
+    /// `crates/pleochroma/tests/denoise_tests/main.rs` (kept separate rather than shared since
     /// that file is a different crate as far as visibility is concerned).
     struct Xorshift32(u32);
     impl Xorshift32 {
@@ -448,12 +474,10 @@ mod tests {
             self.0 = x;
             x
         }
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "the value is a fraction in 0..=1, exactly representable enough in f32 for a test generator"
-        )]
+        /// The value is a fraction in 0..=1, exactly representable enough in f32 for a test
+        /// generator.
         fn next_f32(&mut self) -> f32 {
-            (f64::from(self.next_u32()) / f64::from(u32::MAX)) as f32
+            crate::cast::f64_to_f32(f64::from(self.next_u32()) / f64::from(u32::MAX))
         }
         fn next_signed(&mut self) -> f32 {
             self.next_f32().mul_add(2.0, -1.0)
@@ -685,6 +709,53 @@ mod tests {
         let mut out = Vec::new();
         AtrousDenoiser::new().denoise_into(&huge, &AtrousParams::default(), &mut out);
         assert_bit_identical(&color, &out, "overflowing dimensions");
+    }
+
+    /// Dimensions that do not match the buffers are rejected before `output` is sized:
+    /// a product that fits `usize` but is far larger than the buffers allocates nothing by it,
+    /// and the output is the copy of `color`.
+    #[test]
+    fn dimensions_that_do_not_match_the_buffers_allocate_nothing() {
+        let (g, color) = irregular_scene(20, 10, 9);
+        let huge = GBuffers {
+            width: 1 << 20,
+            height: 1 << 20,
+            ..g
+        };
+        let mut out = Vec::new();
+        AtrousDenoiser::new().denoise_into(&huge, &AtrousParams::default(), &mut out);
+        assert_bit_identical(&color, &out, "oversized dimensions");
+        assert!(out.capacity() < 1 << 20, "capacity {}", out.capacity());
+    }
+
+    /// Unchanged guide normals are normalised once, not on every call; a changed
+    /// texel is normalised again, and the output equals a fresh denoiser's.
+    #[test]
+    fn unchanged_guide_normals_are_not_normalised_again() {
+        let (g, _color) = irregular_scene(31, 23, 0x1313);
+        let params = AtrousParams::default();
+        let len = 31 * 23;
+        let mut denoiser = AtrousDenoiser::new();
+        let mut out = Vec::new();
+        denoiser.denoise_into_with_threads(&g, &params, &mut out, 2);
+        assert_eq!(
+            denoiser.normals_recomputed, len,
+            "first call fills the cache"
+        );
+        denoiser.denoise_into_with_threads(&g, &params, &mut out, 2);
+        assert_eq!(denoiser.normals_recomputed, 0, "same normals, no work");
+
+        let mut normals = g.normal.to_vec();
+        normals[100] = Vec3::new(1.0, 0.0, 0.0);
+        let changed = GBuffers {
+            normal: &normals,
+            ..g
+        };
+        denoiser.denoise_into_with_threads(&changed, &params, &mut out, 2);
+        assert_eq!(denoiser.normals_recomputed, 1, "only the changed texel");
+        let mut fresh = Vec::new();
+        AtrousDenoiser::new().denoise_into_with_threads(&changed, &params, &mut fresh, 2);
+        assert_bit_identical(&fresh, &out, "cached normals");
     }
 
     /// Reusing one denoiser across frames of different sizes must not leak state from

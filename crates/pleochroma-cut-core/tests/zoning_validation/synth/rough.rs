@@ -33,16 +33,6 @@ pub enum RoughKind {
 }
 
 impl RoughKind {
-    /// Every rough, in declaration order.
-    pub const ALL: [Self; 6] = [
-        Self::Cube,
-        Self::Irregular,
-        Self::Frosted,
-        Self::PolishedWindows,
-        Self::WithHolder,
-        Self::Immersion,
-    ];
-
     /// A label for messages.
     #[must_use]
     pub const fn label(self) -> &'static str {

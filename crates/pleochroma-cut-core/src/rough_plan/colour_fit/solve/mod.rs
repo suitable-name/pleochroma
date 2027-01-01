@@ -1,4 +1,4 @@
-//! The inverse solver of the colour fit: traced records and photos to the zone absorptions.
+//! The inverse solver of the color fit: traced records and photos to the zone absorptions.
 //!
 //! From the traced path records and the rig photos to the absorption spectrum of every zone,
 //! with its uncertainty, a validation and a model comparison.
@@ -68,7 +68,7 @@
 //! # The metamer spread
 //!
 //! The reported spread is a profile-likelihood statement: for every zone, size and illuminant
-//! and each of `+-L*, +-a*, +-b*` (then once for the CIEDE2000 distance from the fit) the colour
+//! and each of `+-L*, +-a*, +-b*` (then once for the CIEDE2000 distance from the fit) the color
 //! is extremised over `{x : chi2_data(x) + 2 gain_prior(x) <= chi2(x_data) + Delta}`, where
 //! `x_data` is the optimum without the model priors. See `extremes`. The quadratic (ellipsoid)
 //! estimate is kept as `ZonePrediction::metamer_spread_unverified` for comparison.
@@ -87,16 +87,6 @@
 //!
 //! The zone geometry is an input (the records were traced with it); boundaries are not
 //! estimated here. The fit needs the records of `forward`.
-
-#![allow(
-    clippy::needless_range_loop,
-    clippy::many_single_char_names,
-    clippy::suboptimal_flops,
-    clippy::too_many_arguments,
-    clippy::too_many_lines,
-    clippy::type_complexity,
-    reason = "index-parallel normal equations and small dense matrices read better as written"
-)]
 
 mod basis_table;
 mod diagnostics;
@@ -126,9 +116,9 @@ pub use fitter::{FitStarts, fit_records, fit_records_with, fit_records_without_s
 pub use models::{FIT_BASIS_NM, SmoothBasisModel};
 pub use outer::fit_colour;
 pub use output::{
-    AlignmentReport, BIRGE_THRESHOLD, ChoiceReason, ColourFit, FIT_VERSION, FitWarning,
-    LikelihoodRatio, LovoEntry, LovoReport, ModelComparison, ModelFit, ModelKind, ModelScore,
-    ResidualMap, RoughnessReport, WarningKind, ZonePrediction,
+    AlignmentReport, BIRGE_THRESHOLD, ChoiceReason, ColourFit, FIT_VERSION, FitSetupRecord,
+    FitSurface, FitWarning, LikelihoodRatio, LovoEntry, LovoReport, ModelComparison, ModelFit,
+    ModelKind, ModelScore, ResidualMap, RoughnessReport, WarningKind, ZonePrediction,
 };
 pub use problem::ObservedView;
 
@@ -259,7 +249,7 @@ impl Default for AlignmentRefine {
     }
 }
 
-/// Which predicted colours the fit reports.
+/// Which predicted colors the fit reports.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PredictionConfig {
     /// The reference stone width, mm, default 7.
@@ -273,7 +263,7 @@ pub struct PredictionConfig {
 impl Default for PredictionConfig {
     fn default() -> Self {
         Self {
-            reference_mm: 7.0,
+            reference_mm: f64::from(pleochroma::render_setup::PHYSICS_DEFAULT_STONE_WIDTH_MM),
             caller_mm: 12.0,
             illuminants: vec![Illuminant::D65, Illuminant::Planckian(2856.0)],
         }
@@ -329,7 +319,7 @@ pub struct FitConfig {
     /// The Huber threshold in sigma, default 2.
     pub huber_k: f64,
     /// Amplitude scale `sigma_a` of the Gaussian-process smoothness prior of model B, per mm,
-    /// default 0.3. It is the prior standard deviation of an amplitude; body-colour amplitudes
+    /// default 0.3. It is the prior standard deviation of an amplitude; body-color amplitudes
     /// are 0.01 to 0.3 per mm, and a much wider prior leaves the camera's null directions to
     /// noise. Costs scale as `1 / sigma_a^2`. See the notes of `models`.
     pub smoothness_sigma: f64,
@@ -373,7 +363,7 @@ pub struct FitConfig {
     pub roughness: Option<RoughnessSearch>,
     /// The alignment refinement; `None` (default) skips it.
     pub alignment: Option<AlignmentRefine>,
-    /// The reported colours.
+    /// The reported colors.
     pub prediction: PredictionConfig,
 }
 

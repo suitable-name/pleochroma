@@ -2,109 +2,66 @@
 //! `Read + Write` test doubles (`DuplexHalf`/`BackpressureDuplex`), and the
 //! `StreamConfig`/`StreamEvent` helpers every topic file in this folder uses.
 
-use crate::{serve::library::LibraryHandle, stream_emit::TimeoutRead};
-use pleochroma::{
-    geometry::cuts::StandardGemCuts,
-    optics::{materials::GemMaterial, raytracer::LightingPreset},
+use crate::{
+    serve::library::LibraryHandle,
+    stream_emit::TimeoutRead,
+    test_support::{TempDir, server::empty_library},
 };
-use pleochroma_net::{SceneState, messages::StreamEvent};
-use pleochroma_vault::db::sqlite::Database;
-use std::io::{Cursor, Read, Write};
+use pleochroma_net::messages::StreamEvent;
+use std::{
+    io::{Cursor, Read, Write},
+    ops::Deref,
+    path::PathBuf,
+};
 
-/// The process id, a process-wide sequence number and a nanosecond timestamp.
-///
-/// The sequence number keeps the name unique within the process, since two parallel tests can
-/// read the same timestamp on a coarse clock.
-fn unique_suffix() -> String {
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    format!(
-        "{}-{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    )
+/// A [`LibraryHandle`] over a throwaway database whose folder goes away with it: the handle is
+/// closed first, then the folder is removed.
+pub(super) struct TestLibrary {
+    library: LibraryHandle,
+    _dir: TempDir,
 }
 
-/// A unique path for a throwaway temp database, named by [`unique_suffix`] so parallel tests
-/// never collide. Tests never touch `facet_diagrams.sqlite`, only their own throwaway temp files.
-fn unique_db_path() -> std::path::PathBuf {
-    std::env::temp_dir().join(format!(
-        "pleochroma-worker-serve-test-{}.sqlite",
-        unique_suffix()
-    ))
-}
+impl Deref for TestLibrary {
+    type Target = LibraryHandle;
 
-/// Creates a fresh, empty, throwaway temp database file and returns its path (the
-/// handle used to create it is already dropped, so a connection can open it itself).
-pub(super) fn test_db_file() -> std::path::PathBuf {
-    let path = unique_db_path();
-    drop(Database::new(Some(path.to_str().unwrap())).unwrap());
-    path
-}
-
-/// A [`LibraryHandle`] around a fresh, empty, throwaway temp database, just to satisfy
-/// `handle_connection`'s signature -- none of these tests but `lazy_library`'s exercise
-/// the library protocol itself.
-pub(super) fn test_db() -> LibraryHandle {
-    let path = unique_db_path();
-    LibraryHandle::open(Database::new(Some(path.to_str().unwrap())).unwrap())
-}
-
-/// A unique, freshly created temp directory named after `label` and [`unique_suffix`], so
-/// parallel tests never collide.
-pub fn unique_temp_dir(label: &str) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "pleochroma-worker-test-{label}-{}",
-        unique_suffix()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
-}
-
-pub fn tiny_scene() -> SceneState {
-    SceneState {
-        engine: pleochroma::renderer::engine::EngineSpec::default(),
-        width: 4,
-        height: 4,
-        yaw: 0.4,
-        camera_roll: 0.0,
-        stone_shadow: false,
-        tray_reflection: 0.0,
-        hdr_orientation: pleochroma::renderer::env_map::HdrOrientation::default(),
-        estimator: pleochroma::optics::raytracer::Estimator::Branching,
-        pitch: 0.3,
-        distance: 3.0,
-        light_yaw: 0.85,
-        light_pitch: 0.95,
-        exposure: 1.0,
-        max_bounces: 4,
-        lighting_preset: LightingPreset::Daylight,
-        material: GemMaterial::diamond(),
-        planes: StandardGemCuts::standard_round_brilliant(),
-        girdle_frosted: false,
-        backdrop: 0.0,
-        environment: pleochroma_net::scene::SceneEnvironment::Studio,
-        surface_glare: 1.0,
-        tools: Vec::new(),
-        fluorescence: pleochroma::optics::fluorescence::Fluorescence::default(),
-        head_shadow_deg: 16.0,
-        frosted_planes: Vec::new(),
-        effects: pleochroma_net::scene::effects::SceneEffects::default(),
-        camera_pan: [0.0, 0.0],
-        stone_pose: [0.0, 0.0, 0.0],
+    fn deref(&self) -> &LibraryHandle {
+        &self.library
     }
 }
+
+/// A [`TestLibrary`] around a fresh, empty database, just to satisfy `handle_connection`'s
+/// signature -- none of these tests but `lazy_library`'s exercise the library protocol itself.
+pub(super) fn test_db() -> TestLibrary {
+    let dir = TempDir::new("serve-db");
+    let path = empty_library(&dir, "library.sqlite");
+    let text = path.to_str().expect("a temp path is UTF-8");
+    let library = LibraryHandle::open(
+        pleochroma_vault::db::sqlite::Database::new(Some(text)).expect("a fresh library opens"),
+    );
+    TestLibrary { library, _dir: dir }
+}
+
+/// A fresh, empty library database file in a folder of its own: the guard (which removes the
+/// folder, hold it for the whole test) and the path. No handle is open, so a connection or a
+/// `serve` can open the file itself.
+pub(super) fn fresh_library_file() -> (TempDir, PathBuf) {
+    let dir = TempDir::new("serve-db");
+    let path = empty_library(&dir, "library.sqlite");
+    (dir, path)
+}
+
+/// The shared client socket of the socket tests (fails instead of hanging).
+pub(super) use crate::test_support::connect_client;
+
+/// The shared test scenes: the 4x4 [`tiny_scene`] and the 24x24 [`heavier_scene`].
+pub use crate::test_support::{heavier_scene, tiny_scene};
 
 /// [`tiny_scene`] with dispersion removed: a Cauchy model with `b = c = 0` at
 /// diamond's `n_d` (2.417), so every spectral channel refracts along the same
 /// direction and no chromatic-termination decision can sit on the threshold of its
 /// direction match (`directions_match`) -- see
 /// `super::render_roundtrip::hybrid_gpu_and_cpu_split_sums_to_the_same_result_as_tracing_the_range_directly`.
-#[cfg(feature = "gpu")]
-pub(super) fn tiny_scene_without_dispersion() -> SceneState {
+pub(super) fn tiny_scene_without_dispersion() -> pleochroma_net::SceneState {
     let mut scene = tiny_scene();
     scene.material.dispersion = pleochroma::optics::dispersion::DispersionModel::Cauchy {
         a: 2.417,
@@ -112,45 +69,6 @@ pub(super) fn tiny_scene_without_dispersion() -> SceneState {
         c: 0.0,
     };
     scene
-}
-
-/// A scene with enough per-sample work that a several-dozen-sample request takes long
-/// enough for `run_stream`'s emitter to get multiple chances to poll/emit before the
-/// tracer finishes -- unlike `tiny_scene`, which can finish before the emitter's first
-/// loop iteration runs. Used by tests that need to observe more than one emission
-/// deterministically.
-pub(super) fn heavier_scene() -> SceneState {
-    SceneState {
-        engine: pleochroma::renderer::engine::EngineSpec::default(),
-        width: 24,
-        height: 24,
-        yaw: 0.4,
-        camera_roll: 0.0,
-        stone_shadow: false,
-        tray_reflection: 0.0,
-        hdr_orientation: pleochroma::renderer::env_map::HdrOrientation::default(),
-        estimator: pleochroma::optics::raytracer::Estimator::Branching,
-        pitch: 0.3,
-        distance: 3.0,
-        light_yaw: 0.85,
-        light_pitch: 0.95,
-        exposure: 1.0,
-        max_bounces: 6,
-        lighting_preset: LightingPreset::Daylight,
-        material: GemMaterial::diamond(),
-        planes: StandardGemCuts::standard_round_brilliant(),
-        girdle_frosted: false,
-        backdrop: 0.0,
-        environment: pleochroma_net::scene::SceneEnvironment::Studio,
-        surface_glare: 1.0,
-        tools: Vec::new(),
-        fluorescence: pleochroma::optics::fluorescence::Fluorescence::default(),
-        head_shadow_deg: 16.0,
-        frosted_planes: Vec::new(),
-        effects: pleochroma_net::scene::effects::SceneEffects::default(),
-        camera_pan: [0.0, 0.0],
-        stone_pose: [0.0, 0.0, 0.0],
-    }
 }
 
 /// A `Read + Write` over two independent in-memory buffers, standing in for one end
@@ -162,10 +80,19 @@ pub(super) fn heavier_scene() -> SceneState {
 /// With a timeout set (as `run_stream`'s emitter does while streaming), exhausting
 /// `in_` reports `WouldBlock` instead -- "nothing new yet", letting a test simulate
 /// "connection still open, no `CANCEL` sent" by simply not writing one.
+///
+/// `closed` marks a peer that hung up: its end of the input then reports `Ok(0)` (EOF) even
+/// while a timeout is set, which a bare `timeout_active` cannot tell from "nothing pending yet".
 pub(super) struct DuplexHalf {
     in_: Cursor<Vec<u8>>,
     pub(super) out: Vec<u8>,
-    timeout_active: bool,
+    /// Whether the last `set_read_timeout` call set a timeout (and not `None`).
+    pub(super) timeout_active: bool,
+    /// The peer has hung up.
+    pub(super) closed: bool,
+    /// Every value `set_write_timeout` was called with, in order, so a test can see which bound
+    /// the connection holds at each point of its life.
+    pub(super) write_timeouts: Vec<Option<std::time::Duration>>,
 }
 
 impl DuplexHalf {
@@ -174,14 +101,23 @@ impl DuplexHalf {
             in_: Cursor::new(input),
             out: Vec::new(),
             timeout_active: false,
+            closed: false,
+            write_timeouts: Vec::new(),
         }
+    }
+
+    /// A peer that has already hung up: nothing to read, ever.
+    pub(super) const fn hung_up() -> Self {
+        let mut half = Self::new(Vec::new());
+        half.closed = true;
+        half
     }
 }
 
 impl Read for DuplexHalf {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         let n = self.in_.read(buf)?;
-        if n == 0 && self.timeout_active {
+        if n == 0 && self.timeout_active && !self.closed {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::WouldBlock,
                 "DuplexHalf: no more scripted input (yet)",
@@ -207,11 +143,12 @@ impl TimeoutRead for DuplexHalf {
     }
 }
 
-/// A no-op: `DuplexHalf::write` goes to an unbounded `Vec` and can never actually
+/// Records the call: `DuplexHalf::write` goes to an unbounded `Vec` and can never actually
 /// block. See [`BackpressureDuplex`] below for a double that genuinely models a peer
 /// who stops draining.
 impl crate::stream_emit::TimeoutWrite for DuplexHalf {
-    fn set_write_timeout(&mut self, _duration: Option<std::time::Duration>) -> std::io::Result<()> {
+    fn set_write_timeout(&mut self, duration: Option<std::time::Duration>) -> std::io::Result<()> {
+        self.write_timeouts.push(duration);
         Ok(())
     }
 }
@@ -235,7 +172,7 @@ pub(super) struct BackpressureDuplex {
     /// The `io::ErrorKind` a write past `capacity` reports once `write_timeout_active`.
     /// Defaults to `TimedOut` (a raw socket's kind) via [`Self::new`]; see
     /// [`Self::new_with_kind`] to simulate rustls' `WriteZero` instead (see
-    /// `crate::stream_emit::is_stream_timeout`).
+    /// `pleochroma_net::framing::is_read_timeout`).
     timeout_kind: std::io::ErrorKind,
 }
 

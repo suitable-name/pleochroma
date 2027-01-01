@@ -1,0 +1,264 @@
+// The menu and the popover of every app. Both are the content of a `PopupWindow` with
+// `close-policy: close-on-click-outside`, which closes on a press outside (the press reaches
+// nothing else) and gives the keyboard back to the control that had it.
+//
+// A `KitMenu` is a list of actions or choices: it takes the keyboard on opening and rests on
+// the first entry; Up, Down, Home and End move between the entries that are on, Space and Enter
+// choose, Escape and Tab close. A `KitPopover` holds something to read or a few switches, no
+// typed field: Tab walks its controls, Escape closes.
+//
+// An entry closes the menu FIRST and then acts, or says `stays_open: true`. A value of a
+// `for` row is copied with `let` before `close()`, which destroys the row.
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "../../theme.slint";
+import { KitIcon, KitIcons } from "icons.slint";
+import { KitPress } from "press.slint";
+import { KeyboardModel } from "keyboard.slint";
+import { Shield } from "modal.slint";
+
+export component KitMenu inherits Rectangle {
+    // The name a screen reader hears.
+    in property <string> title;
+    // How tall the entries are together: the popup's `height` fits this to the window.
+    out property <length> wanted_height: rows.preferred-height;
+    callback close();
+
+    background: Theme.surface-dialog;
+    border-radius: 12px;
+    border-width: 1px;
+    border-color: Theme.border-dialog;
+    drop-shadow-blur: 24px;
+    drop-shadow-color: Theme.shadow-heavy;
+    accessible-role: AccessibleRole.list;
+    accessible-label: root.title;
+
+    Shield { }
+
+    // The menu's own stop. It is the ancestor of every entry, so the keys an entry leaves
+    // alone arrive here.
+    keys := FocusScope {
+        focus-on-click: false;
+        init => {
+            self.focus();
+            KeyboardModel.step(true);
+        }
+        key-pressed(event) => {
+            if event.text == Key.DownArrow {
+                KeyboardModel.step(true);
+                // The walk passed the menu's own stop: go on to the first entry.
+                if keys.has-focus {
+                    KeyboardModel.step(true);
+                }
+            } else if event.text == Key.UpArrow {
+                KeyboardModel.step(false);
+                if keys.has-focus {
+                    KeyboardModel.step(false);
+                }
+            } else if event.text == Key.Home {
+                keys.focus();
+                KeyboardModel.step(true);
+            } else if event.text == Key.End {
+                keys.focus();
+                KeyboardModel.step(false);
+            } else if event.text == Key.Escape || event.text == Key.Tab || event.text == Key.Backtab {
+                root.close();
+            }
+            // No key goes on: no shortcut runs behind an open menu.
+            return accept;
+        }
+
+        ScrollView {
+            rows := VerticalLayout {
+                padding: 6px;
+                spacing: 1px;
+                @children
+            }
+        }
+    }
+}
+
+// One entry of a `KitMenu`.
+export component KitMenuItem inherits Rectangle {
+    in property <string> text;
+    // The accessible name; the text when empty.
+    in property <string> label;
+    // One sentence: what the entry does.
+    in property <string> hint;
+    // Why the entry is off; shown in place of the hint.
+    in property <string> reason;
+    // A second, muted text under the first one; it wraps.
+    in property <string> detail;
+    // A `KitIcons` path drawn before the text; none when empty.
+    in property <string> icon;
+    in property <string> shortcut;
+    in property <color> ink: Theme.text-primary;
+    in property <bool> danger: false;
+    in property <bool> enabled: true;
+    in property <bool> checkable: false;
+    in property <bool> checked: false;
+    // A chevron at the end, for an entry that opens a further page.
+    in property <bool> submenu: false;
+    in property <bool> highlighted: false;
+    // The entry leaves the menu open on purpose.
+    in property <bool> stays_open: false;
+    callback activated();
+
+    property <color> shown_ink: root.danger ? Theme.danger : root.ink;
+    property <length> right_width: root.submenu
+        ? 20px
+        : (root.shortcut != "" ? shortcut_text.preferred-width + 8px : 0px);
+
+    height: root.detail == "" ? 30px : max(44px, detail_text.preferred-height + 24px);
+    border-radius: 8px;
+    opacity: root.enabled ? 1.0 : 0.45;
+    background: root.enabled && (press.has_hover || press.held)
+        ? (root.danger ? Theme.danger-surface : Theme.bg-card-hover)
+        : transparent;
+    border-width: press.held || root.highlighted ? 2px : 0px;
+    border-color: root.highlighted ? Theme.accent-cyan : Theme.accent-cyan-hover;
+    accessible-role: AccessibleRole.button;
+    accessible-label: root.label != "" ? root.label : root.text;
+    // The reason or the hint; an entry without either is described by its detail.
+    accessible-description: press.said != "" ? press.said : root.detail;
+    accessible-enabled: root.enabled;
+    accessible-checkable: root.checkable;
+    accessible-checked: root.checked;
+    accessible-action-default => {
+        if root.enabled {
+            root.activated();
+        }
+    }
+
+    // The left column: the check of a chosen entry, else the icon.
+    Rectangle {
+        x: 8px;
+        y: 0px;
+        width: 16px;
+        height: root.height;
+        if root.checked: KitIcon {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            d: KitIcons.check;
+            size: 14px;
+            stroke: 2.2px;
+            ink: Theme.accent-cyan;
+        }
+        if !root.checked && root.icon != "": KitIcon {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            d: root.icon;
+            size: 14px;
+            ink: root.shown_ink;
+        }
+    }
+
+    // The texts are placed by hand: a wrapped text needs a stated width to report its height.
+    Text {
+        x: 32px;
+        y: root.detail == "" ? 0px : 5px;
+        width: max(0px, root.width - 42px - root.right_width);
+        height: root.detail == "" ? root.height : self.preferred-height;
+        text: root.text;
+        font-size: 12px;
+        color: root.shown_ink;
+        vertical-alignment: center;
+        overflow: elide;
+        accessible-role: AccessibleRole.none;
+    }
+    detail_text := Text {
+        x: 32px;
+        y: 20px;
+        width: max(0px, root.width - 42px);
+        visible: root.detail != "";
+        text: root.detail;
+        font-size: 10px;
+        color: Theme.text-muted;
+        wrap: word-wrap;
+        accessible-role: AccessibleRole.none;
+    }
+    shortcut_text := Text {
+        x: root.width - 10px - self.width;
+        y: 0px;
+        width: self.preferred-width;
+        height: root.detail == "" ? root.height : 26px;
+        visible: root.shortcut != "" && !root.submenu;
+        text: root.shortcut;
+        font-size: 11px;
+        color: Theme.text-muted;
+        vertical-alignment: center;
+        accessible-role: AccessibleRole.none;
+    }
+    if root.submenu: KitIcon {
+        x: root.width - 10px - self.width;
+        y: (root.height - self.height) / 2;
+        d: KitIcons.chevron-right;
+        size: 11px;
+        ink: Theme.text-muted;
+    }
+
+    press := KitPress {
+        enabled: root.enabled;
+        hint: root.hint;
+        reason: root.reason;
+        pressed => { root.activated(); }
+    }
+}
+
+// A small heading inside a menu: not a control.
+export component KitMenuCaption inherits Text {
+    height: 22px;
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.7px;
+    color: Theme.text-muted;
+    vertical-alignment: center;
+    overflow: elide;
+    accessible-role: AccessibleRole.text;
+}
+
+// A hairline between two sections of a menu.
+export component KitMenuRule inherits Rectangle {
+    height: 9px;
+    Rectangle {
+        x: 0px;
+        y: 4px;
+        width: parent.width;
+        height: 1px;
+        background: Theme.border-subtle;
+    }
+}
+
+export component KitPopover inherits Rectangle {
+    // The name a screen reader hears.
+    in property <string> title;
+    callback close();
+
+    background: Theme.surface-dialog;
+    border-radius: 12px;
+    border-width: 1px;
+    border-color: Theme.border-dialog;
+    drop-shadow-blur: 24px;
+    drop-shadow-color: Theme.shadow-heavy;
+    accessible-role: AccessibleRole.groupbox;
+    accessible-label: root.title;
+
+    Shield { }
+
+    FocusScope {
+        focus-on-click: false;
+        init => { self.focus(); }
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                root.close();
+                return accept;
+            }
+            // The popup's own tree keeps Tab inside.
+            if event.text == Key.Tab || event.text == Key.Backtab {
+                return reject;
+            }
+            return accept;
+        }
+
+        @children
+    }
+}

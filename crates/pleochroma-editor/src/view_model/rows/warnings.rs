@@ -1,10 +1,56 @@
 //! The manufacturability findings behind the tier rows: each finding attributed to the flat
 //! tier, the concave tier or the design it is about, and grouped per row.
+//!
+//! A finding text names what backed its pass: no tag for a full pass on a usable solve,
+//! `"(tools not checked yet) "` for the mast-free checks of a solved design whose concave
+//! tools were not checked yet, and `"(pre-solve) "` when no usable solve backs the findings.
 
 use super::without_tool_checks;
+use crate::solve_policy::usable_geometry;
 use pleochroma::geometry::meet_solver::SolvedTier;
 use pleochroma_cut_core::{Design, ManufacturabilityWarning};
 use std::collections::BTreeMap;
+
+/// What a manufacturability pass rests on, which decides the tag its finding texts carry.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PassBasis {
+    /// The full pass with a usable solve: no tag.
+    Solved,
+    /// The mast-free checks of a solved design skipped the mesh checks of its concave tools:
+    /// the finding texts carry `"(tools not checked yet) "`.
+    ToolsPending,
+    /// No usable solve backs the findings: the finding texts carry `"(pre-solve) "`.
+    Unsolved,
+}
+
+impl PassBasis {
+    /// The prefix every finding text of a pass on this basis carries; empty for [`Self::Solved`].
+    pub(super) const fn tag(self) -> &'static str {
+        match self {
+            Self::Solved => "",
+            Self::ToolsPending => "(tools not checked yet) ",
+            Self::Unsolved => "(pre-solve) ",
+        }
+    }
+
+    /// The basis a pass falls back to when the solve it was handed is not a usable mast list
+    /// for the design: a solve that cannot back the findings is no solve.
+    const fn when_unusable(self) -> Self {
+        match self {
+            Self::Solved => Self::Unsolved,
+            other => other,
+        }
+    }
+}
+
+/// The basis a caller's optional mast list stands for: a full pass when it is `Some`, the
+/// mast-free checks only when it is `None`.
+const fn basis_of(solved: Option<&[SolvedTier]>) -> PassBasis {
+    match solved {
+        Some(_) => PassBasis::Solved,
+        None => PassBasis::Unsolved,
+    }
+}
 
 /// [`manufacturability_warnings_tagged`]'s findings split by what they are about:
 /// flat tier rows, concave tier rows (each grouped and `"; "`-joined like
@@ -18,22 +64,22 @@ pub(super) struct TierWarnings {
 
 impl TierWarnings {
     pub(super) fn of(design: &Design, solved: Option<&[SolvedTier]>) -> Self {
-        Self::from_findings(tagged_findings(design, solved))
+        let basis = basis_of(solved);
+        Self::from_findings(tagged_findings(design, solved, basis))
     }
 
     /// The same split for findings already computed. `Some` is a full pass a worker ran
-    /// against `design` and `solved`, with no `(pre-solve)` tag. `None` runs the pass inline
-    /// for a design without concave tools, where its mesh checks are cheap; for one with
-    /// tools it runs only the mast-free checks, tagged.
+    /// against `design` and `solved`, with no tag. `None` runs the pass inline: for a design
+    /// without concave tools it gets the full pass with the masts and no tag; for one with
+    /// tools it runs only the mast-free checks, each text prefixed `"(tools not checked yet) "`.
+    /// A solve that is not a usable mast list for `design` runs only the mast-free checks,
+    /// prefixed `"(pre-solve) "`.
     pub(super) fn from_precomputed(
         design: &Design,
         solved: &[SolvedTier],
         precomputed: Option<&[ManufacturabilityWarning]>,
     ) -> Self {
-        precomputed.map_or_else(
-            || Self::of(design, without_tool_checks(design, solved)),
-            |warnings| Self::from_findings(findings_of(warnings)),
-        )
+        Self::from_findings(worker_findings(design, solved, precomputed))
     }
 
     fn from_findings(findings: Vec<Finding>) -> Self {
@@ -54,7 +100,8 @@ impl TierWarnings {
 
 /// What a manufacturability finding is about, for attributing it to a row.
 enum WarningTarget {
-    /// A flat tier, by position in `design.tiers`.
+    /// A flat tier, by its current position in `design.tiers`, found from the finding's
+    /// stable tier id ([`Design::index_of_tier_id`]).
     Flat(usize),
     /// A concave tier, by position in `design.concave_tiers`.
     Concave(usize),
@@ -138,21 +185,21 @@ pub fn manufacturability_warnings_counted(
     design: &Design,
     solved: Option<&[SolvedTier]>,
 ) -> (Vec<(usize, String)>, WarningCounts) {
-    counted(design, tagged_findings(design, solved))
+    let basis = basis_of(solved);
+    counted(design, tagged_findings(design, solved, basis))
 }
 
 /// [`manufacturability_warnings_counted`] for a caller on a UI thread: the findings come from
 /// `warnings`, the full pass a worker ran, as for [`manufacturability_warnings_tagged_with`].
+///
+/// Without one, the tags are the same as there.
 #[must_use]
 pub fn manufacturability_warnings_counted_with(
     design: &Design,
     solved: &[SolvedTier],
     warnings: Option<&[ManufacturabilityWarning]>,
 ) -> (Vec<(usize, String)>, WarningCounts) {
-    let Some(warnings) = warnings else {
-        return manufacturability_warnings_counted(design, without_tool_checks(design, solved));
-    };
-    counted(design, findings_of(warnings))
+    counted(design, worker_findings(design, solved, warnings))
 }
 
 /// [`pleochroma_cut_core::manufacturability::check_manufacturability_available`]'s findings
@@ -160,11 +207,13 @@ pub fn manufacturability_warnings_counted_with(
 /// so a caller can badge a row. `solved` is the solve's mast list; `None` runs only the two
 /// mast-free checks (gear quantization, cut order), so an unsolved design keeps those findings.
 ///
-/// `ManufacturabilityWarning::tier_index` reads `0` for every concave variant, so
-/// attributing by it alone would badge flat tier 0 with a tool's warning; the
-/// variants are matched here instead.
+/// Flat-tier findings are attributed by their stable tier id through
+/// [`Design::index_of_tier_id`], not by the position recorded when the pass ran, so a pass
+/// still badges the right rows after a move. A finding whose tier no longer exists is about
+/// the design as a whole.
 fn manufacturability_findings(design: &Design, solved: Option<&[SolvedTier]>) -> Vec<Finding> {
     findings_of(
+        design,
         &pleochroma_cut_core::manufacturability::check_manufacturability_available(
             design,
             solved,
@@ -174,28 +223,45 @@ fn manufacturability_findings(design: &Design, solved: Option<&[SolvedTier]>) ->
 }
 
 /// Each of `warnings` attributed to the flat tier, the concave tier or the design it is about.
-fn findings_of(warnings: &[ManufacturabilityWarning]) -> Vec<Finding> {
+fn findings_of(design: &Design, warnings: &[ManufacturabilityWarning]) -> Vec<Finding> {
     warnings
         .iter()
         .map(|warning| Finding {
-            target: match (warning, warning.concave_tier()) {
-                (_, Some(tier)) => WarningTarget::Concave(tier),
-                (
-                    ManufacturabilityWarning::VanishingFacet { .. }
-                    | ManufacturabilityWarning::UndersizedFacet { .. }
-                    | ManufacturabilityWarning::FractionalIndex { .. }
-                    | ManufacturabilityWarning::OutOfOrderMeet { .. }
-                    | ManufacturabilityWarning::MeetNameNotAscSafe { .. },
-                    None,
-                ) => WarningTarget::Flat(warning.tier_index()),
-                // `ToolsOverlap`, `ConcaveSliver`, the export notice (and any later
-                // variant that names no tier): about the whole design.
-                (_, None) => WarningTarget::Design,
-            },
+            target: target_of(design, warning),
             text: warning.to_string(),
             problem_facets: warning.problem_facets(),
         })
         .collect()
+}
+
+/// The target of one finding of `design`.
+///
+/// The match is exhaustive over the warning variants, so a new variant must be placed here at
+/// compile time. A flat-tier finding is attributed by its stable tier id
+/// ([`Design::index_of_tier_id`]): a pass taken before a move, an insert or a removal still
+/// badges the tier it names, and a finding whose tier no longer exists is about the design as
+/// a whole. A concave-tool finding reads the variant's own `tier` field, since
+/// [`ManufacturabilityWarning::tier_index`] and [`ManufacturabilityWarning::tier_id`] report
+/// `0` for every concave variant.
+fn target_of(design: &Design, warning: &ManufacturabilityWarning) -> WarningTarget {
+    match warning {
+        ManufacturabilityWarning::VanishingFacet { .. }
+        | ManufacturabilityWarning::UndersizedFacet { .. }
+        | ManufacturabilityWarning::FractionalIndex { .. }
+        | ManufacturabilityWarning::OutOfOrderMeet { .. }
+        | ManufacturabilityWarning::MeetNameNotAscSafe { .. } => design
+            .index_of_tier_id(warning.tier_id())
+            .map_or(WarningTarget::Design, WarningTarget::Flat),
+        ManufacturabilityWarning::ToolMissesStone { tier, .. }
+        | ManufacturabilityWarning::ToolBreaksThrough { tier, .. }
+        | ManufacturabilityWarning::ToolRemovesMeet { tier, .. }
+        | ManufacturabilityWarning::ToolRemovesHullVertex { tier, .. }
+        | ManufacturabilityWarning::ToolEnclosed { tier, .. } => WarningTarget::Concave(*tier),
+        ManufacturabilityWarning::ToolsOverlap { .. }
+        | ManufacturabilityWarning::ConcaveSliver { .. }
+        | ManufacturabilityWarning::ConcaveTiersOmittedFromExport { .. }
+        | ManufacturabilityWarning::GeometryIncomplete { .. } => WarningTarget::Design,
+    }
 }
 
 /// The full manufacturability pass over `design` solved as `solved`.
@@ -206,39 +272,90 @@ fn findings_of(warnings: &[ManufacturabilityWarning]) -> Vec<Finding> {
 /// The same findings [`manufacturability_warnings_tagged`] and the tier rows would work out
 /// from `solved` themselves, in the same order.
 ///
-/// # Panics
-///
-/// `solved` must have one entry per tier of `design`, as for [`super::tier_items_from_solved`].
+/// A failed or mismatched solve only supports mast-free checks.
 #[must_use]
 pub fn solved_manufacturability_warnings(
     design: &Design,
     solved: &[SolvedTier],
 ) -> Vec<ManufacturabilityWarning> {
-    pleochroma_cut_core::manufacturability::check_manufacturability_available(
+    // A pass that nothing stops always has an answer.
+    solved_manufacturability_warnings_until(design, solved, &|| false).unwrap_or_default()
+}
+
+/// [`solved_manufacturability_warnings`] for a worker whose answer may stop being wanted:
+/// `stopped` is asked before each solid. `None` when it said yes.
+#[must_use]
+pub fn solved_manufacturability_warnings_until(
+    design: &Design,
+    solved: &[SolvedTier],
+    stopped: &dyn Fn() -> bool,
+) -> Option<Vec<ManufacturabilityWarning>> {
+    pleochroma_cut_core::manufacturability::check_manufacturability_until(
         design,
-        Some(solved),
+        usable_geometry(design, solved).then_some(solved),
         pleochroma_cut_core::manufacturability::DEFAULT_MIN_FACET_AREA_FRACTION_OF_W2,
+        stopped,
     )
 }
 
-/// [`manufacturability_findings`] with each text prefixed `"(pre-solve) "` when
-/// `solved` is `None` -- see [`manufacturability_warnings_tagged`] for why.
-fn tagged_findings(design: &Design, solved: Option<&[SolvedTier]>) -> Vec<Finding> {
+/// A precomputed mesh pass is valid only for a usable solve. Without one, run the same
+/// mast-free checks as an unsolved row list, tagged as such.
+fn worker_findings(
+    design: &Design,
+    solved: &[SolvedTier],
+    warnings: Option<&[ManufacturabilityWarning]>,
+) -> Vec<Finding> {
+    if let Some(warnings) = warnings {
+        if usable_geometry(design, solved) {
+            return findings_of(design, warnings);
+        }
+        return tagged_findings(design, None, PassBasis::Unsolved);
+    }
+    if !usable_geometry(design, solved) {
+        return tagged_findings(design, None, PassBasis::Unsolved);
+    }
+    let (solved, basis) = without_tool_checks(design, solved);
+    tagged_findings(design, solved, basis)
+}
+
+/// [`manufacturability_findings`] for `design`, with each text prefixed by the tag of the pass
+/// it rests on: none for a full pass with a usable `solved` list, `"(tools not checked yet) "`
+/// for the mast-free checks of a design whose concave tools were not checked, and
+/// `"(pre-solve) "` when no usable solve backs the findings -- see
+/// [`manufacturability_warnings_tagged`] for why.
+fn tagged_findings(
+    design: &Design,
+    solved: Option<&[SolvedTier]>,
+    basis: PassBasis,
+) -> Vec<Finding> {
+    let solved = solved.filter(|rows| usable_geometry(design, rows));
+    let basis = if solved.is_some() {
+        PassBasis::Solved
+    } else {
+        basis.when_unusable()
+    };
     let findings = manufacturability_findings(design, solved);
-    if solved.is_some() {
+    let tag = basis.tag();
+    if tag.is_empty() {
         return findings;
     }
     findings
         .into_iter()
         .map(|finding| Finding {
-            text: format!("(pre-solve) {}", finding.text),
+            text: format!("{tag}{}", finding.text),
             ..finding
         })
         .collect()
 }
 
-/// The findings about FLAT tiers, as `(tier_index, display_text)` pairs, each text
-/// prefixed `"(pre-solve) "` when `solved` is `None`.
+/// The findings about FLAT tiers, as `(tier_index, display_text)` pairs.
+///
+/// A finding text carries no tag when the full pass rests on a usable `solved` mast list.
+/// Without one (`None`, or a list that is not a usable mast list for `design`: another
+/// length, a failed tier, or over the plane cap) only the two mast-free checks run, and every
+/// text is prefixed `"(pre-solve) "`. The worker-pass sibling
+/// [`manufacturability_warnings_tagged_with`] instead tags the mast-free pass of a solved
+/// design with concave tools `"(tools not checked yet) "`.
 ///
 /// Every caller that shows these findings without a completed solve backing them must say
 /// so: the two mast-free checks are real and actionable before Solve ever runs, but must
@@ -251,7 +368,8 @@ pub fn manufacturability_warnings_tagged(
     design: &Design,
     solved: Option<&[SolvedTier]>,
 ) -> Vec<(usize, String)> {
-    tagged_findings(design, solved)
+    let basis = basis_of(solved);
+    tagged_findings(design, solved, basis)
         .into_iter()
         .filter_map(|finding| match finding.target {
             WarningTarget::Flat(index) => Some((index, finding.text)),
@@ -263,18 +381,19 @@ pub fn manufacturability_warnings_tagged(
 /// [`manufacturability_warnings_tagged`] for a caller on a UI thread.
 ///
 /// The findings about FLAT tiers come from `warnings`, the full pass a worker ran
-/// ([`solved_manufacturability_warnings`]), with no mesh built here. `None` (no pass available)
-/// gives the same findings as [`super::tier_items_from_solved_with_warnings`] with `None`.
+/// ([`solved_manufacturability_warnings`]), with no mesh built here, and carry no tag.
+/// `None` (no pass available) gives the same findings as
+/// [`super::tier_items_from_solved_with_warnings`] with `None`: for a design without concave
+/// tools the full inline pass with no tag, for one with tools only the mast-free checks, each
+/// text prefixed `"(tools not checked yet) "`. A solve that is not a usable mast list for
+/// `design` gives the mast-free checks prefixed `"(pre-solve) "`, whatever `warnings` is.
 #[must_use]
 pub fn manufacturability_warnings_tagged_with(
     design: &Design,
     solved: &[SolvedTier],
     warnings: Option<&[ManufacturabilityWarning]>,
 ) -> Vec<(usize, String)> {
-    let Some(warnings) = warnings else {
-        return manufacturability_warnings_tagged(design, without_tool_checks(design, solved));
-    };
-    findings_of(warnings)
+    worker_findings(design, solved, warnings)
         .into_iter()
         .filter_map(|finding| match finding.target {
             WarningTarget::Flat(index) => Some((index, finding.text)),

@@ -69,7 +69,7 @@ export component RetargetScreen inherits Rectangle {
                         VerticalLayout {
                             spacing: Theme.space-xs;
                             FieldLabel { text: "RI Override (Optional For a Named Material)"; }
-                            TextField { label: "RI Override (Optional For a Named Material)"; input-type: InputType.decimal; text <=> RetargetModel.ri; }
+                            TextField { label: "RI Override (Optional For a Named Material)"; text <=> RetargetModel.ri; }
                         }
                         VerticalLayout {
                             spacing: Theme.space-xs;
@@ -83,7 +83,7 @@ export component RetargetScreen inherits Rectangle {
                         if RetargetModel.crown == 3: VerticalLayout {
                             spacing: Theme.space-xs;
                             FieldLabel { text: "Critical Angle Fraction"; }
-                            TextField { label: "Critical Angle Fraction"; input-type: InputType.decimal; text <=> RetargetModel.crown-fraction; }
+                            TextField { label: "Critical Angle Fraction"; text <=> RetargetModel.crown-fraction; }
                         }
                         ToggleRow { text: "Allow Supported Girdle Thickening (Up To 10%)"; checked <=> RetargetModel.girdle; }
                     }

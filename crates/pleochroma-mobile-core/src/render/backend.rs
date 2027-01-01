@@ -1,17 +1,16 @@
 //! Routes each trace to the CPU or the device GPU, above the exact shared scene.
 //!
 //! Automatic never leaves the device. Mobile path tracing runs the split event-wavefront
-//! GPU kernels (`backend_ew.rs`), never the desktop megakernel: mobile Vulkan driver
+//! GPU kernels (`backend/ew.rs`), never the desktop megakernel: mobile Vulkan driver
 //! compilers reject that one ~500 KB compute shader (`VK_ERROR_UNKNOWN`, reported as
 //! "Unexpected error variant"), exactly as the browser's WebGPU budget does. Ray-Traced keeps
-//! its own small kernel (`backend_whitted.rs`).
+//! its own small kernel (`backend/whitted.rs`).
 use super::RenderState;
-#[path = "backend_ew.rs"]
 mod ew;
-#[path = "backend_whitted.rs"]
+#[cfg(test)]
+mod tests_sky;
 mod whitted;
 use crate::settings::RenderBackend;
-use glam::Vec3;
 use pleochroma::{
     geometry::tool::StoneGeometry,
     optics::{fluorescence::Fluorescence, materials::GemMaterial, raytracer::LightingPreset},
@@ -21,7 +20,7 @@ use pleochroma::{
     },
 };
 use pleochroma_web_core::{
-    render::{ChunkRange, trace_chunk_abortable},
+    render::{ChunkRange, ChunkTrace, trace_chunk_abortable},
     scene::OwnedScene,
 };
 use std::{
@@ -196,7 +195,7 @@ impl BackendManager {
             return Ok(TraceBackend::Cpu);
         }
         // The event-wavefront probe: the stone's kernel class, the once-per-process adapter
-        // acquisition and the bounded replacement of a lost device live in `backend_ew.rs`.
+        // acquisition and the bounded replacement of a lost device live in `backend/ew.rs`.
         Ok(self.prepare_event_wavefront(scene, epoch))
     }
 
@@ -213,7 +212,7 @@ impl BackendManager {
         cancel: &AtomicBool,
         aborted: &dyn Fn() -> bool,
         epoch: u64,
-    ) -> Option<Vec<Vec3>> {
+    ) -> ChunkTrace {
         if let TraceBackend::RayGpu(gpu) = backend {
             return self.trace_ray(gpu, scene, range, cancel, aborted, epoch);
         }
@@ -227,7 +226,7 @@ impl BackendManager {
 /// Why the stone must be traced on the CPU, `None` when the device GPU may take it.
 ///
 /// Concave stones route to the GPU up to its tool limit (`GPU_MAX_TOOL_PRIMITIVES`); above
-/// it, with fluorescence or a UV lamp, or with a material the kernels cannot render, the
+/// it, with fluorescence or a preset that excites it, or with a material it cannot render, the
 /// exact CPU tracer takes over and the report says why. The result depends only on the
 /// material, geometry, fluorescence and lighting.
 ///
@@ -251,7 +250,7 @@ fn cpu_only_reason(
                 format!("{decline}; exact CPU tracing is used")
             }
             GpuRouteDecline::Fluorescence | GpuRouteDecline::UvLamp => {
-                "fluorescence/UV requires CPU tracing".to_owned()
+                "glow or lamp-preset lighting requires CPU tracing".to_owned()
             }
         },
     )
@@ -269,6 +268,7 @@ fn gpu_scene(scene: &OwnedScene) -> GpuSceneRef<'_> {
         max_bounces: frame.max_bounces,
         environment: frame.environment,
         estimator: None,
+        interior_extent: None,
     }
 }
 
@@ -460,7 +460,9 @@ mod tests {
     fn uv_lamps_still_stay_on_the_cpu_with_or_without_tools() {
         for count in [0, 2] {
             let text = reason(&tools(count), LightingPreset::UvLamp365).expect("declined");
-            assert!(text.contains("UV"), "{text}");
+            // The refusal names "lamp-preset lighting" (the wording rule keeps
+            // the physics terms out of user text).
+            assert!(text.contains("lamp-preset lighting"), "{text}");
         }
     }
 }

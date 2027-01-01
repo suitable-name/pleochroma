@@ -6,21 +6,16 @@ use std::{
     sync::atomic::{AtomicU32, Ordering},
 };
 
-use glam::Mat4;
-
+#[cfg(feature = "path-cache-disk")]
+use super::tests_compress::{MODES, real_tiles};
 use super::{
-    key::{CACHE_FORMAT_VERSION, CacheKey, CacheKeyInputs},
+    key::{CACHE_FORMAT_VERSION, CODE_VERSION, CacheKey, CacheKeyInputs},
     persist::{
-        CacheMeta, KeyFolder, RebuildReason, UNFINISHED_GRACE_SECS, read_meta, unix_now,
-        within_grace,
+        CacheMeta, CreateError, HEARTBEAT_SECS, KeyFolder, MetaRead, RebuildReason,
+        UNFINISHED_GRACE_SECS, put_back, read_meta_checked, temporary_path, unix_now, within_grace,
     },
     positions::BuildSettings,
     tests_support::{Rig, glass},
-};
-#[cfg(feature = "path-cache-disk")]
-use super::{
-    persist::load_cache,
-    tests_compress::{MODES, real_tiles},
 };
 use crate::renderer::accel::CacheCompression;
 
@@ -48,6 +43,17 @@ impl TempDir {
 impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
+        let mut lock = self.0.clone().into_os_string();
+        lock.push(".lock");
+        let _ = fs::remove_file(lock);
+    }
+}
+
+/// The parsed `meta.json` of `dir`; `None` for every other outcome of reading it.
+pub(super) fn read_meta(dir: &Path) -> Option<CacheMeta> {
+    match read_meta_checked(dir) {
+        MetaRead::Ok(meta) => Some(meta),
+        MetaRead::Missing | MetaRead::Unreadable(_) | MetaRead::Malformed => None,
     }
 }
 
@@ -60,7 +66,7 @@ pub(super) fn sample_meta(compression: CacheCompression) -> (CacheKey, CacheMeta
         tile: 8,
         ..BuildSettings::default()
     };
-    let inputs = CacheKeyInputs::from_scene(&scene, Mat4::IDENTITY, &settings);
+    let inputs = CacheKeyInputs::from_scene(&scene, &settings);
     let key = CacheKey::new(&inputs);
     let meta = CacheMeta::describe(&inputs, &key, compression, 1000);
     (key, meta)
@@ -77,6 +83,7 @@ fn the_description_names_the_inputs() {
     assert_eq!(meta.max_bounces, 8);
     assert_eq!(meta.tile, 8);
     assert_eq!(meta.tile_count, 4);
+    assert_eq!(meta.stored_tiles, 0);
     assert_eq!(meta.compression, CacheCompression::Zstd);
     assert_eq!((meta.created_unix, meta.last_used_unix), (1000, 1000));
     assert_eq!(meta.size_bytes, 0);
@@ -233,7 +240,7 @@ fn a_missing_key_is_missing_and_nothing_is_created() {
 }
 
 #[test]
-fn an_unreadable_meta_deletes_the_folder() {
+fn a_meta_that_is_not_json_deletes_the_folder() {
     let root = TempDir::new("badmeta");
     let (key, meta) = sample_meta(CacheCompression::Zstd);
     let folder = KeyFolder::create(root.path(), &key, meta).expect("creates");
@@ -277,6 +284,41 @@ fn a_meta_that_names_another_key_deletes_the_folder() {
     assert!(!folder.dir().exists());
 }
 
+/// `meta.json` names the code version that wrote the cache, and the field round-trips.
+#[test]
+fn the_meta_names_the_code_version_that_wrote_the_cache() {
+    let (_, meta) = sample_meta(CacheCompression::Zstd);
+    assert_eq!(meta.code_version, CODE_VERSION);
+    assert_ne!(meta.code_version, "");
+    let text = meta.to_json();
+    assert!(text.contains(&format!("\"code_version\": \"{CODE_VERSION}\"")));
+    let parsed = CacheMeta::from_json(&text).expect("parses");
+    assert_eq!(parsed.code_version, CODE_VERSION);
+    // A meta of an older build has no such field and is not usable.
+    let old: String = text
+        .lines()
+        .filter(|line| !line.contains("code_version"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(CacheMeta::from_json(&old), None);
+}
+
+/// A finished folder written by another code version is deleted, even under the right key
+/// (the key embeds the version, so this only guards a folder that was moved or edited).
+#[test]
+fn a_meta_of_another_code_version_deletes_the_folder() {
+    let root = TempDir::new("codeversion");
+    let (key, mut meta) = sample_meta(CacheCompression::Zstd);
+    meta.code_version = format!("{CODE_VERSION}-other");
+    let mut folder = KeyFolder::create(root.path(), &key, meta).expect("creates");
+    folder.finish(1).expect("finishes");
+    assert_eq!(
+        KeyFolder::open(root.path(), &key).err(),
+        Some(RebuildReason::BadMeta)
+    );
+    assert!(!folder.dir().exists());
+}
+
 #[test]
 fn create_replaces_what_was_there() {
     let root = TempDir::new("replace");
@@ -289,6 +331,194 @@ fn create_replaces_what_was_there() {
     assert!(second.dir().join("tiles").is_dir());
 }
 
+/// `create` does not wipe an unfinished folder another process is writing (stamped within
+/// the grace period): it reports `InUse` and keeps every file and the meta; a stale unfinished
+/// folder (stamp 1000) and a finished folder that is invalid for the key are replaced, but a
+/// finished valid folder is kept (`Exists`). This is the call `cache_run::open_persist` makes: on
+/// `InUse` it renders without persisting, on `Exists` it loads the cache or renders without
+/// persisting.
+#[test]
+fn create_refuses_a_fresh_unfinished_folder_and_keeps_its_files() {
+    let root = TempDir::new("in_use");
+    let (key, meta) = sample_meta(CacheCompression::Zstd);
+    let first = KeyFolder::create_at(root.path(), &key, meta.clone(), 1000).expect("creates");
+    let stray = first.dir().join("tiles").join("00000.zst");
+    fs::write(&stray, "being written").expect("writes");
+
+    let refused = KeyFolder::create_at(root.path(), &key, meta.clone(), 1010);
+    assert!(refused.as_ref().err().is_some_and(CreateError::is_in_use));
+    assert!(stray.exists(), "the other writer's tile is kept");
+    assert_eq!(read_meta(first.dir()), Some(meta.clone()));
+    let at_the_limit = 1000 + UNFINISHED_GRACE_SECS - 1;
+    assert!(KeyFolder::create_at(root.path(), &key, meta.clone(), at_the_limit).is_err());
+    assert!(stray.exists());
+
+    // Stamped 1000 and far in the past: replaced, as an abandoned folder.
+    let second = KeyFolder::create_at(
+        root.path(),
+        &key,
+        meta.clone(),
+        1000 + UNFINISHED_GRACE_SECS,
+    )
+    .expect("a stale folder is replaced");
+    assert!(!stray.exists());
+    assert!(second.dir().join("tiles").is_dir());
+
+    // A finished valid cache is never wiped, whatever its stamp: `Exists`, files kept.
+    let mut finished = second;
+    finished.finish(10).expect("finishes");
+    let tile = finished.dir().join("tiles").join("00000.zst");
+    fs::write(&tile, "finished").expect("writes");
+    let exists = KeyFolder::create_at(root.path(), &key, meta.clone(), 1_000_000_000_000);
+    assert!(exists.as_ref().err().is_some_and(CreateError::is_exists));
+    assert!(tile.exists(), "a finished cache is kept");
+    assert!(read_meta(finished.dir()).expect("meta").complete);
+
+    // A finished folder of another code version is invalid for the key and is replaced.
+    let mut other = read_meta(finished.dir()).expect("meta");
+    other.code_version = "another build".to_owned();
+    fs::write(finished.dir().join("meta.json"), other.to_json()).expect("writes");
+    KeyFolder::create_at(root.path(), &key, meta, 1000).expect("an invalid folder is replaced");
+    assert!(!tile.exists());
+}
+
+/// A folder moved aside that cannot be put back (the key was
+/// claimed meanwhile) stays, with its bytes, and the claimant's folder is untouched. Fails when
+/// a failed restore deletes the moved folder.
+#[test]
+fn a_moved_aside_folder_that_cannot_be_put_back_is_kept() {
+    let root = TempDir::new("orphan");
+    let moved = root.path().join("moved");
+    let claimed = root.path().join("claimed");
+    fs::create_dir_all(moved.join("tiles")).expect("creates");
+    fs::write(moved.join("tiles").join("00000.zst"), "displaced").expect("writes");
+    fs::create_dir_all(claimed.join("tiles")).expect("creates");
+    fs::write(claimed.join("keep.txt"), "x").expect("writes");
+    put_back(&moved, &claimed);
+    assert_eq!(
+        fs::read(moved.join("tiles").join("00000.zst")).expect("the displaced folder stays"),
+        b"displaced"
+    );
+    assert!(
+        claimed.join("keep.txt").is_file(),
+        "the claimant is untouched"
+    );
+    // When the key is free the folder is simply put back.
+    let free = root.path().join("free");
+    fs::create_dir_all(&free).expect("creates");
+    let target = root.path().join("target");
+    put_back(&free, &target);
+    assert!(target.is_dir() && !free.exists());
+}
+
+#[cfg(feature = "path-cache-disk")]
+mod admission;
+mod claim;
+mod limits;
+mod unreadable;
+
+/// The claim is atomic. A second `create_at` on a key whose folder was just claimed gets
+/// `InUse` and the first caller's folder (files and meta) stays intact.
+#[test]
+fn a_second_create_on_a_fresh_key_is_in_use_and_leaves_the_first_folder_intact() {
+    let root = TempDir::new("claim");
+    let (key, meta) = sample_meta(CacheCompression::Zstd);
+    let first = KeyFolder::create_at(root.path(), &key, meta.clone(), 1000).expect("claims");
+    let stray = first.dir().join("tiles").join("00000.zst");
+    fs::write(&stray, "tile").expect("writes");
+    let second = KeyFolder::create_at(root.path(), &key, meta.clone(), 1000);
+    assert!(second.as_ref().err().is_some_and(CreateError::is_in_use));
+    assert!(stray.exists());
+    assert_eq!(read_meta(first.dir()), Some(meta));
+    let leftovers = fs::read_dir(root.path())
+        .expect("lists")
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().contains(".discard."))
+        .count();
+    assert_eq!(leftovers, 0, "nothing was moved aside");
+}
+
+/// Of many threads that create one fresh key at the same moment, exactly one wins; the
+/// others get `InUse` and the folder is the winner's.
+#[test]
+fn of_many_simultaneous_creates_of_one_key_exactly_one_succeeds() {
+    use std::sync::{Arc, Barrier};
+
+    const THREADS: usize = 8;
+    let root = TempDir::new("race");
+    let (key, meta) = sample_meta(CacheCompression::Zstd);
+    let barrier = Arc::new(Barrier::new(THREADS));
+    let outcomes: Vec<Result<KeyFolder, CreateError>> = std::thread::scope(|scope| {
+        // Every thread starts before the first join: the barrier waits for all of them.
+        let mut handles = Vec::new();
+        for _ in 0..THREADS {
+            let barrier = Arc::clone(&barrier);
+            let meta = meta.clone();
+            let (root, key) = (root.path(), &key);
+            handles.push(scope.spawn(move || {
+                barrier.wait();
+                KeyFolder::create_at(root, key, meta, 1000)
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|handle| handle.join().expect("no panic"))
+            .collect()
+    });
+    let won = outcomes.iter().filter(|outcome| outcome.is_ok()).count();
+    assert_eq!(won, 1, "{outcomes:?}");
+    assert!(
+        outcomes
+            .iter()
+            .filter_map(|outcome| outcome.as_ref().err())
+            .all(CreateError::is_in_use)
+    );
+    assert_eq!(
+        read_meta(&KeyFolder::folder_path(root.path(), &key)),
+        Some(meta)
+    );
+}
+
+/// A running writer stamps its folder at most once a `HEARTBEAT_SECS`, with an injected
+/// clock, so a build longer than the grace period is never taken for an abandoned one.
+#[test]
+fn a_running_writer_stamps_its_folder_so_a_long_build_is_never_abandoned() {
+    let root = TempDir::new("heartbeat");
+    let (key, meta) = sample_meta(CacheCompression::Zstd);
+    let mut folder = KeyFolder::create_at(root.path(), &key, meta.clone(), 1000).expect("creates");
+    let stamp = |folder: &KeyFolder| read_meta(folder.dir()).expect("meta").last_used_unix;
+    assert_eq!(stamp(&folder), 1000);
+
+    assert!(
+        !folder
+            .heartbeat_at(1000 + HEARTBEAT_SECS - 1)
+            .expect("heartbeat")
+    );
+    assert_eq!(stamp(&folder), 1000, "too early: nothing is written");
+    assert!(
+        folder
+            .heartbeat_at(1000 + HEARTBEAT_SECS)
+            .expect("heartbeat")
+    );
+    assert_eq!(stamp(&folder), 1000 + HEARTBEAT_SECS);
+    assert!(!read_meta(folder.dir()).expect("meta").complete);
+
+    // A build that runs for ten times the grace period, one beat a minute.
+    let mut now = 1000 + HEARTBEAT_SECS;
+    while now < 1000 + 10 * UNFINISHED_GRACE_SECS {
+        now += HEARTBEAT_SECS;
+        folder.heartbeat_at(now).expect("heartbeat");
+        assert!(
+            KeyFolder::create_at(root.path(), &key, meta.clone(), now + 1).is_err(),
+            "a live writer's folder is in use at {now}"
+        );
+    }
+    // The writer died: after the grace period the folder is replaced.
+    assert!(KeyFolder::create_at(root.path(), &key, meta, now + UNFINISHED_GRACE_SECS).is_ok());
+}
+
+/// A `meta.json` tile count that is not the frame's (or is absurd) sizes no allocation and no
+/// read loop; the folder is deleted instead.
 #[test]
 fn a_tile_count_that_is_not_the_frames_deletes_the_folder() {
     let root = TempDir::new("tilecount");
@@ -307,6 +537,36 @@ fn a_tile_count_that_is_not_the_frames_deletes_the_folder() {
     }
 }
 
+/// Two processes writing one key never share a temporary file, and a finished write
+/// leaves no temporary behind.
+#[test]
+fn temporary_files_are_named_per_process_and_leave_nothing_behind() {
+    let target = Path::new("folder").join("meta.json");
+    let first = temporary_path(&target, 1);
+    let second = temporary_path(&target, 2);
+    assert_ne!(first, second);
+    assert_eq!(first.parent(), target.parent());
+    assert!(first.to_string_lossy().ends_with(".1.tmp"));
+    let root = TempDir::new("temporary");
+    let (key, meta) = sample_meta(CacheCompression::Zstd);
+    let folder = KeyFolder::create(root.path(), &key, meta).expect("creates");
+    let names: Vec<String> = fs::read_dir(folder.dir())
+        .expect("lists")
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        names.iter().all(|name| {
+            !std::path::Path::new(name)
+                .extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("tmp"))
+        }),
+        "{names:?}"
+    );
+}
+
+/// An unfinished folder used a moment ago may be another process's work in progress,
+/// so `open` reports it and keeps it.
 #[test]
 fn an_unfinished_folder_used_a_moment_ago_is_left_alone() {
     let root = TempDir::new("grace");
@@ -348,184 +608,102 @@ fn delete_removes_the_folder() {
     assert!(!dir.exists());
 }
 
-#[cfg(feature = "path-cache-disk")]
-mod tiles {
-    use super::{
-        CacheCompression, KeyFolder, MODES, RebuildReason, TempDir, fs, load_cache, real_tiles,
-        sample_meta,
-    };
-    use crate::renderer::path_cache::layout::TileCache;
-
-    /// Writes all tiles of a frame, one thread per tile, and finishes the folder.
-    fn write_all(root: &super::Path, mode: CacheCompression, order: &[usize]) -> KeyFolder {
-        let tiles = real_tiles(8);
-        let (key, meta) = sample_meta(mode);
-        let mut folder = KeyFolder::create(root, &key, meta).expect("creates");
-        let total: u64 = std::thread::scope(|scope| {
-            let handles: Vec<_> = order
-                .iter()
-                .map(|&index| {
-                    let tile: &TileCache = &tiles[index];
-                    let folder = &folder;
-                    scope.spawn(move || folder.write_tile(tile).expect("writes"))
-                })
-                .collect();
-            // Every writer is spawned above before the first join, so the tiles finish in any
-            // order.
-            let mut total = 0_u64;
-            for handle in handles {
-                total += handle.join().expect("joins");
-            }
-            total
-        });
-        folder.finish(total).expect("finishes");
-        folder
-    }
-
-    #[test]
-    fn written_tiles_load_back_identical_in_every_mode() {
-        for mode in MODES {
-            let root = TempDir::new("roundtrip");
-            let folder = write_all(root.path(), mode, &[0, 1, 2, 3]);
-            let (key, _) = sample_meta(mode);
-            let (meta, tiles) = load_cache(root.path(), &key).expect("loads");
-            assert_eq!(tiles, real_tiles(8), "{mode:?}");
-            assert_eq!(meta.tile_count, 4);
-            assert_eq!(meta.compression, mode);
-            assert!(meta.complete);
-            assert!(meta.size_bytes > 0);
-            assert!(meta.last_used_unix > 1000, "loading stamps the use time");
-            assert!(folder.dir().is_dir());
-        }
-    }
-
-    #[test]
-    fn the_files_do_not_depend_on_the_order_tiles_finish_in() {
-        let forward = TempDir::new("forward");
-        let reverse = TempDir::new("reverse");
-        let a = write_all(forward.path(), CacheCompression::Zstd, &[0, 1, 2, 3]);
-        let b = write_all(reverse.path(), CacheCompression::Zstd, &[3, 2, 1, 0]);
-        for index in 0..4 {
-            assert_eq!(
-                fs::read(a.tile_path(index)).expect("reads"),
-                fs::read(b.tile_path(index)).expect("reads"),
-                "tile {index}"
-            );
-        }
-        assert_eq!(a.meta().size_bytes, b.meta().size_bytes);
-    }
-
-    #[test]
-    fn one_tile_can_be_read_alone() {
-        let root = TempDir::new("single");
-        let folder = write_all(root.path(), CacheCompression::Lz4, &[0, 1, 2, 3]);
-        let tiles = real_tiles(8);
-        assert_eq!(folder.read_tile(2).expect("reads"), tiles[2]);
-        assert!(folder.read_tile(9).is_err(), "there is no tile 9");
-    }
-
-    #[test]
-    fn a_corrupt_chunk_deletes_the_folder_and_asks_for_a_rebuild() {
-        let root = TempDir::new("corrupt");
-        let folder = write_all(root.path(), CacheCompression::None, &[0, 1, 2, 3]);
-        let path = folder.tile_path(2);
-        let mut bytes = fs::read(&path).expect("reads");
-        let last = bytes.len() - 1;
-        bytes[last] ^= 0x10;
-        fs::write(&path, bytes).expect("writes");
-
-        let (key, _) = sample_meta(CacheCompression::None);
-        let reason = load_cache(root.path(), &key).expect_err("must not load");
-        assert!(
-            matches!(reason, RebuildReason::Corrupt { tile: 2, .. }),
-            "{reason:?}"
-        );
-        assert!(!folder.dir().exists(), "the key folder is deleted");
-        assert_eq!(
-            KeyFolder::open(root.path(), &key).err(),
-            Some(RebuildReason::Missing)
-        );
-    }
-
-    #[test]
-    fn a_truncated_missing_or_misplaced_chunk_also_rebuilds() {
-        // Truncated.
-        let root = TempDir::new("truncated");
-        let folder = write_all(root.path(), CacheCompression::Zstd, &[0, 1, 2, 3]);
-        let bytes = fs::read(folder.tile_path(1)).expect("reads");
-        fs::write(folder.tile_path(1), &bytes[..20]).expect("writes");
-        let (key, _) = sample_meta(CacheCompression::Zstd);
-        assert!(matches!(
-            load_cache(root.path(), &key).err(),
-            Some(RebuildReason::Corrupt { tile: 1, .. })
-        ));
-        assert!(!folder.dir().exists());
-
-        // Missing.
-        let root = TempDir::new("missingchunk");
-        let folder = write_all(root.path(), CacheCompression::Zstd, &[0, 1, 2, 3]);
-        fs::remove_file(folder.tile_path(3)).expect("removes");
-        assert!(matches!(
-            load_cache(root.path(), &key).err(),
-            Some(RebuildReason::Corrupt { tile: 3, .. })
-        ));
-        assert!(!folder.dir().exists());
-
-        // A valid chunk in the wrong slot.
-        let root = TempDir::new("misplaced");
-        let folder = write_all(root.path(), CacheCompression::Zstd, &[0, 1, 2, 3]);
-        fs::copy(folder.tile_path(0), folder.tile_path(1)).expect("copies");
-        assert!(matches!(
-            load_cache(root.path(), &key).err(),
-            Some(RebuildReason::Corrupt { tile: 1, .. })
-        ));
-        assert!(!folder.dir().exists());
-    }
-
-    #[test]
-    fn the_lowest_failing_tile_is_the_one_reported() {
-        let root = TempDir::new("lowest");
-        let folder = write_all(root.path(), CacheCompression::None, &[0, 1, 2, 3]);
-        for index in [3, 1] {
-            fs::write(folder.tile_path(index), b"junk").expect("writes");
-        }
-        let (key, _) = sample_meta(CacheCompression::None);
-        assert!(matches!(
-            load_cache(root.path(), &key).err(),
-            Some(RebuildReason::Corrupt { tile: 1, .. })
-        ));
-    }
-
-    #[test]
-    fn a_tile_that_cannot_be_read_for_another_reason_keeps_the_folder() {
-        let root = TempDir::new("transient");
-        let folder = write_all(root.path(), CacheCompression::None, &[0, 1, 2, 3]);
-        // A directory where the file belongs: opening it fails, but not with "not found".
-        fs::remove_file(folder.tile_path(0)).expect("removes");
-        fs::create_dir(folder.tile_path(0)).expect("creates a directory");
-        let (key, _) = sample_meta(CacheCompression::None);
-        let reopened = KeyFolder::open(root.path(), &key).expect("opens");
-        assert!(matches!(
-            reopened.load_all().err(),
-            Some(RebuildReason::Corrupt { tile: 0, .. })
-        ));
-        assert!(
-            folder.dir().is_dir(),
-            "a transient read error keeps the cache"
-        );
-    }
-
-    #[test]
-    fn a_folder_whose_writer_never_finished_is_rebuilt() {
-        let root = TempDir::new("cancelled");
-        let tiles = real_tiles(8);
-        let (key, meta) = sample_meta(CacheCompression::Zstd);
-        let folder = KeyFolder::create(root.path(), &key, meta).expect("creates");
-        folder.write_tile(&tiles[0]).expect("writes");
-        assert_eq!(
-            load_cache(root.path(), &key).err(),
-            Some(RebuildReason::Incomplete)
-        );
-        assert!(!folder.dir().exists());
-    }
+/// The names under `root` that are not the key folder itself.
+fn siblings(root: &Path, key: &CacheKey) -> Vec<String> {
+    fs::read_dir(root)
+        .expect("lists")
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| *name != key.to_string())
+        .collect()
 }
+
+/// A `meta.json` that cannot be read proves nothing about the folder, so it stays.
+#[test]
+fn an_unreadable_meta_keeps_the_folder() {
+    let root = TempDir::new("unreadable");
+    let (key, meta) = sample_meta(CacheCompression::Zstd);
+    let folder = KeyFolder::create(root.path(), &key, meta).expect("creates");
+    let meta_path = folder.dir().join("meta.json");
+    fs::remove_file(&meta_path).expect("removes");
+    // A directory in place of the file: reading it fails with an error other than "not found".
+    fs::create_dir(&meta_path).expect("creates the directory");
+    assert!(
+        matches!(read_meta_checked(folder.dir()), MetaRead::Unreadable(_)),
+        "premise: the metadata is unreadable"
+    );
+    assert_eq!(
+        KeyFolder::open(root.path(), &key).err(),
+        Some(RebuildReason::Unreadable)
+    );
+    assert!(folder.dir().join("tiles").is_dir(), "the folder is kept");
+    assert!(meta_path.is_dir());
+    assert_eq!(siblings(root.path(), &key), Vec::<String>::new());
+}
+
+/// A `meta.json` that was read and is not valid removes the folder, without a leftover.
+#[test]
+fn a_malformed_meta_removes_the_folder() {
+    let root = TempDir::new("malformed");
+    let (key, meta) = sample_meta(CacheCompression::Zstd);
+    let folder = KeyFolder::create(root.path(), &key, meta).expect("creates");
+    fs::write(folder.dir().join("meta.json"), "{ cut off").expect("writes");
+    assert!(matches!(
+        read_meta_checked(folder.dir()),
+        MetaRead::Malformed
+    ));
+    assert_eq!(
+        KeyFolder::open(root.path(), &key).err(),
+        Some(RebuildReason::BadMeta)
+    );
+    assert!(!folder.dir().exists());
+    assert!(siblings(root.path(), &key).is_empty(), "no `.discard` left");
+}
+
+/// A folder without `meta.json` may be one being moved or written; it waits for the grace
+/// period before it goes.
+#[test]
+fn a_folder_without_meta_waits_for_the_grace() {
+    let root = TempDir::new("nometa");
+    let (key, meta) = sample_meta(CacheCompression::Zstd);
+    let folder = KeyFolder::create(root.path(), &key, meta).expect("creates");
+    fs::remove_file(folder.dir().join("meta.json")).expect("removes");
+    let modified = fs::metadata(folder.dir())
+        .expect("metadata")
+        .modified()
+        .expect("modified")
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("after the epoch")
+        .as_secs();
+    assert!(matches!(read_meta_checked(folder.dir()), MetaRead::Missing));
+    assert_eq!(
+        KeyFolder::open_at(root.path(), &key, modified).err(),
+        Some(RebuildReason::Incomplete)
+    );
+    assert!(folder.dir().exists(), "inside the grace period it stays");
+    assert_eq!(
+        KeyFolder::open_at(root.path(), &key, modified + UNFINISHED_GRACE_SECS + 1).err(),
+        Some(RebuildReason::BadMeta)
+    );
+    assert!(!folder.dir().exists(), "after the grace period it goes");
+    assert_eq!(siblings(root.path(), &key), Vec::<String>::new());
+}
+
+/// A meta that names another key was read and is wrong: the folder is removed.
+#[test]
+fn a_wrong_key_in_the_meta_removes_the_folder() {
+    let root = TempDir::new("wrongkey");
+    let (key, mut meta) = sample_meta(CacheCompression::Zstd);
+    meta.key = CacheKey::from_bytes([7; 16]).to_string();
+    let mut folder = KeyFolder::create(root.path(), &key, meta).expect("creates");
+    folder.finish(1).expect("finishes");
+    assert_eq!(
+        KeyFolder::open(root.path(), &key).err(),
+        Some(RebuildReason::BadMeta)
+    );
+    assert!(!folder.dir().exists());
+    assert_eq!(siblings(root.path(), &key), Vec::<String>::new());
+}
+
+#[cfg(feature = "path-cache-disk")]
+mod tiles;

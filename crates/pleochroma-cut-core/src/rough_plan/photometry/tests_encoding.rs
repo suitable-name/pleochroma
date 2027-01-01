@@ -2,6 +2,9 @@
 //! compression sigma of the white and stone frames, and the JPEG block-DC error. The helpers are
 //! those of `tests`.
 
+#[cfg(feature = "photo-decode")]
+use pleochroma::cast::f32_to_u8;
+
 use super::{
     CalibrationFrames, LinearImage, NoiseModel, PixelMask, ResampleOptions, ResampleSource,
     SourceKind, TransmittanceOptions, ViewCalibration, WorkingGrid, flag, linear_to_srgb, resample,
@@ -9,15 +12,67 @@ use super::{
     tests::{Lcg, encoding_variance, to_f32},
 };
 
-/// A linear-to-sRGB level in 0..=1 scaled by 255 and rounded, as an 8-bit code.
+/// The smooth linear level of channel `c` at pixel `(x, y)` of a square synthetic stone of `side`
+/// pixels: a gradient from 0.2 to 0.6, the channels differing by a fixed offset so their errors
+/// are independent.
 #[cfg(feature = "photo-decode")]
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "the encoded level is in 0..=1, so the rounded code is within 0..=255"
-)]
-const fn to_code(rounded: f32) -> u8 {
-    rounded as u8
+fn gradient_level(x: usize, y: usize, c: usize, side: usize) -> f32 {
+    let slope = 0.4 * ((x + y) as f32 / (2 * side - 2) as f32);
+    let fade = 0.1 * c as f32;
+    (0.2 + slope) * (1.0 - fade)
+}
+
+/// The JPEG of the gradient stone of `side` pixels at `quality`.
+#[cfg(feature = "photo-decode")]
+fn gradient_jpeg(side: usize, quality: u8) -> Vec<u8> {
+    use image::{ExtendedColorType, codecs::jpeg::JpegEncoder};
+    let mut codes = Vec::with_capacity(side * side * 3);
+    for y in 0..side {
+        for x in 0..side {
+            for c in 0..3 {
+                // The encoded level is in 0..=1, so the rounded code is within 0..=255.
+                let level = gradient_level(x, y, c, side);
+                codes.push(f32_to_u8((linear_to_srgb(level) * 255.0).round()));
+            }
+        }
+    }
+    let mut bytes = Vec::new();
+    let extent = u32::try_from(side).expect("small test frame");
+    JpegEncoder::new_with_quality(&mut bytes, quality)
+        .encode(&codes, extent, extent, ExtendedColorType::Rgb8)
+        .expect("the JPEG encodes");
+    bytes
+}
+
+/// The robust and the RMS spread of the codec error of channel `c` of `decoded` (the gradient
+/// stone of `side` pixels): the 3 x 3 Laplacian spread of the ERROR image (decoded minus the
+/// smooth truth, encoded domain), in the units of the encoded range.
+#[cfg(feature = "photo-decode")]
+fn error_spreads(decoded: &LinearImage, side: usize, c: usize) -> (f64, f64) {
+    let error = |x: usize, y: usize| {
+        let truth = linear_to_srgb(gradient_level(x, y, c, side));
+        f64::from(linear_to_srgb(decoded.pixels[y * side + x][c]) - truth)
+    };
+    let mut laplacians = Vec::new();
+    let mut squares = 0.0_f64;
+    for y in 1..side - 1 {
+        for x in 1..side - 1 {
+            let centre = 4.0 * error(x, y);
+            let laplacian =
+                centre - error(x - 1, y) - error(x + 1, y) - error(x, y - 1) - error(x, y + 1);
+            let square = laplacian * laplacian;
+            squares += square;
+            laplacians.push(laplacian);
+        }
+    }
+    let n = laplacians.len();
+    laplacians.sort_by(f64::total_cmp);
+    let centre = laplacians[n / 2];
+    let mut deviations: Vec<f64> = laplacians.iter().map(|l| (l - centre).abs()).collect();
+    deviations.sort_by(f64::total_cmp);
+    let robust = deviations[n / 2] / 0.6745 / 20.0_f64.sqrt();
+    let rms = (squares / n as f64 / 20.0).sqrt();
+    (robust, rms)
 }
 
 #[test]
@@ -66,7 +121,7 @@ fn an_encoded_source_carries_quantisation_and_compression_variance() {
 /// The compression sigma of an 8-bit white frame comes from its local variance.
 #[test]
 fn the_compression_sigma_is_estimated_from_the_white_frame() {
-    use super::{COMPRESSION_SIGMA_MAX, estimate_compression_sigma};
+    use super::{COMPRESSION_SIGMA_MAX, estimate_compression_sigma, srgb::CompressionSums};
     let (w, h) = (32, 32);
     let noise = NoiseModel {
         a: [1e-12; 3],
@@ -94,6 +149,21 @@ fn the_compression_sigma_is_estimated_from_the_white_frame() {
             "channel {c}: estimated {value}, expected {expected}"
         );
     }
+    // The split sums with the noise model put in afterwards are the estimate.
+    let split = |frame: &LinearImage| {
+        CompressionSums::of(frame, 0.98).and_then(|sums| sums.sigma(&noise))
+    };
+    let joined = split(&image).expect("an 8-bit frame");
+    for c in 0..3 {
+        assert!((joined[c] - estimate[c]).abs() < 1e-7, "channel {c}");
+    }
+    let small = LinearImage::from_pixels(6, 6, vec![[0.5; 3]; 36], SourceKind::Rgb8).unwrap();
+    let clipped = LinearImage::from_pixels(w, h, vec![[1.0; 3]; w * h], SourceKind::Rgb8).unwrap();
+    let measured = LinearImage::from_pixels(w, h, vec![[0.5; 3]; w * h], SourceKind::Raw).unwrap();
+    for frame in [&measured, &small, &clipped] {
+        assert_eq!(split(frame), None);
+        assert_eq!(estimate_compression_sigma(frame, &noise, 0.98), None);
+    }
     // A flat frame has none, and the estimate never exceeds the cap.
     let flat = LinearImage::from_pixels(w, h, vec![[0.5; 3]; w * h], SourceKind::Rgb8).unwrap();
     let flat_estimate = estimate_compression_sigma(&flat, &noise, 0.98).unwrap();
@@ -108,46 +178,21 @@ fn the_compression_sigma_is_estimated_from_the_white_frame() {
 /// it is what the stone's transmittance variance carries.
 #[cfg(feature = "photo-decode")]
 #[test]
-#[allow(
-    clippy::too_many_lines,
-    clippy::suboptimal_flops,
-    reason = "one end-to-end oracle test; the arithmetic mirrors the estimator's unfused form"
-)]
 fn the_stone_compression_sigma_is_estimated_from_the_stone_frame() {
     use super::{
         COMPRESSION_SIGMA_MAX, decode_standard_bytes, estimate_compression_sigma,
         estimate_stone_compression_sigma,
     };
-    use image::{ExtendedColorType, codecs::jpeg::JpegEncoder};
     let (w, h) = (96_usize, 96_usize);
     // A smooth gradient (0.2 -> 0.6 linear) has no Laplacian, so what the decoded frame shows
     // there is the codec's own error plus the 8-bit rounding. The sensor noise is nil (a tiny
     // noise model): a codec that smooths real sensor noise away reads low, see the estimator's
     // doc. Quality 70 so the error is clearly above the rounding.
-    let truth_linear = |x: usize, y: usize| 0.2 + 0.4 * ((x + y) as f32 / (w + h - 2) as f32);
     let noise = NoiseModel {
         a: [1e-12; 3],
         b: [0.0; 3],
     };
-    let mut raw_codes = Vec::with_capacity(w * h * 3);
-    for y in 0..h {
-        for x in 0..w {
-            for c in 0..3 {
-                // Channels differ by a fixed offset so the three Laplacians are independent.
-                let level = truth_linear(x, y) * (1.0 - 0.1 * c as f32);
-                raw_codes.push(to_code((linear_to_srgb(level) * 255.0).round()));
-            }
-        }
-    }
-    let mut bytes = Vec::new();
-    JpegEncoder::new_with_quality(&mut bytes, 70)
-        .encode(
-            &raw_codes,
-            u32::try_from(w).expect("small test frame"),
-            u32::try_from(h).expect("small test frame"),
-            ExtendedColorType::Rgb8,
-        )
-        .expect("the JPEG encodes");
+    let bytes = gradient_jpeg(w, 70);
     let decoded = decode_standard_bytes(&bytes).expect("the JPEG decodes");
     let estimate = estimate_stone_compression_sigma(&decoded, &noise, None, 0.98)
         .expect("an 8-bit stone frame");
@@ -157,30 +202,7 @@ fn the_stone_compression_sigma_is_estimated_from_the_stone_frame() {
     // smooth truth, encoded domain), with the rounding added back to the estimate.
     let quantisation = 1.0_f64 / (255.0 * 255.0 * 12.0);
     for (c, &sigma) in estimate.iter().enumerate() {
-        let error = |x: usize, y: usize| {
-            let truth = linear_to_srgb(truth_linear(x, y) * (1.0 - 0.1 * c as f32));
-            f64::from(linear_to_srgb(decoded.pixels[y * w + x][c]) - truth)
-        };
-        let mut laplacians = Vec::new();
-        let mut squares = 0.0_f64;
-        for y in 1..h - 1 {
-            for x in 1..w - 1 {
-                let l = 4.0 * error(x, y)
-                    - error(x - 1, y)
-                    - error(x + 1, y)
-                    - error(x, y - 1)
-                    - error(x, y + 1);
-                squares += l * l;
-                laplacians.push(l);
-            }
-        }
-        let n = laplacians.len();
-        laplacians.sort_by(f64::total_cmp);
-        let centre = laplacians[n / 2];
-        let mut deviations: Vec<f64> = laplacians.iter().map(|l| (l - centre).abs()).collect();
-        deviations.sort_by(f64::total_cmp);
-        let robust = deviations[n / 2] / 0.6745 / 20.0_f64.sqrt();
-        let rms = (squares / n as f64 / 20.0).sqrt();
+        let (robust, rms) = error_spreads(&decoded, w, c);
         let reported = f64::from(sigma).hypot(quantisation.sqrt());
         println!(
             "channel {c}: estimate {:.3} codes (with rounding {:.3}), robust oracle {:.3}, \
@@ -214,9 +236,9 @@ fn the_stone_compression_sigma_is_estimated_from_the_stone_frame() {
     // A RAW source, a mask of another size and a fully masked frame give no estimate.
     let raw = LinearImage::from_pixels(w, h, vec![[0.5; 3]; w * h], SourceKind::Raw).unwrap();
     assert!(estimate_stone_compression_sigma(&raw, &noise, None, 0.98).is_none());
-    let small = PixelMask::new(w - 1, h);
+    let small = PixelMask::new(w - 1, h).expect("a small mask");
     assert!(estimate_stone_compression_sigma(&decoded, &noise, Some(&small), 0.98).is_none());
-    let mut blocked = PixelMask::new(w, h);
+    let mut blocked = PixelMask::new(w, h).expect("a small mask");
     for y in 0..h {
         for x in 0..w {
             blocked.set(x, y, flag::OUTSIDE_OUTLINE);
@@ -253,7 +275,7 @@ fn the_stone_compression_sigma_is_estimated_from_the_stone_frame() {
         .transmittance_masked(
             &decoded,
             &TransmittanceOptions::default(),
-            Some(&PixelMask::new(w, h)),
+            Some(&PixelMask::new(w, h).expect("a small mask")),
         )
         .unwrap();
     assert_eq!(masked.variance, textured.variance);
@@ -288,11 +310,11 @@ fn block_dc_oracle_frame() -> (LinearImage, NoiseModel) {
             let level = 0.45 + 0.1 * (x + y) as f64 / (w + h - 2) as f64;
             let mut pixel = [0.0_f32; 3];
             for (c, slot) in pixel.iter_mut().enumerate() {
-                #[allow(
-                    clippy::suboptimal_flops,
-                    reason = "pinned-seed synthetic pixel codes: fusing would change the rounded 8-bit data"
-                )]
-                let code = (level * 255.0 + offsets[block][c] + rng.gauss() * sigma_pixel_codes)
+                // Pinned-seed synthetic pixel codes: the products stay unfused, as fusing would
+                // change the rounded 8-bit data.
+                let scaled = level * 255.0;
+                let jitter = rng.gauss() * sigma_pixel_codes;
+                let code = (scaled + offsets[block][c] + jitter)
                     .round()
                     .clamp(0.0, 255.0);
                 *slot = srgb_to_linear(to_f32(code) / 255.0);
@@ -353,7 +375,7 @@ fn a_mask_flag_in_every_block_removes_the_block_dc_term() {
     let (w, h) = (160_usize, 160_usize);
     let blocks_across = w / JPEG_BLOCK;
     let (frame, noise) = block_dc_oracle_frame();
-    let mut speckled = PixelMask::new(w, h);
+    let mut speckled = PixelMask::new(w, h).expect("a small mask");
     for by in 0..h / JPEG_BLOCK {
         for bx in 0..blocks_across {
             speckled.set(
@@ -376,35 +398,11 @@ fn a_quality_90_jpeg_gives_a_capped_block_dc_term_and_the_old_ac_estimate() {
         COMPRESSION_SIGMA_MAX, decode_standard_bytes, estimate_stone_compression,
         estimate_stone_compression_sigma,
     };
-    use image::{ExtendedColorType, codecs::jpeg::JpegEncoder};
     let noise = NoiseModel {
         a: [1e-12; 3],
         b: [0.0; 3],
     };
-    let (jw, jh) = (96_usize, 96_usize);
-    let mut codes = Vec::with_capacity(jw * jh * 3);
-    for y in 0..jh {
-        for x in 0..jw {
-            for c in 0..3 {
-                #[allow(
-                    clippy::suboptimal_flops,
-                    reason = "synthetic gradient quantised to 8-bit codes: fusing would change the encoded data"
-                )]
-                let level =
-                    (0.2 + 0.4 * ((x + y) as f32 / (jw + jh - 2) as f32)) * (1.0 - 0.1 * c as f32);
-                codes.push(to_code((linear_to_srgb(level) * 255.0).round()));
-            }
-        }
-    }
-    let mut bytes = Vec::new();
-    JpegEncoder::new_with_quality(&mut bytes, 90)
-        .encode(
-            &codes,
-            u32::try_from(jw).expect("small test frame"),
-            u32::try_from(jh).expect("small test frame"),
-            ExtendedColorType::Rgb8,
-        )
-        .expect("the JPEG encodes");
+    let bytes = gradient_jpeg(96, 90);
     let decoded = decode_standard_bytes(&bytes).expect("the JPEG decodes");
     let jpeg = estimate_stone_compression(&decoded, &noise, None, 0.98).expect("an 8-bit frame");
     assert_eq!(
@@ -432,7 +430,7 @@ fn the_block_dc_variance_is_propagated_as_correlated_within_a_block() {
         values: vec![[0.5; 3]; w * h],
         variance: vec![[per_pixel + block_variance; 3]; w * h],
         block_variance: (block_variance > 0.0).then(|| vec![[block_variance; 3]; w * h]),
-        mask: PixelMask::new(w, h),
+        mask: PixelMask::new(w, h).expect("a small mask"),
         demosaiced: false,
     };
     let close = |found: f32, expected: f32| {

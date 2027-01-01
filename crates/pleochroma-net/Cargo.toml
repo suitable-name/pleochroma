@@ -49,11 +49,11 @@ rustls = { workspace = true }
 rustls-pemfile = { workspace = true }
 # `netinfo` (the `pairing` feature): the machine's LAN interfaces and their IPv4 addresses,
 # for the coordinator's certificate names and its pairing links.
-if-addrs = { version = "0.15.0", optional = true }
+if-addrs = { version = "0.16.0", optional = true }
 # `discovery` (the `pairing` feature): announces and finds coordinators on the LAN over mDNS
 # (`_pleochroma._tcp`). `discovery::browse` reads `ServiceResolved` as 0.22.0 delivers it;
 # check that match and the address getter again before the version moves.
-mdns-sd = { version = "0.22.0", default-features = false, optional = true }
+mdns-sd = { version = "0.23.1", default-features = false, optional = true }
 serde = { workspace = true }
 sha2 = { workspace = true }
 tracing = { workspace = true }
@@ -65,7 +65,10 @@ tracing = { workspace = true }
 zeroize = "1.9.2"
 # See `lz4_flex` above. The C library (`zstd-sys`) builds with the MSVC toolchain; use
 # the one-shot `bulk` API only, so decode memory stays bounded by `raw_len`.
-zstd = { version = "0.14.5", optional = true }
+zstd = { version = "0.14.6", optional = true }
+# `test-support`: `tls::test_pki` builds certificates in memory for other crates' tests.
+rcgen = { workspace = true, optional = true }
+time = { workspace = true, optional = true }
 
 [features]
 default = ["compression"]
@@ -90,13 +93,17 @@ render = ["dep:pleochroma"]
 # (`tls::client_config_fixed_name`). Off by default; the coordinator, the desktop app and the
 # phone turn it on.
 pairing = ["dep:if-addrs", "dep:mdns-sd"]
+# Test hooks for other crates' tests (`PeerLink::record_write`: feed a measured write duration
+# instead of timing a real write; `tls::test_pki::loopback_mtls`: a loopback server config and
+# client certificate bundle). Off by default.
+test-support = ["dep:rcgen", "dep:time"]
 
 # The integration test round-trips a real `SceneState` directly -- it needs `pleochroma`,
 # so (like `pleochroma`'s own `gpu`-only examples) it is skipped entirely by a default
 # `cargo test`, not just skipped at runtime, and only built under `--features render`.
 [dev-dependencies]
-# `tests/scene_roundtrip.rs` checks that a scene.json without `engine` loads as Path-Traced;
-# the tests of `admin::status` round-trip their types through JSON.
+# Round trips through JSON: the tests of the modules `admin` and `scene` and the integration
+# test in the folder `tests/scene_roundtrip/` (its main file and modules) use it.
 serde_json = { workspace = true }
 # `pairing`'s link fuzz tests (parse never panics; parse(build(x)) == x).
 proptest = "1"
@@ -104,6 +111,14 @@ proptest = "1"
 # certificates in memory (`tls::test_pki`); `time` sets their validity windows.
 rcgen = { workspace = true }
 time = { workspace = true }
+# The source-tree rules that `tests/rules.rs` runs over this crate.
+pleochroma-rules = { workspace = true }
+
+# The PGO training example carries its own tests (round trip of every trained encoding); an
+# example's tests only run when `test = true` says so.
+[[example]]
+name = "pgo_codecs"
+test = true
 
 [[test]]
 name = "scene_roundtrip"

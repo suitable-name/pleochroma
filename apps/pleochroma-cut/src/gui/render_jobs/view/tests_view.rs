@@ -4,41 +4,64 @@
 //! Everything here runs without a window: the pure decisions, the render context and the settings
 //! rewrite. The window half (the banner, the controls, the second Load) is the UI harness's.
 
+mod effects;
+mod pins;
+
+use crate::gui::view_modes::EditViewMode;
 use super::{
+    capture::capture_update,
     load::{
-        BackdropShown, apply_exact_light, apply_to_context, backdrop_shown, exposure_shown,
-        look_from_job, subtitle_text,
+        BackdropShown, JobLook, apply_exact_light, apply_to_context, backdrop_shown,
+        exposure_shown, look_from_job,
     },
-    session::{CtxLook, EndReason},
+    session::{CtxLook, EndReason, HdrState, give_back},
 };
 use crate::{
     bridge::{
-        export_thread::{ExportParams, RemoteSelection, SceneSnapshot},
+        export_thread::{
+            AccumulationCarry, ExportParams, RemoteSelection, RenderSetup, RenderedImage,
+            SceneSnapshot, render_image_rgba,
+        },
         render_thread::{PlanesOwner, RenderContext},
     },
-    gui::{
-        render::design_lighting::{ViewPins, job_view_pin},
-        render_jobs::convert::{self, StillJobInputs},
-    },
+    gui::render_jobs::convert::{self, StillJobInputs},
     settings::{
-        SettingsFile,
-        model::{AppSettings, Backdrop, EXPOSURE_RANGE, LightingValues},
+        LocalComputeTarget,
+        model::{Backdrop, EXPOSURE_RANGE, LightingValues},
     },
 };
 use pleochroma::{
     color::ColorSpace,
-    optics::raytracer::{LightingPreset, metered_exposure},
+    geometry::cuts::StandardGemCuts,
+    optics::{
+        absorption::AbsorptionBand,
+        fluorescence::{EmissionBand, Fluorescence, FluorescentEmitter},
+        inclusions::{
+            CrystalDir, CrystalFrame, Family, FamilyKind,
+            bragg::{StructureKind, StructureSpec},
+        },
+        materials::GemMaterial,
+        raytracer::{LightingPreset, metered_exposure},
+    },
     render_setup::StonePose,
-    renderer::engine::EngineSpec,
+    renderer::{engine::EngineSpec, gpu_backend::GpuBackend},
 };
-use pleochroma_render_jobs::{RenderJobFile, job::DesignInfo};
+use pleochroma_net::scene::effects::{EdgeSpec, SceneEffects};
+use pleochroma_render_jobs::{
+    JobKind, RenderJobFile, codec,
+    job::{DesignInfo, format_for},
+    job_view::subtitle_text,
+};
 use std::{
     path::Path,
-    sync::{Arc, Mutex, atomic::AtomicU64},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64},
+    },
 };
 
 /// A context with a look of its own: camera, pose, material, size, edges and lighting.
-fn lit_context(material: &str, yaw: f32) -> RenderContext {
+pub(super) fn lit_context(material: &str, yaw: f32) -> RenderContext {
     RenderContext {
         yaw,
         pitch: 0.7,
@@ -51,7 +74,10 @@ fn lit_context(material: &str, yaw: f32) -> RenderContext {
         max_bounces: 24,
         edge_rounding_radius: 0.01,
         stone_width_mm: 9.0,
-        stone_shadow: true,
+        switches: crate::bridge::render_thread::PictureSwitches {
+            stone_shadow: true,
+            ..Default::default()
+        },
         tray_reflection: 0.04,
         head_shadow_deg: 12.0,
         ..RenderContext::default()
@@ -59,7 +85,7 @@ fn lit_context(material: &str, yaw: f32) -> RenderContext {
 }
 
 /// The scene `ctx` shows, as a still job freezes it, with the scene itself.
-fn job_from(ctx: RenderContext) -> (RenderJobFile, SceneSnapshot) {
+pub(super) fn job_from(ctx: RenderContext) -> (RenderJobFile, SceneSnapshot) {
     let scene = SceneSnapshot::capture(&Mutex::new(ctx)).expect("the scene captures");
     let remote = RemoteSelection::local_only();
     let job = convert::build_still_job(
@@ -84,7 +110,6 @@ fn job_from(ctx: RenderContext) -> (RenderJobFile, SceneSnapshot) {
             preset_label: String::new(),
             adaptive: None,
             path_cache: None,
-            beam: None,
         },
         0,
     )
@@ -93,18 +118,229 @@ fn job_from(ctx: RenderContext) -> (RenderJobFile, SceneSnapshot) {
 }
 
 /// What the lighting session puts in the context for the look of a view.
-fn show_lighting(ctx: &mut RenderContext, lighting: &LightingValues) {
+pub(super) fn show_lighting(ctx: &mut RenderContext, lighting: &LightingValues) {
     ctx.lighting_preset = LightingPreset::from_label(&lighting.lighting_rig);
     ctx.surface_glare = lighting.surface_glare;
     ctx.backdrop = lighting.backdrop;
     ctx.head_shadow_deg = lighting.head_shadow_deg;
-    ctx.stone_shadow = lighting.stone_shadow;
+    ctx.switches.stone_shadow = lighting.stone_shadow;
     ctx.tray_reflection = lighting.tray_reflection;
-    ctx.hdr_follows_camera = lighting.env_map_follows_camera;
+    ctx.follows.hdr_follows_camera = lighting.env_map_follows_camera;
 }
 
-/// The exposure inverse gives the compensation back under a tray rig, under a UV lamp (which the
-/// meter leaves alone) and for an HDR map (which is unmetered); a value outside the slider is shown
+fn fluorescent_silk_job() -> RenderJobFile {
+    let families = [Family {
+        kind: FamilyKind::Needle,
+        dir: CrystalDir::AlongC,
+        sigma: 0.2,
+        p: 2,
+        lobe: 0.05,
+        rho: 0.0,
+    }];
+    let structure = StructureSpec::default_for("Labradorite").expect("known structure");
+    let material = GemMaterial::new_custom("Frozen Schiller", 1.56, 0.012, 0.008, [0.0; 3])
+        .with_inclusions(CrystalFrame::new(glam::Vec3::Y, Some(glam::Vec3::X)).resolve(&families))
+        .with_structure_spec_as(StructureKind::Labradorite, &structure);
+    let mut ctx = lit_context(&material.name, 0.18);
+    ctx.active_planes = Arc::new(StandardGemCuts::standard_round_brilliant());
+    ctx.material_override = Some(material);
+    ctx.max_bounces = 20;
+    ctx.stone_pose = StonePose::default();
+    ctx.camera_pan = [0.0; 2];
+    ctx.distance = 3.8;
+    ctx.switches.stone_shadow = false;
+    ctx.tray_reflection = 0.0;
+    ctx.scene_effects = SceneEffects {
+        edge: EdgeSpec {
+            width: 0.008,
+            alpha: 0.12,
+            halo_rq_nm: 0.0,
+        },
+        ..SceneEffects::default()
+    };
+    ctx.faceting_machine.arm_offset_deg = 22.0;
+    let (mut job, _) = job_from(ctx);
+    job.design.material = job.scene.material.name.clone();
+    job.scene.fluorescence = Fluorescence::new(vec![FluorescentEmitter {
+        excitation: vec![AbsorptionBand::new(420.0, 40.0, 0.3)],
+        emission: vec![EmissionBand::new(615.0, 25.0, 1.0)],
+        quantum_yield: 0.45,
+    }]);
+    if let JobKind::Still(still) = &mut job.kind {
+        still.preset_label = "Daylight".to_string();
+    }
+    job.scene.exposure = 1.12345;
+    job.scene.backdrop = 0.41;
+    job.format = format_for(&job);
+    let text = codec::to_text(&job).expect("a frozen material encodes");
+    codec::from_text(&text).expect("the saved job decodes")
+}
+
+fn cpu_picture(scene: &SceneSnapshot) -> Vec<u8> {
+    let gpu = GpuBackend::disabled();
+    match render_image_rgba(
+        RenderSetup {
+            scene,
+            pose: (scene.yaw, scene.pitch),
+            params: ExportParams {
+                engine: scene.engine,
+                width: 16,
+                height: 16,
+                samples_per_pixel: 4,
+                max_bounces: scene.max_bounces,
+            },
+            gpu: &gpu,
+            local_compute: LocalComputeTarget::Cpu,
+        },
+        ColorSpace::Srgb,
+        &RemoteSelection::local_only(),
+        &mut AccumulationCarry::default(),
+        &AtomicBool::new(false),
+        |_| {},
+    ) {
+        RenderedImage::Rgba(pixels) => pixels,
+        RenderedImage::Failed(error) => panic!("test render failed: {error}"),
+        RenderedImage::Cancelled => panic!("test render was cancelled"),
+    }
+}
+
+#[test]
+fn a_camera_update_keeps_the_frozen_scatterers_emitters_machine_and_preview() {
+    let job = fluorescent_silk_job();
+    assert!(
+        job.scene.material.inclusions.is_none(),
+        "the raw material omits the set"
+    );
+    assert!(
+        job.scene.effects.material_inclusions.is_some(),
+        "the effects carry the set"
+    );
+    assert_eq!(job.scene.effects.machine.arm_offset_deg, 22.0);
+    let mut ctx = lit_context("Diamond", -0.5);
+    let look = look_from_job(&job, 3);
+    assert!(apply_to_context(&mut ctx, 3, &job, &look));
+    show_lighting(&mut ctx, &look.lighting);
+    apply_exact_light(&mut ctx, &look);
+    let mut local_machine = ctx.faceting_machine;
+    local_machine.arm_offset_deg = 7.0;
+    ctx.set_faceting_machine(local_machine);
+    assert!(
+        ctx.custom_materials
+            .iter()
+            .all(|material| material.name != job.scene.material.name)
+    );
+    let baseline = convert::snapshot_from_job(&job, None);
+    let ctx = Mutex::new(ctx);
+    let preview = SceneSnapshot::capture_finished(&ctx, None).expect("capture the loaded view");
+    assert_eq!(preview.fluorescence, baseline.fluorescence);
+    assert_eq!(preview.effects, baseline.effects);
+    assert_eq!(preview.traced_material(), baseline.traced_material());
+    assert!(preview.traced_material().scatters());
+    assert_eq!(preview.exposure.to_bits(), job.scene.exposure.to_bits());
+    assert_eq!(preview.backdrop.to_bits(), job.scene.backdrop.to_bits());
+    assert_eq!(cpu_picture(&preview), cpu_picture(&baseline));
+    RenderContext::lock(&ctx).yaw += 0.31;
+    let updated = capture_update(&ctx, &job, HdrState::Studio, EditViewMode::PathTraced, 1024)
+        .expect("camera update");
+    let reloaded = codec::from_text(&codec::to_text(&updated).unwrap()).unwrap();
+    let mut camera_only = job.clone();
+    camera_only.scene.yaw = reloaded.scene.yaw;
+    assert_ne!(camera_only.scene.yaw, job.scene.yaw);
+    assert_eq!(reloaded.scene, camera_only.scene);
+    assert_eq!(
+        reloaded.kind, camera_only.kind,
+        "camera edits keep the lighting preset label"
+    );
+    assert_eq!(reloaded.scene.max_bounces, 20);
+    assert!(reloaded.scene.material.inclusions.is_none());
+    assert!(reloaded.scene.traced_material().scatters());
+    let moved_preview =
+        SceneSnapshot::capture_finished(&ctx, None).expect("capture the moved view");
+    assert_eq!(
+        cpu_picture(&moved_preview),
+        cpu_picture(&convert::snapshot_from_job(&reloaded, None)),
+    );
+    {
+        let mut ctx = RenderContext::lock(&ctx);
+        ctx.stone_width_mm += 1.0;
+        ctx.light_yaw += 0.4;
+    }
+    let edited = capture_update(&ctx, &job, HdrState::Studio, EditViewMode::PathTraced, 1024)
+        .expect("intentional edits");
+    assert!(matches!(&edited.kind, JobKind::Still(still) if still.preset_label.is_empty()));
+    assert_ne!(
+        edited.scene.light_yaw.to_bits(),
+        job.scene.light_yaw.to_bits()
+    );
+    assert_ne!(
+        edited.scene.material.absorption_path_scale.to_bits(),
+        job.scene.material.absorption_path_scale.to_bits()
+    );
+    assert_eq!(edited.scene.fluorescence, job.scene.fluorescence);
+    assert_eq!(edited.scene.effects, job.scene.effects);
+}
+
+/// Updates a job from a view under `preset` that has both tray switches on, and returns the
+/// job with the tray choice the app holds afterwards.
+fn captured_with_both_switches(preset: LightingPreset) -> (RenderJobFile, bool, f32) {
+    let (job, _) = job_from(lit_context("Sapphire", 1.1));
+    let mut live = lit_context("Sapphire", 1.1);
+    live.lighting_preset = preset;
+    let ctx = Mutex::new(live);
+    let updated = capture_update(&ctx, &job, HdrState::Studio, EditViewMode::PathTraced, 1024)
+        .expect("the view captures");
+    let live = RenderContext::lock(&ctx);
+    let kept = (live.switches.stone_shadow, live.tray_reflection);
+    drop(live);
+    (updated, kept.0, kept.1)
+}
+
+/// The job of a capture under `preset` passes the job rule without either option, and
+/// the app still holds the choice. A Light Tent capture keeps both.
+fn assert_the_capture_drops_both_under(preset: LightingPreset) {
+    let (job, shadow, reflection) = captured_with_both_switches(preset);
+    assert_eq!(job.scene.lighting_preset, preset);
+    assert!(!job.scene.stone_shadow);
+    assert_eq!(job.scene.tray_reflection.to_bits(), 0.0_f32.to_bits());
+    assert_eq!(job.validate(), Ok(()));
+    assert!(shadow, "the app keeps the switch");
+    assert_eq!(reflection.to_bits(), 0.04_f32.to_bits());
+
+    let (tent, _, _) = captured_with_both_switches(LightingPreset::LightTent);
+    assert!(tent.scene.stone_shadow);
+    assert_eq!(tent.scene.tray_reflection.to_bits(), 0.04_f32.to_bits());
+}
+
+/// Fails when the capture writes the switches into the job under the Grading tray.
+#[test]
+fn a_capture_under_the_grading_tray_gives_a_valid_job() {
+    assert_the_capture_drops_both_under(LightingPreset::IsoHemisphere);
+}
+
+/// Fails when the capture writes the switches into the job in the Contrast view.
+#[test]
+fn a_capture_in_the_contrast_view_gives_a_valid_job() {
+    assert_the_capture_drops_both_under(LightingPreset::Aset);
+}
+
+/// A job captured from a view holds the view's camera pitch bit for bit.
+#[test]
+fn a_captured_job_keeps_the_pitch_of_the_view() {
+    let stop = 1.48_f32;
+    let pole = std::f32::consts::FRAC_PI_2;
+    let (job, _) = job_from(lit_context("Sapphire", 1.1));
+    for pitch in [stop, -stop, stop.next_up(), 0.0, pole, -pole] {
+        let mut live = lit_context("Sapphire", 1.1);
+        live.pitch = pitch;
+        let live = Mutex::new(live);
+        let updated = capture_update(&live, &job, HdrState::Studio, EditViewMode::PathTraced, 1024)
+            .expect("the view captures");
+        assert_eq!(updated.scene.pitch.to_bits(), pitch.to_bits(), "{pitch}");
+    }
+}
+
+/// The exposure inverse gives the compensation back under a tray rig, under a preset of the
+/// `physical-color` feature (which the meter leaves alone) and for an HDR map (which is unmetered); a value outside the slider is shown
 /// clamped and flagged.
 #[test]
 fn the_exposure_inverse_round_trips_for_a_tray_rig_a_uv_lamp_and_an_hdr_map() {
@@ -181,6 +417,19 @@ fn the_backdrop_picks_the_nearest_tray_and_never_falls_back_to_as_lit() {
 
 /// The banner's subtitle names the design and the material, and a video what it shows.
 #[test]
+fn the_banner_names_the_material_that_renders() {
+    let (mut job, _) = job_from(lit_context("Sapphire", 0.3));
+    for record in ["Quartz", "", "Sapphire"] {
+        job.design.material = record.into();
+        assert_eq!(
+            look_from_job(&job, 3).subtitle,
+            "Pentalume \u{b7} Sapphire",
+            "{record:?}"
+        );
+    }
+}
+
+#[test]
 fn the_subtitle_names_the_design_the_material_and_a_videos_pose() {
     assert_eq!(
         subtitle_text("Pentalume", "Sapphire", false),
@@ -199,6 +448,10 @@ fn the_subtitle_names_the_design_the_material_and_a_videos_pose() {
 /// the same scene, so Update from the unchanged view has nothing to write.
 #[test]
 fn a_view_shows_the_frozen_scene_and_a_new_capture_finds_it_unchanged() {
+    // The look is worked out on the library's reader and shown on the window thread.
+    const fn is_send<T: Send>() {}
+    is_send::<JobLook>();
+
     let (job, frozen) = job_from(lit_context("Sapphire", 1.1));
     let look = look_from_job(&job, 7);
     assert_eq!(look.title, "Showing the view of job 7");
@@ -230,11 +483,7 @@ fn a_view_shows_the_frozen_scene_and_a_new_capture_finds_it_unchanged() {
         again.head_shadow_deg.to_bits(),
         frozen.head_shadow_deg.to_bits()
     );
-    assert_eq!(again.stone_shadow, frozen.stone_shadow);
-    assert_eq!(
-        again.tray_reflection.to_bits(),
-        frozen.tray_reflection.to_bits()
-    );
+    assert_eq!(again.tray, frozen.tray);
     assert_eq!(again.active_planes, frozen.active_planes);
     assert_eq!(again.tools, frozen.tools);
     // The material is the job's own, with the stone size read back from its absorption scale.
@@ -284,10 +533,30 @@ fn ending_a_view_puts_the_cutters_stone_material_and_camera_back() {
     ctx.planes_owner = PlanesOwner::Editor { generation: 3 };
     ctx.editor_generation = Some(Arc::new(AtomicU64::new(3)));
     let planes = Arc::clone(&ctx.active_planes);
+    ctx.set_design_physics(
+        None,
+        None,
+        None,
+        EdgeSpec {
+            width: 0.008,
+            alpha: 0.12,
+            halo_rq_nm: 0.0,
+        },
+    );
+    ctx.width = 640;
+    ctx.height = 480;
+    ctx.target_samples = 64;
     let had = CtxLook::capture(&mut ctx);
 
     let look = look_from_job(&job, 9);
     assert!(apply_to_context(&mut ctx, 9, &job, &look));
+    // The quality picked during the view.
+    ctx.width = 1920;
+    ctx.height = 1080;
+    ctx.target_samples = 1024;
+    let mut machine = ctx.faceting_machine;
+    machine.arm_offset_deg = 7.0;
+    ctx.set_faceting_machine(machine);
     // A late background solve of the editor's design must not replace the job's stone.
     assert!(ctx.library_took_over_since(3));
     assert_eq!(ctx.planes_owner, PlanesOwner::Job { job_id: 9 });
@@ -303,12 +572,17 @@ fn ending_a_view_puts_the_cutters_stone_material_and_camera_back() {
     assert!(ctx.editor_material_stash.is_none());
     assert!(ctx.job_design.is_none());
     assert!(!ctx.library_took_over_since(3));
+    assert_eq!(
+        ctx.scene_effects.machine.arm_offset_deg.to_bits(),
+        7.0f32.to_bits()
+    );
     assert_eq!(ctx.yaw.to_bits(), 1.1f32.to_bits());
     assert_eq!(ctx.distance.to_bits(), 5.5f32.to_bits());
     assert_eq!(ctx.stone_pose.to_array(), [30.0, 10.0, 5.0]);
     assert_eq!(ctx.max_bounces, 24);
     assert_eq!(ctx.stone_width_mm.to_bits(), 9.0f32.to_bits());
     assert_eq!(ctx.edge_rounding_radius.to_bits(), 0.01f32.to_bits());
+    assert_eq!((ctx.width, ctx.height, ctx.target_samples), (640, 480, 64));
     assert!(ctx.dirty);
 }
 
@@ -331,6 +605,92 @@ fn a_second_view_replaces_the_first_and_one_restore_brings_back_the_cutters_look
     assert_eq!(ctx.yaw.to_bits(), 1.1f32.to_bits());
 }
 
+/// A material saved during a job view sizes the list for the job's stone; ending the view puts
+/// the width back and sizes the zones for it.
+#[test]
+fn a_job_view_that_ends_leaves_the_zones_at_the_width_from_before() {
+    use crate::gui::rough_colour::{
+        material_zones::size_relative_materials, test_store::watermelon,
+    };
+    use pleochroma::optics::{materials::GemMaterial, zoning::ZoneShape};
+    use pleochroma_cut_core::rough_plan::zoned_plan::make_relative;
+
+    let unit = make_relative(&watermelon(), 6.0).expect("a unit rod");
+    let mut layered = GemMaterial::diamond();
+    layered.name = "Layered".to_owned();
+    let mut ctx = lit_context("Sapphire", 1.1);
+    ctx.custom_materials = Arc::new(vec![layered]);
+    ctx.stone_width_mm = 7.0;
+    ctx.relative_zones.set("Layered", Some(unit.clone()));
+    size_relative_materials(&mut ctx);
+    let had = CtxLook::capture(&mut ctx);
+
+    ctx.stone_width_mm = 14.0;
+    ctx.relative_zones.set("Layered", Some(unit));
+    size_relative_materials(&mut ctx);
+    had.restore(&mut ctx);
+    size_relative_materials(&mut ctx);
+
+    assert_eq!(ctx.stone_width_mm.to_bits(), 7.0f32.to_bits());
+    let zoning = ctx.custom_materials[0].zoning.as_ref().expect("zones");
+    let ZoneShape::CoaxialCylinder { r_out, .. } = zoning.zones[0].shape else {
+        panic!("the rod is a cylinder");
+    };
+    assert!((r_out - 3.5).abs() < 1e-9, "{r_out}");
+}
+
+/// A material saved while a job was on view: the library row gets it with its own index, the
+/// open design's override is the one from before.
+#[test]
+fn a_job_view_gives_back_a_fresh_material() {
+    use crate::bridge::render_thread::{DesignFileMaterial, RowMaterial};
+    use pleochroma_cut_core::material::MaterialSelection;
+
+    let layered = |dispersion| {
+        GemMaterial::new_custom("Layered", 1.70, dispersion, 0.0, [0.0; 3])
+    };
+    let mut selection = MaterialSelection {
+        name: Some("Layered".to_owned()),
+        ..MaterialSelection::none()
+    };
+    selection.refractive_index_override = Some(1.60);
+    let row = RowMaterial {
+        file: DesignFileMaterial {
+            selection: Some(selection.clone()),
+            ..DesignFileMaterial::default()
+        },
+        ..RowMaterial::default()
+    };
+    for owner in [
+        PlanesOwner::Catalogue { entry_id: 3 },
+        PlanesOwner::Editor { generation: 1 },
+    ] {
+        let mut ctx = lit_context("Sapphire", 1.1);
+        ctx.custom_materials = Arc::new(vec![layered(0.02)]);
+        ctx.planes_owner = owner;
+        ctx.catalogue_row = Some(Arc::new(row.clone()));
+        ctx.material_name = "Layered".to_owned();
+        ctx.material_override = Some(selection.apply_overrides(layered(0.02)));
+        let before = ctx.material_override.clone();
+        let had = CtxLook::capture(&mut ctx);
+        ctx.custom_materials = Arc::new(vec![layered(0.05)]);
+
+        give_back(had, &mut ctx);
+
+        let shown = ctx.material_override.as_ref().expect("an override");
+        if owner == (PlanesOwner::Catalogue { entry_id: 3 }) {
+            assert!((shown.dispersion.n_d() - 1.60).abs() < 1e-4);
+            let fresh = selection.apply_overrides(layered(0.05));
+            assert_eq!(
+                shown.dispersion.delta_f_c().to_bits(),
+                fresh.dispersion.delta_f_c().to_bits()
+            );
+        } else {
+            assert_eq!(ctx.material_override, before);
+        }
+    }
+}
+
 /// The view's body color must not tint the job's own material, and it comes back after the view.
 #[test]
 fn the_cutters_view_color_stays_off_the_jobs_stone_and_returns() {
@@ -349,82 +709,6 @@ fn the_cutters_view_color_stays_off_the_jobs_stone_and_returns() {
     );
 }
 
-/// The one disk pin writes the normal lighting and every pinned field over whatever the controls
-/// wrote during the view: a camera field and the material, not only the lighting.
-#[test]
-fn the_one_disk_pin_keeps_the_lighting_the_camera_and_the_material_out_of_the_file() {
-    let app = AppSettings {
-        camera_yaw: 0.4,
-        camera_pitch: 0.9,
-        camera_roll: 0.1,
-        camera_pan: [0.2, 0.1],
-        camera_distance: 3.3,
-        stone_pose: [10.0, 20.0, 30.0],
-        selected_material: "Ruby".to_owned(),
-        max_bounces: 24,
-        exposure: 1.5,
-        light_yaw_deg: 100.0,
-        ..AppSettings::default()
-    };
-    let normal = LightingValues::from_app_settings(&app);
-    let pin = job_view_pin(&normal, &ViewPins::of(&app));
-
-    // What the controls and the handlers wrote while the job's view showed.
-    let mut file = SettingsFile {
-        settings: AppSettings {
-            camera_yaw: 2.0,
-            camera_pitch: 0.2,
-            camera_roll: 0.0,
-            camera_pan: [0.0, 0.0],
-            camera_distance: 9.0,
-            stone_pose: [0.0, 0.0, 0.0],
-            selected_material: "Diamond".to_owned(),
-            max_bounces: 128,
-            girdle_frosted: true,
-            stone_width_mm: 11.0,
-            edge_rounding_radius: 0.02,
-            exposure: 3.0,
-            light_yaw_deg: 10.0,
-            ..app.clone()
-        },
-        ..SettingsFile::default()
-    };
-    pin(&mut file);
-    let kept = &file.settings;
-    assert_eq!(kept.camera_yaw.to_bits(), 0.4f32.to_bits());
-    assert_eq!(kept.camera_distance.to_bits(), 3.3f32.to_bits());
-    assert_eq!(kept.camera_pan, [0.2, 0.1]);
-    assert_eq!(kept.stone_pose, [10.0, 20.0, 30.0]);
-    assert_eq!(kept.selected_material, "Ruby");
-    assert_eq!(kept.max_bounces, 24);
-    assert!(!kept.girdle_frosted);
-    assert_eq!(kept.stone_width_mm.to_bits(), app.stone_width_mm.to_bits());
-    assert_eq!(
-        kept.edge_rounding_radius.to_bits(),
-        app.edge_rounding_radius.to_bits()
-    );
-    assert_eq!(kept.exposure.to_bits(), 1.5f32.to_bits());
-    assert_eq!(kept.light_yaw_deg.to_bits(), 100.0f32.to_bits());
-}
-
-/// The pins keep the settings of the first Load: a pin made later from other settings is another
-/// pin, and the first one still writes the first values.
-#[test]
-fn a_pin_keeps_the_settings_it_was_made_from() {
-    let first = AppSettings {
-        camera_yaw: 0.4,
-        ..AppSettings::default()
-    };
-    let pins = ViewPins::of(&first);
-    let later = AppSettings {
-        camera_yaw: 3.0,
-        ..AppSettings::default()
-    };
-    let mut written = later;
-    pins.write_into(&mut written);
-    assert_eq!(written.camera_yaw.to_bits(), 0.4f32.to_bits());
-}
-
 /// A design's opening and a chosen lighting show no saved lighting afterwards (the opening shows
 /// its own, the choice is the new normal look); every other ending does.
 #[test]
@@ -440,4 +724,12 @@ fn the_endings_that_show_the_designs_saved_lighting_again() {
     for reason in [EndReason::DesignOpened, EndReason::LightingChosen] {
         assert!(!reason.shows_design_lighting_again(), "{reason:?}");
     }
+}
+
+#[test]
+fn request_numbers_move_on_and_never_start_again() {
+    let generation = super::session::generation();
+    super::session::release_window_state();
+    crate::gui::window_local::release_all();
+    assert!(super::session::generation() > generation);
 }

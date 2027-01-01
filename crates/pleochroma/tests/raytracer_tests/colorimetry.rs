@@ -28,35 +28,59 @@ fn test_cmf_equal_energy_white_is_neutral() {
     );
 }
 
+/// The 1 nm sums of `x_bar`, `y_bar` and `z_bar` over 380 to 780 nm, both ends included.
+///
+/// The observer is CIE 15:2004 Table T.4 (2 degrees, 5 nm, four decimals), whose published
+/// column sums are 21.3714, 21.3711 and 21.3715, read by linear interpolation. Each 5 nm
+/// interval from `a` to `b` then contributes `a + (a + (b - a) / 5) + ... = 3a + 2b` over its
+/// first five nanometers, so with the last entry added the sum is `5 S - 2 (first + last)`.
+/// The entries at 380 nm are 0.0014, 0 and 0.0065 and at 780 nm all zero. There is no
+/// interpolation error: this is the sum of the interpolant itself, not of the continuous
+/// observer.
+const CMF_SUMS: [f64; 3] = [
+    2.0f64.mul_add(-0.0014, 5.0 * 21.3714),
+    5.0 * 21.3711,
+    2.0f64.mul_add(-0.0065, 5.0 * 21.3715),
+];
+
+/// The arithmetic bound on a sum: 401 `f32` samples, each with a rounded interpolation
+/// position (about 5e-6 of a step at most, times a slope below 0.5 per step), added in `f64`.
+const CMF_SUM_TOLERANCE: f64 = 2e-3;
+
+/// Which of the three channels miss their own reference.
+fn channels_off(sums: [f64; 3]) -> [bool; 3] {
+    std::array::from_fn(|i| (sums[i] - CMF_SUMS[i]).abs() > CMF_SUM_TOLERANCE)
+}
+
+/// Each observer integral is pinned to its own reference. A side channel
+/// moved by 0.3, the two side channels moved against each other and the two swapped all fail,
+/// in the channel concerned, while `y` stays.
 #[test]
 fn test_cmf_lobe_integrals() {
-    let mut sum_x = 0.0f32;
-    let mut sum_y = 0.0f32;
-    let mut sum_z = 0.0f32;
+    let mut sums = [0.0_f64; 3];
     for step in 0..=(780 - 380) {
         let lambda = 380.0f32 + step as f32;
         let cmf = cie_1931_cmf(lambda);
-        sum_x += cmf.x;
-        sum_y += cmf.y;
-        sum_z += cmf.z;
+        sums[0] += f64::from(cmf.x);
+        sums[1] += f64::from(cmf.y);
+        sums[2] += f64::from(cmf.z);
     }
+    assert_eq!(
+        channels_off(sums),
+        [false; 3],
+        "{sums:?} against {CMF_SUMS:?}"
+    );
+    // The crate's own normaliser is the 5 nm sum of y.
+    assert!((f64::from(CIE_1931_Y_INTEGRAL_5NM) - CMF_SUMS[1]).abs() < 1e-4);
 
-    // The y-bar integral is the crate's own normaliser, 106.85546875. The x-bar and z-bar
-    // integrals sit near it; the 380 to 780 nm window leaves out a small z-bar tail below 380.
-    assert!(
-        (sum_x - CIE_1931_Y_INTEGRAL_5NM).abs() < 1.0,
-        "Integral of x-bar should be ~106.86 (got {sum_x})"
-    );
-    assert!(
-        (sum_y - CIE_1931_Y_INTEGRAL_5NM).abs() < 0.05,
-        "Integral of y-bar should be 106.86 +- 0.05 (got {sum_y})"
-    );
-    assert!(
-        (sum_z - CIE_1931_Y_INTEGRAL_5NM).abs() < 1.0,
-        "Integral of z-bar should be ~106.86 (got {sum_z})"
-    );
+    let [x, y, z] = sums;
+    assert_eq!(channels_off([x + 0.3, y, z]), [true, false, false]);
+    assert_eq!(channels_off([x, y, z - 0.3]), [false, false, true]);
+    assert_eq!(channels_off([x + 0.3, y, z - 0.3]), [true, false, true]);
+    assert_eq!(channels_off([z, y, x]), [true, false, true]);
 }
 
+/// Linear 0.18 grey maps to code 141 (tone map plus transfer curve), neutral and D65.
 #[test]
 fn test_xyz_to_srgb_neutral_grey() {
     let k = 0.18f32;
@@ -108,6 +132,7 @@ fn test_xyz_to_srgb_neutral_grey() {
     );
 }
 
+/// The name says what the body checks: the pixel is not black.
 #[test]
 fn test_xyz_to_srgb_out_of_gamut_does_not_collapse_to_black() {
     let xyz = cie_1931_cmf(450.0) * 2.0;

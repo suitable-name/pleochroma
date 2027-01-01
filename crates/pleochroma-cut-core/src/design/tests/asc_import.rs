@@ -45,7 +45,8 @@ fn importing_an_asc_schedule_with_stated_anchors_round_trips_masts() {
     }
 }
 
-/// Importing a schedule with NO stated anchor instruction at all must still
+/// An imported design pins every tier, so the first tier of a block gets no synthesized
+/// anchor either. Importing a schedule with NO stated anchor instruction at all must still
 /// pin every tier to its own real recorded mast (see
 /// `Design::from_asc_schedule`'s doc comment) -- not `apply_ratio_anchors`'
 /// estimate, and not a silent default -- while stashing each tier's

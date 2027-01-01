@@ -1,0 +1,192 @@
+import { LineEdit, Slider } from "std-widgets.slint";
+import { TipBox } from "../../tip_box.slint";
+import { Theme } from "../../../theme.slint";
+import { EditorModel } from "../../../models/editor.slint";
+import { OptimizeModel } from "../../../models/optimize.slint";
+import { WrapNote } from "../wrap_note.slint";
+import { KitSection } from "../../kit/kit.slint";
+import { R3Tile } from "../../kit/r3c.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
+
+// What to aim for: the objective tiles, their description, the tone note and, for "Custom", the
+// weights.
+export component OptimizeObjective inherits VerticalLayout {
+    // `false` while the worked-example guide locks the tab.
+    in property <bool> unlocked;
+    // The objectives that show.
+    in property <[string]> labels;
+    // "Custom" is chosen: the weights show.
+    in property <bool> custom;
+    // Custom's "Lively" weight, 0 = no pattern term.
+    in-out property <float> lively_weight;
+
+    spacing: 10px;
+    alignment: start;
+
+    KitSection { label: "AIM FOR"; }
+    Rectangle {
+        height: Math.ceil(root.labels.length / 3) * 48px - 6px;
+        accessible-role: AccessibleRole.groupbox;
+        accessible-label: "Optimize Objective";
+        accessible-description: "What the search should favor. Every preset weighs the same measurements; they differ in which one counts most. See the glossary.";
+        for label[i] in root.labels: R3Tile {
+            x: Math.mod(i, 3) * (parent.width / 3);
+            y: Math.floor(i / 3) * 48px;
+            width: parent.width / 3 - 6px;
+            h: 42px;
+            text: label;
+            on: OptimizeModel.preset_index == i;
+            enabled: root.unlocked;
+            hint: OptimizeModel.preset_hints[i];
+            picked => {
+                OptimizeModel.preset_index = i;
+                OptimizeModel.preset_changed(i);
+            }
+        }
+    }
+    WrapNote {
+        text: OptimizeModel.preset_description;
+        font_size: 11px;
+    }
+    // The size rule or the missing body color, for the face-up color objective.
+    if OptimizeModel.tone_active && OptimizeModel.tone_note != "": WrapNote {
+        text: OptimizeModel.tone_note;
+        font_size: 10px;
+    }
+    if root.custom: VerticalLayout {
+        spacing: 4px;
+        Rectangle {
+            height: weights_lbl.preferred-height;
+            Tooltip { TooltipText { text: @markdown("Relative importance: zero or any positive number. 1.0 is\nneutral, 0 leaves the figure out. A calculation such as `1 + 0.5` works."); } }
+            weights_lbl := Text { text: "Weights: Windowing / Extinction / Tilt Brilliance"; font-size: 10px; color: Theme.text-muted; wrap: word-wrap; accessible-role: AccessibleRole.text; }
+        }
+        HorizontalLayout {
+            spacing: 4px;
+            // The caption above names the three fields in order; placeholder text repeats
+            // which is which right where the cutter is typing.
+            // `min-width: 0px`: three fields of the style's 160 px minimum do not fit a narrow dock.
+            windowing_field_hint := TipBox {
+                hint: "Relative importance of windowing in the search. Use zero to leave it out, or a positive number to include it.";
+                horizontal-stretch: 1;
+                min-width: 0px;
+                LineEdit {
+                    min-width: 0px;
+                    enabled: root.unlocked;
+                    text <=> EditorModel.optimize_weight_windowing;
+                    placeholder-text: "windowing";
+                    accessible-label: "Windowing Weight";
+                    accessible-description: windowing_field_hint.said;
+                }
+            }
+            extinction_field_hint := TipBox {
+                hint: "Relative importance of extinction in the search. Use zero to leave it out, or a positive number to include it.";
+                horizontal-stretch: 1;
+                min-width: 0px;
+                LineEdit {
+                    min-width: 0px;
+                    enabled: root.unlocked;
+                    text <=> EditorModel.optimize_weight_extinction;
+                    placeholder-text: "extinction";
+                    accessible-label: "Extinction Weight";
+                    accessible-description: extinction_field_hint.said;
+                }
+            }
+            tilt_brilliance_field_hint := TipBox {
+                hint: "Relative importance of brilliance when the stone is tilted. Use zero to leave it out, or a positive number to include it.";
+                horizontal-stretch: 1;
+                min-width: 0px;
+                LineEdit {
+                    min-width: 0px;
+                    enabled: root.unlocked;
+                    text <=> EditorModel.optimize_weight_tilt_brilliance;
+                    placeholder-text: "tilt brilliance";
+                    accessible-label: "Tilt Brilliance Weight";
+                    accessible-description: tilt_brilliance_field_hint.said;
+                }
+            }
+        }
+        // Non-numeric/negative input is rejected Rust-side (surfaced as an error toast)
+        // before it reaches the search.
+        Text {
+            text: "Relative weight: zero or any positive number. Higher matters more, 0 leaves the figure out.";
+            font-size: 9px;
+            color: Theme.text-muted;
+            wrap: word-wrap;
+            accessible-role: AccessibleRole.text;
+        }
+        Rectangle {
+            height: yield_weight_lbl.preferred-height;
+            Tooltip { TooltipText { text: @markdown("How much throwing away preform volume should cost, blended\nin alongside the three optical weights above. `0` ignores\nthe weight of the finished stone. See the glossary."); } }
+            yield_weight_lbl := Text { text: "Yield Weight: "+ Math.round(EditorModel.optimize_weight_yield * 10) / 10; font-size: 10px; color: Theme.text-muted; wrap: word-wrap; accessible-role: AccessibleRole.text; }
+        }
+        Rectangle {
+            height: max(yield_slider.min-height, 24px);
+            yield_slider := Slider {
+                width: parent.width;
+                height: parent.height;
+                enabled: root.unlocked;
+                minimum: 0.0;
+                maximum: OptimizeModel.max_yield_weight;
+                step: 0.1;
+                accessible-label: "Yield Weight";
+                value <=> EditorModel.optimize_weight_yield;
+            }
+            Tooltip { TooltipText { text: @markdown("Yield weight, from 0 to \{OptimizeModel.max_yield_weight}. Drag, or click it and use the arrow keys."); } }
+        }
+        Rectangle {
+            height: tone_weight_lbl.preferred-height;
+            Tooltip { TooltipText { text: @markdown("Pull the face-up color lighter (left) or deeper and stronger\n(right). `0` leaves the color out of the score. Measured table-up,\nunder the grading tray lighting every optimization rates with,\nfrom the body color in the Stone tab; see the glossary."); } }
+            tone_weight_lbl := Text {
+                text: EditorModel.optimize_weight_tone < -0.05 ? "Tone: Lighter (" + Math.round(-EditorModel.optimize_weight_tone * 10) / 10 + ")"
+                    : (EditorModel.optimize_weight_tone > 0.05 ? "Tone: Deeper (" + Math.round(EditorModel.optimize_weight_tone * 10) / 10 + ")" : "Tone: Off");
+                font-size: 10px;
+                color: Theme.text-muted;
+                wrap: word-wrap;
+                accessible-role: AccessibleRole.text;
+            }
+        }
+        Rectangle {
+            height: max(tone_slider.min-height, 24px);
+            tone_slider := Slider {
+                width: parent.width;
+                height: parent.height;
+                enabled: root.unlocked;
+                minimum: -3.0;
+                maximum: 3.0;
+                step: 0.1;
+                accessible-label: "Tone Weight";
+                value <=> EditorModel.optimize_weight_tone;
+                changed(value) => { OptimizeModel.settings_edited(); }
+            }
+            Tooltip { TooltipText { text: @markdown("Tone weight, from -3 (lighter) to 3 (deeper and\nstronger). Drag, or click it and use the arrow keys."); } }
+        }
+        // The pattern term of Optimize (Design Paths): 0 leaves it out, which is no term at all.
+        // The editor inspector binds `lively_weight` two-way to `EditorModel.optimize_weight_lively`.
+        Rectangle {
+            height: lively_weight_lbl.preferred-height;
+            Tooltip { TooltipText { text: @markdown("How much a lively center counts: the mean severity of the viewer's reflection, the one-note center, the static center and weak sparkle, rated under the grading tray. `0` leaves it out."); } }
+            lively_weight_lbl := Text {
+                text: "Lively: " + Math.round(root.lively_weight * 10) / 10;
+                font-size: 10px;
+                color: Theme.text-muted;
+                wrap: word-wrap;
+                accessible-role: AccessibleRole.text;
+            }
+        }
+        Rectangle {
+            height: max(lively_slider.min-height, 24px);
+            lively_slider := Slider {
+                width: parent.width;
+                height: parent.height;
+                enabled: root.unlocked;
+                minimum: 0.0;
+                maximum: 30.0;
+                step: 0.1;
+                accessible-label: "Lively Weight";
+                value <=> root.lively_weight;
+                changed(value) => { OptimizeModel.settings_edited(); }
+            }
+            Tooltip { TooltipText { text: @markdown("Lively weight, from 0 to 30. Drag, or click it and use the arrow keys."); } }
+        }
+    }
+}

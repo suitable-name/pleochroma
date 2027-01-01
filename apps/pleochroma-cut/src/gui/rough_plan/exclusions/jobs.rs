@@ -1,41 +1,30 @@
 //! The exclusion thread: reads and writes of the designs excluded from the planner, one job
 //! at a time, in the order they were asked for, off the UI thread.
 //!
-//! The library database lock may be held for seconds by an import batch, a search or the
-//! planner's own scan, and waiting for it on the UI thread would freeze the window, at the
+//! A write takes the library database lock, which a batch may be using, and a restore of
+//! many designs is one transaction; either on the UI thread would freeze the window, at the
 //! moment it opens or the moment a pill is clicked. A job queue (and not one thread per
 //! job) keeps a read asked for after a write from overtaking it, so the answers arrive in
 //! the order of the jobs and the last one is what the library holds.
 
 use crate::{
     RoughPlannerWindow,
-    gui::rough_plan::{host::on_host, saved::panic_message},
+    gui::{
+        background::{Lost, OrderedWorker, Reply},
+        library::own_writes,
+        rough_plan::host::on_host,
+    },
 };
 use pleochroma_vault::db::sqlite::Database;
 use slint::Weak;
 use std::{
     cell::Cell,
     collections::BTreeMap,
-    panic::{AssertUnwindSafe, catch_unwind},
-    sync::{Arc, Mutex, PoisonError, mpsc},
+    sync::{Arc, Mutex, PoisonError},
 };
-use tracing::warn;
 
 /// What a write changed, for the words said once it is done.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum Change {
-    /// One design was excluded or restored.
-    One {
-        /// The design's library id.
-        id: i64,
-        /// The title it was called by when the click was made.
-        before: String,
-        /// Whether it was excluded (`true`) or restored.
-        excluded: bool,
-    },
-    /// Every excluded design was restored.
-    All,
-}
+pub(super) use pleochroma_editor::rough_planner::exclusions::Change;
 
 /// One request to the exclusion thread.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,25 +68,46 @@ fn write_failure(detail: &str) -> String {
     format!("Could not change the planner exclusion: {detail}")
 }
 
-/// The excluded designs with their titles, as the library database has them now. The
-/// database lock is taken and released in here.
-fn read_excluded(db: &Mutex<Database>) -> Listed {
-    let db = db.lock().unwrap_or_else(PoisonError::into_inner);
-    let ids: Vec<i64> = db
-        .planner_excluded_ids()
-        .map_err(|e| format!("{e:#}"))?
-        .into_iter()
-        .collect();
-    db.entry_titles_for(&ids).map_err(|e| format!("{e:#}"))
+/// The excluded designs with their titles, as the library database has them now. Every
+/// design can be excluded, so both queries go through a connection of their own to
+/// `read_path` (one snapshot) and do not hold the shared lock.
+fn read_excluded(read_path: Option<&str>, db: &Mutex<Database>) -> Listed {
+    Database::with_read_connection_for(read_path, db, |library| {
+        library.in_read_snapshot(|library| -> Listed {
+            let ids: Vec<i64> = library
+                .planner_excluded_ids()
+                .map_err(|e| format!("{e:#}"))?
+                .into_iter()
+                .collect();
+            library.entry_titles_for(&ids).map_err(|e| format!("{e:#}"))
+        })
+    })
+    .map_err(|e| format!("{e:#}"))?
+}
+
+/// The fault the UI harness armed for the next write.
+#[cfg(feature = "ui-harness")]
+fn injected_fault() -> Option<&'static str> {
+    crate::harness_support::take_exclusion_write_fault()
+        .then_some("the write was interrupted (injected)")
+}
+
+/// Without the harness there is nothing to inject.
+#[cfg(not(feature = "ui-harness"))]
+const fn injected_fault() -> Option<&'static str> {
+    None
 }
 
 /// Writes the mark of every design in `ids` under one database lock, released on return.
 fn write_marks(db: &Mutex<Database>, ids: &[i64], excluded: bool) -> Result<(), String> {
+    if let Some(detail) = injected_fault() {
+        return Err(write_failure(detail));
+    }
     let db = db.lock().unwrap_or_else(PoisonError::into_inner);
-    ids.iter().try_for_each(|&id| {
-        db.set_planner_excluded(id, excluded)
-            .map_err(|e| write_failure(&format!("{e:#}")))
-    })
+    // One transaction: a failure part way leaves every mark as it was, so the list the window shows is never half restored.
+    // The mark does not touch the designs, so the open design's results stay storable.
+    own_writes::keeping_design(&db, ids, || db.set_planner_excluded_many(ids, excluded))
+        .map_err(|e| write_failure(&format!("{e:#}")))
 }
 
 /// Runs `job` against the library: the write, if it is one, then the read of the list. The
@@ -113,93 +123,75 @@ pub(super) fn run_job(db: &Mutex<Database>, job: Job) -> Answer {
     };
     Answer {
         write,
-        listed: read_excluded(db),
+        listed: read_excluded(crate::gui::reader_path().as_deref(), db)
+            .map_err(|detail| format!("Could not read the excluded designs: {detail}")),
     }
 }
 
-/// The answer for a job whose run panicked (a bug): it says so, so the window does not wait
-/// for a write that never finishes.
-fn panicked(was_write: bool, detail: &str) -> Answer {
-    warn!("Rough planner: an exclusion job panicked: {detail}");
-    let message = format!("the exclusions thread stopped unexpectedly ({detail})");
+/// The answer of a job as it arrived: its own, or why the worker gave none.
+fn landed(was_write: bool, answer: Result<Answer, Lost>) -> Answer {
+    answer.unwrap_or_else(|lost| lost_answer(was_write, &lost))
+}
+
+/// The answer for a job the worker lost: it says so, so the window does not wait for a write
+/// that never finishes.
+fn lost_answer(was_write: bool, lost: &Lost) -> Answer {
     Answer {
-        write: was_write.then(|| Err(write_failure(&message))),
-        listed: Err(message),
-    }
-}
-
-/// Starts the thread that runs the jobs sent on the returned channel in order and hands
-/// each answer to `deliver` (on that thread). The thread ends when the sender is dropped.
-/// A panic in a job is answered like any other failure and the thread carries on.
-///
-/// `None` for the sender when the thread could not be started.
-fn spawn_queue(
-    db: Arc<Mutex<Database>>,
-    deliver: impl Fn(Answer) + Send + 'static,
-) -> Option<mpsc::Sender<Job>> {
-    let (jobs, inbox) = mpsc::channel::<Job>();
-    let spawned = std::thread::Builder::new()
-        .name("rough-exclusions".to_string())
-        .spawn(move || {
-            for job in inbox {
-                let was_write = job.is_write();
-                let answer = catch_unwind(AssertUnwindSafe(|| run_job(&db, job)))
-                    .unwrap_or_else(|payload| panicked(was_write, &panic_message(&*payload)));
-                deliver(answer);
-            }
-        });
-    match spawned {
-        Ok(_handle) => Some(jobs),
-        Err(error) => {
-            warn!("Rough planner: could not start the exclusions thread: {error}");
-            None
-        }
+        write: was_write.then(|| Err(lost.sentence("Could not change the planner exclusion"))),
+        listed: Err(lost.sentence("The excluded designs could not be read")),
     }
 }
 
 /// The queue the planner window sends its exclusion jobs to.
 pub(in crate::gui::rough_plan) struct ExclusionWorker {
-    /// The thread's inbox; `None` when the thread could not be started.
-    jobs: Option<mpsc::Sender<Job>>,
+    /// Runs the jobs one at a time, in the order they were asked for.
+    worker: OrderedWorker,
+    db: Arc<Mutex<Database>>,
+    window: Weak<RoughPlannerWindow>,
     /// Writes sent whose answers have not arrived yet.
     pending_writes: Cell<usize>,
 }
 
 impl ExclusionWorker {
-    /// Starts the thread; its answers are applied on `window`'s UI thread, through
-    /// `on_host`, in the order of the jobs.
+    /// The answers are applied on `window`'s UI thread, through `on_host`, in the order of the
+    /// jobs. The thread starts with the first job.
     #[must_use]
     pub(in crate::gui::rough_plan) fn new(
         window: Weak<RoughPlannerWindow>,
         db: Arc<Mutex<Database>>,
     ) -> Self {
-        let jobs = spawn_queue(db, move |answer| {
-            let _ = window.upgrade_in_event_loop(move |_window| {
-                on_host(|host| super::apply_answer(host, answer));
-            });
-        });
         Self {
-            jobs,
+            worker: OrderedWorker::new("rough-exclusions"),
+            db,
+            window,
             pending_writes: Cell::new(0),
         }
     }
 
-    /// Queues `job`. Returns `false` when the thread is gone, so nothing will answer.
-    pub(super) fn submit(&self, job: Job) -> bool {
-        let is_write = job.is_write();
-        let sent = self
-            .jobs
-            .as_ref()
-            .is_some_and(|jobs| jobs.send(job).is_ok());
-        if sent && is_write {
+    /// Queues `job`; every job is answered, also when its thread is refused or it panics.
+    pub(super) fn submit(&self, job: Job) {
+        let Some(window) = self.window.upgrade() else {
+            return;
+        };
+        let was_write = job.is_write();
+        let reply = Reply::expect(&window, move |_window, answer| {
+            on_host(|host| super::apply_answer(host, landed(was_write, answer)));
+        });
+        self.submit_with(reply, job);
+    }
+
+    /// [`Self::submit`] with the reply to answer.
+    fn submit_with(&self, reply: Reply<Answer>, job: Job) {
+        if job.is_write() {
             self.pending_writes.set(self.pending_writes.get() + 1);
         }
-        sent
+        let db = Arc::clone(&self.db);
+        self.worker.submit(reply, move || run_job(&db, job));
     }
 
     /// Whether a write was sent and its answer has not arrived yet.
     #[must_use]
-    pub(super) const fn writes_pending(&self) -> bool {
+    pub(in crate::gui::rough_plan) const fn writes_pending(&self) -> bool {
         self.pending_writes.get() > 0
     }
 
@@ -213,11 +205,9 @@ impl ExclusionWorker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{gui::background::Posted, harness_support::refuse_next_thread};
     use pleochroma_vault::model::entry::FacetingDiagramEntry;
-    use std::time::Duration;
-
-    /// Long enough for a loaded machine, short enough that a hang fails the test.
-    const WAIT: Duration = Duration::from_secs(10);
+    use std::{cell::RefCell, rc::Rc};
 
     /// An in-memory library with one design per title; their ids, in order.
     fn library(titles: &[&str]) -> (Arc<Mutex<Database>>, Vec<i64>) {
@@ -278,6 +268,35 @@ mod tests {
         );
     }
 
+    /// The design library's lock: the list of excluded designs is read through a
+    /// connection of its own, so it arrives while another holder keeps the shared lock. It
+    /// fails (no answer while the lock is held) when the read takes that lock.
+    #[test]
+    fn the_excluded_list_is_read_without_the_library_lock() {
+        let directory = tempfile::tempdir().expect("a scratch folder");
+        let path = directory.path().join("vault.sqlite");
+        let path = path.to_str().expect("a UTF-8 path");
+        let library = Database::new(Some(path)).expect("the library opens");
+        let id = library
+            .save_diagram_entry(
+                &FacetingDiagramEntry {
+                    title: "Oval".to_string(),
+                    url: "local://oval.asc".to_string(),
+                    design_id: String::new(),
+                },
+                "local-import",
+            )
+            .expect("the design is saved");
+        library.set_planner_excluded(id, true).expect("excluded");
+        let db = Mutex::new(library);
+        let expected: Listed = Ok(BTreeMap::from([(id, "Oval".to_string())]));
+
+        let found = crate::gui::answer_while_locked(&db, || read_excluded(Some(path), &db));
+        assert_eq!(found, Some(expected.clone()));
+        // Control: the same list through the shared handle.
+        assert_eq!(read_excluded(None, &db), expected);
+    }
+
     #[test]
     fn a_write_marks_the_designs_and_answers_with_the_list_after_it() {
         let (db, ids) = library(&["Oval", "Round", "Cushion"]);
@@ -293,6 +312,42 @@ mod tests {
         let answer = run_job(&db, write(&[ids[0], ids[1]], false, Change::All));
         assert_eq!(answer.write, Some(Ok(Change::All)));
         assert_eq!(answer.listed, Ok(BTreeMap::new()));
+    }
+
+    /// The Rough Planner's mark and unmark are this window's own writes, so
+    /// a result for the revision loaded before them is still stored; another window's mark
+    /// ends that. Fails when the exclusion job does not record its write.
+    #[test]
+    fn the_planner_window_mark_keeps_the_loaded_revision_storable() {
+        let directory = tempfile::tempdir().expect("a scratch folder");
+        let path = directory.path().join("vault.sqlite");
+        let db = Database::new(path.to_str()).expect("the library opens");
+        let id = db
+            .save_diagram_entry(
+                &FacetingDiagramEntry {
+                    title: "Marked".to_string(),
+                    url: "local://marked.asc".to_string(),
+                    design_id: String::new(),
+                },
+                "local-import",
+            )
+            .expect("the design is saved");
+        let from = own_writes::loaded(&db, id);
+        let db = Mutex::new(db);
+        for excluded in [true, false] {
+            run_job(&db, write(&[id], excluded, one(id, excluded)));
+            assert!(own_writes::takes_a_result(&db.lock().expect("lock"), &from));
+        }
+        // The other window's mark is the ignore mark: its planner mark would put the row back
+        // into the state this window's own mark left, which is that revision.
+        Database::new(path.to_str())
+            .expect("another window opens it")
+            .set_diagram_ignored(id, true)
+            .expect("ignores");
+        assert!(!own_writes::takes_a_result(
+            &db.lock().expect("lock"),
+            &from
+        ));
     }
 
     #[test]
@@ -316,75 +371,124 @@ mod tests {
         );
     }
 
+    /// A batch write is one transaction; when one design fails, no
+    /// mark of the batch changes.
     #[test]
-    fn a_panic_is_answered_as_a_failed_write_or_a_failed_read() {
-        let failed_write = panicked(true, "boom");
-        let message = failed_write.write.expect("a write answers").unwrap_err();
-        assert!(message.contains("boom"), "{message}");
-        assert!(message.starts_with("Could not change the planner exclusion:"));
-        assert!(failed_write.listed.is_err());
-        let read = panicked(false, "boom");
+    fn a_batch_write_that_fails_part_way_changes_no_mark() {
+        let (db, ids) = library(&["Oval", "Round"]);
+        let answer = run_job(
+            &db,
+            write(&[ids[0], ids[1], ids[1] + 100], true, Change::All),
+        );
+        assert!(answer.write.expect("a write answers").is_err());
+        assert_eq!(
+            answer.listed,
+            Ok(BTreeMap::new()),
+            "the marks written before the failing one are rolled back"
+        );
+    }
+
+    /// Pins: a lost job is a failed write or a failed read in words, and an answer that
+    /// arrived is left as it is.
+    #[test]
+    fn a_lost_exclusion_job_is_a_failed_write_or_a_failed_read() {
+        let failed_write = lost_answer(true, &Lost::Panicked);
+        assert_eq!(
+            failed_write.write,
+            Some(Err("Could not change the planner exclusion: the work stopped because of \
+                      an internal error."
+                .to_owned()))
+        );
+        let listed = failed_write.listed.expect_err("nothing was read");
+        assert!(
+            listed.starts_with("The excluded designs could not be read:"),
+            "{listed}"
+        );
+        let read = lost_answer(false, &Lost::Panicked);
         assert_eq!(read.write, None);
-        assert!(read.listed.unwrap_err().contains("boom"));
+        assert!(read.listed.is_err());
+        let answer = Answer {
+            write: Some(Ok(Change::All)),
+            listed: Ok(BTreeMap::new()),
+        };
+        assert_eq!(
+            landed(true, Ok(answer)),
+            Answer {
+                write: Some(Ok(Change::All)),
+                listed: Ok(BTreeMap::new()),
+            }
+        );
+    }
+
+    /// Pins: a refused exclusions thread answers its job as lost, and the next job starts it.
+    #[test]
+    fn a_refused_exclusion_job_is_answered_as_lost() {
+        let (db, _) = library(&["Oval"]);
+        let posted = Posted::default();
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let reply = || {
+            let log = Rc::clone(&log);
+            Reply::expect_with(posted.poster(), move |answer| {
+                log.borrow_mut().push(landed(false, answer));
+            })
+        };
+        let next = || {
+            posted.wait_for(1);
+            assert_eq!(posted.land(), 1);
+            log.borrow_mut().pop().expect("an answer").listed
+        };
+        let worker = ExclusionWorker::new(Weak::default(), db);
+
+        let fault = refuse_next_thread("rough-exclusions");
+        worker.submit_with(reply(), Job::Read);
+        assert!(fault.reached());
+        assert_eq!(
+            next(),
+            Err("The excluded designs could not be read: the worker thread could not be \
+                 created (refused by the UI harness)."
+                .to_owned())
+        );
+        worker.submit_with(reply(), Job::Read);
+        assert_eq!(next(), Ok(BTreeMap::new()));
     }
 
     #[test]
     fn jobs_are_answered_in_the_order_they_were_asked_for() {
         let (db, ids) = library(&["Oval", "Round"]);
-        let (answers_tx, answers_rx) = mpsc::channel::<Answer>();
-        let jobs = spawn_queue(Arc::clone(&db), move |answer| {
-            let _ = answers_tx.send(answer);
-        })
-        .expect("the thread starts");
+        let posted = Posted::default();
+        let sizes = Rc::new(RefCell::new(Vec::new()));
+        let worker = ExclusionWorker::new(Weak::default(), db);
         // Exclude, read, restore, read: a read never overtakes the write before it.
-        jobs.send(write(&[ids[0]], true, one(ids[0], true)))
-            .expect("sent");
-        jobs.send(Job::Read).expect("sent");
-        jobs.send(write(&[ids[0]], false, one(ids[0], false)))
-            .expect("sent");
-        jobs.send(Job::Read).expect("sent");
-        let listed = |answer: Answer| answer.listed.expect("readable").len();
-        let sizes: Vec<usize> = (0..4)
-            .map(|_| listed(answers_rx.recv_timeout(WAIT).expect("an answer")))
-            .collect();
-        assert_eq!(sizes, vec![1, 1, 0, 0]);
-        // Dropping the sender ends the thread: the answer channel closes with it.
-        drop(jobs);
-        assert!(answers_rx.recv_timeout(WAIT).is_err());
-    }
-
-    #[test]
-    fn a_job_that_cannot_be_queued_is_reported() {
-        let (jobs, inbox) = mpsc::channel::<Job>();
-        drop(inbox);
-        let worker = ExclusionWorker {
-            jobs: Some(jobs),
-            pending_writes: Cell::new(0),
-        };
-        assert!(!worker.submit(Job::Read));
-        assert!(!worker.submit(write(&[1], true, Change::All)));
-        assert!(
-            !worker.writes_pending(),
-            "a write that was not queued is not awaited"
-        );
-        let without_thread = ExclusionWorker {
-            jobs: None,
-            pending_writes: Cell::new(0),
-        };
-        assert!(!without_thread.submit(Job::Read));
+        for job in [
+            write(&[ids[0]], true, one(ids[0], true)),
+            Job::Read,
+            write(&[ids[0]], false, one(ids[0], false)),
+            Job::Read,
+        ] {
+            let sizes = Rc::clone(&sizes);
+            let reply = Reply::expect_with(posted.poster(), move |answer| {
+                let listed = landed(false, answer).listed.expect("readable");
+                sizes.borrow_mut().push(listed.len());
+            });
+            worker.submit_with(reply, job);
+        }
+        posted.wait_for(4);
+        assert_eq!(posted.land(), 4);
+        assert_eq!(*sizes.borrow(), [1, 1, 0, 0]);
     }
 
     #[test]
     fn a_write_is_pending_until_its_answer_arrives() {
-        let (jobs, _inbox) = mpsc::channel::<Job>();
-        let worker = ExclusionWorker {
-            jobs: Some(jobs),
-            pending_writes: Cell::new(0),
-        };
-        assert!(worker.submit(Job::Read));
+        let (db, ids) = library(&["Oval"]);
+        let posted = Posted::default();
+        let reply = || Reply::expect_with(posted.poster(), |_| {});
+        let worker = ExclusionWorker::new(Weak::default(), db);
+        worker.submit_with(reply(), Job::Read);
         assert!(!worker.writes_pending(), "a read is not a write");
-        assert!(worker.submit(write(&[1], true, Change::All)));
+        worker.submit_with(reply(), write(&[ids[0]], true, one(ids[0], true)));
         assert!(worker.writes_pending());
+        posted.wait_for(2);
+        assert_eq!(posted.land(), 2);
         worker.write_answered();
         assert!(!worker.writes_pending());
         worker.write_answered();

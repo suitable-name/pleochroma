@@ -3,7 +3,7 @@
 //! Off by default and off means identical: with [`OpticsTables::Off`] no table is built and every
 //! site runs the closed form it always ran, bit for bit. The switch is a per-material setting,
 //! [`crate::optics::raytracer::transport::PreparedMaterial::with_optics_tables`], plus a process
-//! default, [`set_default_optics_tables`], that [`PreparedMaterial::new`] reads when it builds a
+//! default, [`set_default_optics_tables`], that [`PreparedMaterial::try_new`] reads when it builds a
 //! material.
 //!
 //! Two tables exist (see their modules for the error bounds):
@@ -19,7 +19,7 @@
 //! The GPU twin is `renderer/shaders/transport_physics/optics_tables.wgsl`; [`pack_gpu_words`]
 //! writes the buffer it reads (binding [`OPTICS_TABLES_BINDING`]).
 //!
-//! [`PreparedMaterial::new`]: crate::optics::raytracer::transport::PreparedMaterial::new
+//! [`PreparedMaterial::try_new`]: crate::optics::raytracer::transport::PreparedMaterial::try_new
 
 mod exp;
 mod fresnel;
@@ -31,7 +31,7 @@ mod tests;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::optics::materials::GemMaterial;
+use crate::{cast::f32_to_usize, optics::materials::GemMaterial};
 
 pub use exp::{EXP_CELLS, EXP_TABLE_MIN_ARG, EXP_VALUES, ExpTable};
 pub use fresnel::{
@@ -58,9 +58,9 @@ pub enum OpticsTables {
     On,
 }
 
-/// The process default [`PreparedMaterial::new`] reads; `false` is [`OpticsTables::Off`].
+/// The process default [`PreparedMaterial::try_new`] reads; `false` is [`OpticsTables::Off`].
 ///
-/// [`PreparedMaterial::new`]: crate::optics::raytracer::transport::PreparedMaterial::new
+/// [`PreparedMaterial::try_new`]: crate::optics::raytracer::transport::PreparedMaterial::try_new
 static DEFAULT_ON: AtomicBool = AtomicBool::new(false);
 
 /// Sets the process default of the optics lookup tables.
@@ -88,13 +88,9 @@ pub fn default_optics_tables() -> OpticsTables {
 ///
 /// `pos` is a finite, non-negative table position; the clamp makes the last node (`pos == cells`)
 /// land in the last cell with a remainder of one.
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "pos is finite and non-negative, so the truncation is the floor"
-)]
 fn split_cell(pos: f32, cells: usize) -> (usize, f32) {
-    let cell = (pos as usize).min(cells - 1);
+    // `pos` is finite and non-negative, so the truncation is the floor.
+    let cell = f32_to_usize(pos).min(cells - 1);
     (cell, pos - cell as f32)
 }
 
@@ -174,7 +170,10 @@ impl OpticsTableSet {
 }
 
 /// The reflection amplitudes `(r_s, r_p)` of an interface: from `tables` where one serves it,
-/// else the closed form the tracer always used (bit for bit).
+/// else the closed form [`closed_form_reflection`].
+///
+/// With `tables == None` the result is the closed form's, bit for bit
+/// (`with_the_tables_off_every_helper_is_bit_identical_to_the_closed_forms`).
 #[must_use]
 pub fn reflection_amplitudes(
     tables: Option<&OpticsTableSet>,
@@ -189,8 +188,11 @@ pub fn reflection_amplitudes(
     closed_form_reflection(n1, n2, cos_i, cos_t)
 }
 
-/// All four amplitudes of an interface: from `tables` where one serves it, else the closed forms
-/// the tracer always used (bit for bit).
+/// All four amplitudes of an interface: from `tables` where one serves it, else
+/// [`FresnelAmplitudes::closed_form`].
+///
+/// With `tables == None` the result is the closed form's, bit for bit
+/// (`with_the_tables_off_every_helper_is_bit_identical_to_the_closed_forms`).
 #[must_use]
 pub fn fresnel_amplitudes(
     tables: Option<&OpticsTableSet>,
@@ -204,8 +206,12 @@ pub fn fresnel_amplitudes(
         .unwrap_or_else(|| FresnelAmplitudes::closed_form(n1, n2, cos_i, cos_t))
 }
 
-/// The Beer-Lambert factors `exp(args)`: from the exponential table where every lane is in its
-/// range, else the polynomial [`crate::simd::exp_f32x8`] the tracer always used (bit for bit).
+/// The Beer-Lambert factors `exp(args)`: with `tables`, from the exponential table (`exp_array`);
+/// without, the polynomial [`crate::simd::exp_f32x8`].
+///
+/// `exp_array` sends the whole array to the polynomial when any lane is outside the table range.
+/// With `tables == None` the result is the polynomial's, bit for bit
+/// (`with_the_tables_off_the_exponential_is_the_polynomial_bit_for_bit`).
 #[must_use]
 pub fn beer_lambert_factors(tables: Option<&OpticsTableSet>, args: [f32; 8]) -> [f32; 8] {
     tables.map_or_else(

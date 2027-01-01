@@ -6,10 +6,13 @@
 //! a second solve.
 
 use super::{
-    concave_checks::{FlatStone, check_concave_tools, check_concave_tools_with_flat},
+    concave_checks::{
+        CheckEnd, FlatStone, check_concave_tools, check_concave_tools_with_flat,
+        warnings_or_incomplete,
+    },
     warning::ManufacturabilityWarning,
 };
-use crate::design::Design;
+use crate::design::{AlignedMasts, Design};
 use glam::DVec3;
 use pleochroma::geometry::{
     cuts::normals_coincide,
@@ -50,49 +53,84 @@ const NARROW_FACET_WIDTH_FACTOR: f64 = 0.5;
 /// [`DEFAULT_MIN_FACET_AREA_FRACTION_OF_W2`] for the reasoned default.
 ///
 /// Checks 3/4/5 always run (they need no mast at all). Checks 1/2 run only when
-/// `solved` actually closes into a real solid ([`SolidStatus::Closed`]) -- an
-/// unbounded or degenerate arrangement has no well-defined facet set to check.
+/// `solved` actually closes into a real solid ([`SolidStatus::Closed`]). An
+/// incomplete result, unbounded geometry or a degenerate arrangement has no well-defined
+/// facet set to check. When reconstruction cannot finish, the geometry checks report
+/// [`ManufacturabilityWarning::GeometryIncomplete`].
 ///
-/// # Panics
-///
-/// Same alignment contract as [`Design::planes_from_solved`]: `solved` must have
-/// one entry per tier `design` currently has, in the same order.
+/// A `solved` that does not have one entry per tier `design` currently has (in the same
+/// order) gives only the checks that need no mast: no geometry is read from it.
 #[must_use]
 pub fn check_manufacturability(
     design: &Design,
     solved: &[SolvedTier],
     min_facet_area_fraction_of_w2: f64,
 ) -> Vec<ManufacturabilityWarning> {
-    let planes = design.planes_from_solved(solved);
+    // A check that nothing stops always has an answer.
+    check_until(design, solved, min_facet_area_fraction_of_w2, &|| false).unwrap_or_default()
+}
+
+/// The body of [`check_manufacturability`]: `stopped` is asked before the flat checks and
+/// before each solid of the concave check. `None` when it said yes.
+pub(super) fn check_until(
+    design: &Design,
+    solved: &[SolvedTier],
+    min_facet_area_fraction_of_w2: f64,
+    stopped: &dyn Fn() -> bool,
+) -> Option<Vec<ManufacturabilityWarning>> {
+    if stopped() {
+        return None;
+    }
+    let Some(masts) = AlignedMasts::new(design, solved) else {
+        return Some(check_manufacturability_flat_with_geometry(
+            design,
+            solved,
+            None,
+            None,
+            min_facet_area_fraction_of_w2,
+        ));
+    };
+    // One schedule gives the planes and the facet boundaries the flat checks read.
+    let schedule = design.geometry_schedule_from_solved(masts.as_slice());
+    let planes = design.planes_from_schedule(&schedule);
     // One arrangement walk gives the mesh, the metrics and the vertices: the flat checks read
     // the first two, and the concave check the flat stone as it is.
     let flat = FlatStone::of(&planes);
-    let mut warnings = {
-        let mesh = match &flat.status {
-            SolidStatus::Closed(mesh) => Some(mesh),
-            _ => None,
-        };
-        let metrics = mesh.and_then(|_| flat.measured.as_ref().map(|(metrics, _)| metrics));
-        check_manufacturability_flat_with_geometry(
+    let (mesh, metrics) = match &flat.status {
+        SolidStatus::Closed(mesh) => (
+            Some(mesh),
+            flat.measured.as_ref().map(|(metrics, _)| metrics),
+        ),
+        SolidStatus::Incomplete { .. }
+        | SolidStatus::Unbounded { .. }
+        | SolidStatus::Degenerate { .. } => (None, None),
+    };
+    let mut warnings = flat_checks(
+        design,
+        mesh.map(|mesh| (mesh, &schedule)),
+        metrics,
+        min_facet_area_fraction_of_w2,
+    );
+    let concave = match &flat.status {
+        SolidStatus::Incomplete { reason } => Err(CheckEnd::Incomplete(*reason)),
+        _ => check_concave_tools_with_flat(
             design,
             solved,
-            mesh,
-            metrics,
             min_facet_area_fraction_of_w2,
-        )
+            Some(flat),
+            stopped,
+        ),
     };
-    warnings.extend(check_concave_tools_with_flat(
-        design,
-        solved,
-        min_facet_area_fraction_of_w2,
-        Some(flat),
-    ));
-    warnings
+    if matches!(concave, Err(CheckEnd::Stopped)) {
+        return None;
+    }
+    warnings.extend(warnings_or_incomplete(concave));
+    Some(warnings)
 }
 
 /// [`check_manufacturability`] for a caller that already built the geometry of `solved`.
 ///
-/// `mesh` is `Some` exactly when `build_solid_mesh(&design.planes_from_solved(solved))`
+/// `mesh` is `Some` exactly when `build_solid_mesh(&design.planes_from_aligned(masts))`
 /// is [`SolidStatus::Closed`], and `metrics` is `measure_solid` of those same planes (only
 /// read when `mesh` is `Some`).
 ///
@@ -101,9 +139,7 @@ pub fn check_manufacturability(
 /// concave-tool warnings uses [`check_manufacturability_flat_with_geometry`], which leaves the
 /// costliest check out.
 ///
-/// # Panics
-///
-/// Same alignment contract as [`check_manufacturability`].
+/// A mast list of the wrong length gives the warnings as for [`check_manufacturability`].
 #[must_use]
 pub fn check_manufacturability_with_geometry(
     design: &Design,
@@ -134,9 +170,8 @@ pub fn check_manufacturability_with_geometry(
 /// that never reads its warnings (the optimizer judges candidates by the flat checks) should
 /// not pay for per candidate.
 ///
-/// # Panics
-///
-/// Same alignment contract as [`check_manufacturability`].
+/// A mast list of the wrong length gives only the checks that need no mast (the geometry
+/// checks, 1 and 2, are left out).
 #[must_use]
 pub fn check_manufacturability_flat_with_geometry(
     design: &Design,
@@ -145,20 +180,64 @@ pub fn check_manufacturability_flat_with_geometry(
     metrics: Option<&SolidMetrics>,
     min_facet_area_fraction_of_w2: f64,
 ) -> Vec<ManufacturabilityWarning> {
+    let schedule = match (mesh, AlignedMasts::new(design, solved)) {
+        (Some(_), Some(masts)) => Some(design.geometry_schedule_from_solved(masts.as_slice())),
+        _ => None,
+    };
+    flat_checks(
+        design,
+        mesh.zip(schedule.as_ref()),
+        metrics,
+        min_facet_area_fraction_of_w2,
+    )
+}
+
+/// [`check_manufacturability_flat_with_geometry`] for a caller that already holds the geometry
+/// schedule of `solved` (the gate that certified the candidate built it for its planes), so the
+/// checks build none.
+///
+/// `schedule` must be this design's own geometry schedule of `solved`
+/// ([`Design::geometry_schedule_from_solved`]). The warnings are the same as
+/// [`check_manufacturability_flat_with_geometry`]'s; as there, a mast list of the wrong length
+/// gives only the checks that need no mast.
+#[must_use]
+pub fn check_manufacturability_flat_with_schedule(
+    design: &Design,
+    solved: &[SolvedTier],
+    schedule: &pleochroma_formats::asc::AscSchedule,
+    mesh: Option<&SolidMesh>,
+    metrics: Option<&SolidMetrics>,
+    min_facet_area_fraction_of_w2: f64,
+) -> Vec<ManufacturabilityWarning> {
+    let geometry = match mesh {
+        Some(mesh) if AlignedMasts::new(design, solved).is_some() => Some((mesh, schedule)),
+        _ => None,
+    };
+    flat_checks(design, geometry, metrics, min_facet_area_fraction_of_w2)
+}
+
+/// Checks 1 to 5. `geometry` is the closed mesh with the geometry schedule of the same design
+/// and masts, when both are known (a caller that holds the schedule passes it on and no second
+/// one is built).
+fn flat_checks(
+    design: &Design,
+    geometry: Option<(&SolidMesh, &pleochroma_formats::asc::AscSchedule)>,
+    metrics: Option<&SolidMetrics>,
+    min_facet_area_fraction_of_w2: f64,
+) -> Vec<ManufacturabilityWarning> {
     let mut warnings = super::authored_checks::check_gear_quantization(design);
     warnings.extend(super::authored_checks::check_cut_order(design));
     warnings.extend(super::authored_checks::check_meet_name_asc_safety(design));
 
-    if let Some(mesh) = mesh {
-        let schedule = design.to_asc_schedule_from_solved(solved);
-        let boundaries = facet_plane_boundaries(&schedule);
-        let preform_len = design.preform.planes().len();
+    if let Some((mesh, schedule)) = geometry {
+        let boundaries = facet_plane_boundaries(design, schedule);
+        let preform_len = design.preform.plane_count();
         let ring_by_index: BTreeMap<usize, &Vec<glam::DVec3>> =
             mesh.rings.iter().map(|(i, ring)| (*i, ring)).collect();
 
         warnings.extend(check_vanishing_facets(
             design,
-            solved,
+            schedule,
             preform_len,
             &boundaries,
             &ring_by_index,
@@ -190,20 +269,19 @@ pub fn check_manufacturability_flat_with_geometry(
 /// The count comes from the production plane builder rather than a re-derivation, because
 /// it deduplicates near-identical planes: a tier does not always contribute
 /// `indices.len().max(1)` planes. Dedup only drops an element based on earlier ones, so one
-/// pass over the schedule gives every prefix count
-/// ([`StandardGemCuts::asc_tier_plane_boundaries`], which shares the dedup rule). The pass
-/// uses the schedule's own gear reference angle, as the production plane builder does.
+/// pass over the schedule gives every prefix count. The pass is the production dedup: the
+/// schedule's own gear index offset and the planes as drawn, cheater turns of `design`
+/// included (`Design::turned_tier_plane_boundaries`), so two planes that coincide only once
+/// turned count once.
 ///
 /// `pub`, not re-exported crate-wide, since this `mesh_checks` module is itself private:
 /// [`crate::design::Design::tier_for_plane_index`] reaches it through the `pub(crate)`
 /// re-export in this module's parent.
-///
-/// [`StandardGemCuts::asc_tier_plane_boundaries`]: pleochroma::geometry::cuts::StandardGemCuts::asc_tier_plane_boundaries
-pub fn facet_plane_boundaries(schedule: &pleochroma_formats::asc::AscSchedule) -> Vec<usize> {
-    pleochroma::geometry::cuts::StandardGemCuts::asc_tier_plane_boundaries(
-        schedule,
-        schedule.gear_reference_angle,
-    )
+pub fn facet_plane_boundaries(
+    design: &Design,
+    schedule: &pleochroma_formats::asc::AscSchedule,
+) -> Vec<usize> {
+    design.turned_tier_plane_boundaries(schedule)
 }
 
 /// How close two plane offsets must be, as a fraction of the largest offset, for the mesh
@@ -257,19 +335,20 @@ fn shares_a_ring_with_a_coincident_plane(
 /// the exact index value is not necessarily reliable in that rare case.
 fn check_vanishing_facets(
     design: &Design,
-    solved: &[SolvedTier],
+    schedule: &pleochroma_formats::asc::AscSchedule,
     preform_len: usize,
     boundaries: &[usize],
     ring_by_index: &BTreeMap<usize, &Vec<glam::DVec3>>,
 ) -> Vec<ManufacturabilityWarning> {
     let mut warnings = Vec::new();
     // The combined plane list is only needed to look for a coincident plane, so it is built
-    // when a plane without a ring first turns up.
+    // when a plane without a ring first turns up, from the schedule the caller already holds
+    // (Not from a second schedule of the same design.)
     let planes = std::cell::OnceCell::new();
     let reaches_surface = |index: usize| {
         ring_by_index.contains_key(&index)
             || shares_a_ring_with_a_coincident_plane(
-                planes.get_or_init(|| design.planes_from_solved(solved)),
+                planes.get_or_init(|| design.planes_from_schedule(schedule)),
                 index,
                 ring_by_index,
             )
@@ -432,6 +511,30 @@ mod tests {
             DVec3::new(along, 0.0, across),
             DVec3::new(0.0, 0.0, across),
         ]
+    }
+
+    /// A mast list one short of the tiers reads no geometry: the checks that need no mast still
+    /// answer, and nothing panics.
+    #[test]
+    fn a_short_mast_list_gives_only_the_checks_that_need_no_mast() {
+        use crate::design::ScheduleMeta;
+        let design = Design::new(
+            PreformSpec::block(2.0, 1.0, 2.0),
+            ScheduleMeta::standard_round_brilliant(),
+            ConstraintTier::standard_round_brilliant(),
+        );
+        let solved = design.solve().expect("the round brilliant solves");
+        let short = &solved[..solved.len() - 1];
+        let authored_only = check_manufacturability_flat_with_geometry(
+            &design,
+            short,
+            None,
+            None,
+            DEFAULT_MIN_FACET_AREA_FRACTION_OF_W2,
+        );
+        let warnings =
+            check_manufacturability(&design, short, DEFAULT_MIN_FACET_AREA_FRACTION_OF_W2);
+        assert_eq!(warnings, authored_only);
     }
 
     #[test]

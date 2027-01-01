@@ -1,4 +1,4 @@
-//! The move library (blueprint 3.1 and 3.5): twelve families of pure, deterministic generators.
+//! The move library: twelve families of pure, deterministic generators.
 //!
 //! A [`Move`] says whether it applies to a base design ([`Move::applies`], cheap, reads only the
 //! [`BaseAnalysis`]) and emits its candidate designs in a fixed order ([`Move::seeds`]). Each seed
@@ -91,7 +91,7 @@ pub struct Seed {
     /// meet partners, as positions in `design`.
     pub refine_tiers: BTreeSet<usize>,
     /// The pinned tiers (positions in `design`) the builder turned into picked meets with zero
-    /// geometric change (H2).
+    /// geometric change.
     pub adopts: Vec<usize>,
 }
 
@@ -114,7 +114,7 @@ impl Seed {
     }
 }
 
-/// Why a builder could not make a seed. The editor crate turns it into the blueprint's sentences.
+/// Why a builder could not make a seed. The editor crate turns it into sentences.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BuildRefusal {
     /// The gate refused the design the builder made; the failure says which step and which tiers.
@@ -139,7 +139,7 @@ impl From<GateFailure> for BuildRefusal {
     }
 }
 
-/// A family of structural moves (blueprint 3.1).
+/// A family of structural moves.
 pub trait Move: Sync {
     /// The family this move belongs to.
     fn family(&self) -> MoveFamily;
@@ -156,7 +156,7 @@ pub trait Move: Sync {
     fn seeds(&self, base: &BaseAnalysis, limits: &SeedLimits) -> Vec<Seed>;
 }
 
-/// The one extension point (blueprint 7.7): a source of seeds besides the built-in moves.
+/// The one extension point: a source of seeds besides the built-in moves.
 ///
 /// Seeds from a proposer go through the same gate, scoring, guards and selection as built-in seeds,
 /// so nothing it proposes can skip a check. It has no UI, no setting and no site text.

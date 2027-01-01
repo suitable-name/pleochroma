@@ -21,16 +21,20 @@ use std::{
     sync::{
         Arc,
         atomic::Ordering,
-        mpsc::{Receiver, RecvTimeoutError, Sender},
+        mpsc::{Receiver, RecvTimeoutError},
     },
-    thread,
     time::{Duration, Instant},
 };
 
 use glam::Vec3;
 
-use super::{StreamItem, StreamOutcome, StreamShared};
-use crate::renderer::gpu_backend::turnstile::CHUNKS_PER_TURN;
+use super::{
+    Admitted, Completion, OutcomeSender, ReservedOutcome, StreamItem, StreamOutcome, StreamShared,
+    outcomes::Delivery, reservations::Reservation,
+};
+use crate::{
+    optics::raytracer::FrameSolveReport, renderer::gpu_backend::turnstile::CHUNKS_PER_TURN,
+};
 
 /// How long the feeder waits for the next picture while chunks are queued before it reads one
 /// back: short, so the GPU keeps its queue and the results still come out when input is slow.
@@ -39,8 +43,6 @@ const BUSY_POLL: Duration = Duration::from_millis(2);
 const IDLE_POLL: Duration = Duration::from_millis(50);
 /// How often the feeder logs its counters.
 const LOG_EVERY: Duration = Duration::from_secs(5);
-/// How long a dying feeder waits for a submitter that is between counting and sending.
-const SWEEP_PATIENCE: Duration = Duration::from_secs(2);
 
 /// The per-slot sizes `(pixels, tuples)` a picture needs the ring to hold.
 pub(super) type RingNeed = (usize, usize);
@@ -79,16 +81,20 @@ pub(super) trait Stepper {
 
     /// The ring depth R.
     fn ring(&self) -> usize;
+    /// Checks the picture against the current device before reserving scratch.
+    fn admit(&mut self, item: &StreamItem) -> Result<(), Fault>;
     /// A zeroed scratch sum of `len` pixels.
-    fn scratch(&self, len: usize) -> Vec<Vec3>;
-    /// Takes back a scratch sum that is not handed to the caller.
-    fn recycle(&self, buffer: Vec<Vec3>);
+    fn scratch(&self, len: usize) -> Result<Vec<Vec3>, Fault>;
     /// Takes the renderer turn unless it is held.
     fn acquire(&mut self) -> Result<(), Fault>;
     /// Gives the renderer turn up (nothing may be queued).
     fn release(&mut self);
     /// Whether another request waits for the renderer.
     fn yield_wanted(&self) -> bool;
+    fn configuration_changed(&self) -> bool {
+        false
+    }
+    fn end_picture(&mut self) {}
     /// What the ring must grow to for a picture of `pixels` at `spp`, `None` when it holds it.
     fn ring_check(&mut self, pixels: usize, spp: u32) -> Result<Option<RingNeed>, Fault>;
     /// Grows every ring slot to `need`; nothing is queued.
@@ -107,13 +113,14 @@ pub(super) trait Stepper {
         cursor: &mut Self::Cursor,
         global_chunk: usize,
     ) -> Result<(Self::Chunk, bool), Fault>;
-    /// Reads `chunk` back, adding it into `accum` when that is `Some` (`None` waits and drops it).
+    /// Reads `chunk` back, adding it into `accum` when that is `Some` (`None` waits and drops
+    /// it). Returns what the chunk lost to crystal boundary solves.
     fn drain(
         &mut self,
         chunk: &Self::Chunk,
         spp: u32,
         accum: Option<&mut [Vec3]>,
-    ) -> Result<(), Fault>;
+    ) -> Result<FrameSolveReport, Fault>;
 }
 
 /// What a picture's chunk loop ended with.
@@ -139,7 +146,11 @@ enum Verdict {
 struct Slot {
     id: u64,
     accum: Vec<Vec3>,
+    /// What the chunks summed into `accum` lost.
+    lost: FrameSolveReport,
+    zero_pixels: Option<usize>,
     verdict: Option<Verdict>,
+    reservation: Reservation,
 }
 
 /// One chunk queued but not yet read back.
@@ -162,8 +173,8 @@ fn is_cancelled(item: &StreamItem) -> bool {
 
 /// The state of one feeder thread.
 pub(super) struct Feeder<S: Stepper> {
-    rx: Receiver<StreamItem>,
-    tx: Sender<StreamOutcome>,
+    rx: Receiver<Admitted>,
+    tx: OutcomeSender,
     shared: Arc<StreamShared>,
     open: VecDeque<Slot>,
     /// Sequence number of `open`'s front.
@@ -172,12 +183,13 @@ pub(super) struct Feeder<S: Stepper> {
     global_chunk: usize,
     chunks_this_turn: usize,
     last_log: Instant,
+    delivery_failed: bool,
 }
 
 impl<S: Stepper> Feeder<S> {
     pub(super) fn new(
-        rx: Receiver<StreamItem>,
-        tx: Sender<StreamOutcome>,
+        rx: Receiver<Admitted>,
+        tx: OutcomeSender,
         shared: Arc<StreamShared>,
     ) -> Self {
         Self {
@@ -190,6 +202,7 @@ impl<S: Stepper> Feeder<S> {
             global_chunk: 0,
             chunks_this_turn: 0,
             last_log: Instant::now(),
+            delivery_failed: false,
         }
     }
 
@@ -198,18 +211,18 @@ impl<S: Stepper> Feeder<S> {
     /// `hint` sizes the ring before the first picture.
     pub(super) fn run(&mut self, step: &mut S, hint: Option<(u32, u32, u32)>) -> Option<String> {
         if let Err(fault) = Self::start(step, hint)
-            && let Some(why) = self.absorb(step, fault)
+            && let Some(why) = self.absorb(fault)
         {
             return Some(why);
         }
         loop {
             let result = match self.next_item(step) {
-                Ok(Some(item)) => self.handle_item(step, &item),
+                Ok(Some(item)) => self.handle_item(step, item),
                 Ok(None) => return None,
                 Err(fault) => Err(fault),
             };
             if let Err(fault) = result
-                && let Some(why) = self.absorb(step, fault)
+                && let Some(why) = self.absorb(fault)
             {
                 return Some(why);
             }
@@ -218,106 +231,153 @@ impl<S: Stepper> Feeder<S> {
 
     /// Ends the stream: reads back what is queued (unless the device is lost), reports every
     /// open picture, and turns away everything still in the input queue.
-    pub(super) fn finish(&mut self, step: &mut S, mut lost: Option<String>) {
-        if lost.is_none()
-            && let Err(fault) = self.drain_all(step)
-        {
-            lost = self.absorb(step, fault);
+    pub(super) fn finish(&mut self, step: &mut S, mut lost: Option<String>) -> Option<String> {
+        self.shared.budget.close(false);
+        let mut panicked = None;
+        if lost.is_none() {
+            match catch_unwind(AssertUnwindSafe(|| self.drain_all(step))) {
+                Ok(Ok(())) => {}
+                Ok(Err(fault)) => lost = self.absorb(fault),
+                Err(payload) => {
+                    let message = panic_message(payload.as_ref());
+                    tracing::error!("the GPU stream feeder panicked while draining: {message}");
+                    lost = Some(message.clone());
+                    panicked = Some(message);
+                }
+            }
         }
         if lost.is_some() {
-            self.fail_open(step, Verdict::Lost);
+            self.fail_open(Verdict::Lost);
         }
-        self.flush(step);
         step.release();
-        self.shared.dead.store(true, Ordering::SeqCst);
-        sweep_queue(&self.rx, &self.tx, &self.shared, lost.is_some());
+        self.flush();
+        let tx = (!self.delivery_failed).then_some(&self.tx);
+        sweep_queue(&self.rx, tx, &self.shared, lost.is_some());
+        panicked
     }
 
     /// Takes the turn once and sizes the ring from the hint.
     fn start(step: &mut S, hint: Option<(u32, u32, u32)>) -> Result<(), Fault> {
         step.acquire()?;
-        let sized = match hint {
-            Some((width, height, spp)) => {
-                let pixels = width as usize * height as usize;
-                match step.ring_check(pixels, spp) {
-                    Ok(Some(need)) => step.grow_ring(need),
-                    Ok(None) => Ok(()),
-                    Err(fault) => Err(fault),
-                }
+        let sized = if let Some((width, height, spp)) = hint
+            && let Ok(layout) = crate::renderer::scene_admission::FrameLayout::new(width, height)
+            && crate::renderer::gpu::frame::check_sample_count(spp).is_ok()
+        {
+            match step.ring_check(layout.pixels(), spp) {
+                Ok(Some(need)) => step.grow_ring(need),
+                Ok(None) => Ok(()),
+                Err(fault) => Err(fault),
             }
-            None => Ok(()),
+        } else {
+            Ok(())
         };
         step.release();
         sized
     }
 
     /// The next picture to work on, or `None` when the stream is closed.
-    ///
-    /// While chunks are queued it polls briefly, then reads the oldest back; with nothing queued it
-    /// gives the renderer turn up and sleeps until a picture arrives.
-    fn next_item(&mut self, step: &mut S) -> Result<Option<StreamItem>, Fault> {
+    fn next_item(&mut self, step: &mut S) -> Result<Option<Admitted>, Fault> {
         loop {
             self.log_if_due(step.ring());
-            let shutdown = self.shared.shutdown.load(Ordering::SeqCst);
+            if self.shared.budget.is_shutdown() {
+                return Ok(None);
+            }
+            if self.turn_expired(step) || self.sink_output_ready() || step.configuration_changed() {
+                self.yield_turn(step)?;
+                continue;
+            }
             if self.pending.is_empty() {
-                self.flush(step);
+                self.flush();
                 step.release();
                 self.chunks_this_turn = 0;
-                let started = Instant::now();
-                let received = self.rx.recv_timeout(IDLE_POLL);
+            }
+            let started = Instant::now();
+            let timeout = if self.pending.is_empty() {
+                IDLE_POLL
+            } else {
+                BUSY_POLL
+            };
+            let received = self.rx.recv_timeout(timeout);
+            if self.pending.is_empty() {
                 let waited = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
                 self.shared.wait_ns.fetch_add(waited, Ordering::Relaxed);
-                match received {
-                    Ok(item) => return Ok(Some(self.took(item))),
-                    Err(RecvTimeoutError::Timeout) if !shutdown => {}
-                    Err(_) => return Ok(None),
+            }
+            match received {
+                Ok(item) => {
+                    self.shared.taken.fetch_add(1, Ordering::Relaxed);
+                    return Ok(Some(item));
                 }
-            } else {
-                match self.rx.recv_timeout(BUSY_POLL) {
-                    Ok(item) => return Ok(Some(self.took(item))),
-                    Err(RecvTimeoutError::Timeout) if !shutdown => {
-                        if step.yield_wanted() {
-                            self.drain_all(step)?;
-                        } else {
-                            self.drain_oldest(step)?;
-                        }
-                    }
-                    Err(_) => return Ok(None),
-                }
+                Err(RecvTimeoutError::Disconnected) => return Ok(None),
+                Err(RecvTimeoutError::Timeout) if step.yield_wanted() => self.yield_turn(step)?,
+                Err(RecvTimeoutError::Timeout) => self.drain_oldest(step)?,
             }
         }
     }
 
-    /// Counts `item` as taken out of the input queue.
-    fn took(&self, item: StreamItem) -> StreamItem {
-        self.shared.taken.fetch_add(1, Ordering::SeqCst);
-        item
+    fn turn_expired(&mut self, step: &S) -> bool {
+        if self.chunks_this_turn < CHUNKS_PER_TURN {
+            return false;
+        }
+        if step.yield_wanted() {
+            return true;
+        }
+        // Retain full overlap with no competitor, and probe again within one budget.
+        self.chunks_this_turn = 0;
+        false
     }
 
-    /// Cancels `item` when the stream is shutting down, traces it otherwise.
-    fn handle_item(&mut self, step: &mut S, item: &StreamItem) -> Result<(), Fault> {
-        if self.shared.shutdown.load(Ordering::SeqCst) {
-            let seq = self.open_slot(item.id);
-            self.finish_item(step, seq, Verdict::Cancelled);
-            return Ok(());
-        }
-        self.process(step, item)
+    fn yield_turn(&mut self, step: &mut S) -> Result<(), Fault> {
+        self.drain_all(step)?;
+        step.release();
+        self.chunks_this_turn = 0;
+        self.flush();
+        Ok(())
     }
 
-    /// Traces one picture: cancel check, ring barrier, then its chunks.
-    fn process(&mut self, step: &mut S, item: &StreamItem) -> Result<(), Fault> {
-        let seq = self.open_slot(item.id);
-        if is_cancelled(item) {
-            self.finish_item(step, seq, Verdict::Cancelled);
+    fn sink_output_ready(&self) -> bool {
+        self.tx.is_sink() && self.front_ready()
+    }
+
+    /// Records a slot before any renderer call so its credit and ordered report survive failure.
+    fn handle_item(&mut self, step: &mut S, admitted: Admitted) -> Result<(), Fault> {
+        let Admitted { item, reservation } = admitted;
+        let seq = self.open_slot(item.id, reservation);
+        if self.shared.budget.is_shutdown() || is_cancelled(&item) {
+            self.finish_item(seq, Verdict::Cancelled);
             return Ok(());
         }
+        let result = self.process(step, &item, seq);
+        step.end_picture();
+        match result {
+            Err(Fault::Picture(reason)) => {
+                self.finish_item(seq, Verdict::Declined(reason));
+                Ok(())
+            }
+            result => result,
+        }
+    }
+
+    fn process(&mut self, step: &mut S, item: &StreamItem, seq: u64) -> Result<(), Fault> {
+        crate::renderer::gpu_backend::admission::check_sample_range(
+            item.first_sample,
+            item.samples,
+        )
+        .map_err(|error| Fault::Picture(error.message()))?;
+        crate::renderer::gpu::frame::check_sample_count(item.samples)
+            .map_err(|error| Fault::Picture(crate::renderer::gpu::frame::error_reason(&error)))?;
         let pixels = item.picture.num_pixels();
-        self.fill_slot(seq, step.scratch(pixels));
         if pixels == 0 || item.samples == 0 {
-            self.finish_item(step, seq, Verdict::Done);
+            if let Some(slot) = self.slot_mut(seq) {
+                slot.zero_pixels = Some(pixels);
+            }
+            self.finish_item(seq, Verdict::Done);
             return Ok(());
         }
         step.acquire()?;
+        step.admit(item)?;
+        if let Some(slot) = self.slot_mut(seq) {
+            slot.accum = step.scratch(pixels)?;
+        }
         self.ring_barrier(step, pixels, item.samples)?;
         self.dispatch_item(step, item, seq)
     }
@@ -342,23 +402,15 @@ impl<S: Stepper> Feeder<S> {
             let ran = step.with_bound(item, |me, bound| {
                 self.run_chunks(me, bound, item, seq, &mut cursor)
             });
-            let flow = match ran {
-                Ok(Ok(flow)) => flow,
-                Err(Fault::Picture(reason)) => {
-                    self.finish_item(step, seq, Verdict::Declined(reason));
-                    return Ok(());
-                }
-                Ok(Err(fault)) | Err(fault) => return Err(fault),
-            };
+            let flow = ran??;
             match flow {
                 Flow::Finished => return Ok(()),
                 Flow::Cancelled => {
-                    self.finish_item(step, seq, Verdict::Cancelled);
+                    self.finish_item(seq, Verdict::Cancelled);
                     return Ok(());
                 }
                 Flow::Yield => {
-                    self.drain_all(step)?;
-                    step.release();
+                    self.yield_turn(step)?;
                     step.acquire()?;
                 }
             }
@@ -395,11 +447,8 @@ impl<S: Stepper> Feeder<S> {
             if last {
                 return Ok(Flow::Finished);
             }
-            if self.chunks_this_turn >= CHUNKS_PER_TURN {
-                self.chunks_this_turn = 0;
-                if step.yield_wanted() {
-                    return Ok(Flow::Yield);
-                }
+            if self.turn_expired(step) || self.sink_output_ready() {
+                return Ok(Flow::Yield);
             }
         }
     }
@@ -416,11 +465,16 @@ impl<S: Stepper> Feeder<S> {
                 .map(|slot| slot.accum.as_mut_slice()),
             _ => None,
         };
-        step.drain(&pend.chunk, pend.spp, accum)?;
+        let lost = step.drain(&pend.chunk, pend.spp, accum)?;
+        if !pend.discard
+            && let Some(slot) = self.slot_mut(pend.seq)
+        {
+            slot.lost.merge(lost);
+        }
         if pend.last && !pend.discard {
             self.resolve(pend.seq, Verdict::Done);
         }
-        self.flush(step);
+        self.flush_channel();
         Ok(())
     }
 
@@ -433,14 +487,14 @@ impl<S: Stepper> Feeder<S> {
     }
 
     /// Acts on a fault; `Some(why)` when the stream cannot go on.
-    fn absorb(&mut self, step: &S, fault: Fault) -> Option<String> {
+    fn absorb(&mut self, fault: Fault) -> Option<String> {
         match fault {
             Fault::Picture(reason) | Fault::Rejected(reason) => {
-                self.fail_open(step, Verdict::Declined(reason));
+                self.fail_open(Verdict::Declined(reason));
                 None
             }
             Fault::Lost(why) => {
-                self.fail_open(step, Verdict::Lost);
+                self.fail_open(Verdict::Lost);
                 Some(why)
             }
         }
@@ -448,34 +502,33 @@ impl<S: Stepper> Feeder<S> {
 
     /// Gives every picture without a verdict `verdict` and forgets the queued chunks (their
     /// readback slots are gone with the failure).
-    fn fail_open(&mut self, step: &S, verdict: Verdict) {
+    fn fail_open(&mut self, verdict: Verdict) {
         self.pending.clear();
         for slot in &mut self.open {
             if slot.verdict.is_none() {
                 slot.verdict = Some(verdict);
             }
         }
-        self.flush(step);
+        self.flush_channel();
     }
 
     /// Opens a slot for a picture and returns its sequence number.
-    fn open_slot(&mut self, id: u64) -> u64 {
+    fn open_slot(&mut self, id: u64, reservation: Reservation) -> u64 {
         let seq = self.first_seq + u64::try_from(self.open.len()).unwrap_or(u64::MAX);
         self.open.push_back(Slot {
             id,
             accum: Vec::new(),
+            lost: FrameSolveReport::default(),
+            zero_pixels: None,
             verdict: None,
+            reservation,
         });
         seq
     }
 
-    /// Gives slot `seq` its scratch sum.
-    fn fill_slot(&mut self, seq: u64, accum: Vec<Vec3>) {
-        if let Some(index) = self.index_of(seq)
-            && let Some(slot) = self.open.get_mut(index)
-        {
-            slot.accum = accum;
-        }
+    fn slot_mut(&mut self, seq: u64) -> Option<&mut Slot> {
+        let index = self.index_of(seq)?;
+        self.open.get_mut(index)
     }
 
     /// The place of sequence number `seq` in `open`, `None` once it was reported.
@@ -485,15 +538,13 @@ impl<S: Stepper> Feeder<S> {
 
     /// Records how slot `seq` ended.
     fn resolve(&mut self, seq: u64, verdict: Verdict) {
-        if let Some(index) = self.index_of(seq)
-            && let Some(slot) = self.open.get_mut(index)
-        {
+        if let Some(slot) = self.slot_mut(seq) {
             slot.verdict = Some(verdict);
         }
     }
 
     /// Ends a picture without its sum: its queued chunks are waited on but not summed.
-    fn finish_item(&mut self, step: &S, seq: u64, verdict: Verdict) {
+    fn finish_item(&mut self, seq: u64, verdict: Verdict) {
         if verdict != Verdict::Done {
             for pend in &mut self.pending {
                 if pend.seq == seq {
@@ -502,37 +553,65 @@ impl<S: Stepper> Feeder<S> {
             }
         }
         self.resolve(seq, verdict);
-        self.flush(step);
+        self.flush_channel();
     }
 
-    /// Reports the pictures at the front of `open` that have a verdict.
-    fn flush(&mut self, step: &S) {
-        while self.open.front().is_some_and(|slot| slot.verdict.is_some()) {
+    fn flush_channel(&mut self) {
+        if !self.tx.is_sink() {
+            self.flush();
+        }
+    }
+
+    fn front_ready(&self) -> bool {
+        self.open.front().is_some_and(|slot| slot.verdict.is_some())
+            && self
+                .pending
+                .front()
+                .is_none_or(|pending| pending.seq != self.first_seq)
+    }
+
+    /// Reports ordered outcomes. Sink invocation requires the caller to have released its turn.
+    fn flush(&mut self) {
+        while self.front_ready() {
             let Some(slot) = self.open.pop_front() else {
                 break;
             };
             self.first_seq += 1;
-            let Slot { id, accum, verdict } = slot;
-            let outcome = match verdict {
-                Some(Verdict::Done) => {
-                    self.shared.pictures.fetch_add(1, Ordering::Relaxed);
-                    StreamOutcome::Done { id, accum }
+            let Slot {
+                id,
+                accum,
+                lost,
+                zero_pixels,
+                verdict,
+                reservation,
+            } = slot;
+            let accum = if verdict == Some(Verdict::Done) {
+                accum
+            } else {
+                drop(accum);
+                Vec::new()
+            };
+            let completion = match (verdict, zero_pixels) {
+                (Some(Verdict::Done), Some(pixels)) => Completion::Zero { id, pixels },
+                (Some(Verdict::Done), None) => {
+                    Completion::Ready(StreamOutcome::Done { id, accum, lost })
                 }
-                Some(Verdict::Declined(reason)) => {
-                    step.recycle(accum);
-                    StreamOutcome::Declined { id, reason }
+                (Some(Verdict::Declined(reason)), _) => {
+                    Completion::Ready(StreamOutcome::Declined { id, reason })
                 }
-                Some(Verdict::Cancelled) => {
-                    step.recycle(accum);
-                    StreamOutcome::Cancelled { id }
-                }
-                Some(Verdict::Lost) | None => {
-                    step.recycle(accum);
-                    StreamOutcome::DeviceLost { id }
+                (Some(Verdict::Cancelled), _) => Completion::Ready(StreamOutcome::Cancelled { id }),
+                (Some(Verdict::Lost) | None, _) => {
+                    Completion::Ready(StreamOutcome::DeviceLost { id })
                 }
             };
-            // A dropped receiver means nobody wants the outcomes any more.
-            let _ = self.tx.send(outcome);
+            self.delivery_failed |= !deliver(
+                (!self.delivery_failed).then_some(&self.tx),
+                ReservedOutcome {
+                    completion,
+                    reservation,
+                },
+                &self.shared,
+            );
         }
     }
 
@@ -557,36 +636,45 @@ impl<S: Stepper> Feeder<S> {
     }
 }
 
-/// Turns away every picture still in the input queue, and every one a submitter is about to
-/// queue: `DeviceLost` after a loss, `Cancelled` after a close.
-///
-/// The submitters count before they send and look at `dead` after counting, so once `dead` is set
-/// this waits until every counted picture was taken (or its submitter backed out).
+/// Turns away every picture still in the input queue after closing admission.
 pub(super) fn sweep_queue(
-    rx: &Receiver<StreamItem>,
-    tx: &Sender<StreamOutcome>,
+    rx: &Receiver<Admitted>,
+    mut tx: Option<&OutcomeSender>,
     shared: &StreamShared,
     lost: bool,
 ) {
-    shared.dead.store(true, Ordering::SeqCst);
-    let deadline = Instant::now() + SWEEP_PATIENCE;
-    loop {
-        while let Ok(item) = rx.try_recv() {
-            shared.taken.fetch_add(1, Ordering::SeqCst);
-            let id = item.id;
-            drop(item);
-            let _ = tx.send(if lost {
-                StreamOutcome::DeviceLost { id }
-            } else {
-                StreamOutcome::Cancelled { id }
-            });
+    shared.budget.close(false);
+    while let Ok(Admitted { item, reservation }) = rx.try_recv() {
+        shared.taken.fetch_add(1, Ordering::Relaxed);
+        let id = item.id;
+        drop(item);
+        let outcome = if lost {
+            StreamOutcome::DeviceLost { id }
+        } else {
+            StreamOutcome::Cancelled { id }
+        };
+        let reserved = ReservedOutcome {
+            completion: Completion::Ready(outcome),
+            reservation,
+        };
+        if !deliver(tx, reserved, shared) {
+            tx = None;
         }
-        let taken = shared.taken.load(Ordering::SeqCst);
-        let settled = taken >= shared.submitted.load(Ordering::SeqCst);
-        if settled || Instant::now() >= deadline {
-            return;
-        }
-        thread::sleep(Duration::from_micros(200));
+    }
+}
+
+fn deliver(tx: Option<&OutcomeSender>, reserved: ReservedOutcome, shared: &StreamShared) -> bool {
+    let delivery = tx.map_or(Delivery::Disconnected, |tx| tx.send(reserved, shared));
+    if matches!(delivery, Delivery::Transferred) {
+        return true;
+    }
+    shared.undelivered.fetch_add(1, Ordering::Relaxed);
+    shared.budget.close(true);
+    if matches!(delivery, Delivery::SinkPanicked) {
+        tracing::error!("the GPU stream outcome sink panicked during delivery; closing admission");
+        true
+    } else {
+        false
     }
 }
 
@@ -597,8 +685,8 @@ pub(super) fn sweep_queue(
 pub(super) fn run_stream<S: Stepper>(
     mut step: S,
     hint: Option<(u32, u32, u32)>,
-    rx: Receiver<StreamItem>,
-    tx: Sender<StreamOutcome>,
+    rx: Receiver<Admitted>,
+    tx: OutcomeSender,
     shared: Arc<StreamShared>,
 ) -> Option<String> {
     let mut feeder = Feeder::new(rx, tx, shared);
@@ -614,8 +702,8 @@ pub(super) fn run_stream<S: Stepper>(
             )
         }
     };
-    feeder.finish(&mut step, lost);
-    panicked
+    let drain_panic = feeder.finish(&mut step, lost);
+    panicked.or(drain_panic)
 }
 
 /// The text of a panic payload.

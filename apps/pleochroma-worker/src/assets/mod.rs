@@ -17,6 +17,7 @@
 //!
 //! - [`cache`]: the bounded on-disk LRU (hash-named files, atomic writes, verified).
 //! - `decoded`: the process-wide decoded-map registry and the tracer's environment.
+//! - `tray`: the Stone Shadow and the Tray Reflection of one request.
 //! - `fetch`: the `NEED_ASSET`/`ASSET` exchange.
 //! - `held`: the map a coordinator holds for one job.
 //! - [`policy`]: which requests may be served with an HDR map at all, and what a
@@ -24,31 +25,54 @@
 //!
 //! # Configuration
 //!
-//! The cache directory is `$PLEOCHROMA_ASSET_CACHE_DIR` if set, else `asset-cache` next
-//! to an anchor path: the served library database for `serve` (the coordinator's data
-//! directory; opened with `--render` or a worker port), the certificate directory
-//! (`--cert-dir`, default `worker-cert` in the working directory) for `join`. Its size
-//! cap is `$PLEOCHROMA_ASSET_CACHE_MIB` MiB if set, else [`DEFAULT_CACHE_BYTES`] (2 GiB).
-//! A cache that cannot be opened disables HDR on that node (a joined worker then
-//! advertises `hdr: false` and gets no HDR chunks).
+//! The cache directory is the first of: `$PLEOCHROMA_ASSET_CACHE_DIR` if set; the folder the
+//! coordinator window's storage settings name (a build with the `gui` feature; the settings
+//! file); `asset-cache` next to an anchor path: the served library database for `serve` (the
+//! coordinator's data directory; opened with `--render` or a worker port), the certificate
+//! directory (`--cert-dir`, default `worker-cert` in the working directory) for `join`. Its
+//! size cap is likewise the first of `$PLEOCHROMA_ASSET_CACHE_MIB` MiB, the settings
+//! file's value, [`DEFAULT_CACHE_BYTES`] (2 GiB). A set environment value that is not a whole
+//! number is ignored with a warning in the log. A cache that cannot be opened disables HDR on
+//! that node (a joined worker then advertises `hdr: false` and gets no HDR chunks).
+//!
+//! The order is pinned by `location_tests::the_storage_folder_comes_from_the_environment_then_the_settings_then_the_anchor`
+//! and the warning by `location_tests::an_environment_number_that_does_not_parse_is_ignored_with_a_warning_not_silently`.
 
 pub mod cache;
 mod decoded;
 mod fetch;
+#[cfg(test)]
+mod fetch_deadline_tests;
+#[cfg(test)]
+mod fetch_refused_tests;
 mod held;
+#[cfg(test)]
+mod held_tests;
+#[cfg(test)]
+pub(crate) mod location_tests;
 pub mod policy;
+mod registry;
 #[cfg(test)]
 mod tests;
+mod tray;
 
 pub use cache::{AssetCache, CacheError, DEFAULT_CACHE_BYTES};
+#[cfg(test)]
+pub(crate) use decoded::IDLE_PASSES;
 pub use decoded::{
-    Shadow, Tray, TrayPin, TrayRef, TrayStop, decode_and_register, environment_for,
-    environment_source, lookup, mirror_for_scene, resolve_tray, resolved_hdr_map, shadow_for_scene,
-    shadow_quality,
+    Resolved, decode_and_register, decode_and_register_unless, environment_source, lookup,
+    release_idle_maps, resolve, resolved_hdr_map,
 };
-pub use fetch::{ASSET_WAIT, Fetched, Pending, discard_asset, ensure_environment, ensure_held};
+pub use fetch::{
+    ASSET_WAIT, Fetched, PAYLOAD_MIN_RATE, Pending, discard_asset, ensure_environment, ensure_held,
+    payload_budget, read_verified_asset,
+};
 pub use held::HeldAsset;
 pub use policy::{HdrRoute, coordinator_advertises_hdr, hdr_route};
+pub use tray::{
+    Shadow, Tray, TrayPin, TrayRef, TrayStop, environment_for, mirror_for_scene, resolve_tray,
+    shadow_for_scene, shadow_quality,
+};
 
 use std::path::{Path, PathBuf};
 
@@ -62,59 +86,116 @@ pub const CACHE_MIB_ENV: &str = "PLEOCHROMA_ASSET_CACHE_MIB";
 /// [`CACHE_DIR_ENV`] is unset.
 pub const DEFAULT_DIR_NAME: &str = "asset-cache";
 
-/// The cache directory and byte cap from the environment (see the module doc comment).
+/// The cache directory and byte cap (see the module doc comment).
 ///
-/// `anchor` is the library database `serve` serves, or `join`'s certificate directory;
-/// the default directory is [`DEFAULT_DIR_NAME`] beside it.
+/// The directory is, in this order: `explicit` (`ServeArgs::asset_cache_dir`, which the
+/// caller decided on), the environment's [`CACHE_DIR_ENV`], the folder the settings file names,
+/// and [`DEFAULT_DIR_NAME`] beside `anchor` -- the library database `serve` serves, or `join`'s
+/// certificate directory.
 #[must_use]
-pub fn configured_location(anchor: &Path) -> (PathBuf, u64) {
-    // The environment wins; then the coordinator window's storage settings; then the default
-    // beside the anchor.
+pub fn configured_location(explicit: Option<&Path>, anchor: &Path) -> (PathBuf, u64) {
+    let (dir, cap) = environment_location(anchor);
+    (explicit_first(explicit, dir), cap)
+}
+
+/// `explicit` when there is one, else the `resolved` folder of the lower sources: an explicit
+/// folder is not redirected by the environment or by the settings file.
+fn explicit_first(explicit: Option<&Path>, resolved: PathBuf) -> PathBuf {
+    explicit.map_or(resolved, Path::to_path_buf)
+}
+
+/// The directory and cap from the environment, the settings file and the default.
+fn environment_location(anchor: &Path) -> (PathBuf, u64) {
     #[cfg(feature = "gui")]
-    let stored = crate::settings::storage_overrides();
+    let (stored_dir, stored_cap) = crate::settings::storage_overrides().map_or((None, None), |s| {
+        (
+            Some(s.cache_dir.clone()),
+            Some(s.cache_mib.saturating_mul(1024 * 1024)),
+        )
+    });
     #[cfg(not(feature = "gui"))]
-    let stored: Option<()> = None;
-    let dir = std::env::var_os(CACHE_DIR_ENV).map_or_else(
-        || {
-            #[cfg(feature = "gui")]
-            if let Some(stored) = &stored {
-                return stored.cache_dir.clone();
-            }
+    let (stored_dir, stored_cap): (Option<PathBuf>, Option<u64>) = (None, None);
+    location_from(
+        (
+            std::env::var_os(CACHE_DIR_ENV),
+            std::env::var(CACHE_MIB_ENV).ok(),
+        ),
+        (stored_dir, stored_cap),
+        anchor,
+    )
+}
+
+/// [`configured_location`] with the environment's values `(directory, MiB)` and the settings
+/// file's `(directory, bytes)` passed in.
+fn location_from(
+    environment: (Option<std::ffi::OsString>, Option<String>),
+    stored: (Option<PathBuf>, Option<u64>),
+    anchor: &Path,
+) -> (PathBuf, u64) {
+    let cap_mib = whole_number_from_env(CACHE_MIB_ENV, environment.1, true);
+    (
+        storage_dir(environment.0, stored.0, anchor, DEFAULT_DIR_NAME),
+        cap_mib
+            .map(|mib| mib.saturating_mul(1024 * 1024))
+            .or(stored.1)
+            .unwrap_or(DEFAULT_CACHE_BYTES),
+    )
+}
+
+/// The folder a store lives in, shared by the asset cache and the job store: the environment
+/// variable's value wins, then the folder the coordinator window's storage settings name
+/// (`stored`; only a `gui` build has them), then `default_name` beside `anchor`.
+pub(crate) fn storage_dir(
+    environment: Option<std::ffi::OsString>,
+    stored: Option<PathBuf>,
+    anchor: &Path,
+    default_name: &str,
+) -> PathBuf {
+    environment
+        .map(PathBuf::from)
+        .or(stored)
+        .unwrap_or_else(|| {
             anchor
                 .parent()
                 .unwrap_or_else(|| Path::new(""))
-                .join(DEFAULT_DIR_NAME)
-        },
-        PathBuf::from,
-    );
-    let default_cap = {
-        #[cfg(feature = "gui")]
-        {
-            stored.as_ref().map_or(DEFAULT_CACHE_BYTES, |s| {
-                s.cache_mib.saturating_mul(1024 * 1024)
-            })
-        }
-        #[cfg(not(feature = "gui"))]
-        {
-            let _ = &stored;
-            DEFAULT_CACHE_BYTES
-        }
-    };
-    let cap = std::env::var(CACHE_MIB_ENV)
-        .ok()
-        .and_then(|mib| mib.trim().parse::<u64>().ok())
-        .map_or(default_cap, |mib| mib.saturating_mul(1024 * 1024));
-    (dir, cap)
+                .join(default_name)
+        })
 }
 
-/// Opens the configured cache (see [`configured_location`] for `anchor`), logging where
-/// it lives.
+/// The whole number an environment variable (`name`, its value `text`) asks for. A value that
+/// is not a whole number (or is zero where `allow_zero` is false) is ignored with a warning,
+/// never silently: the setting below it applies.
+pub(crate) fn whole_number_from_env(
+    name: &str,
+    text: Option<String>,
+    allow_zero: bool,
+) -> Option<u64> {
+    let text = text?;
+    let number = text
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .filter(|number| allow_zero || *number > 0);
+    if number.is_none() {
+        tracing::warn!(
+            "pleochroma-worker: {name}={text:?} is not a {}whole number; the setting below it applies",
+            if allow_zero { "" } else { "positive " }
+        );
+    }
+    number
+}
+
+/// Opens the configured cache (see [`configured_location`] for `explicit` and `anchor`),
+/// logging where it lives.
 ///
 /// `None` -- HDR scenes then refused, never rendered wrongly -- when the
 /// directory cannot be created or listed.
 #[must_use]
-pub fn open_configured(anchor: &Path) -> Option<std::sync::Arc<AssetCache>> {
-    let (dir, cap) = configured_location(anchor);
+pub fn open_configured(
+    explicit: Option<&Path>,
+    anchor: &Path,
+) -> Option<std::sync::Arc<AssetCache>> {
+    let (dir, cap) = configured_location(explicit, anchor);
     match AssetCache::open(&dir, cap) {
         Ok(cache) => {
             tracing::info!(

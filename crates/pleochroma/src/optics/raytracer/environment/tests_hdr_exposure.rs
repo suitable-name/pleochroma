@@ -181,8 +181,8 @@ fn the_exposure_scales_an_nee_draw_but_not_its_pdf() {
                 (f32::from(row) + 0.5) / 17.0,
             );
             let (Some(base), Some(lit)) = (
-                sample_environment_for_nee(plain, u0, u1),
-                sample_environment_for_nee(doubled, u0, u1),
+                sample_environment_for_nee(plain, None, u0, u1),
+                sample_environment_for_nee(doubled, None, u0, u1),
             ) else {
                 continue;
             };
@@ -193,13 +193,14 @@ fn the_exposure_scales_an_nee_draw_but_not_its_pdf() {
             );
             assert_eq!(base.pdf.to_bits(), lit.pdf.to_bits());
             assert_eq!(
-                environment_nee_pdf(plain, base.dir).to_bits(),
-                environment_nee_pdf(doubled, base.dir).to_bits()
+                environment_nee_pdf(plain, None, base.dir).to_bits(),
+                environment_nee_pdf(doubled, None, base.dir).to_bits()
             );
             for lambda in LAMBDAS {
+                let basis = crate::renderer::env_map::SpectralBasis::at(lambda);
                 assert_eq!(
-                    lit.radiance(lambda).to_bits(),
-                    (base.radiance(lambda) * 2.0).to_bits(),
+                    lit.radiance(lambda, &basis).to_bits(),
+                    (base.radiance(lambda, &basis) * 2.0).to_bits(),
                     "u=({u0}, {u1}) {lambda}"
                 );
             }

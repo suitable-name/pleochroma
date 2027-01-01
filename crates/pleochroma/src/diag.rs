@@ -79,6 +79,8 @@ impl PrepareProgress {
 struct PrepareCell {
     /// The current snapshot.
     state: Mutex<PrepareProgress>,
+    override_set: AtomicBool,
+    preview: Mutex<Option<(u32, u32, u64)>>,
 }
 
 impl PrepareCell {
@@ -86,21 +88,39 @@ impl PrepareCell {
     const fn new() -> Self {
         Self {
             state: Mutex::new(PrepareProgress::IDLE),
+            override_set: AtomicBool::new(false),
+            preview: Mutex::new(None),
         }
     }
 
     /// The current snapshot.
     fn get(&self) -> PrepareProgress {
-        *lock(&self.state)
+        self.preview().map_or_else(
+            || *lock(&self.state),
+            |(done, total, start_ms)| PrepareProgress {
+                engine: Engine::PathTraced,
+                step: PrepareStep::BuildingShaders,
+                done,
+                total,
+                start_ms,
+            },
+        )
     }
 
     /// Stores a step; `start_ms` restarts at `now_ms` when the engine or the step differs.
-    fn set(&self, engine: Engine, step: PrepareStep, done: u32, total: u32, now_ms: u64) {
+    fn set(
+        &self,
+        engine: Engine,
+        step: PrepareStep,
+        done: u32,
+        total: u32,
+        now_ms: impl FnOnce() -> u64,
+    ) {
         let mut state = lock(&self.state);
         let start_ms = if state.engine == engine && state.step == step {
             state.start_ms
         } else {
-            now_ms
+            now_ms()
         };
         *state = PrepareProgress {
             engine,
@@ -121,27 +141,40 @@ impl PrepareCell {
             };
         }
     }
+
+    fn preview(&self) -> Option<(u32, u32, u64)> {
+        if self.override_set.load(Ordering::Relaxed) {
+            *lock(&self.preview)
+        } else {
+            None
+        }
+    }
+
+    fn set_preview(&self, counts: Option<(u32, u32)>, now_ms: impl FnOnce() -> u64) {
+        let mut held = lock(&self.preview);
+        *held = counts.map(|(done, total)| (done, total, now_ms()));
+        self.override_set.store(held.is_some(), Ordering::Relaxed);
+    }
 }
 
 /// The preparation of this process.
 static PREPARE: PrepareCell = PrepareCell::new();
-/// Whether [`OVERRIDE`] holds a value; read first so the common case is one relaxed load.
-static OVERRIDE_SET: AtomicBool = AtomicBool::new(false);
-/// The frozen counts of the preview override and the time they were set.
-static OVERRIDE: Mutex<Option<(u32, u32, u64)>> = Mutex::new(None);
+
+#[cfg(test)]
+mod prepare_tests;
 
 /// Locks a mutex whose holders cannot leave it half-written.
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Milliseconds since the first call in this process (`performance.now()` based on
-/// wasm32, where `std::time::Instant` has no clock).
+/// Milliseconds since the first call in this process.
+///
+/// One clock type on every target:
+/// `web_time::Instant` is `std::time::Instant` natively and reads `performance.now()` on
+/// wasm32, where `std::time::Instant` has no clock.
 #[must_use]
 pub fn process_ms() -> u64 {
-    #[cfg(not(target_arch = "wasm32"))]
-    use std::time::Instant;
-    #[cfg(target_arch = "wasm32")]
     use web_time::Instant;
     static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
     let start = *START.get_or_init(Instant::now);
@@ -151,27 +184,13 @@ pub fn process_ms() -> u64 {
 /// The step in flight, or `step == Idle`; returns the override while one is set.
 #[must_use]
 pub fn prepare_progress() -> PrepareProgress {
-    let frozen = if OVERRIDE_SET.load(Ordering::Relaxed) {
-        *lock(&OVERRIDE)
-    } else {
-        None
-    };
-    frozen.map_or_else(
-        || PREPARE.get(),
-        |(done, total, start_ms)| PrepareProgress {
-            engine: Engine::PathTraced,
-            step: PrepareStep::BuildingShaders,
-            done,
-            total,
-            start_ms,
-        },
-    )
+    PREPARE.get()
 }
 
 /// Stores the step in flight; `start_ms` restarts when `engine` or `step` differs from the
 /// stored one.
 pub fn set_prepare(engine: Engine, step: PrepareStep, done: u32, total: u32) {
-    PREPARE.set(engine, step, done, total, process_ms());
+    PREPARE.set(engine, step, done, total, process_ms);
 }
 
 /// Goes back to `Idle`, only if `engine` is the stored engine.
@@ -184,18 +203,13 @@ pub fn clear_prepare(engine: Engine) {
 /// `Some((done, total))` freezes [`prepare_progress`] at Path-Traced / `BuildingShaders` with
 /// these counts; `None` lifts it.
 pub fn set_prepare_override(counts: Option<(u32, u32)>) {
-    let mut held = lock(&OVERRIDE);
-    *held = counts.map(|(done, total)| (done, total, process_ms()));
-    OVERRIDE_SET.store(held.is_some(), Ordering::Relaxed);
+    PREPARE.set_preview(counts, process_ms);
 }
 
 /// The counts set by [`set_prepare_override`], if any.
 #[must_use]
 pub fn prepare_override() -> Option<(u32, u32)> {
-    if !OVERRIDE_SET.load(Ordering::Relaxed) {
-        return None;
-    }
-    (*lock(&OVERRIDE)).map(|(done, total, _)| (done, total))
+    PREPARE.preview().map(|(done, total, _)| (done, total))
 }
 
 /// The identity of one open breadcrumb step, chosen by the sink.
@@ -454,9 +468,8 @@ pub fn gpu_start_blocked(wait: std::time::Duration) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        AdapterFacts, BreadcrumbSink, Engine, PrepareCell, PrepareStep, Step, StepId, StepKind,
-        enter, first_time, prepare_override, prepare_progress, record_adapter, set_breadcrumb_sink,
-        set_prepare_override,
+        AdapterFacts, BreadcrumbSink, Engine, Step, StepId, StepKind, enter, first_time,
+        record_adapter, set_breadcrumb_sink,
     };
     use std::sync::{
         Arc, Mutex,
@@ -466,7 +479,7 @@ mod tests {
     /// Prefix of every label and adapter name these tests use; other tests' steps are ignored.
     const MINE: &str = "diag-test";
 
-    /// Serialises the tests that touch the process-wide sink or override.
+    /// Serialises the tests that touch the process-wide breadcrumb sink.
     static GLOBALS: Mutex<()> = Mutex::new(());
 
     /// Counts the calls that carry this module's own label.
@@ -590,49 +603,6 @@ mod tests {
     }
 
     #[test]
-    fn a_step_keeps_its_start_until_the_engine_or_the_step_changes() {
-        let cell = PrepareCell::new();
-        assert_eq!(cell.get().step, PrepareStep::Idle);
-        cell.set(Engine::PathTraced, PrepareStep::BuildingShaders, 0, 18, 100);
-        cell.set(Engine::PathTraced, PrepareStep::BuildingShaders, 3, 18, 900);
-        let progress = cell.get();
-        assert_eq!(
-            (progress.done, progress.total, progress.start_ms),
-            (3, 18, 100)
-        );
-        cell.set(Engine::PathTraced, PrepareStep::Uploading, 0, 1, 1000);
-        assert_eq!(cell.get().start_ms, 1000);
-        cell.set(Engine::RayTraced, PrepareStep::Uploading, 0, 1, 2000);
-        assert_eq!(cell.get().start_ms, 2000);
-    }
-
-    #[test]
-    fn clearing_goes_idle_only_for_the_stored_engine() {
-        let cell = PrepareCell::new();
-        cell.set(Engine::RayTraced, PrepareStep::BuildingShaders, 0, 1, 5);
-        cell.clear(Engine::PathTraced);
-        assert_eq!(cell.get().step, PrepareStep::BuildingShaders);
-        cell.clear(Engine::RayTraced);
-        assert_eq!(cell.get().step, PrepareStep::Idle);
-        assert_eq!((cell.get().done, cell.get().total), (0, 0));
-    }
-
-    #[test]
-    fn the_override_freezes_the_progress_until_it_is_lifted() {
-        let _serial = GLOBALS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        set_prepare_override(Some((3, 18)));
-        let progress = prepare_progress();
-        assert_eq!(progress.engine, Engine::PathTraced);
-        assert_eq!(progress.step, PrepareStep::BuildingShaders);
-        assert_eq!((progress.done, progress.total), (3, 18));
-        assert_eq!(prepare_override(), Some((3, 18)));
-        set_prepare_override(None);
-        assert_eq!(prepare_override(), None);
-    }
-
-    #[test]
     fn the_phrases_name_the_step_in_plain_words() {
         assert_eq!(
             StepKind::Compile.phrase(Some(Engine::RayTraced)),
@@ -726,32 +696,25 @@ mod tests {
         }
     }
 
+    /// The process clock advances in milliseconds and uses one epoch across threads.
     #[test]
-    fn the_process_clock_never_runs_backwards() {
+    fn the_process_clock_advances_with_real_time() {
+        let before = std::time::Instant::now();
         let first = super::process_ms();
+        std::thread::sleep(std::time::Duration::from_millis(30));
         let second = super::process_ms();
-        assert!(second >= first, "{second} after {first}");
-    }
-
-    #[test]
-    fn the_global_progress_follows_set_and_clear_for_its_engine() {
-        // A cell of its own: the process-wide one is also written by GPU tests running in
-        // parallel, and `set_prepare` / `clear_prepare` only forward to the cell.
-        let cell = super::PrepareCell::new();
-        cell.set(Engine::PathTraced, PrepareStep::BuildingShaders, 2, 9, 40);
-        let progress = cell.get();
-        assert_eq!(progress.engine, Engine::PathTraced);
-        assert_eq!(progress.step, PrepareStep::BuildingShaders);
-        assert_eq!((progress.done, progress.total), (2, 9));
-        assert_eq!(progress.start_ms, 40);
-        // The same engine and step keep their start; another engine's clear leaves it alone.
-        cell.set(Engine::PathTraced, PrepareStep::BuildingShaders, 3, 9, 90);
-        assert_eq!(cell.get().start_ms, 40);
-        cell.clear(Engine::RayTraced);
-        assert_eq!(cell.get().step, PrepareStep::BuildingShaders);
-        cell.clear(Engine::PathTraced);
-        let idle = cell.get();
-        assert_eq!(idle.step, PrepareStep::Idle);
-        assert_eq!((idle.done, idle.total), (0, 0));
+        let elapsed_ms = before.elapsed().as_millis();
+        assert!(second >= first + 25, "{second} after {first}");
+        assert!(
+            u128::from(second - first) <= elapsed_ms + 1,
+            "{second} after {first}, independent elapsed {elapsed_ms} ms",
+        );
+        let on_thread = std::thread::spawn(super::process_ms)
+            .join()
+            .expect("the clock thread");
+        assert!(
+            on_thread >= second,
+            "{on_thread} on a thread, {second} before"
+        );
     }
 }

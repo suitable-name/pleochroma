@@ -32,7 +32,7 @@ pub enum RemoteRefusal {
     /// The scene's HDR map cannot be sent: it was not loaded from a file (no bytes to
     /// transfer) or exceeds the protocol's asset size limit.
     HdrNotTransferable,
-    /// The scene's material has colour zones and the remote does not
+    /// The scene's material has color zones and the remote does not
     /// advertise the zoning capability (a worker without its own render lane); it would render
     /// only the base zone, so the picture renders locally.
     NoZoningSupport,
@@ -40,57 +40,46 @@ pub enum RemoteRefusal {
     /// play-of-color) that the wire record cannot carry; the remote would trace the stone
     /// without them.
     UnrepresentableInclusions,
+    /// The picture has more pixels than the remote takes (`RenderCapability::max_pixels`).
+    PictureTooLarge,
 }
 
 impl RemoteRefusal {
+    /// Why the coordinator must not render the scene, as a sentence.
+    #[must_use]
+    pub const fn reason(self) -> &'static str {
+        match self {
+            Self::HdrEnvironment => "The coordinator does not support HDR maps.",
+            Self::HdrNotTransferable => "This HDR map cannot be sent to the coordinator.",
+            Self::NoZoningSupport => "The coordinator does not support color zones.",
+            Self::UnrepresentableInclusions => {
+                "This stone's inclusions cannot be sent to the coordinator."
+            }
+            Self::PictureTooLarge => "This picture is too large for the coordinator.",
+        }
+    }
+
     /// The one-time status note the live viewport shows when it falls back to local
     /// rendering for this reason.
     #[must_use]
-    pub const fn live_note(self) -> &'static str {
-        match self {
-            Self::HdrEnvironment => {
-                "This remote doesn't support HDR environments; rendering locally"
-            }
-            Self::HdrNotTransferable => {
-                "This HDR environment can't be sent to the remote; rendering locally"
-            }
-            Self::NoZoningSupport => "Worker has no zoning support; rendering locally",
-            Self::UnrepresentableInclusions => {
-                "This stone's inclusions can't be sent to the remote; rendering locally"
-            }
-        }
+    pub fn live_note(self) -> String {
+        format!("{} This picture renders on this computer.", self.reason())
     }
 
     /// The note an export (still or tilt video) shows when it falls back to local-only
     /// rendering for this reason.
     #[must_use]
-    pub const fn export_note(self) -> &'static str {
-        match self {
-            Self::HdrEnvironment => {
-                "This export uses an HDR environment map, which the remote does not \
-                 support -- rendering locally only so the whole image is lit by the \
-                 same environment."
-            }
-            Self::HdrNotTransferable => {
-                "This export uses an HDR environment map that cannot be sent to the \
-                 remote -- rendering locally only so the whole image is lit by the same \
-                 environment."
-            }
-            Self::NoZoningSupport => {
-                "This stone has color zones, which the remote does not support (worker has \
-                 no zoning support) -- rendering locally only so the whole image shows the \
-                 same zones."
-            }
-            Self::UnrepresentableInclusions => {
-                "This stone's inclusions cannot be sent to the remote -- rendering locally \
-                 only so the whole image shows the same silk and play-of-color."
-            }
-        }
+    pub fn export_note(self) -> String {
+        format!(
+            "{} The whole export renders on this computer, so that every sample shows the same \
+             scene.",
+            self.reason()
+        )
     }
 }
 
 /// Whether a remote may contribute samples to a scene whose material is
-/// `zoned` (has colour zones), given whether the remote advertised the zoning capability
+/// `zoned` (has color zones), given whether the remote advertised the zoning capability
 /// (`remote_zoning`, `Welcome::zoning`). A zoned scene sent to a remote without the
 /// capability would render as its base zone only and be summed into the same buffer as
 /// the correctly zoned local half -- unsound for the same reason as an HDR mismatch (see the
@@ -308,16 +297,6 @@ mod tests {
             zoned_scene_refusal(true, false),
             Err(RemoteRefusal::NoZoningSupport)
         );
-        assert!(
-            RemoteRefusal::NoZoningSupport
-                .live_note()
-                .contains("no zoning support")
-        );
-        assert!(
-            RemoteRefusal::NoZoningSupport
-                .export_note()
-                .contains("no zoning support")
-        );
     }
 
     /// A material whose oriented inclusions are not carried in the record is kept off the remote;
@@ -361,16 +340,41 @@ mod tests {
     }
 
     #[test]
-    fn the_live_note_is_the_agreed_wording() {
-        assert_eq!(
-            RemoteRefusal::HdrEnvironment.live_note(),
-            "This remote doesn't support HDR environments; rendering locally"
-        );
-        assert!(RemoteRefusal::HdrEnvironment.export_note().contains("HDR"));
-        assert!(
-            RemoteRefusal::HdrNotTransferable
-                .export_note()
-                .contains("HDR")
-        );
+    fn the_notes_name_the_coordinator_and_say_where_the_picture_renders() {
+        for (refusal, reason) in [
+            (
+                RemoteRefusal::HdrEnvironment,
+                "The coordinator does not support HDR maps.",
+            ),
+            (
+                RemoteRefusal::HdrNotTransferable,
+                "This HDR map cannot be sent to the coordinator.",
+            ),
+            (
+                RemoteRefusal::NoZoningSupport,
+                "The coordinator does not support color zones.",
+            ),
+            (
+                RemoteRefusal::UnrepresentableInclusions,
+                "This stone's inclusions cannot be sent to the coordinator.",
+            ),
+            (
+                RemoteRefusal::PictureTooLarge,
+                "This picture is too large for the coordinator.",
+            ),
+        ] {
+            assert_eq!(refusal.reason(), reason);
+            assert_eq!(
+                refusal.live_note(),
+                format!("{reason} This picture renders on this computer.")
+            );
+            assert_eq!(
+                refusal.export_note(),
+                format!(
+                    "{reason} The whole export renders on this computer, so that every sample \
+                     shows the same scene."
+                )
+            );
+        }
     }
 }

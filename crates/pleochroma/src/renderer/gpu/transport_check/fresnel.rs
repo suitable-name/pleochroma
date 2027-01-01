@@ -4,7 +4,9 @@
 
 use crate::optics::polarization::{MuellerMatrix, StokesVector};
 
-use super::{STOKES_SAMPLES, StokesCaseBankConfig, UlpCheckResult, run_stokes_case_bank};
+use super::{
+    STOKES_SAMPLES, SelfCheck, StokesCaseBankConfig, UlpCheckResult, run_stokes_case_bank,
+};
 
 // ---------------------------------------------------------------------------------
 // fresnel_reflection
@@ -79,10 +81,14 @@ fn cpu_fresnel_reflection(c: &FresnelReflectionCase) -> [f32; 4] {
 }
 
 /// Runs the fresnel reflection check against the CPU reference.
-#[must_use]
+///
+/// # Errors
+///
+/// A [`SelfCheckError`](crate::renderer::gpu::self_check_error::SelfCheckError) naming the bank
+/// when its dispatch or readback fails or the context recorded a GPU failure.
 pub fn run_fresnel_reflection(
     ctx: &crate::renderer::gpu::GpuContext,
-) -> UlpCheckResult<FresnelReflectionCase> {
+) -> SelfCheck<UlpCheckResult<FresnelReflectionCase>> {
     let cases = build_fresnel_reflection_cases();
     let config = StokesCaseBankConfig {
         entry_point: "fresnel_reflection_main",
@@ -174,10 +180,13 @@ fn cpu_fresnel_transmission(c: &FresnelTransmissionCase) -> [f32; 4] {
 }
 
 /// Runs the fresnel transmission check against the CPU reference.
-#[must_use]
+///
+/// # Errors
+///
+/// As [`run_fresnel_reflection`].
 pub fn run_fresnel_transmission(
     ctx: &crate::renderer::gpu::GpuContext,
-) -> UlpCheckResult<FresnelTransmissionCase> {
+) -> SelfCheck<UlpCheckResult<FresnelTransmissionCase>> {
     let cases = build_fresnel_transmission_cases();
     let config = StokesCaseBankConfig {
         entry_point: "fresnel_transmission_main",

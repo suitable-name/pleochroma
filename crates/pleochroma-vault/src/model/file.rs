@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 /// A `.asc`/`.gem`/`.pdf`/design file, or a scraped page's attachment -- see
 /// [`crate::model::entry::AttachedFileMeta`] for the metadata-only counterpart a
 /// caller that doesn't need the bytes should prefer.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AttachedFile {
     /// The attachment's file name, e.g. `"design.asc"`.
     pub name: String,

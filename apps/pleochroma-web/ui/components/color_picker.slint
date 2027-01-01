@@ -1,17 +1,17 @@
 import { Button } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 
-// A small colour picker: a saturation/value square over the current hue, a hue strip, a swatch
-// of the chosen colour and Apply/Cancel. It has no hex field: the desktop's picker parses and
+// A small color picker: a saturation/value square over the current hue, a hue strip, a swatch
+// of the chosen color and Apply/Cancel. It has no hex field: the desktop's picker parses and
 // formats hex through a Rust callback, while this one stays pure Slint. The caller decides
 // what `applied` does.
 //
 // Keyboard: Tab reaches the square and the strip. On the square the arrow keys change the
 // saturation (left, right) and the brightness (up, down) by 5 %; on the strip left and right
-// turn the hue by 5 degrees. The gradients are the colour space itself, not theme colours.
+// turn the hue by 5 degrees. The gradients are the color space itself, not theme colors.
 export component ColorPicker inherits Rectangle {
-    // The colour the picker opens on.
-    in property <color> initial: #c0392b;
+    // The color the picker opens on. Every caller passes it.
+    in property <color> initial;
     in property <string> apply-label: "Apply";
     callback applied(color);
     callback cancelled();
@@ -45,8 +45,8 @@ export component ColorPicker inherits Rectangle {
             clip: true;
             background: Colors.hsv(root.hue, 1.0, 1.0, 1.0);
 
-            accessible-role: AccessibleRole.slider;
-            accessible-label: "Saturation and brightness";
+            accessible-role: AccessibleRole.groupbox;
+            accessible-label: "Saturation and Brightness";
             accessible-description: "Left and right change the saturation, up and down change the brightness.";
             accessible-value: "saturation " + Math.round(root.sat * 100) + " percent, brightness " + Math.round(root.val * 100) + " percent";
 
@@ -61,6 +61,28 @@ export component ColorPicker inherits Rectangle {
                 border-width: 2px;
                 border-color: #ffffff;
                 background: root.current;
+            }
+            // The square has two values, so a screen reader gets one slider for each. They
+            // lie under the area that takes the pointer.
+            Rectangle {
+                accessible-role: AccessibleRole.slider;
+                accessible-label: "Picker Saturation";
+                accessible-value: "" + Math.round(root.sat * 100);
+                accessible-value-minimum: 0;
+                accessible-value-maximum: 100;
+                accessible-value-step: 5;
+                accessible-action-increment => { root.sat = min(1.0, root.sat + 0.05); }
+                accessible-action-decrement => { root.sat = max(0.0, root.sat - 0.05); }
+            }
+            Rectangle {
+                accessible-role: AccessibleRole.slider;
+                accessible-label: "Picker Brightness";
+                accessible-value: "" + Math.round(root.val * 100);
+                accessible-value-minimum: 0;
+                accessible-value-maximum: 100;
+                accessible-value-step: 5;
+                accessible-action-increment => { root.val = min(1.0, root.val + 0.05); }
+                accessible-action-decrement => { root.val = max(0.0, root.val - 0.05); }
             }
             sv-focus := FocusScope {
                 key-pressed(event) => {

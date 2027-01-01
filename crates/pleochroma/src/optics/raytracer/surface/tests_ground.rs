@@ -22,7 +22,7 @@ use crate::{
 
 /// A deterministic uniform number in `[0, 1]` for the index `i` of the stream `salt`.
 fn uniform(i: u32, salt: u32) -> f32 {
-    hash_u32(i.wrapping_mul(0x9E37_79B9) ^ salt) as f32 / 4_294_967_295.0
+    crate::optics::raytracer::unit_from_u32(hash_u32(i.wrapping_mul(0x9E37_79B9) ^ salt))
 }
 
 /// A ground event for a ray meeting a facet with normal `+Z` at incidence cosine `cos_i`,
@@ -143,10 +143,6 @@ fn the_lobe_evaluation_agrees_with_the_sampler() {
 /// The density of a branch integrates to the fraction of valid samples of that branch: a Monte
 /// Carlo integral over uniformly drawn directions against the sampler's own count.
 #[test]
-#[expect(
-    clippy::suboptimal_flops,
-    reason = "test arithmetic written as the formula"
-)]
 fn the_branch_densities_integrate_to_the_valid_fraction() {
     let ctx = ground_ctx(0.5, 0.7, 1.0, 1.5);
     let draws = 200_000u32;
@@ -169,7 +165,8 @@ fn the_branch_densities_integrate_to_the_valid_fraction() {
         let points = 400_000u32;
         let mut sum = 0.0f64;
         for i in 0..points {
-            let z = 2.0 * uniform(i, 31) - 1.0;
+            let doubled = 2.0 * uniform(i, 31);
+            let z = doubled - 1.0;
             let phi = std::f32::consts::TAU * uniform(i, 32);
             let r = z.mul_add(-z, 1.0).max(0.0).sqrt();
             let o = Vec3::new(r * phi.cos(), r * phi.sin(), z);
@@ -201,22 +198,23 @@ fn a_nearly_smooth_ground_lobe_reflects_specularly() {
 
 fn query<'a>(
     scene: &'a SurfaceScene<'a>,
-    material: &'a GemMaterial,
     lambdas: &'a [f32; 8],
+    n_ordinary: &'a [f32; 8],
     seed: u32,
 ) -> SurfaceQuery<'a> {
     SurfaceQuery {
         scene,
         planes: &[],
-        tools: &[],
-        material,
+        tools: crate::geometry::tool::PreparedTools::none(),
         finish: FacetFinish::Polished,
         facet_idx: 0,
         hit_point: Vec3::ZERO,
         normal_out: Vec3::Y,
         k: Vec3::new(0.3, -1.0, 0.1).normalize(),
+        travel: Vec3::new(0.3, -1.0, 0.1).normalize(),
         inside_gem: false,
         lambdas,
+        n_ordinary,
         hero_idx: 0,
         split_radiance: &[0.0; 8],
         rng_seed: seed,
@@ -226,12 +224,18 @@ fn query<'a>(
 
 const LAMBDAS: [f32; 8] = [450.0, 480.0, 510.0, 540.0, 570.0, 600.0, 630.0, 660.0];
 
+/// The ordinary index of every channel, as the bounce loop's wavelength cache holds it.
+fn ordinary(material: &GemMaterial) -> [f32; 8] {
+    LAMBDAS.map(|lambda| material.dispersion.evaluate(lambda))
+}
+
 #[test]
 fn an_ideal_scene_passes_the_event_through_bit_for_bit() {
     let material = GemMaterial::new_custom("surface", 1.8, 0.02, 0.0, [0.0; 3]);
     let ideal = SurfaceScene::IDEAL;
     assert!(ideal.is_ideal());
-    let q = query(&ideal, &material, &LAMBDAS, 17);
+    let n = ordinary(&material);
+    let q = query(&ideal, &LAMBDAS, &n, 17);
     let event = begin_facet_surface(&q);
     assert_eq!(event.finish, FacetFinish::Polished);
     assert_eq!(
@@ -263,7 +267,7 @@ fn an_ideal_scene_passes_the_event_through_bit_for_bit() {
         scratch: super::ScratchBasis::MODEL,
         edge: EdgeAbrasion::NONE,
     };
-    let event = begin_facet_surface(&query(&listed, &material, &LAMBDAS, 17));
+    let event = begin_facet_surface(&query(&listed, &LAMBDAS, &ordinary(&material), 17));
     assert_eq!(event.normal_out, Vec3::Y);
     assert_eq!(event.finish, FacetFinish::Polished);
 }
@@ -288,8 +292,9 @@ fn the_polished_halo_is_drawn_with_the_scatter_fraction_and_stays_unbiased() {
     let seeds = 100_000u32;
     let (mut halo, mut total_scale) = (0u32, 0.0f64);
     let mut mean_hero = 0.0f64;
+    let n_ord = ordinary(&material);
     for seed in 0..seeds {
-        let q = query(&scene, &material, &LAMBDAS, hash_u32(seed));
+        let q = query(&scene, &LAMBDAS, &n_ord, hash_u32(seed));
         let event = begin_facet_surface(&q);
         assert_eq!(event.finish, FacetFinish::Polished);
         let taken = event.normal_out != Vec3::Y;
@@ -324,6 +329,11 @@ fn the_polished_halo_is_drawn_with_the_scatter_fraction_and_stays_unbiased() {
         (fraction - f64::from(expected)).abs() < 5.0 * sigma,
         "halo fraction {fraction}, expected {expected}"
     );
+    // The comment below states a halo fraction of about 0.36 (it once said 28 %).
+    assert!(
+        (0.33..0.40).contains(&expected),
+        "the scenario's halo fraction is about 0.36, got {expected}"
+    );
     let mean_hero = mean_hero / f64::from(seeds);
     let mean_red = total_scale / f64::from(seeds);
     // Unbiased up to the masking and wrong-side losses of the halo (alpha 0.04, a halo fraction of about 0.36).
@@ -353,9 +363,11 @@ fn the_halo_weight_is_bounded_by_one_at_grazing_entry() {
         "the scenario needs transmission scatter far above reflection scatter"
     );
     let (mut halo, mut heaviest) = (0u32, 0.0f32);
+    let n_ord = ordinary(&material);
     for seed in 0..20_000u32 {
-        let mut q = query(&scene, &material, &LAMBDAS, hash_u32(seed));
+        let mut q = query(&scene, &LAMBDAS, &n_ord, hash_u32(seed));
         q.k = k;
+        q.travel = k;
         let event = begin_facet_surface(&q);
         halo += u32::from(event.normal_out != Vec3::Y);
         let mut stokes = [StokesVector::unpolarized(1.0); 8];
@@ -389,7 +401,8 @@ fn ground_facets_and_abraded_edges_take_the_ground_arm() {
         scratch: super::ScratchBasis::MODEL,
         edge: EdgeAbrasion::NONE,
     };
-    let event = begin_facet_surface(&query(&scene, &material, &LAMBDAS, 3));
+    let n_ord = ordinary(&material);
+    let event = begin_facet_surface(&query(&scene, &LAMBDAS, &n_ord, 3));
     assert_eq!(event.finish, FacetFinish::Frosted);
     assert!((event.ground.lobe.alpha_mean() - 0.3).abs() < 1e-3);
     assert!(event.ground.lobe.alpha_x > event.ground.lobe.alpha_y);
@@ -421,7 +434,7 @@ fn ground_facets_and_abraded_edges_take_the_ground_arm() {
             ..EdgeAbrasion::NONE
         },
     };
-    let mut near = query(&banded, &material, &LAMBDAS, 3);
+    let mut near = query(&banded, &LAMBDAS, &n_ord, 3);
     near.planes = &cube;
     near.facet_idx = 2;
     near.hit_point = Vec3::new(0.495, 0.5, 0.0);
@@ -445,7 +458,8 @@ fn the_scene_scratch_basis_turns_the_direction_across_the_scratches() {
         ..SurfaceScene::IDEAL
     };
     assert!(designed.scratch.is_model());
-    let across = begin_facet_surface(&query(&designed, &material, &LAMBDAS, 3))
+    let n_ord = ordinary(&material);
+    let across = begin_facet_surface(&query(&designed, &LAMBDAS, &n_ord, 3))
         .ground
         .across
         .expect("an anisotropic ground facet carries a direction across the scratches");
@@ -458,11 +472,57 @@ fn the_scene_scratch_basis_turns_the_direction_across_the_scratches() {
         scratch: basis,
         ..designed
     };
-    let turned = begin_facet_surface(&query(&posed, &material, &LAMBDAS, 3))
+    let turned = begin_facet_surface(&query(&posed, &LAMBDAS, &n_ord, 3))
         .ground
         .across
         .expect("an anisotropic ground facet carries a direction across the scratches");
     let want = Vec3::Y.cross(scratch_direction_in(Vec3::Y, 0.0, basis));
     assert!((turned - want).length() < 1e-6);
     assert!((turned - across).length() > 1e-2);
+}
+
+/// The next-event deposits add a contribution to the radiance with a plain `+=`; none
+/// writes `x.mul_add(1.0, r)`, which is `x + r` bit for bit but a libm call per channel per sample
+/// on a target without FMA. A source check, because the two spellings give the same bits: the
+/// plain `radiance[k] += contribution;` statement stands inside each named deposit function (a
+/// deposit moved elsewhere or respelled fails), and no file holds the fused spelling.
+#[test]
+fn the_nee_deposits_add_a_contribution_with_a_plain_add() {
+    let pattern = ["mul_add", "(1.0,"].concat();
+    let deposit = "radiance[k] += contribution;";
+    for (name, source, start, end) in [
+        (
+            "surface/ground.rs",
+            include_str!("ground.rs"),
+            "fn nee_contribution_ground(",
+            "fn apply_ground_bounce(",
+        ),
+        (
+            "scattering/frosted.rs",
+            include_str!("../scattering/frosted.rs"),
+            "fn nee_contribution_frosted_exterior(",
+            "fn apply_frosted_bounce(",
+        ),
+        (
+            "scattering/hg_nee.rs",
+            include_str!("../scattering/hg_nee.rs"),
+            "fn nee_contribution_scatter(",
+            // `exit_transmittance` left this file; `deposit_scatter` holds the add.
+            "fn transmit(",
+        ),
+    ] {
+        assert!(
+            !source.contains(&pattern),
+            "{name} multiplies by 1.0 inside a mul_add"
+        );
+        let from = source
+            .find(start)
+            .unwrap_or_else(|| panic!("{name}: {start}"));
+        let body = &source[from..];
+        let body = &body[..body.find(end).unwrap_or_else(|| panic!("{name}: {end}"))];
+        assert!(
+            body.contains(deposit),
+            "{name}: `{deposit}` is not inside {start}"
+        );
+    }
 }

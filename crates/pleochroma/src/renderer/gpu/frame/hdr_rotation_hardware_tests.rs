@@ -16,13 +16,12 @@ use glam::Vec3;
 use crate::{
     geometry::{cuts::StandardGemCuts, plane::GpuFacetPlane, tool::StoneGeometry},
     optics::{
-        fluorescence::Fluorescence,
         materials::GemMaterial,
         raytracer::{
             Camera, EnvironmentSource, Estimator, FacetFinish, add_finite_sample, build_plane_soa,
             pixel_rotations, sample_draws,
             surface::SurfaceScene,
-            transport::{PreparedMaterial, trace_spectral_ray_prepared},
+            transport::{PreparedMaterial, TraceRay, TraceRequest, trace_spectral_ray_prepared},
         },
     },
     renderer::{
@@ -82,7 +81,7 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         Self {
-            camera: Camera::new(0.35, 0.28, 5.0, 18.0),
+            camera: Camera::new(0.35, 0.28, 5.0, 18.0).expect("a fixed pose is a valid camera"),
             planes: StandardGemCuts::standard_round_brilliant(),
             material: GemMaterial::diamond(),
         }
@@ -164,19 +163,23 @@ impl Fixture {
                         d.jitter_y,
                     );
                     let xyz = trace_spectral_ray_prepared(
-                        ray,
-                        StoneGeometry {
-                            planes: &self.planes,
-                            tools: &[],
-                        },
-                        &plane_soa,
-                        &[],
+                        TraceRequest::new(
+                            TraceRay {
+                                initial_ray: ray,
+                                max_bounces: 8,
+                                environment,
+                                rng_seed: d.seed,
+                                hero_rand: d.hero_rand,
+                            },
+                            StoneGeometry {
+                                planes: &self.planes,
+                                tools: &[],
+                            },
+                            &plane_soa,
+                            crate::geometry::tool::PreparedTools::none(),
+                            &[],
+                        ),
                         &prepared,
-                        Fluorescence::none(),
-                        8,
-                        environment,
-                        d.seed,
-                        d.hero_rand,
                         None,
                         SurfaceScene::IDEAL,
                     );
@@ -217,8 +220,15 @@ fn pipelines(renderer: &mut GpuFrameRenderer, mut each: impl FnMut(&mut GpuFrame
         (GpuPipelineKind::Wavefront, "wavefront"),
     ] {
         renderer.set_pipeline_kind(kind);
-        if renderer.pipeline_kind() != kind {
-            println!("skipping the {label} pipeline: this device falls back to the megakernel");
+        let test_name = std::thread::current()
+            .name()
+            .unwrap_or("an HDR rotation test")
+            .to_owned();
+        if !crate::renderer::gpu::test_support::able_or_skip(
+            &test_name,
+            renderer.pipeline_kind() == kind,
+            &format!("falls back to the megakernel for the {label} pipeline"),
+        ) {
             continue;
         }
         each(renderer, label);

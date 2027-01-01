@@ -1,21 +1,35 @@
 // Log page: a level filter (Problems, Info, Details), a search field, a live tail that follows the
-// newest line until the user scrolls up, Copy visible lines and Open log folder.
+// newest line until the user scrolls up, Copy visible lines and Open log folder. A click on a line
+// shows its whole text under the list.
 //
 // Page contract: one `LogPage` component with no required properties and one `LogState` global;
-// `app.slint` imports and re-exports both. The rows are three models of the same length (no
-// struct, so `app.slint` needs no extra export): the time of day, the level (0 error, 1 warning,
-// 2 info, 3 debug, 4 trace) and the text.
-import { ListView } from "std-widgets.slint";
-import { Theme, ShellState, KitIcon, KitIconButton, KitButton, KitSegment, KitSegmentBar, KitCard, KitIcons, CIcons, Sub } from "../frame.slint";
+// `app.slint` imports and re-exports both and the row struct `LogRow`. The rows are one model of
+// `LogRow` (the time of day, the level and the text of a line), so a row never reads a time or a
+// level that belongs to another line. The level is 0 error, 1 warning, 2 info, 3 debug, 4 trace.
+import { ListView, ScrollView } from "std-widgets.slint";
+import { Theme, ShellState, KitIcon, KitIconButton, KitButton, KitSegment, KitSegmentBar, KitCard, KitIcons, CIcons, Sub, Muted } from "../frame.slint";
+
+/// One line of the log as the page shows it.
+export struct LogRow {
+    /// "14:02:11".
+    time: string,
+    /// 0 error, 1 warning, 2 info, 3 debug, 4 trace.
+    level: int,
+    message: string,
+}
 
 export global LogState {
+    /// True once the Rust side has filled the page.
     in property <bool> loaded: false;
     /// The rows shown, oldest first.
-    in property <[string]> times;
-    in property <[int]> levels;
-    in property <[string]> messages;
+    in property <[LogRow]> rows;
+    /// How many lines the log holds in all, whatever the filter and the search show.
+    in property <int> total-lines: 0;
     /// 0 Problems (errors and warnings), 1 Info and above, 2 Details (everything logged).
     in-out property <int> level-filter: 1;
+    /// The search text in force. It lives here, not in the field, so the page shows the search
+    /// that filters the list after a visit to another page.
+    in-out property <string> search;
     /// True while the list follows the newest line; scrolling up clears it, Follow sets it.
     in-out property <bool> following: true;
     /// "showing 24 of 1,284 lines · Info and above".
@@ -52,6 +66,8 @@ export component LogPage inherits Rectangle {
     // Under 900 px the Pause, Copy and Open buttons shrink to icons.
     property <bool> compact: root.width < 900px;
     property <string> level-name: LogState.level-filter == 0 ? "Problems" : (LogState.level-filter == 1 ? "Info" : "Details");
+    // The text of the line the user clicked, shown whole under the list; empty when none.
+    property <string> detail;
 
     VerticalLayout {
         padding-left: 24px;
@@ -94,7 +110,8 @@ export component LogPage inherits Rectangle {
                     }
                     Rectangle {
                         horizontal-stretch: 1;
-                        if box.text == "": Text {
+                        clip: true;
+                        if LogState.search == "": Text {
                             text: "Search the log";
                             width: parent.width;
                             horizontal-alignment: left;
@@ -109,18 +126,19 @@ export component LogPage inherits Rectangle {
                             color: Theme.text-primary;
                             vertical-alignment: center;
                             single-line: true;
+                            text <=> LogState.search;
                             accessible-label: "Search the log";
                             edited => { LogState.search-changed(self.text); }
                         }
                     }
-                    if box.text != "": VerticalLayout {
+                    if LogState.search != "": VerticalLayout {
                         alignment: center;
                         KitIconButton {
                             d: CIcons.close;
                             label: "Clear the search";
                             size: 26px;
                             icon_size: 14px;
-                            clicked => { box.text = ""; LogState.search-changed(""); }
+                            clicked => { LogState.search = ""; LogState.search-changed(""); }
                         }
                     }
                 }
@@ -145,7 +163,7 @@ export component LogPage inherits Rectangle {
                 icon: CIcons.copy;
                 text: "Copy visible lines";
                 h: 34px;
-                enabled: LogState.messages.length > 0;
+                enabled: LogState.rows.length > 0;
                 clicked => { LogState.copy-visible(); }
             }
             if root.compact: KitIconButton {
@@ -154,7 +172,7 @@ export component LogPage inherits Rectangle {
                 hint: "Copy visible lines";
                 size: 34px;
                 icon_size: 18px;
-                enabled: LogState.messages.length > 0;
+                enabled: LogState.rows.length > 0;
                 clicked => { LogState.copy-visible(); }
             }
             // The log files are on the coordinator's own computer: not offered for a remote one.
@@ -208,43 +226,74 @@ export component LogPage inherits Rectangle {
                         changed content-y => {
                             LogState.following = self.content-y <= -(self.content-height - self.visible-height) + 30px;
                         }
-                        for message[i] in LogState.messages: Rectangle {
+                        for row[i] in LogState.rows: Rectangle {
                             height: 28px;
-                            background: LogState.levels[i] == 0 ? Theme.danger.with-alpha(0.12) : (LogState.levels[i] == 1 ? Theme.accent-amber.with-alpha(0.10) : transparent);
+                            background: row.level == 0 ? Theme.danger.with-alpha(0.12) : (row.level == 1 ? Theme.accent-amber.with-alpha(0.10) : transparent);
                             accessible-role: AccessibleRole.text;
-                            accessible-label: LogState.times[i] + " " + (LogState.levels[i] == 0 ? "error" : (LogState.levels[i] == 1 ? "warning" : (LogState.levels[i] == 2 ? "info" : "detail"))) + " " + message;
+                            accessible-label: row.time + " " + (row.level == 0 ? "error" : (row.level == 1 ? "warning" : (row.level == 2 ? "info" : "detail"))) + " " + row.message;
+                            accessible-action-default => { root.detail = row.message; }
                             HorizontalLayout {
                                 padding-left: 16px;
                                 padding-right: 16px;
                                 spacing: 12px;
                                 Text {
                                     width: 64px;
-                                    text: LogState.times[i];
+                                    text: row.time;
                                     color: Theme.text-muted;
                                     font-size: 12px;
                                     vertical-alignment: center;
                                 }
                                 VerticalLayout {
                                     alignment: center;
-                                    LevelTag { level: LogState.levels[i]; }
+                                    LevelTag { level: row.level; }
                                 }
                                 Text {
-                                    text: message;
-                                    color: LogState.levels[i] >= 3 ? Theme.text-secondary : Theme.text-primary;
+                                    text: row.message;
+                                    color: row.level >= 3 ? Theme.text-secondary : Theme.text-primary;
                                     font-size: 12px;
                                     overflow: elide;
                                     horizontal-stretch: 1;
                                     vertical-alignment: center;
                                 }
                             }
+                            // A click shows the whole line under the list; a second click on the
+                            // same line hides it again.
+                            TouchArea {
+                                clicked => { root.detail = root.detail == row.message ? "" : row.message; }
+                            }
                         }
                     }
-                    if LogState.messages.length == 0: Sub {
-                        text: LogState.loaded ? "No lines to show with this filter." : "Nothing has been logged yet.";
+                    if LogState.rows.length == 0: Sub {
+                        text: LogState.total-lines == 0 ? "Nothing has been logged yet." : "No lines to show with this filter.";
                         horizontal-alignment: center;
                         vertical-alignment: center;
                         width: parent.width;
                         height: parent.height;
+                    }
+                    if !LogState.loaded: Muted {
+                        text: "Loading…";
+                        x: 16px;
+                        y: 8px;
+                    }
+                }
+                // The whole text of the clicked line (long messages are elided in the list).
+                if root.detail != "": Rectangle {
+                    height: min(detail-text.preferred-height + 16px, 112px);
+                    background: Theme.bg-input;
+                    accessible-role: AccessibleRole.text;
+                    accessible-label: "Whole line: " + root.detail;
+                    ScrollView {
+                        x: 16px;
+                        y: 8px;
+                        width: parent.width - 32px;
+                        height: parent.height - 16px;
+                        detail-text := Text {
+                            width: parent.width - 16px;
+                            text: root.detail;
+                            wrap: word-wrap;
+                            font-size: 12px;
+                            color: Theme.text-primary;
+                        }
                     }
                 }
                 Rectangle { height: 1px; background: Theme.border-subtle; }

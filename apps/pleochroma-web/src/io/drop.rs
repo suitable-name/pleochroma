@@ -1,43 +1,36 @@
-//! Drag-and-drop onto the page's `<canvas id="canvas">`, the element Slint renders into.
+//! Drag-and-drop onto the page (`platform::page::on_drop`).
 //!
-//! `dragover` is accepted (`preventDefault`, or the browser navigates to the
-//! file instead), and `drop` reads every dropped file with `File.arrayBuffer()` -- after
-//! checking `File.size` against the page's limits, so an oversize file is never copied
-//! into memory -- and hands them to [`open_files`] together, exactly like a multi-file
-//! pick.
+//! A drop's files are read one after the other -- each only after its size is checked
+//! against the page's limits, so an oversize file is never copied into memory -- and
+//! handed to [`open_files`] together, exactly like a multi-file pick.
 
 use super::{IncomingFile, open_files, oversize_message};
-use crate::app::{
-    Ctx,
-    diagnostics::console_warn,
-    push::{MessageKind, show_message},
+use crate::{
+    app::{
+        Ctx,
+        diagnostics::console_warn,
+        push::{MessageKind, show_message},
+    },
+    platform::{self, files::Picked, page},
 };
-use wasm_bindgen::{JsCast, closure::Closure};
 
-/// Reads every file of a drop (`File.arrayBuffer()`), then opens them together.
-fn handle_drop(ctx: &Ctx, event: &web_sys::DragEvent) {
-    event.prevent_default();
-    let Some(list) = event.data_transfer().and_then(|dt| dt.files()) else {
-        return;
-    };
-    let files: Vec<web_sys::File> = (0..list.length()).filter_map(|i| list.get(i)).collect();
+/// Reads every file of a drop, then opens them together.
+fn handle_drop(ctx: &Ctx, files: Vec<Picked>) {
     if files.is_empty() {
         return;
     }
     let ctx = ctx.clone();
-    wasm_bindgen_futures::spawn_local(async move {
+    let asked = crate::render::design_lighting::opening_mark();
+    platform::spawn_local(async move {
         let mut incoming = Vec::with_capacity(files.len());
         for file in files {
-            let name = file.name();
-            if let Some(message) = oversize_message(&name, file.size()) {
+            let name = file.name.clone();
+            if let Some(message) = oversize_message(&name, file.size) {
                 show_message(&ctx, MessageKind::Error, &message);
                 continue;
             }
-            match wasm_bindgen_futures::JsFuture::from(file.array_buffer()).await {
-                Ok(buffer) => incoming.push(IncomingFile {
-                    name,
-                    bytes: js_sys::Uint8Array::new(&buffer).to_vec(),
-                }),
+            match file.read().await {
+                Ok(bytes) => incoming.push(IncomingFile { name, bytes }),
                 Err(_) => show_message(
                     &ctx,
                     MessageKind::Error,
@@ -46,42 +39,15 @@ fn handle_drop(ctx: &Ctx, event: &web_sys::DragEvent) {
             }
         }
         if !incoming.is_empty() {
-            open_files(&ctx, incoming);
+            open_files(&ctx, incoming, asked);
         }
     });
 }
 
-/// Installs the `dragover`/`drop` listeners on `#canvas`. The closures live for the page's
-/// lifetime, so they are leaked with `forget()`. Without the canvas there is no drop target.
+/// Makes the page's canvas a drop target. Without the canvas there is none.
 pub fn install_drop_target(ctx: &Ctx) {
-    let Some(canvas) = web_sys::window()
-        .and_then(|w| w.document())
-        .and_then(|d| d.get_element_by_id("canvas"))
-    else {
-        console_warn("no #canvas element; drag-and-drop is unavailable");
-        return;
-    };
-
-    let on_dragover = Closure::wrap(Box::new(|event: web_sys::DragEvent| {
-        event.prevent_default();
-        if let Some(transfer) = event.data_transfer() {
-            transfer.set_drop_effect("copy");
-        }
-    }) as Box<dyn FnMut(web_sys::DragEvent)>);
     let drop_ctx = ctx.clone();
-    let on_drop = Closure::wrap(Box::new(move |event: web_sys::DragEvent| {
-        handle_drop(&drop_ctx, &event);
-    }) as Box<dyn FnMut(web_sys::DragEvent)>);
-
-    let target: &web_sys::EventTarget = canvas.as_ref();
-    let added = target
-        .add_event_listener_with_callback("dragover", on_dragover.as_ref().unchecked_ref())
-        .and_then(|()| {
-            target.add_event_listener_with_callback("drop", on_drop.as_ref().unchecked_ref())
-        });
-    if added.is_err() {
-        console_warn("could not install the drag-and-drop listeners");
+    if let Err(error) = page::on_drop(move |files| handle_drop(&drop_ctx, files)) {
+        console_warn(&error);
     }
-    on_dragover.forget();
-    on_drop.forget();
 }

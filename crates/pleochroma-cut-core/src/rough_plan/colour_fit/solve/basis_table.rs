@@ -36,23 +36,22 @@ pub(super) fn basis_row(lambda_nm: f64) -> Option<&'static [f64; BANDS]> {
     if !(0.0..=f64::from(LAST_NM - FIRST_NM)).contains(&offset) || offset.fract() != 0.0 {
         return None;
     }
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "the offset is a whole number from 0 to 400"
-    )]
-    let index = offset as usize;
-    table().get(index)
+    table().get(pleochroma::cast::f64_to_usize(offset))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Every table entry is the formula's value to the bit (the table is 401 rows of 14, so the
-    /// check is instant).
+    /// The 14 basis Gaussians are tabulated once, not recomputed per call, and every table
+    /// entry is the formula's value to the bit (the table is 401 rows of 14, so the check is
+    /// instant).
     #[test]
     fn the_table_holds_exactly_the_value_of_the_formula() {
+        // One table behind every call: the same row is handed out each time, not rebuilt.
+        let first = basis_row(450.0).expect("tabulated");
+        let second = basis_row(450.0).expect("tabulated");
+        assert!(std::ptr::eq(first, second));
         for nm in FIRST_NM..=LAST_NM {
             let lambda = f64::from(nm);
             let row = basis_row(lambda).expect("a whole nanometer in range is tabulated");

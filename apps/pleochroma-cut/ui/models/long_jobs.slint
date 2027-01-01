@@ -1,0 +1,10 @@
+// What Slint can see of the long jobs. The list itself is Rust's (`gui::long_jobs`); the flags
+// it writes live on the globals of their panels.
+export global LongJobModel {
+    // Counts up each time a long job starts or ends, so that a binding which asks Rust about the
+    // running jobs is evaluated again.
+    in property <int> generation: 0;
+    // Raised in the pass after `generation` moved, when the run has let go of what it held.
+    callback moved();
+    changed generation => { root.moved(); }
+}

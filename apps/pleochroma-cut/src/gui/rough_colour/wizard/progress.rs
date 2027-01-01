@@ -59,12 +59,7 @@ pub const fn stage_label(stage: FitStage) -> &'static str {
 /// `"Fitting the colors - 43 % - about 2 min left"`.
 #[must_use]
 pub fn progress_line(stage: FitStage, overall: f32, eta: Option<Duration>) -> String {
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "overall is clamped to 0..=1, so the rounded percent is 0..=100"
-    )]
-    let percent = (overall.clamp(0.0, 1.0) * 100.0).round() as u32;
+    let percent = pleochroma::cast::f32_to_u32((overall.clamp(0.0, 1.0) * 100.0).round());
     let mut line = format!("{} - {percent} %", stage_label(stage));
     let tail = if stage == FitStage::Done {
         String::new()

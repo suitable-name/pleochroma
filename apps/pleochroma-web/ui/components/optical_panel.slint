@@ -1,0 +1,196 @@
+import { CheckBox, Slider, Button, ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { OpticalModel } from "../models/optical_model.slint";
+import { KitButton } from "@pleochroma-kit/components/kit/kit.slint";
+
+// A wrapped paragraph whose height is the measured height of its own wrapped text; an empty
+// note takes no height.
+component WrappedNote inherits Text {
+    wrap: word-wrap;
+    height: self.text == "" ? 0px : self.preferred-height;
+}
+
+// The Optical Diagnostics panel beside the Render picture (`views/render.slint`): the
+// desktop's `ui/components/gem_viewport/optical_panel.slint` in the browser's components,
+// with the same texts and show rules. It keeps the desktop's layout: the controls and notes
+// scroll, and the hover readout is pinned below them, outside the scroll area, so it stays
+// visible. The layer and opacity controls call `OpticalModel.changed-style()`; the controller
+// (`src/render/optical.rs`) republishes the cached map without tracing again.
+export component OpticalPanel inherits Rectangle {
+    // The pinned readout: room for four wrapped lines of the longest entry/exit text.
+    property <length> readout_height: 76px;
+    background: Theme.bg-card;
+    border-color: Theme.border-medium;
+    border-width: 1px;
+    border-radius: Theme.radius-md;
+    drop-shadow-blur: 16px;
+    drop-shadow-color: Theme.toast-shadow;
+    clip: true;
+    accessible-role: AccessibleRole.groupbox;
+    accessible-label: "Optical Diagnostics Panel";
+
+    VerticalLayout {
+        ScrollView {
+            vertical-stretch: 1;
+            min-height: 0px;
+            VerticalLayout {
+                padding: 10px;
+                padding-right: 18px;
+                spacing: 4px;
+                CheckBox {
+                    text: "Enable Optical Diagnostics";
+                    checked <=> OpticalModel.enabled;
+                    // Switching off runs a tick too: it takes the map and its line down.
+                    toggled => {
+                        if self.checked { OpticalModel.enabled-on(); } else { OpticalModel.changed-style(); }
+                    }
+                }
+                WrappedNote { text: "Analytical light paths at this viewing angle."; color: Theme.text-primary; font-size: 13px; }
+                // One grid, so the second column of boxes lines up.
+                GridLayout {
+                    spacing: 4px;
+                    Row {
+                        CheckBox {
+                            text: "Windowing (/)";
+                            checked <=> OpticalModel.windowing;
+                            toggled => { OpticalModel.changed-style(); }
+                        }
+                        CheckBox {
+                            text: "Extinction (X)";
+                            checked <=> OpticalModel.extinction;
+                            toggled => { OpticalModel.changed-style(); }
+                        }
+                    }
+                    Row {
+                        CheckBox {
+                            text: "Brilliance (Dots)";
+                            checked <=> OpticalModel.brilliance;
+                            toggled => { OpticalModel.changed-style(); }
+                        }
+                        CheckBox {
+                            text: "Fire (Dispersion Potential)";
+                            checked <=> OpticalModel.fire;
+                            toggled => { OpticalModel.changed-style(); }
+                        }
+                    }
+                    Row {
+                        CheckBox {
+                            text: "Scintillation";
+                            accessible-label: "Scintillation layer";
+                            checked <=> OpticalModel.scintillation;
+                            toggled => { OpticalModel.changed-style(); }
+                        }
+                    }
+                }
+                // The two rock layers. Their states are rated table up under the grading tray,
+                // so they need a look at this design first. Without one, a button takes the place
+                // of the toggles; a design edit switches the layers off and brings the button back.
+                if OpticalModel.pattern-sensed : VerticalLayout {
+                    spacing: 4px;
+                    CheckBox {
+                        text: "Static When Rocked (Hatched)";
+                        accessible-label: "Static when rocked layer";
+                        checked <=> OpticalModel.static-when-rocked;
+                        toggled => { OpticalModel.changed-style(); }
+                    }
+                    CheckBox {
+                        text: "Viewer's Reflection";
+                        accessible-label: "Viewer's reflection layer";
+                        checked <=> OpticalModel.viewer-reflection;
+                        toggled => { OpticalModel.changed-style(); }
+                    }
+                }
+                if !OpticalModel.pattern-sensed : HorizontalLayout {
+                    alignment: start;
+                    KitButton {
+                        text: OpticalModel.pattern-looking ? "Looking..." : "Look at This Design";
+                        hint: "Rate the whole design table up while it is rocked, for the two rock layers.";
+                        reason: OpticalModel.pattern-looking ? "The design is being looked at." : "Switch on Enable Optical Diagnostics first.";
+                        enabled: OpticalModel.enabled && !OpticalModel.pattern-looking;
+                        clicked => { OpticalModel.look-at-design(); }
+                    }
+                }
+                // Under the two layer rows: the caption, which the from-above note replaces while
+                // the camera is below the girdle plane. Before a look, the line under the button.
+                if OpticalModel.pattern-sensed && OpticalModel.pattern-from-above : WrappedNote {
+                    text: "Rated table up under the grading tray, rocked by up to 6°. Not this view's light.";
+                    color: Theme.text-secondary;
+                    font-size: 13px;
+                }
+                if OpticalModel.pattern-sensed && !OpticalModel.pattern-from-above : WrappedNote {
+                    text: "Shown from above the girdle only.";
+                    color: Theme.accent-amber;
+                    font-size: 13px;
+                }
+                if !OpticalModel.pattern-sensed : WrappedNote {
+                    text: OpticalModel.pattern-note != "" ? OpticalModel.pattern-note
+                        : OpticalModel.enabled ? "Takes a few seconds. Rated under the grading tray."
+                        : "Enable Optical Diagnostics to look at this design.";
+                    color: Theme.text-secondary;
+                    font-size: 13px;
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    Text { text: "Opacity"; color: Theme.text-primary; vertical-alignment: center; }
+                    Slider {
+                        minimum: 0;
+                        maximum: 1;
+                        value <=> OpticalModel.opacity;
+                        changed => { OpticalModel.changed-style(); }
+                        accessible-label: "Optical diagnostic opacity";
+                    }
+                    Button {
+                        text: "Reset to 45%";
+                        clicked => {
+                            OpticalModel.opacity = 0.45;
+                            OpticalModel.changed-style();
+                        }
+                    }
+                }
+                HorizontalLayout {
+                    alignment: start;
+                    KitButton {
+                        text: "Refresh Diagnostic Map";
+                        hint: "Trace the map of this view again.";
+                        enabled: OpticalModel.enabled;
+                        reason: "Switch on Enable Optical Diagnostics first.";
+                        clicked => { OpticalModel.refresh(); }
+                    }
+                }
+                CheckBox {
+                    text: "Diagnostic Map on Neutral Stone";
+                    checked <=> OpticalModel.map-mode;
+                    toggled => { OpticalModel.changed-style(); }
+                }
+                if OpticalModel.status-text != "": WrappedNote { text: OpticalModel.status-text; color: Theme.text-primary; font-size: 13px; }
+                WrappedNote { text: "Legend: cyan / windowing (light that leaves through the pavilion; the render shows the backdrop there); magenta X extinction; green dots returned; gold stipple dispersion potential (color spread, 0.38 to 1.22 degrees)."; color: Theme.text-primary; font-size: 13px; }
+                if OpticalModel.scintillation : WrappedNote { text: "Scintillation: how much each spot changes over a rock of ±3° in two directions."; color: Theme.text-primary; font-size: 13px; }
+                if OpticalModel.static-when-rocked : WrappedNote { text: "Magenta hatching: static when rocked (the same lit or dark state in every pose of the rock)."; color: Theme.text-primary; font-size: 13px; }
+                if OpticalModel.viewer-reflection : WrappedNote { text: "Cyan fill: viewer's reflection (the stone shows the viewer's own reflection there, table up)."; color: Theme.text-primary; font-size: 13px; }
+                if OpticalModel.summary != "": WrappedNote { text: OpticalModel.summary; color: Theme.text-primary; font-size: 13px; }
+                WrappedNote { text: "Shares of the picture's samples. The card counts spots of the face along one line of sight, so its figures can differ. Fire is separate from the three classes."; color: Theme.text-secondary; font-size: 13px; }
+                if OpticalModel.limitations != "": WrappedNote { text: OpticalModel.limitations; color: Theme.text-secondary; font-size: 13px; }
+            }
+        }
+        if OpticalModel.hover-text != "": Rectangle {
+            height: root.readout_height;
+            background: Theme.bg-elevated;
+            Rectangle {
+                y: 0px;
+                height: 1px;
+                background: Theme.border-subtle;
+            }
+            Text {
+                x: 10px;
+                y: 6px;
+                width: parent.width - 20px;
+                height: parent.height - 12px;
+                text: OpticalModel.hover-text;
+                color: Theme.text-primary;
+                font-size: 12px;
+                wrap: word-wrap;
+                overflow: elide;
+            }
+        }
+    }
+}

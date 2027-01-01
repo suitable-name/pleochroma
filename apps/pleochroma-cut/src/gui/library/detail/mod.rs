@@ -3,32 +3,38 @@
 //!
 //! [`local_load`] and [`remote_load`] build the model from each source. [`planes`] holds
 //! the plane and material reconstruction both share, [`shared`] the formatting and angle
-//! helpers, and `load_worker` the bounded thread the local loads run on. [`metadata`] and
-//! [`attachments`] hold the edit and export callbacks.
+//! helpers, and [`loader`] the window's load workers that both run on. [`metadata`]
+//! and [`attachments`] hold the edit and export callbacks.
 
+#[cfg(test)]
+mod attachment_export_tests;
 mod attachments;
-mod load_worker;
+mod loader;
 mod local_load;
 mod metadata;
 mod planes;
 mod remote_load;
 mod row_cursor;
 mod shared;
+pub(in crate::gui) mod target;
 #[cfg(test)]
 mod tests;
 
-pub use attachments::{export_diagram_file, export_diagram_file_via_source};
+pub(in crate::gui::library) use attachments::export_attachment;
+pub use attachments::export_diagram_file_via_source;
 pub use metadata::setup_save_metadata_callback;
 pub use planes::reconstruct_planes;
-pub use shared::{clear_current_detail_display, setup_filtered_row_count_callback};
-// Whether a view mode draws the solid layer; the selection handler asks it too.
-pub(in crate::gui::library) use local_load::shows_solid_layer;
+pub(in crate::gui) use planes::table_frosted_planes;
+// A change of the material list, or the end of a job's view, resolves the row on view again.
+pub(in crate::gui) use planes::{refresh_row_material, show_row_in_its_material};
+pub(in crate::gui) use row_cursor::setup_cutting_table_callbacks;
+pub use shared::clear_current_detail_display;
+use shared::{clear_detail, settle_rename_before};
 
-// Makes every local detail load that is running or waiting stale; see
-// `local_load::invalidate_detail_loads`.
-pub(in crate::gui::library) use local_load::invalidate_detail_loads;
-// The editor turns down the picture of a row whose planes are still on their way.
-pub(in crate::gui) use planes::decline_picture_of;
+// The window's detail-load state, made once by the library setup and handed to every load.
+pub(in crate::gui::library) use loader::{DetailLoader, new_detail_loader};
+// A remote design is opened from the record the detail pane draws.
+pub(in crate::gui::library) use remote_load::full_record;
 
 use crate::{
     MainWindow,
@@ -46,10 +52,11 @@ use std::sync::{Arc, Mutex};
 /// independent id spaces (see `bridge::library::mirror`'s module doc on identity), so this
 /// keeps a remote id from being looked up in the local database.
 ///
-/// `preview_state` is only used by the remote branch. The local branch hands its load to
-/// the `load_worker` thread and redraws the picture's solid layer once its planes land.
-pub fn load_diagram_detail_via_source(
+/// Both branches redraw the picture's solid layer with `preview_state` once the planes of the
+/// design land. Both hand their load to the window's loader.
+pub(in crate::gui::library) fn load_diagram_detail_via_source(
     ui: &MainWindow,
+    loader: &DetailLoader,
     db_mutex: &Arc<Mutex<Database>>,
     source: &Arc<Mutex<LibrarySource>>,
     render_ctx: &Arc<Mutex<RenderContext>>,
@@ -61,24 +68,25 @@ pub fn load_diagram_detail_via_source(
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
     match current {
-        LibrarySource::Local => local_load::load_diagram_detail(ui, db_mutex, render_ctx, entry_id),
+        LibrarySource::Local => {
+            local_load::load_diagram_detail(
+                ui,
+                loader,
+                db_mutex,
+                render_ctx,
+                preview_state,
+                entry_id,
+            );
+        }
         LibrarySource::Remote(worker) => {
-            // A local load still running for the previous selection must not apply once a
-            // remote row is selected (the two libraries' entry ids can be equal).
-            invalidate_detail_loads();
-            // Bumped here, before the request is even built, so a second selection
-            // (of the same or a different row, remote or local) made before this
-            // fetch's reply lands is what invalidates it -- see
-            // `remote_load::load_diagram_detail_remote`'s own doc comment.
-            let seq = crate::gui::library::search::bump_search_seq();
             remote_load::load_diagram_detail_remote(
                 ui,
+                loader,
                 worker,
                 render_ctx,
-                entry_id,
                 preview_state,
                 Arc::clone(source),
-                seq,
+                entry_id,
             );
         }
     }

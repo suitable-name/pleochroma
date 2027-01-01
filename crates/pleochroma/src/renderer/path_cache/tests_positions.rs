@@ -3,14 +3,20 @@
 use glam::Vec3;
 
 use super::{
+    CacheOptions, PathCacheFrame, Shader,
     build::TraceKit,
     positions::{
         BuildSettings, K_MAX, K0, PROBE_LOBES, PROBE_SCALE, PositionData, build_pixel,
         levels_agree, positions_disagree,
     },
-    tests_support::{Rig, glass},
+    tests_support::{Rig, glass, uniaxial_glass},
 };
-use crate::{optics::raytracer::transport::PreparedMaterial, renderer::whitted::CUTOFF};
+use crate::{
+    optics::raytracer::{
+        pixel_rotations, refraction::InjectedFieldSolveFailure, transport::PreparedMaterial,
+    },
+    renderer::{frame_scene::StoneExtras, whitted::CUTOFF},
+};
 
 /// A 32 x 32 frame of a cube seen from above: its silhouette crosses pixels.
 const SIZE: u32 = 32;
@@ -29,11 +35,82 @@ fn build_pixels(
         &prepared,
         (scene.max_bounces, CUTOFF),
         settings.dispersion_gate,
-    );
+    )
+    .expect("the rig's material is one the cache traces");
     pixels
         .iter()
         .map(|&xy| (xy, build_pixel(&kit, &scene, xy, settings)))
         .collect()
+}
+
+/// Fails if the cache build drops a failed field solve and keeps the pixel's
+/// incomplete records (the pixel is then not left to the tracer, which reports it).
+#[test]
+fn a_pixel_with_a_failed_solve_is_left_to_the_tracer() {
+    let rig = Rig::brilliant(uniaxial_glass());
+    let scene = rig.scene(SIZE, 8);
+    let prepared = PreparedMaterial::new(&rig.material);
+    let settings = BuildSettings::default();
+    let kit = TraceKit::new(
+        &rig.planes,
+        &rig.soa,
+        &prepared,
+        (scene.max_bounces, CUTOFF),
+        settings.dispersion_gate,
+    )
+    .expect("the rig's material is one the cache traces");
+    let centre = (SIZE / 2, SIZE / 2);
+    assert!(!build_pixel(&kit, &scene, centre, &settings).is_empty());
+
+    let _injected = InjectedFieldSolveFailure::channel(3);
+    assert!(build_pixel(&kit, &scene, centre, &settings).is_empty());
+}
+
+/// Completes position 0 of every pixel of `cache` (sample 3).
+fn complete_every_pixel(cache: &PathCacheFrame<'_, '_>, shader: &Shader<'_, '_>) {
+    for y in 0..SIZE {
+        for x in 0..SIZE {
+            let rot = pixel_rotations(y * SIZE + x);
+            let _ = cache.complete_residual(shader, (x, y), (3, 0), &rot);
+        }
+    }
+}
+
+/// Fails if the host residual completion of a cached GPU pass drops a failed
+/// field solve (the frame's report then stays clean), or if the report is not handed out once.
+#[test]
+fn a_failed_solve_in_a_residual_completion_is_reported_by_the_frame() {
+    let rig = Rig::brilliant(uniaxial_glass());
+    let scene = rig.scene(SIZE, 8);
+    let prepared = PreparedMaterial::new(&rig.material);
+    let cache = PathCacheFrame::new(
+        &scene,
+        &rig.soa,
+        StoneExtras::plain(),
+        CacheOptions::default(),
+    )
+    .expect("the cache serves the rig");
+    let shader = cache
+        .current_shader(&scene, &rig.soa, StoneExtras::plain(), &prepared)
+        .expect("the cache serves its own scene");
+    // The clean run builds the tiles and is the control.
+    complete_every_pixel(&cache, &shader);
+    assert!(cache.take_solve_report().is_clean());
+
+    let _injected = InjectedFieldSolveFailure::channel(3);
+    complete_every_pixel(&cache, &shader);
+    let report = cache.take_solve_report();
+    assert!(!report.is_clean());
+    for (pixel, lost) in report.pixels() {
+        assert!(pixel < SIZE * SIZE);
+        assert_eq!(lost.samples, 1, "pixel {pixel}: one completion");
+        assert_eq!(
+            lost.channels.total(),
+            lost.channels.channel(3),
+            "pixel {pixel}: only the failed channel"
+        );
+    }
+    assert!(cache.take_solve_report().is_clean(), "handed out once");
 }
 
 /// A pixel of the frame whose first-level positions disagree on the facet sequence.
@@ -99,15 +176,30 @@ fn levels_agree_follows_the_noise_target() {
         target_noise: 0.0,
         ..BuildSettings::default()
     };
-    assert!(levels_agree(mean, mean, &loose));
+    assert!(levels_agree(
+        mean,
+        mean,
+        &loose,
+        crate::color::HighlightRule::KeepColor
+    ));
     // Equal levels have zero noise, which is not below half of a zero target.
-    assert!(!levels_agree(mean, mean, &zero));
+    assert!(!levels_agree(
+        mean,
+        mean,
+        &zero,
+        crate::color::HighlightRule::KeepColor
+    ));
     // Levels that differ strongly do not agree at a tight target.
     let tight = BuildSettings {
         target_noise: 1.0e-3,
         ..BuildSettings::default()
     };
-    assert!(!levels_agree(Vec3::splat(0.2), Vec3::splat(2.0), &tight));
+    assert!(!levels_agree(
+        Vec3::splat(0.2),
+        Vec3::splat(2.0),
+        &tight,
+        crate::color::HighlightRule::KeepColor
+    ));
 }
 
 #[test]

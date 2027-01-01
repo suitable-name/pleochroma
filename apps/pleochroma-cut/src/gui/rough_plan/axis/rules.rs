@@ -5,7 +5,7 @@
 //! how hard the rule holds (Preferred, with a weight per degree, or Required). The plan's rule
 //! is the material's default until the cutter changes it; a design may follow the plan, ignore
 //! the axis or have a rule of its own. Each edit, with its optional Reason, is one undo step
-//! (`Session::edit_overrides`).
+//! (`ModelHistory::edit_overrides`).
 //!
 //! The pure half (the form and how a typed field changes a setting) is tested here; the window
 //! half pushes the settings into the `RoughPlanModel` fields and reads the edits back.
@@ -13,293 +13,45 @@
 use super::material;
 use crate::{
     RoughPlanModel,
-    gui::rough_plan::{
-        editing,
-        format::{design_name, group_order},
-        host::{Host, on_idle_host},
-        inputs::parse_with_unit,
+    gui::{
+        model_sync,
+        rough_plan::{
+            editing,
+            format::{design_name, group_order},
+            host::{Host, on_idle_host},
+            settle::{self, settle_or_answer, show_text},
+        },
     },
 };
-use pleochroma::optics::materials::GemMaterial;
-use pleochroma_cut_core::{
-    crystal_axis::{
-        DEFAULT_TOLERANCE_DEG, DEFAULT_WEIGHT_PER_DEG, OrientationRule, OrientationRuleKind,
-        RuleStrength, color_presets, default_rule,
+use pleochroma_cut_core::crystal_axis::default_rule;
+use pleochroma_editor::rough_planner::{
+    axis::rules::{
+        FIELD_TOLERANCE, RuleForm, apply_field, edit_targets_selection, form_of, kind_names,
+        rule_line_text,
     },
-    rough_plan::orientation::{RuleChoice, RuleSetting},
+    typed::ShownText,
 };
-use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
+use slint::{ComponentHandle, SharedString};
 use std::rc::Rc;
 
-/// The fields of the rule editor, as `RoughPlanModel.rule_edit` numbers them.
-pub(super) const FIELD_CHOICE: i32 = 0;
-/// The kind of rule (an index into the kind list).
-pub(super) const FIELD_KIND: i32 = 1;
-/// Preferred (`0`) or Required (`1`).
-pub(super) const FIELD_HOLD: i32 = 2;
-/// The tolerance, degrees.
-pub(super) const FIELD_TOLERANCE: i32 = 3;
-/// The weight of a Preferred rule, percent per degree.
-pub(super) const FIELD_WEIGHT: i32 = 4;
-/// The tilt of a custom angle, degrees.
-pub(super) const FIELD_TILT: i32 = 5;
-/// The azimuth of a custom angle, degrees (empty for none).
-pub(super) const FIELD_AZIMUTH: i32 = 6;
-/// The Reason.
-pub(super) const FIELD_REASON: i32 = 7;
+/// The ids of the five text fields of the plan's rule (Tolerance, Weight, Tilt, Turn, Reason):
+/// what a refused text is marked by. A Reason is never refused and has none.
+const PLAN_IDS: [&str; 5] = [
+    "plan-tolerance",
+    "plan-weight",
+    "plan-tilt",
+    "plan-turn",
+    "",
+];
 
-/// How many kinds of rule come before the color-named ones in the kind list.
-const FIXED_KINDS: usize = 3;
-
-/// The longest Reason a plan stores, in characters.
-const MAX_REASON_CHARS: usize = 500;
-
-/// The most percent per degree a Preferred rule charges.
-const MAX_WEIGHT_PERCENT: f64 = 100.0;
-
-/// What the rule editor holds: the choice (`0` follow the level above, `1` ignore the axis, `2` a
-/// rule of its own), the kind, Preferred or Required, and the typed fields.
-#[derive(Debug, Clone, PartialEq)]
-pub(super) struct RuleForm {
-    /// `0` follow, `1` ignore the axis, `2` own rule.
-    pub(super) choice: i32,
-    /// Index into the kind list.
-    pub(super) kind: i32,
-    /// `0` Preferred, `1` Required.
-    pub(super) hold: i32,
-    /// The tolerance text.
-    pub(super) tolerance: String,
-    /// The weight text (percent per degree).
-    pub(super) weight: String,
-    /// The custom angle's tilt text.
-    pub(super) tilt: String,
-    /// The custom angle's azimuth text.
-    pub(super) azimuth: String,
-    /// The Reason.
-    pub(super) reason: String,
-}
-
-/// The rule an own setting starts from when nothing else gives one: the usual Table Across,
-/// Preferred, 15 degrees.
-const fn fallback_rule() -> OrientationRule {
-    OrientationRule {
-        kind: OrientationRuleKind::TableAcross,
-        tolerance_deg: DEFAULT_TOLERANCE_DEG,
-        strength: RuleStrength::Preferred {
-            weight_per_deg: DEFAULT_WEIGHT_PER_DEG,
-        },
-    }
-}
-
-/// `value` as the text a field shows: at most two decimals, none for a whole number.
-fn number(value: f64) -> String {
-    let rounded = (value * 100.0).round() / 100.0;
-    format!("{rounded}")
-}
-
-/// The names of the rule kinds the material offers, in the order of the kind list: the three plain
-/// ones, then the material's color-named ones.
-#[must_use]
-pub(super) fn kind_names(material: &GemMaterial) -> Vec<String> {
-    let mut names = vec![
-        "Table Across".to_string(),
-        "In the Table Plane".to_string(),
-        "A Custom Angle".to_string(),
-    ];
-    names.extend(
-        color_presets(material)
-            .iter()
-            .map(|preset| preset.id.label().to_string()),
-    );
-    names
-}
-
-/// The place of `kind` in the kind list of `material`.
-fn kind_index(kind: OrientationRuleKind, material: &GemMaterial) -> usize {
-    match kind {
-        OrientationRuleKind::None | OrientationRuleKind::TableAcross => 0,
-        OrientationRuleKind::InTablePlane => 1,
-        OrientationRuleKind::CustomAngle { .. } => 2,
-        OrientationRuleKind::FaceUp(id) => color_presets(material)
-            .iter()
-            .position(|preset| preset.id == id)
-            .map_or(0, |position| position + FIXED_KINDS),
-    }
-}
-
-/// The kind at place `index` of the kind list. A custom angle keeps the angle `previous` had when
-/// it was one; `None` for a place the list does not have.
-fn kind_at(
-    index: usize,
-    material: &GemMaterial,
-    previous: OrientationRuleKind,
-) -> Option<OrientationRuleKind> {
-    match index {
-        0 => Some(OrientationRuleKind::TableAcross),
-        1 => Some(OrientationRuleKind::InTablePlane),
-        2 => Some(match previous {
-            OrientationRuleKind::CustomAngle { .. } => previous,
-            _ => OrientationRuleKind::CustomAngle {
-                tilt_deg: 45.0,
-                azimuth_deg: None,
-            },
-        }),
-        place => color_presets(material)
-            .get(place - FIXED_KINDS)
-            .map(|preset| OrientationRuleKind::FaceUp(preset.id)),
-    }
-}
-
-/// The form of `setting`. `base` is the rule the level above gives (the material's default for
-/// the plan, the plan's rule for a design); the form shows it while the setting follows it or
-/// ignores the axis, so the fields always show a rule.
-#[must_use]
-pub(super) fn form_of(
-    setting: &RuleSetting,
-    material: &GemMaterial,
-    base: Option<OrientationRule>,
-) -> RuleForm {
-    let (choice, shown) = match setting.choice {
-        RuleChoice::Default => (0, base),
-        RuleChoice::Ignore => (1, base),
-        RuleChoice::Set(rule) => (2, Some(rule)),
-    };
-    let rule = shown.unwrap_or_else(fallback_rule);
-    let (tilt, azimuth) = match rule.kind {
-        OrientationRuleKind::CustomAngle {
-            tilt_deg,
-            azimuth_deg,
-        } => (
-            number(tilt_deg),
-            azimuth_deg.map_or_else(String::new, number),
-        ),
-        _ => (String::new(), String::new()),
-    };
-    let (hold, weight) = match rule.strength {
-        RuleStrength::Preferred { weight_per_deg } => (0, number(weight_per_deg)),
-        RuleStrength::Required => (1, number(DEFAULT_WEIGHT_PER_DEG)),
-    };
-    RuleForm {
-        choice,
-        kind: i32::try_from(kind_index(rule.kind, material)).unwrap_or(0),
-        hold,
-        tolerance: number(rule.tolerance_deg),
-        weight,
-        tilt,
-        azimuth,
-        reason: setting.reason.clone(),
-    }
-}
-
-/// Parses an angle field `text` that must lie in `low..=high` degrees.
-fn angle(text: &str, label: &str, low: f64, high: f64) -> Result<f64, String> {
-    let value = parse_with_unit(text, label, "degrees")?;
-    if (low..=high).contains(&value) {
-        Ok(value)
-    } else {
-        Err(format!("{label} must be between {low} and {high} degrees."))
-    }
-}
-
-/// The setting after `text` was typed into `field`.
-///
-/// Editing any field but the choice and the Reason makes the setting a rule of its own, starting
-/// from the rule it showed (`base`, or the plain default). Tilt and azimuth mean something only to
-/// a custom angle, and the weight only to a Preferred rule: elsewhere they change nothing.
-///
-/// # Errors
-///
-/// The message for `text` that is not a valid value of the field.
-pub(super) fn apply_field(
-    setting: &RuleSetting,
-    field: i32,
-    text: &str,
-    material: &GemMaterial,
-    base: Option<OrientationRule>,
-) -> Result<RuleSetting, String> {
-    let mut next = setting.clone();
-    if field == FIELD_REASON {
-        next.reason = text.trim().chars().take(MAX_REASON_CHARS).collect();
-        return Ok(next);
-    }
-    let mut rule = match setting.choice {
-        RuleChoice::Set(rule) => rule,
-        _ => base.unwrap_or_else(fallback_rule),
-    };
-    if field == FIELD_CHOICE {
-        next.choice = match text.trim() {
-            "0" => RuleChoice::Default,
-            "1" => RuleChoice::Ignore,
-            "2" => RuleChoice::Set(rule),
-            _ => return Err("Pick one of the three rule choices.".to_string()),
-        };
-        return Ok(next);
-    }
-    match field {
-        FIELD_KIND => {
-            let index: usize = text
-                .trim()
-                .parse()
-                .map_err(|_| "Pick a kind of rule from the list.".to_string())?;
-            rule.kind = kind_at(index, material, rule.kind)
-                .ok_or_else(|| "The material has no such rule.".to_string())?;
-        }
-        FIELD_HOLD => {
-            rule.strength = match text.trim() {
-                "0" => RuleStrength::Preferred {
-                    weight_per_deg: match rule.strength {
-                        RuleStrength::Preferred { weight_per_deg } => weight_per_deg,
-                        RuleStrength::Required => DEFAULT_WEIGHT_PER_DEG,
-                    },
-                },
-                "1" => RuleStrength::Required,
-                _ => return Err("Pick Preferred or Required.".to_string()),
-            };
-        }
-        FIELD_TOLERANCE => rule.tolerance_deg = angle(text, "Tolerance", 0.0, 90.0)?,
-        FIELD_WEIGHT => {
-            let RuleStrength::Preferred { .. } = rule.strength else {
-                return Ok(next);
-            };
-            let weight = parse_with_unit(text, "Weight", "percent per degree")?;
-            if !(0.0..=MAX_WEIGHT_PERCENT).contains(&weight) {
-                return Err(format!(
-                    "Weight must be between 0 and {MAX_WEIGHT_PERCENT} percent per degree."
-                ));
-            }
-            rule.strength = RuleStrength::Preferred {
-                weight_per_deg: weight,
-            };
-        }
-        FIELD_TILT | FIELD_AZIMUTH => {
-            let OrientationRuleKind::CustomAngle {
-                tilt_deg,
-                azimuth_deg,
-            } = rule.kind
-            else {
-                return Ok(next);
-            };
-            rule.kind = if field == FIELD_TILT {
-                OrientationRuleKind::CustomAngle {
-                    tilt_deg: angle(text, "Tilt", 0.0, 90.0)?,
-                    azimuth_deg,
-                }
-            } else {
-                OrientationRuleKind::CustomAngle {
-                    tilt_deg,
-                    azimuth_deg: if text.trim().is_empty() {
-                        None
-                    } else {
-                        Some(angle(text, "Azimuth", 0.0, 360.0)?)
-                    },
-                }
-            };
-        }
-        _ => return Err("That field does not exist.".to_string()),
-    }
-    next.choice = RuleChoice::Set(rule);
-    Ok(next)
-}
+/// The same ids of the design's rule.
+const DESIGN_IDS: [&str; 5] = [
+    "design-tolerance",
+    "design-weight",
+    "design-tilt",
+    "design-turn",
+    "",
+];
 
 /// The design the selected design row names: its entry id as planned and its title.
 fn selected_design(host: &Host) -> Option<(i64, String)> {
@@ -307,9 +59,9 @@ fn selected_design(host: &Host) -> Option<(i64, String)> {
     let result = usize::try_from(model.get_selected_result()).ok()?;
     let group = usize::try_from(model.get_selected_group()).ok()?;
     let session = host.session.borrow();
-    let layout = session.run.layouts.get(result)?;
+    let layout = session.run.shown.layouts.get(result)?;
     let (entry_id, _) = *group_order(layout).get(group)?;
-    Some((entry_id, design_name(&session.run.titles, entry_id)))
+    Some((entry_id, design_name(&session.run.shown.titles, entry_id)))
 }
 
 /// Registers the rule editor's callback.
@@ -321,290 +73,575 @@ pub(super) fn setup(host: &Rc<Host>) {
 }
 
 /// An edit of the rule editor of the plan (`entry < 0`) or of design `entry`.
-fn rule_edit(host: &Rc<Host>, entry: i32, field: i32, text: &str) {
-    let Some(name) = material::picked_name(host) else {
+pub(in crate::gui::rough_plan) fn rule_edit(host: &Rc<Host>, entry: i32, field: i32, text: &str) {
+    // A press (the choice, the kind, Preferred or Required) first applies what is typed; a typed
+    // field applies its own text alone.
+    if field < FIELD_TOLERANCE && !settle_or_answer(host) {
         return;
-    };
-    let Some(material) = material::known_material(host, &name) else {
+    }
+    // An edit during a drag acts on the stone as it is shown.
+    super::finish_turn(host);
+    // An edit of a design's rule must name the design that is selected now: the editor may
+    // still show the previous group's rule.
+    if !edit_targets_selection(entry, selected_design(host).map(|(id, _)| id)) {
+        super::sync(host);
         return;
-    };
-    let (setting, base) = {
-        let session = host.session.borrow();
-        if entry < 0 {
-            (session.overrides.plan.clone(), default_rule(&material))
-        } else {
-            (
-                session
-                    .overrides
-                    .designs
-                    .get(&i64::from(entry))
-                    .cloned()
-                    .unwrap_or_default(),
-                session
-                    .overrides
-                    .plan_rule(session.model.orientation.as_ref(), &material),
-            )
-        }
-    };
-    match apply_field(&setting, field, text, &material, base) {
-        Ok(next) => {
-            host.session.borrow_mut().edit_overrides(|overrides| {
-                if entry < 0 {
-                    overrides.set_plan(next);
-                } else {
-                    overrides.set_design(i64::from(entry), next);
-                }
-            });
-            host.session.borrow_mut().axis.note = None;
-        }
+    }
+    match apply_rule(host, entry, field, text) {
+        Ok(()) => accept_applied(host, entry >= 0, field, text),
         Err(message) => {
-            host.session.borrow_mut().axis.note = Some((message, 3));
+            note_refusal(host, entry, &message);
+            if let Some(id) = field_id(entry >= 0, field) {
+                settle::refuse(host, id, &message);
+            }
         }
     }
     editing::push_history_flags(host);
     super::sync(host);
 }
 
+/// The place of rule field `field` among the five texts; `None` for a segment or the kind.
+fn slot_of(field: i32) -> Option<usize> {
+    usize::try_from(field - FIELD_TOLERANCE)
+        .ok()
+        .filter(|&slot| slot < PLAN_IDS.len())
+}
+
+/// The id of rule field `field`, when it can be refused.
+fn field_id(design: bool, field: i32) -> Option<&'static str> {
+    let ids = if design { DESIGN_IDS } else { PLAN_IDS };
+    slot_of(field)
+        .map(|slot| ids[slot])
+        .filter(|id| !id.is_empty())
+}
+
+/// The text in the field at `slot` of the plan's or the design's rule.
+fn rule_text(model: &RoughPlanModel<'_>, design: bool, slot: usize) -> SharedString {
+    match (design, slot) {
+        (false, 0) => model.get_plan_rule_tolerance(),
+        (false, 1) => model.get_plan_rule_weight(),
+        (false, 2) => model.get_plan_rule_tilt(),
+        (false, 3) => model.get_plan_rule_azimuth(),
+        (false, _) => model.get_plan_rule_reason(),
+        (true, 0) => model.get_design_rule_tolerance(),
+        (true, 1) => model.get_design_rule_weight(),
+        (true, 2) => model.get_design_rule_tilt(),
+        (true, 3) => model.get_design_rule_azimuth(),
+        (true, _) => model.get_design_rule_reason(),
+    }
+}
+
+/// The text of field `field` was applied: when the field holds it, it counts as shown.
+fn accept_applied(host: &Host, design: bool, field: i32, text: &str) {
+    let Some(slot) = slot_of(field) else {
+        return;
+    };
+    let model = host.window.global::<RoughPlanModel>();
+    if rule_text(&model, design, slot) != text {
+        return;
+    }
+    let mut session = host.session.borrow_mut();
+    let texts = if design {
+        &mut session.texts.fields.design_rule
+    } else {
+        &mut session.texts.fields.plan_rule
+    };
+    texts[slot].accept(text);
+}
+
+/// Shows why a text of the plan's rule (`entry < 0`) or of design `entry` was refused.
+fn note_refusal(host: &Host, entry: i32, message: &str) {
+    let mut session = host.session.borrow_mut();
+    if entry < 0 {
+        session.axis.note = Some((message.to_string(), 3));
+    } else {
+        session.axis.design_rule_error = Some((i64::from(entry), message.to_string()));
+    }
+}
+
+/// Applies `text` of field `field` to the plan's rule (`entry < 0`) or to the rule of design
+/// `entry`, as one undo step when the rule changes. Without a known material it does nothing.
+///
+/// # Errors
+///
+/// The message for a text the field cannot take.
+fn apply_rule(host: &Rc<Host>, entry: i32, field: i32, text: &str) -> Result<(), String> {
+    let Some(name) = material::picked_name(host) else {
+        return Ok(());
+    };
+    let Some(material) = material::known_material(host, &name) else {
+        return Ok(());
+    };
+    let (setting, base) = {
+        let session = host.session.borrow();
+        if entry < 0 {
+            (
+                session.history.overrides.plan.clone(),
+                default_rule(&material),
+            )
+        } else {
+            (
+                session
+                    .history
+                    .overrides
+                    .designs
+                    .get(&i64::from(entry))
+                    .cloned()
+                    .unwrap_or_default(),
+                session
+                    .history
+                    .overrides
+                    .plan_rule(session.history.model.orientation.as_ref(), &material),
+            )
+        }
+    };
+    let presets = host.color_presets.presets(&material);
+    let next = apply_field(&setting, field, text, &presets, base)?;
+    let mut session = host.session.borrow_mut();
+    if next != setting {
+        session.history.edit_overrides(|overrides| {
+            if entry < 0 {
+                overrides.set_plan(next);
+            } else {
+                overrides.set_design(i64::from(entry), next);
+            }
+        });
+        session.after_history();
+    }
+    if entry < 0 {
+        session.axis.note = None;
+    } else {
+        session.axis.design_rule_error = None;
+    }
+    Ok(())
+}
+
+/// The text of `form` at `slot` of the five text fields.
+fn form_text(form: &RuleForm, slot: usize) -> &str {
+    match slot {
+        0 => &form.tolerance,
+        1 => &form.weight,
+        2 => &form.tilt,
+        3 => &form.azimuth,
+        _ => &form.reason,
+    }
+}
+
+/// Writes the five texts of `form` into the fields of the plan's or the design's rule; a field
+/// whose value did not change keeps what is typed into it.
+fn push_texts(
+    model: &RoughPlanModel<'_>,
+    texts: &mut [ShownText; 5],
+    design: bool,
+    form: &RuleForm,
+) {
+    let ids = if design { DESIGN_IDS } else { PLAN_IDS };
+    for (slot, kept) in texts.iter_mut().enumerate() {
+        let field = rule_text(model, design, slot);
+        let Some(text) = show_text(model, kept, ids[slot], &field, form_text(form, slot)) else {
+            continue;
+        };
+        match (design, slot) {
+            (false, 0) => model.set_plan_rule_tolerance(text),
+            (false, 1) => model.set_plan_rule_weight(text),
+            (false, 2) => model.set_plan_rule_tilt(text),
+            (false, 3) => model.set_plan_rule_azimuth(text),
+            (false, _) => model.set_plan_rule_reason(text),
+            (true, 0) => model.set_design_rule_tolerance(text),
+            (true, 1) => model.set_design_rule_weight(text),
+            (true, 2) => model.set_design_rule_tilt(text),
+            (true, 3) => model.set_design_rule_azimuth(text),
+            (true, _) => model.set_design_rule_reason(text),
+        }
+    }
+}
+
 /// Shows `form` in the plan's rule editor.
-fn push_plan_form(model: &RoughPlanModel<'_>, form: &RuleForm) {
+fn push_plan_form(model: &RoughPlanModel<'_>, texts: &mut [ShownText; 5], form: &RuleForm) {
     model.set_plan_rule_choice(form.choice);
     model.set_plan_rule_kind(form.kind);
     model.set_plan_rule_hold(form.hold);
-    model.set_plan_rule_tolerance(form.tolerance.as_str().into());
-    model.set_plan_rule_weight(form.weight.as_str().into());
-    model.set_plan_rule_tilt(form.tilt.as_str().into());
-    model.set_plan_rule_azimuth(form.azimuth.as_str().into());
-    model.set_plan_rule_reason(form.reason.as_str().into());
+    push_texts(model, texts, false, form);
 }
 
 /// Shows `form` in the design's rule editor.
-fn push_design_form(model: &RoughPlanModel<'_>, form: &RuleForm) {
+fn push_design_form(model: &RoughPlanModel<'_>, texts: &mut [ShownText; 5], form: &RuleForm) {
     model.set_design_rule_choice(form.choice);
     model.set_design_rule_kind(form.kind);
     model.set_design_rule_hold(form.hold);
-    model.set_design_rule_tolerance(form.tolerance.as_str().into());
-    model.set_design_rule_weight(form.weight.as_str().into());
-    model.set_design_rule_tilt(form.tilt.as_str().into());
-    model.set_design_rule_azimuth(form.azimuth.as_str().into());
-    model.set_design_rule_reason(form.reason.as_str().into());
-}
-
-/// The visible line of the rules: what applies to the stones now, or why nothing does.
-#[must_use]
-pub(super) fn rule_line_text(line: Option<String>, axis_set: bool) -> String {
-    if !axis_set {
-        return String::new();
-    }
-    line.unwrap_or_else(|| "Stones are not oriented to the crystal axis.".to_string())
+    push_texts(model, texts, true, form);
 }
 
 /// Mirrors the plan's rule, the rule of the selected design, the kind list and the visible line
 /// into the window.
 pub(super) fn push(host: &Rc<Host>) {
     let model = host.window.global::<RoughPlanModel>();
+    let design = selected_design(host);
+    let refusal = design.as_ref().and_then(|(entry_id, _)| {
+        let session = host.session.borrow();
+        session
+            .axis
+            .design_rule_error
+            .as_ref()
+            .filter(|(entry, _)| entry == entry_id)
+            .map(|(_, message)| message.clone())
+    });
+    model.set_design_rule_error(refusal.unwrap_or_default().into());
     let known = material::picked_name(host).and_then(|name| material::known_material(host, &name));
     let Some(material) = known else {
         model.set_rule_line("".into());
         model.set_design_rule_entry(-1);
+        host.session.borrow_mut().texts.fields.design = None;
         return;
     };
-    let design = selected_design(host);
-    let (overrides, orientation) = {
-        let session = host.session.borrow();
-        (session.overrides.clone(), session.model.orientation)
-    };
-    let names: Vec<SharedString> = kind_names(&material)
+    let presets = host.color_presets.presets(&material);
+    let names: Vec<SharedString> = kind_names(&presets)
         .into_iter()
         .map(SharedString::from)
         .collect();
-    model.set_rule_kind_names(ModelRc::new(VecModel::from(names)));
+    model_sync::set_options(&model.get_rule_kind_names(), &names, |list| {
+        model.set_rule_kind_names(list);
+    });
 
-    let plan_form = form_of(&overrides.plan, &material, default_rule(&material));
-    push_plan_form(&model, &plan_form);
-    let line = overrides
-        .rule_line(orientation.as_ref(), &material)
-        .map(|line| line.text);
-    model.set_rule_line(rule_line_text(line, orientation.is_some()).into());
+    // The session is read in place and left before any property is set.
+    let (plan_form, line, design_form) = {
+        let session = host.session.borrow();
+        let rules = &session.history.overrides;
+        let rough = session.history.model.orientation;
+        let plan_form = form_of(&rules.plan, &presets, default_rule(&material));
+        let line = rules
+            .rule_line(rough.as_ref(), &material)
+            .map(|line| line.text);
+        let line = rule_line_text(line, rough.is_some());
+        let design_form = design
+            .filter(|_| rough.is_some())
+            .map(|(entry_id, title)| {
+                let setting = rules.designs.get(&entry_id).cloned().unwrap_or_default();
+                let base = rules.plan_rule(rough.as_ref(), &material);
+                (entry_id, title, form_of(&setting, &presets, base))
+            });
+        (plan_form, line, design_form)
+    };
+    push_plan_form(
+        &model,
+        &mut host.session.borrow_mut().texts.fields.plan_rule,
+        &plan_form,
+    );
+    model.set_rule_line(line.into());
 
-    match design {
-        Some((entry_id, title)) if orientation.is_some() => {
-            let setting = overrides
-                .designs
-                .get(&entry_id)
-                .cloned()
-                .unwrap_or_default();
-            let base = overrides.plan_rule(orientation.as_ref(), &material);
-            push_design_form(&model, &form_of(&setting, &material, base));
-            model.set_design_rule_title(format!("Rule for {title}").into());
-            model.set_design_rule_entry(i32::try_from(entry_id).unwrap_or(-1));
+    if let Some((entry_id, title, form)) = design_form {
+        {
+            let mut session = host.session.borrow_mut();
+            let texts = &mut session.texts.fields;
+            // Another design: what stands in the fields belongs to the one before.
+            if texts.design != Some(entry_id) {
+                for (slot, kept) in texts.design_rule.iter_mut().enumerate() {
+                    kept.accept(&rule_text(&model, true, slot));
+                }
+                texts.design = Some(entry_id);
+            }
+            push_design_form(&model, &mut texts.design_rule, &form);
         }
-        _ => model.set_design_rule_entry(-1),
+        model.set_design_rule_title(format!("Rule for {title}").into());
+        model.set_design_rule_entry(i32::try_from(entry_id).unwrap_or(-1));
+    } else {
+        model.set_design_rule_entry(-1);
+        host.session.borrow_mut().texts.fields.design = None;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gui::rough_plan::{
+        editor_link::tests::memory_db,
+        host::{close_planner_window, host_for_test},
+        saved::fixtures::sample_layout,
+        test_host,
+    };
+    use pleochroma_cut_core::{
+        CrystalOrientation,
+        rough_plan::orientation::{RuleChoice, RuleSetting, StoneChoice},
+    };
+    use pleochroma_editor::rough_planner::{
+        axis::rules::{FIELD_CHOICE, FIELD_TOLERANCE},
+        inputs::{built_in_choices, listed_built_in},
+    };
+    use slint::Model;
+    use std::collections::BTreeMap;
 
-    fn sapphire() -> GemMaterial {
-        GemMaterial::by_name("Sapphire").expect("a built-in material")
+    const BAD_TOLERANCE: &str = "Tolerance must be a number in degrees.";
+
+    /// The place and the name of the built-in material called `part` in the material list.
+    fn choice_of(host: &Host, part: &str) -> (i32, String) {
+        let session = host.session.borrow();
+        session
+            .choices
+            .iter()
+            .enumerate()
+            .find(|(_, choice)| choice.name.contains(part))
+            .and_then(|(index, choice)| Some((i32::try_from(index).ok()?, choice.name.clone())))
+            .expect("the material is built in")
     }
 
-    fn tanzanite() -> GemMaterial {
-        GemMaterial::by_name("Tanzanite").expect("a built-in material")
+    /// A planner with Sapphire, a block and the axis at 10 / 0.
+    fn planner() -> (crate::MainWindow, Rc<Host>) {
+        let (main, host) = host_for_test(&memory_db());
+        test_host::sapphire(&host);
+        test_host::block(&host, ["40", "30", "25"]);
+        test_host::axis(&host, 10.0, 0.0);
+        (main, host)
     }
 
     #[test]
-    fn the_untouched_plan_setting_shows_the_materials_default_rule() {
-        let material = sapphire();
-        let form = form_of(&RuleSetting::default(), &material, default_rule(&material));
-        assert_eq!(form.choice, 0);
-        assert_eq!(form.kind, 0, "Table Across");
-        assert_eq!(form.hold, 0, "Preferred");
-        assert_eq!(form.tolerance, "15");
-        assert_eq!(form.weight, "0.5");
-        assert_eq!(form.reason.len(), 0);
+    fn a_typed_tolerance_survives_the_press_on_required() {
+        pleochroma_cut_ui_units::on_ui_thread(|| {
+            let (_main, host) = planner();
+            let model = host.window.global::<RoughPlanModel>();
+            let tolerance = || model.get_plan_rule_tolerance().to_string();
+            model.invoke_rule_edit(-1, 0, "2".into());
+            model.set_plan_rule_tolerance("5".into());
+            model.invoke_rule_edit(-1, 2, "1".into());
+            assert_eq!(tolerance(), "5");
+            assert_eq!(model.get_plan_rule_hold(), 1);
+
+            model.invoke_undo_shape();
+            assert_eq!(model.get_plan_rule_hold(), 0);
+            assert_eq!(tolerance(), "5");
+            model.invoke_undo_shape();
+            assert_eq!(tolerance(), "15");
+
+            model.set_plan_rule_tolerance("abc".into());
+            model.invoke_rule_edit(-1, 2, "0".into());
+            assert_eq!(model.get_plan_rule_hold(), 0);
+            assert_eq!(tolerance(), "abc");
+            assert_eq!(model.get_refused_field().as_str(), "plan-tolerance");
+            assert_eq!(model.get_axis_note().as_str(), BAD_TOLERANCE);
+            assert_eq!(model.get_axis_note_level(), 3);
+            close_planner_window();
+        });
     }
 
     #[test]
-    fn the_kind_list_has_three_plain_kinds_and_the_materials_color_presets() {
-        assert_eq!(
-            kind_names(&sapphire()),
-            ["Table Across", "In the Table Plane", "A Custom Angle"]
-        );
-        let names = kind_names(&tanzanite());
-        assert!(
-            names.len() > 3,
-            "tanzanite has color-named rules: {names:?}"
-        );
-        assert_eq!(names[3], "Best Blue Face-Up");
-    }
-
-    #[test]
-    fn typing_a_tolerance_makes_an_own_rule_that_keeps_the_rest() {
-        let material = sapphire();
-        let base = default_rule(&material);
-        let next = apply_field(
-            &RuleSetting::default(),
-            FIELD_TOLERANCE,
-            "20",
-            &material,
-            base,
-        )
-        .expect("a valid tolerance");
-        let RuleChoice::Set(rule) = next.choice else {
-            panic!("an own rule");
-        };
-        assert_eq!(rule.tolerance_deg, 20.0);
-        assert_eq!(rule.kind, OrientationRuleKind::TableAcross);
-        assert_eq!(
-            rule.strength,
-            RuleStrength::Preferred {
-                weight_per_deg: DEFAULT_WEIGHT_PER_DEG
+    fn the_typed_rule_of_a_design_goes_to_that_design() {
+        pleochroma_cut_ui_units::on_ui_thread(|| {
+            let (_main, host) = planner();
+            test_host::layout(&host);
+            let model = host.window.global::<RoughPlanModel>();
+            model.invoke_rule_edit(1, 0, "2".into());
+            model.set_design_rule_tolerance("5".into());
+            model.invoke_select_group(0, 1);
+            {
+                let session = host.session.borrow();
+                let RuleChoice::Set(rule) = session.history.overrides.designs[&1].choice else {
+                    panic!("design 1 has a rule of its own");
+                };
+                assert!((rule.tolerance_deg - 5.0).abs() < 1e-9);
             }
-        );
+            assert_eq!(model.get_design_rule_entry(), 2);
+            assert_eq!(model.get_design_rule_tolerance().as_str(), "15");
+
+            model.invoke_rule_edit(2, 0, "2".into());
+            model.set_design_rule_tolerance("abc".into());
+            model.invoke_select_group(0, 0);
+            assert_eq!(model.get_selected_group(), 1);
+            assert_eq!(model.get_refused_field().as_str(), "design-tolerance");
+            assert_eq!(model.get_design_rule_error().as_str(), BAD_TOLERANCE);
+            close_planner_window();
+        });
     }
 
     #[test]
-    fn required_and_back_keeps_the_weight() {
-        let material = sapphire();
-        let required = apply_field(
-            &RuleSetting::default(),
-            FIELD_HOLD,
-            "1",
-            &material,
-            default_rule(&material),
-        )
-        .expect("required");
-        let RuleChoice::Set(rule) = required.choice else {
-            panic!("an own rule");
-        };
-        assert_eq!(rule.strength, RuleStrength::Required);
-        // The weight means nothing to a Required rule: the field changes nothing.
-        let same = apply_field(&required, FIELD_WEIGHT, "2", &material, None).expect("ignored");
-        assert_eq!(same, required);
-    }
-
-    #[test]
-    fn the_custom_angle_fields_work_only_on_a_custom_angle() {
-        let material = sapphire();
-        let across = apply_field(&RuleSetting::default(), FIELD_TILT, "30", &material, None)
-            .expect("ignored on Table Across");
-        assert_eq!(across.choice, RuleChoice::Default, "nothing changed");
-
-        let custom = apply_field(&RuleSetting::default(), FIELD_KIND, "2", &material, None)
-            .expect("a custom angle");
-        let tilted = apply_field(&custom, FIELD_TILT, "30", &material, None).expect("30 degrees");
-        let turned = apply_field(&tilted, FIELD_AZIMUTH, "120", &material, None).expect("120");
-        let RuleChoice::Set(rule) = turned.choice else {
-            panic!("an own rule");
-        };
-        assert_eq!(
-            rule.kind,
-            OrientationRuleKind::CustomAngle {
-                tilt_deg: 30.0,
-                azimuth_deg: Some(120.0)
+    fn a_tolerance_typed_before_done_is_in_the_rule() {
+        pleochroma_cut_ui_units::on_ui_thread(|| {
+            let (_main, host) = planner();
+            test_host::layout(&host);
+            let model = host.window.global::<RoughPlanModel>();
+            model.invoke_rule_edit(1, 0, "2".into());
+            model.set_design_rule_tolerance("7".into());
+            assert!(model.invoke_settle_fields());
+            {
+                let session = host.session.borrow();
+                let RuleChoice::Set(rule) = session.history.overrides.designs[&1].choice else {
+                    panic!("design 1 has a rule of its own");
+                };
+                assert!((rule.tolerance_deg - 7.0).abs() < 1e-9);
             }
-        );
-        let cleared = apply_field(&turned, FIELD_AZIMUTH, " ", &material, None).expect("empty");
-        let RuleChoice::Set(rule) = cleared.choice else {
-            panic!("an own rule");
-        };
-        assert_eq!(
-            rule.kind,
-            OrientationRuleKind::CustomAngle {
-                tilt_deg: 30.0,
-                azimuth_deg: None
+
+            model.set_design_rule_tolerance("abc".into());
+            assert!(!model.invoke_settle_fields());
+            assert_eq!(model.get_design_rule_tolerance().as_str(), "abc");
+            assert_eq!(model.get_refused_field().as_str(), "design-tolerance");
+            close_planner_window();
+        });
+    }
+
+    #[test]
+    fn an_unchanged_kind_list_keeps_its_model() {
+        pleochroma_cut_ui_units::on_ui_thread(|| {
+            let (_main, host) = host_for_test(&memory_db());
+            {
+                let mut session = host.session.borrow_mut();
+                session.choices = built_in_choices();
+                session.history.model.orientation =
+                    Some(CrystalOrientation::from_angles(0.0, 0.0, None));
             }
-        );
+            let model = host.window.global::<RoughPlanModel>();
+            model.set_material_index(choice_of(&host, "Sapphire").0);
+            push(&host);
+            let before = model.get_rule_kind_names();
+
+            push(&host);
+            assert_eq!(model.get_rule_kind_names(), before);
+            host.session
+                .borrow_mut()
+                .history
+                .edit_overrides(|overrides| {
+                    overrides.stones.insert(
+                        (0, 0),
+                        StoneChoice {
+                            locked: true,
+                            ..StoneChoice::default()
+                        },
+                    );
+                });
+            push(&host);
+            assert_eq!(model.get_rule_kind_names(), before);
+
+            let (tanzanite, name) = choice_of(&host, "Tanzanite");
+            model.set_material_index(tanzanite);
+            push(&host);
+            let after = model.get_rule_kind_names();
+            assert_ne!(after, before);
+            let material = listed_built_in(&name).expect("a built-in material");
+            let rows: Vec<String> = after.iter().map(|row| row.as_str().to_owned()).collect();
+            assert_eq!(rows, kind_names(&host.color_presets.presets(&material)));
+            close_planner_window();
+        });
     }
 
     #[test]
-    fn the_choice_and_the_reason_edit_only_themselves() {
-        let material = sapphire();
-        let ignored = apply_field(&RuleSetting::default(), FIELD_CHOICE, "1", &material, None)
-            .expect("ignore");
-        assert_eq!(ignored.choice, RuleChoice::Ignore);
-        let reasoned = apply_field(&ignored, FIELD_REASON, "  cut for color  ", &material, None)
-            .expect("a reason");
-        assert_eq!(reasoned.choice, RuleChoice::Ignore);
-        assert_eq!(reasoned.reason, "cut for color");
-        assert!(apply_field(&ignored, FIELD_CHOICE, "7", &material, None).is_err());
+    fn the_two_rule_forms_come_from_the_session() {
+        pleochroma_cut_ui_units::on_ui_thread(|| {
+            let (_main, host) = host_for_test(&memory_db());
+            {
+                let mut session = host.session.borrow_mut();
+                session.choices = built_in_choices();
+                session.run.shown.layouts = vec![sample_layout()];
+                session.run.shown.titles = BTreeMap::from([(1, "Oval".to_string())]);
+            }
+            let model = host.window.global::<RoughPlanModel>();
+            model.set_selected_result(0);
+            model.set_selected_group(0);
+
+            model.set_material_index(-1);
+            model.set_rule_line("old".into());
+            model.set_design_rule_entry(5);
+            push(&host);
+            assert_eq!(model.get_rule_line().as_str(), "");
+            assert_eq!(model.get_design_rule_entry(), -1);
+
+            model.set_material_index(choice_of(&host, "Sapphire").0);
+            model.set_design_rule_entry(5);
+            push(&host);
+            assert_eq!(model.get_design_rule_entry(), -1);
+            assert_eq!(
+                model.get_rule_line().as_str(),
+                rule_line_text(None, false).as_str()
+            );
+
+            host.session.borrow_mut().history.model.orientation =
+                Some(CrystalOrientation::from_angles(0.0, 0.0, None));
+            model.set_selected_group(-1);
+            model.set_design_rule_entry(5);
+            push(&host);
+            assert_eq!(model.get_design_rule_entry(), -1);
+
+            model.set_selected_group(0);
+            push(&host);
+            assert_eq!(model.get_design_rule_entry(), 1);
+            assert_eq!(model.get_design_rule_title().as_str(), "Rule for Oval");
+            assert_eq!(model.get_design_rule_choice(), 0);
+
+            let ignore = || RuleSetting {
+                choice: RuleChoice::Ignore,
+                ..RuleSetting::default()
+            };
+            host.session
+                .borrow_mut()
+                .history
+                .overrides
+                .set_design(1, ignore());
+            push(&host);
+            assert_eq!(model.get_design_rule_choice(), 1);
+
+            host.session
+                .borrow_mut()
+                .history
+                .overrides
+                .set_plan(ignore());
+            push(&host);
+            assert_eq!(model.get_plan_rule_choice(), 1);
+            close_planner_window();
+        });
     }
 
     #[test]
-    fn invalid_values_are_refused_with_a_message_naming_the_field() {
-        let material = sapphire();
-        let setting = RuleSetting::default();
-        for (field, text, name) in [
-            (FIELD_TOLERANCE, "ninety", "Tolerance"),
-            (FIELD_TOLERANCE, "120", "Tolerance"),
-            (FIELD_WEIGHT, "-1", "Weight"),
-            (FIELD_KIND, "9", "material"),
-        ] {
-            let message =
-                apply_field(&setting, field, text, &material, None).expect_err("not a valid value");
-            assert!(message.contains(name), "{message}");
-        }
-    }
+    fn a_refused_design_rule_is_named_at_the_design() {
+        pleochroma_cut_ui_units::on_ui_thread(|| {
+            let (_main, host) = host_for_test(&memory_db());
+            let choices = built_in_choices();
+            let sapphire = choices
+                .iter()
+                .position(|choice| choice.name.contains("Sapphire"))
+                .and_then(|index| i32::try_from(index).ok())
+                .expect("Sapphire is built in");
+            {
+                let mut session = host.session.borrow_mut();
+                session.choices = choices;
+                session.history.model.orientation =
+                    Some(CrystalOrientation::from_angles(0.0, 0.0, None));
+                session.run.shown.layouts = vec![sample_layout()];
+            }
+            let model = host.window.global::<RoughPlanModel>();
+            model.set_material_index(sapphire);
+            model.set_selected_result(0);
+            model.set_selected_group(0);
+            let stored = || host.session.borrow().axis.design_rule_error.clone();
+            let axis_note = || host.session.borrow().axis.note.clone();
 
-    #[test]
-    fn a_design_that_follows_the_plan_shows_the_plans_rule() {
-        let material = sapphire();
-        let plan = OrientationRule {
-            kind: OrientationRuleKind::InTablePlane,
-            tolerance_deg: 10.0,
-            strength: RuleStrength::Required,
-        };
-        let form = form_of(&RuleSetting::default(), &material, Some(plan));
-        assert_eq!((form.choice, form.kind, form.hold), (0, 1, 1));
-        assert_eq!(form.tolerance, "10");
-    }
+            rule_edit(&host, 1, FIELD_CHOICE, "2");
+            rule_edit(&host, 1, FIELD_TOLERANCE, "abc");
+            assert_eq!(stored(), Some((1, BAD_TOLERANCE.to_string())));
+            assert_eq!(model.get_design_rule_error().as_str(), BAD_TOLERANCE);
+            assert_eq!(axis_note(), None);
 
-    #[test]
-    fn the_visible_line_is_empty_for_an_unknown_axis_and_says_so_when_no_rule_applies() {
-        assert_eq!(rule_line_text(Some("x".to_string()), false), "");
-        assert_eq!(rule_line_text(Some("x".to_string()), true), "x");
-        assert!(rule_line_text(None, true).contains("not oriented"));
+            model.set_selected_group(1);
+            push(&host);
+            assert_eq!(model.get_design_rule_error().as_str(), "");
+            assert!(stored().is_some());
+
+            model.set_selected_group(0);
+            push(&host);
+            assert_eq!(model.get_design_rule_error().as_str(), BAD_TOLERANCE);
+            rule_edit(&host, 1, FIELD_TOLERANCE, "5");
+            assert_eq!(stored(), None);
+            assert_eq!(model.get_design_rule_error().as_str(), "");
+
+            rule_edit(&host, -1, FIELD_CHOICE, "7");
+            assert_eq!(
+                axis_note(),
+                Some(("Pick one of the three rule choices.".to_string(), 3))
+            );
+            assert_eq!(stored(), None);
+
+            let overrides = host.session.borrow().history.overrides.clone();
+            rule_edit(&host, 2, FIELD_CHOICE, "1");
+            model.set_material_index(-1);
+            rule_edit(&host, 1, FIELD_CHOICE, "1");
+            assert_eq!(host.session.borrow().history.overrides, overrides);
+            assert_eq!(stored(), None);
+            close_planner_window();
+        });
     }
 }

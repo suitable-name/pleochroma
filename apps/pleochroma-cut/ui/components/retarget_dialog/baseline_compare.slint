@@ -6,12 +6,12 @@ import { HelpTopics } from "../../models/help.slint";
 import { HelpButton } from "../help_button.slint";
 import { IconButton } from "../icon_button.slint";
 import { ActionButton } from "../chip_toggle.slint";
-import { ColumnHeading } from "parts.slint";
+import { ColumnHeading, RetargetInk } from "parts.slint";
+import { TooltipText } from "@pleochroma-kit/shared/tooltip.slint";
 
-// "Compare to Baseline": reuses the Retarget modal shell and the proposal table's row type.
-// `compare_rows` is a `[RetargetRowItem]` with `block` blank, `margin` holding the signed mast
-// change and `risk_label`/`risk_color` a Same/Changed/Added/Removed status instead of a risk
-// (see `diff_rows_from_deltas`).
+// "Compare to Baseline": reuses the Retarget modal shell. `compare_rows` is a
+// `[BaselineDiffItem]`: one tier position with its Before and After angles, the signed mast
+// change and a Same, Changed, Moved, Added or Removed status (see `compare_row_items`).
 export component BaselineComparePanel inherits VerticalLayout {
     padding: 16px;
     spacing: 12px;
@@ -63,7 +63,7 @@ export component BaselineComparePanel inherits VerticalLayout {
         ColumnHeading { width: 72px; text: "Before"; hint: "The facet's angle in the Baseline."; }
         ColumnHeading { width: 72px; text: "After"; hint: "The facet's angle in the design now."; }
         ColumnHeading { width: 84px; text: "Mast \u{394}"; hint: "How much the mast reading changed. The mast is the distance of this facet from the stone's center; it sets the depth."; }
-        ColumnHeading { width: 84px; text: "Status"; hint: "Same, Changed, Added or Removed since the Baseline."; }
+        ColumnHeading { width: 84px; text: "Status"; hint: "Same, Changed, Moved, Added or Removed since the Baseline."; }
     }
 
     ScrollView {
@@ -76,9 +76,9 @@ export component BaselineComparePanel inherits VerticalLayout {
                 background: Theme.surface-sunken;
 
                 accessible-role: AccessibleRole.list-item;
-                accessible-label: row.name + ": " + row.old_angle + " before, " + row.new_angle + " after, mast change " + row.margin + ", " + row.risk_label;
+                accessible-label: row.name + ": " + row.old_angle + " before, " + row.new_angle + " after, mast change " + row.mast_change + ", " + row.status_label;
 
-                Tooltip { text: @markdown("Tier #\{row.tier_index} \"\{row.name}\""); }
+                Tooltip { TooltipText { text: @markdown("\{row.place} \"\{row.name}\""); } }
 
                 HorizontalLayout {
                     padding-left: 6px;
@@ -87,8 +87,8 @@ export component BaselineComparePanel inherits VerticalLayout {
                     Text { text: row.name; font-size: 11px; color: Theme.text-primary; horizontal-stretch: 1; vertical-alignment: center; overflow: elide; }
                     Text { text: row.old_angle; font-size: 11px; color: Theme.text-secondary; width: 72px; horizontal-alignment: right; vertical-alignment: center; }
                     Text { text: row.new_angle; font-size: 11px; font-weight: 700; color: Theme.accent-cyan; width: 72px; horizontal-alignment: right; vertical-alignment: center; }
-                    Text { text: row.margin; font-size: 11px; color: Theme.text-secondary; width: 84px; horizontal-alignment: right; vertical-alignment: center; }
-                    Text { text: row.risk_label; font-size: 11px; font-weight: 700; color: row.risk_color; width: 84px; horizontal-alignment: right; vertical-alignment: center; }
+                    Text { text: row.mast_change; font-size: 11px; color: Theme.text-secondary; width: 84px; horizontal-alignment: right; vertical-alignment: center; }
+                    Text { text: row.status_label; font-size: 11px; font-weight: 700; color: RetargetInk.status(row.status); width: 84px; horizontal-alignment: right; vertical-alignment: center; }
                 }
             }
         }
@@ -104,7 +104,7 @@ export component BaselineComparePanel inherits VerticalLayout {
         ActionButton {
             horizontal-stretch: 1;
             height: 32px;
-            text: "Compare Visually…";
+            text: "Compare Visually...";
             hint: "Open the Baseline and the design as two rendered stones, side by side. This only looks; nothing changes.";
             fill: Theme.surface-control;
             hover_fill: Theme.surface-control-hover;

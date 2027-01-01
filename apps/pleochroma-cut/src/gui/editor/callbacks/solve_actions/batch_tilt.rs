@@ -1,187 +1,222 @@
 //! "Compute Tilt Curves" for the design currently open in the editor.
 
-use super::RunProvenance;
+use super::{
+    RunProvenance,
+    delivery::{self, Delivery},
+    run_slot::RunSlot,
+};
 use crate::{
     BatchModel, EditorModel, MainWindow,
-    bridge::render_thread::RenderContext,
     gui::{
-        batch::tilt,
+        background::{Lost, run_in_background},
+        batch::{
+            LibraryBatchEnd,
+            tilt::{self, HeldRow, SingleOutcome},
+        },
         editor::{
-            material_lookup::{EditorMaterialLookup, resolved_gem_material_for_design},
+            native_io::{CatalogueSource, saved_catalogue_source},
             state::EditorState,
         },
+        long_jobs::{self, JobId, JobSpec},
+        messages::MessageKind,
         show_toast,
-        solid_preview::cut_slider::cut_geometry,
+        window_local::window_local,
     },
 };
-use pleochroma::{
-    color::metrics::{PROFILE_AZIMUTHS_DEG, SweepProgress},
-    optics::materials::GemMaterial,
-};
-use pleochroma_cut_core::Design;
-use pleochroma_vault::{db::sqlite::Database, model::tilt_curves::TiltPerformanceCurves};
+use pleochroma::color::metrics::{PROFILE_AZIMUTHS_DEG, SweepProgress};
+use pleochroma_editor::long_jobs::LongJob;
+use pleochroma_vault::db::sqlite::Database;
 use slint::ComponentHandle;
 use std::{
     cell::RefCell,
     rc::Rc,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering},
+        atomic::{AtomicBool, Ordering as AtomicOrdering},
     },
-    thread,
 };
 
-/// Computes the full 4-axis tilt-performance sweep for the design open in the editor.
+/// Sweeps the tilt curves of the design open in the editor into its library row.
 ///
-/// The sweep runs on the open design, not the data a catalogue row stores. It uses
-/// `gui::batch::tilt::tilt_curves_for_stone` with the concave tools, entirely off the UI thread.
-///
-/// `run_epoch` (the superseded-run guard used by the other run callbacks) keeps an older run
-/// from overwriting a newer result: a second click bumps it, and the older run's completion does
-/// nothing once [`apply_batch_tilt_result`] checks it. The body is split into
-/// [`begin_batch_tilt_for_open_design`], [`run_batch_tilt_for_open_design`] and
-/// [`apply_batch_tilt_result`] to keep each piece under clippy's function-length lint.
+/// It is the library batch for that one design (`gui::batch::tilt::compute_saved_design`), so
+/// stone, material, size, label and save are the batch's. The run is the long job
+/// `LongJob::TiltCurves`: it is refused while another run of the design is going, and its ticket
+/// ends it.
 pub(in crate::gui::editor) fn setup_batch_tilt_for_open_design_callback(
     ui: &MainWindow,
     state: &Rc<RefCell<EditorState>>,
-    render_ctx: &Arc<Mutex<RenderContext>>,
     db: &Arc<Mutex<Database>>,
 ) {
     let state = Rc::clone(state);
-    let render_ctx = Arc::clone(render_ctx);
     let db = Arc::clone(db);
     let ui_weak = ui.as_weak();
-    let run_epoch = Arc::new(AtomicU64::new(0));
-    // The previous click's cancel flag, if a run is still in flight (see
-    // `begin_batch_tilt_for_open_design`). It is UI-thread only, so a plain `Rc<RefCell<..>>`
-    // suffices. The `Arc<AtomicBool>` inside is what crosses to the background thread.
-    let active_cancel: Rc<RefCell<Option<Arc<AtomicBool>>>> = Rc::new(RefCell::new(None));
     // The progress dialog's Cancel (`tilt_batch_dialog.slint` in its single-design
-    // mode): stops the run in flight between two raytrace evaluations.
-    let cancel_from_dialog = Rc::clone(&active_cancel);
-    ui.global::<BatchModel>().on_tilt_single_cancel(move || {
-        if let Some(cancel) = cancel_from_dialog.borrow().as_ref() {
-            cancel.store(true, AtomicOrdering::Relaxed);
-        }
-    });
+    // mode), also pressed when the window closes.
+    ui.global::<BatchModel>()
+        .on_tilt_single_cancel(cancel_tilt_run);
     ui.global::<EditorModel>()
         .on_compute_tilt_curves_for_open_design(move || {
             let Some(ui) = ui_weak.upgrade() else {
                 return;
             };
-            begin_batch_tilt_for_open_design(
-                &ui,
-                &state,
-                &render_ctx,
-                &db,
-                &run_epoch,
-                &active_cancel,
-            );
+            begin_batch_tilt_for_open_design(&ui, &state, &db);
         });
 }
 
-/// Everything one "Compute Tilt Curves" run needs. [`begin_batch_tilt_for_open_design`]
-/// snapshots it on the UI thread, and the later steps receive it unchanged. It is one struct to
-/// keep those signatures under clippy's argument-count lint.
-struct BatchTiltRun {
-    /// A snapshot of `state.design` at dispatch time -- solved by
-    /// [`run_batch_tilt_for_open_design`], off the UI thread.
-    design: Design,
-    /// A snapshot of `RenderContext::custom_materials` at dispatch time.
-    custom_materials: Vec<GemMaterial>,
-    /// `state.source_entry_id` at dispatch time -- `None` means this design has
-    /// never been saved to the catalogue, so a finished sweep has nothing to
-    /// save against.
-    source_entry_id: Option<i64>,
-    /// Whether `state.design` has changed since this run started -- see
-    /// [`RunProvenance::is_stale`].
-    provenance: RunProvenance,
-    /// The shared superseded-run counter -- see
-    /// [`setup_batch_tilt_for_open_design_callback`]'s own doc comment.
-    run_epoch_done: Arc<AtomicU64>,
-    /// This run's own epoch, captured at dispatch time.
-    this_run: u64,
-    /// The shared design database -- only ever reached for a save, and only once
-    /// this run is confirmed current and non-stale.
-    db: Arc<Mutex<Database>>,
-    /// The window this run reports back to, once finished.
-    ui_weak: slint::Weak<MainWindow>,
-    /// This run's cancel flag, fresh for each click. It is stored in `active_cancel`, so the
-    /// next click can set it before starting its own run. Without that, a superseded run would
-    /// keep solving and sweeping to completion on its abandoned thread.
-    cancel: Arc<AtomicBool>,
-    /// This run reports into the tilt batch dialog's single-design mode (progress
-    /// bar, Cancel, summary). `false` when the dialog is already open for a
-    /// catalogue batch or its offer/summary (any `tilt_visible` state): the run then
-    /// reports by toast only.
+window_local! {
+    /// The state of the Tilt Batch this window waits for.
+    static TILT_RUN: TiltSlot, holds: |_| false;
+}
+
+/// The ticket, the cancel flag and the dialog ownership of the running Tilt Batch.
+#[derive(Default)]
+struct TiltSlot {
+    run: RunSlot,
+    cancel: Option<Arc<AtomicBool>>,
     in_dialog: bool,
 }
 
-impl BatchTiltRun {
-    /// Whether a newer "Compute Tilt Curves" click has started since this run
-    /// was dispatched -- `false` once that happens, meaning this run's result
-    /// must never touch `EditorModel`/the database at all.
-    fn is_current(&self) -> bool {
-        self.run_epoch_done.load(AtomicOrdering::Relaxed) == self.this_run
-    }
+/// What the worker owns.
+struct TiltWork {
+    db: Arc<Mutex<Database>>,
+    /// The library row that holds the open design, at the revision the design was loaded or
+    /// saved as; the save is refused once the row is another one.
+    source: CatalogueSource,
+    cancel: Arc<AtomicBool>,
+    progress: TiltProgress,
 }
 
-/// The body of `on_compute_tilt_curves_for_open_design`. It snapshots `state.design` and the
-/// other [`BatchTiltRun`] fields on the UI thread, which is cheap, then runs the sweep on a
-/// background thread via [`run_batch_tilt_for_open_design`]. This uses the same `thread::spawn`
-/// and `upgrade_in_event_loop` pattern as `gui::tilt::tilt_profile::spawn_tilt_profile_sweep`.
+/// Where a step of the sweep goes: the window, the run it belongs to, and whether the dialog is
+/// its own.
+struct TiltProgress {
+    ui_weak: slint::Weak<MainWindow>,
+    run: JobId,
+    in_dialog: bool,
+}
+
+/// What the landing needs.
+struct TiltRun {
+    run: JobId,
+    /// The run reports into the tilt dialog's single-design mode; otherwise by message only.
+    in_dialog: bool,
+    provenance: RunProvenance,
+}
+
+/// The library row that holds exactly the design as it is open, or why there is none.
+///
+/// `source_entry_id` is the design's row, `dirty` says it has unsaved edits and `source` is the
+/// row revision that holds it ([`saved_catalogue_source`]). The curves describe the open design,
+/// so they may only be attached to a row that holds that same design.
+fn row_of_the_design(
+    source_entry_id: Option<i64>,
+    dirty: bool,
+    source: Option<CatalogueSource>,
+) -> Result<CatalogueSource, &'static str> {
+    // A design a library edit marked unsaved still has its row (`source`); one the cutter
+    // edited has none.
+    if let Some(source) = source {
+        return Ok(source);
+    }
+    Err(if source_entry_id.is_none() {
+        "Tilt Batch keeps the curves in the library, and this design is not in it yet. Save \
+         the design first. Tilt Chart shows its curves without saving."
+    } else if dirty {
+        "Tilt Batch keeps the curves with the saved design, and this one has unsaved changes. \
+         Save it first. Tilt Chart shows its curves without saving."
+    } else {
+        "The library does not hold this design as it is open. Save it first. Tilt Chart \
+         shows its curves without saving."
+    })
+}
+
+/// Whether a run started now reports into the tilt dialog. An own dialog that still shows the
+/// end of the run before is taken over; a second press during a run never gets here. A library
+/// tilt batch that runs, or whose summary waits, keeps its dialog (`library_batch`), also while
+/// it is hidden.
+const fn takes_dialog(visible: bool, single: bool, library_batch: bool) -> bool {
+    !library_batch && (!visible || single)
+}
+
+/// The body of `on_compute_tilt_curves_for_open_design`. It reads handles and numbers of the
+/// open design; the library is read and written on the worker.
 fn begin_batch_tilt_for_open_design(
     ui: &MainWindow,
     state: &Rc<RefCell<EditorState>>,
-    render_ctx: &Arc<Mutex<RenderContext>>,
     db: &Arc<Mutex<Database>>,
-    run_epoch: &Arc<AtomicU64>,
-    active_cancel: &Rc<RefCell<Option<Arc<AtomicBool>>>>,
 ) {
+    if !crate::gui::editor::drain_pending_edits(ui) {
+        return;
+    }
     let st = state.borrow();
-    let design = st.design.clone();
-    let source_entry_id = st.source_entry_id;
+    let row = row_of_the_design(
+        st.source_entry_id,
+        st.is_dirty(),
+        saved_catalogue_source(&st),
+    );
     let provenance = RunProvenance::capture(&st);
     drop(st);
-
-    let custom_materials = render_ctx
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .custom_materials
-        .as_ref()
-        .clone();
-
-    // A second click supersedes the first. `run_epoch` already hides the first run's result,
-    // and setting its cancel flag also stops the wasted solve and sweep.
-    if let Some(previous) = active_cancel.borrow_mut().take() {
-        previous.store(true, AtomicOrdering::Relaxed);
-    }
-    let cancel = Arc::new(AtomicBool::new(false));
-    *active_cancel.borrow_mut() = Some(Arc::clone(&cancel));
-
-    let this_run = run_epoch.fetch_add(1, AtomicOrdering::Relaxed) + 1;
-    let run = BatchTiltRun {
-        design,
-        custom_materials,
-        source_entry_id,
-        provenance,
-        run_epoch_done: Arc::clone(run_epoch),
-        this_run,
-        db: Arc::clone(db),
-        ui_weak: ui.as_weak(),
-        cancel,
-        in_dialog: !ui.global::<BatchModel>().get_tilt_visible(),
+    let source = match row {
+        Ok(source) => source,
+        Err(reason) => {
+            show_toast(ui, reason, MessageKind::Info);
+            return;
+        }
     };
-    if run.in_dialog {
+    let spec = JobSpec::with_chip(
+        LongJob::TiltCurves,
+        "Tilt Batch",
+        Box::new(cancel_tilt_run),
+    );
+    // The ticket holds the busy state, the render hold and the status-strip chip.
+    let Some(ticket) = long_jobs::begin_or_tell(ui, spec) else {
+        return;
+    };
+    let cancel = Arc::new(AtomicBool::new(false));
+    let batch = ui.global::<BatchModel>();
+    let library_batch = !batch.get_tilt_single()
+        && (long_jobs::running().contains(&LongJob::TiltBatch) || batch.get_tilt_done());
+    let in_dialog = takes_dialog(
+        batch.get_tilt_visible(),
+        batch.get_tilt_single(),
+        library_batch,
+    );
+    let run = TILT_RUN.with_mut(|slot| {
+        slot.cancel = Some(Arc::clone(&cancel));
+        slot.in_dialog = in_dialog;
+        slot.run.hold(ticket)
+    });
+    if in_dialog {
         open_single_design_dialog(ui);
     } else {
         show_toast(
             ui,
-            "Computing tilt-performance curves for this design...",
-            "info",
+            "Working out the tilt curves of this design...",
+            MessageKind::Info,
         );
     }
-    thread::spawn(move || run_batch_tilt_for_open_design(run));
+    let work = TiltWork {
+        db: Arc::clone(db),
+        source,
+        cancel,
+        progress: TiltProgress {
+            ui_weak: ui.as_weak(),
+            run,
+            in_dialog,
+        },
+    };
+    let landing = TiltRun {
+        run,
+        in_dialog,
+        provenance,
+    };
+    #[cfg(feature = "ui-harness")]
+    crate::harness_support::TILT_LANDINGS.opened(run.number());
+    run_in_background(
+        "editor-tilt-curves",
+        ui,
+        move || run_tilt(&work),
+        move |ui, outcome| deliver(ui, landing, outcome),
+    );
 }
 
 /// Opens the tilt batch dialog in its single-design mode (`BatchModel.tilt_single`):
@@ -195,22 +230,21 @@ fn open_single_design_dialog(ui: &MainWindow) {
     batch.set_tilt_local_lane_total(0);
     batch.set_tilt_remote_active(false);
     batch.set_tilt_single_fraction(0.0);
-    batch.set_tilt_single_stage("Solving the design...".into());
+    batch.set_tilt_single_stage("Reading the design...".into());
     batch.set_tilt_summary(String::new().into());
+    batch.set_tilt_heading(String::new().into());
     batch.set_tilt_visible(true);
 }
 
 /// Evaluations between two progress pushes, so the dialog gets one update per this many steps.
 const PROGRESS_STRIDE: usize = 8;
 
-/// Sends one progress step of `run`'s sweep to the dialog, unless the run was
-/// superseded or the dialog has since been taken over by a catalogue batch.
-fn push_sweep_progress(run: &BatchTiltRun, progress: SweepProgress) {
-    if !run.in_dialog || !progress.done.is_multiple_of(PROGRESS_STRIDE) {
-        return;
+/// The fraction done and the stage text of one step of a sweep; `None` for a step that
+/// [`PROGRESS_STRIDE`] leaves out.
+fn progress_of(progress: SweepProgress) -> Option<(f32, String)> {
+    if !progress.done.is_multiple_of(PROGRESS_STRIDE) {
+        return None;
     }
-    let run_epoch = Arc::clone(&run.run_epoch_done);
-    let this_run = run.this_run;
     let azimuth = PROFILE_AZIMUTHS_DEG
         .get(progress.axis)
         .copied()
@@ -222,153 +256,196 @@ fn push_sweep_progress(run: &BatchTiltRun, progress: SweepProgress) {
         progress.done,
         progress.total
     );
-    // At most 724 steps: both fit a u16, which converts to f32 exactly.
+    // At most 721 steps: both fit a u16, which converts to f32 exactly.
     let fraction = match (u16::try_from(progress.done), u16::try_from(progress.total)) {
         (Ok(done), Ok(total)) if total > 0 => f32::from(done) / f32::from(total),
         _ => 0.0,
     };
-    let _ = run.ui_weak.upgrade_in_event_loop(move |ui| {
-        let batch = ui.global::<BatchModel>();
-        if run_epoch.load(AtomicOrdering::Relaxed) == this_run && batch.get_tilt_single() {
-            batch.set_tilt_single_fraction(fraction);
-            batch.set_tilt_single_stage(stage.into());
-        }
-    });
+    Some((fraction, stage))
+}
+
+/// Sends one progress step of the sweep to the window.
+fn push_sweep_progress(target: &TiltProgress, progress: SweepProgress) {
+    let Some((fraction, stage)) = progress_of(progress) else {
+        return;
+    };
+    let (run, in_dialog) = (target.run, target.in_dialog);
+    let _ = target
+        .ui_weak
+        .upgrade_in_event_loop(move |ui| show_progress(&ui, run, in_dialog, fraction, &stage));
+}
+
+/// Shows one step of `run`, on the strip chip and (while the dialog is still in single-design
+/// mode) in the dialog. A step of a run nobody waits for is dropped.
+fn show_progress(ui: &MainWindow, run: JobId, in_dialog: bool, fraction: f32, stage: &str) {
+    if !TILT_RUN.with(|slot| slot.run.awaits(run)) {
+        return;
+    }
+    long_jobs::progress(run, fraction);
+    let batch = ui.global::<BatchModel>();
+    if in_dialog && batch.get_tilt_single() {
+        batch.set_tilt_single_fraction(fraction);
+        batch.set_tilt_single_stage(stage.into());
+    }
 }
 
 /// Reports a finished run: into the dialog's summary when the run owns it
 /// (`in_dialog`, and no catalogue batch has taken the dialog over since), as a toast
 /// otherwise.
-fn report(ui: &MainWindow, in_dialog: bool, message: &str, kind: &str) {
+fn report(
+    ui: &MainWindow,
+    in_dialog: bool,
+    end: LibraryBatchEnd,
+    message: &str,
+    kind: MessageKind,
+) {
     let batch = ui.global::<BatchModel>();
     if in_dialog && batch.get_tilt_single() && batch.get_tilt_visible() {
-        batch.set_tilt_summary(message.into());
-        batch.set_tilt_done(true);
+        tilt::end_single(ui, end, message);
     } else {
         show_toast(ui, message, kind);
     }
 }
 
-/// The background half of [`begin_batch_tilt_for_open_design`]: solves
-/// `run.design` (the one real, otherwise-unavoidable ~1.36s+ solve cost of this
-/// action), builds its planes/material through
-/// [`EditorMaterialLookup`]/[`resolved_gem_material_for_design`] (the same precedence
-/// `bridge::render_thread::context::resolve_material` uses), runs the
-/// local-only sweep (`worker: None` -- this action has no worker-settings
-/// parameter to dispatch remotely against), and hands the result to
-/// [`apply_batch_tilt_result`] back on the UI thread. A `MissingAnchor` solve
-/// failure is reported the same superseded-run-aware way a successful sweep is,
-/// rather than silently dropped.
-fn run_batch_tilt_for_open_design(run: BatchTiltRun) {
-    let solved = match run.design.solve() {
-        Ok(solved) => solved,
-        Err(e) => {
-            let ui_weak = run.ui_weak.clone();
-            let run_epoch_done = Arc::clone(&run.run_epoch_done);
-            let this_run = run.this_run;
-            let in_dialog = run.in_dialog;
-            let _ = ui_weak.upgrade_in_event_loop(move |ui| {
-                if run_epoch_done.load(AtomicOrdering::Relaxed) == this_run {
-                    let message = format!("Cannot compute tilt curves: {e}");
-                    report(&ui, in_dialog, &message, "error");
-                }
-            });
-            return;
+/// What the end of the run is called over its summary.
+const fn single_end(outcome: &Result<SingleOutcome, Lost>) -> LibraryBatchEnd {
+    match outcome {
+        Ok(SingleOutcome::Stored { .. }) => LibraryBatchEnd::Finished,
+        Ok(SingleOutcome::Cancelled) => LibraryBatchEnd::Cancelled,
+        Ok(SingleOutcome::RowChanged | SingleOutcome::Refused(_)) | Err(_) => {
+            LibraryBatchEnd::Failed
         }
-    };
-    // The stone with its concave tools: the geometry the Compare window shows.
-    let stone = cut_geometry(&run.design, Some(&solved), None);
-    let lookup = EditorMaterialLookup::new(&run.custom_materials);
-    // In the orientation the design gives the stone (its own Crystal Axis, when it sets one).
-    let material =
-        resolved_gem_material_for_design(&run.design.material, &lookup, &run.design.render_effects);
-    // `run.cancel` lets a later click stop this sweep (see `begin_batch_tilt_for_open_design`).
-    // `stone.frosted` marks the planes the design frosts, so the curves are the frosted stone's.
-    let curves = tilt::tilt_curves_for_stone(
-        stone.as_geometry(),
-        &stone.frosted,
-        &material,
-        None,
-        &run.cancel,
-        &mut |p| {
-            push_sweep_progress(&run, p);
-        },
-    );
+    }
+}
 
-    let ui_weak = run.ui_weak.clone();
-    let _ = ui_weak.upgrade_in_event_loop(move |ui| {
-        apply_batch_tilt_result(&ui, curves, &run);
+/// Sets the cancel flag of the running Tilt Batch, when there is one. The dialog's Cancel, the
+/// chip of the status strip and the closing window press it; the worker stops at its next step
+/// and the landing says so.
+fn cancel_tilt_run() {
+    TILT_RUN.with(|slot| {
+        if let Some(cancel) = &slot.cancel {
+            cancel.store(true, AtomicOrdering::Relaxed);
+        }
     });
 }
 
-/// The UI-thread completion half of [`run_batch_tilt_for_open_design`]: drops a
-/// superseded run's result outright ([`BatchTiltRun::is_current`] -- see
-/// [`setup_batch_tilt_for_open_design_callback`]'s own doc comment), reports a
-/// sweep failure, and -- for a real result from the CURRENT run -- either saves
-/// it via `gui::batch::tilt::save_tilt_curves_for_entry` (when
-/// `run.source_entry_id` names a real catalogue row and the design has not
-/// changed since this run started) or explains why it wasn't saved. A design
-/// that changed mid-run is deliberately shown but never persisted: the curves
-/// are honest for the design AS IT WAS when the run started, and saving them
-/// now would silently attach a stale sweep to whatever the catalogue row
-/// currently is.
-fn apply_batch_tilt_result(
-    ui: &MainWindow,
-    curves: Option<TiltPerformanceCurves>,
-    run: &BatchTiltRun,
-) {
-    if !run.is_current() {
-        return;
+/// Ends the Tilt Batch of a design that was replaced, without a message: it sets the cancel
+/// flag, ends the job and closes the dialog the run owns.
+pub(super) fn abandon_tilt_run(ui: &MainWindow) {
+    let mut old = TILT_RUN.take();
+    if let Some(cancel) = &old.cancel {
+        cancel.store(true, AtomicOrdering::Relaxed);
     }
-    let Some(curves) = curves else {
-        if run.cancel.load(AtomicOrdering::Relaxed) {
-            report(ui, run.in_dialog, "Cancelled -- nothing was saved.", "info");
-        } else {
-            report(
-                ui,
-                run.in_dialog,
-                "Tilt-curve computation failed for this design.",
-                "error",
-            );
-        }
+    let Some(ticket) = old.run.take() else {
         return;
     };
-    if run.provenance.is_stale() {
-        // Same "Result discarded" wording and amber class as the other generation guards. The
-        // curves are still shown but never saved, so "discarded" here means "not saved".
-        report(
-            ui,
-            run.in_dialog,
-            "Result discarded: the design changed while computing tilt curves. Re-run to \
-             save an up-to-date result.",
-            "warning",
-        );
-        return;
+    ticket.finish(ui);
+    let batch = ui.global::<BatchModel>();
+    if old.in_dialog && batch.get_tilt_single() {
+        batch.invoke_tilt_close();
     }
-    match run.source_entry_id {
-        Some(entry_id) => {
-            if tilt::save_tilt_curves_for_entry(&run.db, entry_id, &curves) {
-                report(
-                    ui,
-                    run.in_dialog,
-                    "Saved tilt-performance curves for this design.",
-                    "success",
-                );
-            } else {
-                report(
-                    ui,
-                    run.in_dialog,
-                    "Could not save tilt-performance curves for this design.",
-                    "error",
-                );
+}
+
+/// The work of the worker: the library batch for the open design's row.
+fn run_tilt(work: &TiltWork) -> SingleOutcome {
+    tilt::compute_saved_design(
+        &work.db,
+        work.source.row.id,
+        &|db| {
+            Ok(work.source.current_row(db)?.map(|row| HeldRow {
+                updated_at: row.updated_at,
+            }))
+        },
+        &work.cancel,
+        &mut |step| push_sweep_progress(&work.progress, step),
+    )
+}
+
+/// Hands the worker's answer to [`land`], through the harness gate in a harness build.
+fn deliver(ui: &MainWindow, run: TiltRun, outcome: Result<SingleOutcome, Lost>) {
+    #[cfg(feature = "ui-harness")]
+    crate::harness_support::TILT_LANDINGS.deliver(run.run.number(), ui, move |ui| {
+        land(ui, run, outcome)
+    });
+    #[cfg(not(feature = "ui-harness"))]
+    land(ui, run, outcome);
+}
+
+/// The landing on the window thread. `false`: nobody waits for the run any more, or its design
+/// was replaced, and nothing is said.
+fn land(ui: &MainWindow, run: TiltRun, outcome: Result<SingleOutcome, Lost>) -> bool {
+    let TiltRun {
+        run,
+        in_dialog,
+        provenance,
+    } = run;
+    let delivery = delivery::land(
+        ui,
+        TILT_RUN.with_mut(|slot| slot.run.take_run(run)),
+        &provenance,
+    );
+    if delivery == Delivery::NotAwaited {
+        return false;
+    }
+    TILT_RUN.with_mut(|slot| {
+        slot.cancel = None;
+        slot.in_dialog = false;
+    });
+    if delivery == Delivery::DesignReplaced {
+        return false;
+    }
+    let end = single_end(&outcome);
+    match outcome {
+        Ok(outcome) => {
+            let (text, kind) = result_text(&outcome, delivery == Delivery::EditedSince);
+            report(ui, in_dialog, end, &text, kind);
+            if matches!(outcome, SingleOutcome::Stored { .. }) {
+                tilt::refresh_filtered_list(ui);
             }
         }
-        None => report(
-            ui,
-            run.in_dialog,
-            "Computed tilt-performance curves -- save this design to the \
-             catalog to keep them.",
-            "info",
+        Err(lost) => {
+            let text = lost.sentence("The tilt curves of this design were not computed");
+            report(ui, in_dialog, end, &text, MessageKind::Error);
+        }
+    }
+    true
+}
+
+/// The sentence and kind of a finished run. `edited`: the design was changed during the run.
+fn result_text(outcome: &SingleOutcome, edited: bool) -> (String, MessageKind) {
+    let tail = if edited {
+        " The design was changed meanwhile: these are the curves of the saved design."
+    } else {
+        ""
+    };
+    match outcome {
+        SingleOutcome::Stored { chosen: None } => (
+            format!("Saved the tilt curves of this design.{tail}"),
+            MessageKind::Success,
+        ),
+        SingleOutcome::Stored { chosen: Some(name) } => (
+            format!(
+                "Saved the tilt curves of this design, rated in {name}. The design names no \
+                 material, so the library chose this one.{tail}"
+            ),
+            MessageKind::Success,
+        ),
+        SingleOutcome::Cancelled => (
+            "Cancelled. Nothing was saved.".to_owned(),
+            MessageKind::Info,
+        ),
+        SingleOutcome::RowChanged => (
+            "The tilt curves were not saved: the design was changed or removed in the library \
+             after you opened or saved it. Open it from the library again, or save it anew."
+                .to_owned(),
+            MessageKind::Warning,
+        ),
+        SingleOutcome::Refused(why) => (
+            format!("The tilt curves were not saved: {why}."),
+            MessageKind::Error,
         ),
     }
 }
+
+#[cfg(test)]
+mod tests;

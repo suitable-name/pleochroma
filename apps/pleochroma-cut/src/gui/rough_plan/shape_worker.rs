@@ -1,50 +1,51 @@
 //! Live geometry of the edited rough on a background thread: volume, weight check, the
 //! mesh the view draws and the volume the selected cut removes.
 //!
-//! Every model change submits a [`ShapeRequest`] tagged with the session revision; the
-//! worker keeps only the latest one, and a result whose revision is no longer current is
-//! dropped on the UI thread.
+//! Every model change submits a request with a mark of its own; an answer whose mark a newer
+//! request has withdrawn is dropped. The worker keeps only the latest request. The evaluation
+//! itself is `pleochroma_cut_core::rough_plan::readout`; this module keeps the mark, the debounce
+//! and the window glue.
 
 use super::{
-    format::group_thousands,
     host::{Host, on_host},
-    inputs::parse_weighed,
-    metrics::{format_model_readout, format_weight_check},
     view,
 };
 use crate::{
-    RoughPlanModel, RoughPlannerWindow, gui::latest_worker::LatestWorker, mesh_io::including_text,
-};
-use glam::DVec3;
-use pleochroma::geometry::stone_metrics::{SolidMesh, SolidStatus, build_solid_mesh};
-use pleochroma_cut_core::{
-    rough_plan::{
-        RoughBase, RoughMeasure, RoughModel, ShapeError,
-        shape::{ClippedSurface, SurfaceCap},
+    RoughPlanModel, RoughPlannerWindow,
+    gui::{
+        background::{Asked, Question},
+        latest_worker::LatestWorker,
+        thread_start::refusal_sentence,
     },
-    yield_metrics::carat_weight,
+};
+use pleochroma::geometry::stone_metrics::SolidMesh;
+#[cfg(test)]
+pub(super) use pleochroma_cut_core::rough_plan::readout::centred_mesh;
+use pleochroma_cut_core::rough_plan::{
+    RoughBase, RoughMeasure, RoughModel, ShapeError,
+    readout::{self, Readout, ReadoutRequest},
+};
+use pleochroma_editor::rough_planner::{
+    base::ImpossibleModel,
+    texts::{
+        INTERNAL_ERROR_TEXT, format_weight_check, model_text, removed_text, weight_check_lines,
+    },
 };
 use slint::{ComponentHandle, Model, Timer, TimerMode, Weak};
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     rc::Rc,
-    sync::{Arc, Mutex, PoisonError},
+    sync::Arc,
     time::Duration,
 };
 
 /// How long a pebble edit waits for the next one before its (slow) evaluation starts.
 const PEBBLE_DEBOUNCE: Duration = Duration::from_millis(60);
 
-/// What the model error says when the evaluation itself failed (a bug, not the model).
-const INTERNAL_ERROR_TEXT: &str =
-    "The model could not be evaluated (internal error); edit the model to retry.";
-
-/// What the worker evaluates.
+/// What is asked of the worker.
 #[derive(Debug, Clone)]
-pub(super) struct ShapeRequest {
-    /// The session revision this request answers.
-    pub(super) revision: u64,
+pub(super) struct ShapeAsk {
     /// The model to evaluate.
     pub(super) model: RoughModel,
     /// The material's specific gravity (0 when no material is picked).
@@ -57,15 +58,55 @@ pub(super) struct ShapeRequest {
     pub(super) selected_cut: Option<usize>,
 }
 
-impl ShapeRequest {
-    /// Whether `other` asks for the same evaluation (the revision does not count).
+impl ShapeAsk {
+    /// Whether `other` asks for the same evaluation.
     fn same_inputs(&self, other: &Self) -> bool {
-        self.model == other.model
-            && self.specific_gravity.to_bits() == other.specific_gravity.to_bits()
+        self.readout_request().same_inputs(&other.readout_request())
             && self.material_name == other.material_name
-            && self.weighed_ct.map(f64::to_bits) == other.weighed_ct.map(f64::to_bits)
-            && self.selected_cut == other.selected_cut
     }
+
+    /// What the core readout evaluates for this request (the material's name stays here: it is
+    /// text only).
+    fn readout_request(&self) -> ReadoutRequest {
+        ReadoutRequest {
+            model: self.model.clone(),
+            specific_gravity: self.specific_gravity,
+            weighed_ct: self.weighed_ct,
+            selected_cut: self.selected_cut,
+        }
+    }
+}
+
+/// A request with the mark of its question.
+struct ShapeRequest {
+    /// Whether the answer is still wanted when it arrives.
+    asked: Asked,
+    /// What to evaluate.
+    ask: ShapeAsk,
+}
+
+/// The latest measurement and the request it answers.
+#[derive(Clone)]
+pub(super) struct Measured {
+    /// The measured solid.
+    pub(super) measure: RoughMeasure,
+    /// The mark of the request: the measurement is current while it is wanted.
+    pub(super) asked: Asked,
+}
+
+/// What became of a request for figures.
+pub(super) enum Submitted {
+    /// It is under way (for a pebble after the short wait).
+    Sent,
+    /// It asks for exactly what the last one did.
+    Repeat,
+    /// The thread could not be started; the cause.
+    Refused {
+        /// The mark of the request that was not sent.
+        asked: Asked,
+        /// Why the thread could not be started.
+        error: String,
+    },
 }
 
 /// A finished evaluation of a valid model.
@@ -98,10 +139,12 @@ pub(super) struct ShapeOutput {
 /// Why a request has no figures.
 #[derive(Debug)]
 pub(super) enum ShapeFailure {
-    /// The model is invalid or leaves nothing.
+    /// The model could not produce a usable solid.
     Invalid(ShapeError),
     /// The evaluation itself went wrong (the worker panicked on the request).
     Internal,
+    /// The worker's thread could not be started; the cause.
+    NotStarted(String),
 }
 
 impl ShapeFailure {
@@ -110,6 +153,19 @@ impl ShapeFailure {
         match self {
             Self::Invalid(error) => error.to_string(),
             Self::Internal => INTERNAL_ERROR_TEXT.to_string(),
+            Self::NotStarted(error) => format!(
+                "{} Edit the model to try again.",
+                refusal_sentence("The rough could not be measured", error)
+            ),
+        }
+    }
+
+    /// What the failure says about `model` itself: only an invalid model is remembered, a
+    /// worker that failed says nothing about it.
+    fn impossible(&self, model: &RoughModel) -> Option<ImpossibleModel> {
+        match self {
+            Self::Invalid(error) => Some(ImpossibleModel::new(model.clone(), error.to_string())),
+            Self::Internal | Self::NotStarted(_) => None,
         }
     }
 
@@ -117,339 +173,63 @@ impl ShapeFailure {
     const fn row(&self) -> Option<usize> {
         match self {
             Self::Invalid(error) => error_row(error),
-            Self::Internal => None,
+            Self::Internal | Self::NotStarted(_) => None,
         }
     }
 }
 
 /// The worker's answer to one request.
-#[derive(Debug)]
 pub(super) struct ShapeResult {
-    /// The revision of the request this answers.
-    pub(super) revision: u64,
+    /// The mark of the request this answers.
+    pub(super) asked: Asked,
     /// The evaluation, or why there is none.
     pub(super) outcome: Result<ShapeOutput, ShapeFailure>,
 }
 
-/// The mesh that the planes `planes` bound, translated so `centre` is the origin. The
-/// mesh's facet ids index `planes`.
-///
-/// # Errors
-///
-/// Returns [`ShapeError::NothingLeft`] when the planes do not close into a solid.
-fn mesh_of_planes(planes: &[(DVec3, f64)], centre: DVec3) -> Result<SolidMesh, ShapeError> {
-    let centred: Vec<(DVec3, f64)> = planes
-        .iter()
-        .map(|&(normal, offset)| (normal, offset - normal.dot(centre)))
-        .collect();
-    match build_solid_mesh(&centred) {
-        SolidStatus::Closed(mesh) => Ok(mesh),
-        SolidStatus::Unbounded { .. } | SolidStatus::Degenerate { .. } => {
-            Err(ShapeError::NothingLeft)
-        }
-    }
-}
-
-/// The sharpest crease between two triangles of one surface that is still drawn as flat
-/// shading: a crease with a larger angle than this gets an edge line (in degrees).
-const CREASE_DEGREES: f64 = 30.0;
-
-/// A point as a hashable grid cell, for matching the corners of triangles that were
-/// clipped one at a time. The cell is `1e-6` of the mesh's size.
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "grid cell index of a point near the mesh; `as` saturates and cells are 1e-6 of the mesh size"
-)]
-fn corner_key(point: DVec3, cell: f64) -> [i64; 3] {
-    [point.x, point.y, point.z].map(|c| (c / cell).round() as i64)
-}
-
-/// The mesh of a non-convex rough clipped by its cuts, with `centre` moved to the origin.
-///
-/// The rough's own triangles are facet `0` and each cap is `base_facets + cut`, so
-/// `ModelScene::cut_of_facet` maps a cut's face back to its cut. One ring per triangle;
-/// `piece_normals` gives each its own normal, and `edge_visible` draws an edge where two
-/// surface triangles meet at more than `crease_degrees` (the rough itself uses
-/// [`CREASE_DEGREES`], the inclusion layer its own, sharper one) and wherever a cap meets
-/// another face, and hides the seams of a flat run of triangles.
-///
-/// # Errors
-///
-/// Returns [`ShapeError::NothingLeft`] when the cuts leave no surface.
-fn mesh_of_surface(
-    surface: &ClippedSurface,
-    base_facets: usize,
-    centre: DVec3,
-    crease_degrees: f64,
-) -> Result<SolidMesh, ShapeError> {
-    // (facet id, normal, corners) per triangle, in a fixed order: surface, then caps.
-    let mut pieces: Vec<(usize, DVec3, [DVec3; 3])> = Vec::new();
-    for &[a, b, c] in &surface.triangles {
-        let normal = (b - a).cross(c - a).normalize_or_zero();
-        if normal != DVec3::ZERO {
-            pieces.push((0, normal, [a - centre, b - centre, c - centre]));
-        }
-    }
-    for SurfaceCap {
-        cut,
-        normal,
-        triangles,
-    } in &surface.caps
-    {
-        for &[a, b, c] in triangles {
-            pieces.push((
-                base_facets + cut,
-                *normal,
-                [a - centre, b - centre, c - centre],
-            ));
-        }
-    }
-    if pieces.is_empty() {
-        return Err(ShapeError::NothingLeft);
-    }
-
-    let (mut low, mut high) = (DVec3::splat(f64::INFINITY), DVec3::splat(f64::NEG_INFINITY));
-    for (_, _, corners) in &pieces {
-        for &p in corners {
-            low = low.min(p);
-            high = high.max(p);
-        }
-    }
-    let cell = ((high - low).length() * 1e-6).max(1e-12);
-
-    // Which pieces meet along every edge (an edge is its two corners' cells, ordered).
-    let mut edges: BTreeMap<([i64; 3], [i64; 3]), Vec<usize>> = BTreeMap::new();
-    let edge_key = |corners: &[DVec3; 3], side: usize| {
-        let from = corner_key(corners[side], cell);
-        let to = corner_key(corners[(side + 1) % 3], cell);
-        (from.min(to), from.max(to))
-    };
-    for (index, (_, _, corners)) in pieces.iter().enumerate() {
-        for side in 0..3 {
-            edges
-                .entry(edge_key(corners, side))
-                .or_default()
-                .push(index);
-        }
-    }
-    let crease = crease_degrees.to_radians().cos();
-    let edge_drawn = |index: usize, side: usize| {
-        let (id, normal, corners) = &pieces[index];
-        match edges[&edge_key(corners, side)].as_slice() {
-            [first, second] => {
-                let other = if *first == index { *second } else { *first };
-                let (other_id, other_normal, _) = &pieces[other];
-                // Two triangles of one cap never draw their seam; other pairs draw a
-                // cap boundary, and the rough's own triangles a sharp crease.
-                id != other_id || (*id == 0 && normal.dot(*other_normal) < crease)
-            }
-            // An edge of one triangle or of three: not a flat run, so show it.
-            _ => true,
-        }
-    };
-
-    let mut mesh = SolidMesh::default();
-    let mut piece_normals = Vec::with_capacity(pieces.len());
-    let mut visible = Vec::with_capacity(pieces.len());
-    for (index, (id, normal, corners)) in pieces.iter().enumerate() {
-        let first = u32::try_from(mesh.positions.len()).map_err(|_| ShapeError::NothingLeft)?;
-        for &corner in corners {
-            mesh.positions.push(corner);
-            mesh.normals.push(*normal);
-            mesh.facet_id.push(*id);
-        }
-        mesh.indices.extend([first, first + 1, first + 2]);
-        mesh.rings.push((*id, corners.to_vec()));
-        piece_normals.push(*normal);
-        visible.push((0..3).map(|side| edge_drawn(index, side)).collect());
-    }
-    mesh.piece_normals = Some(piece_normals);
-    mesh.edge_visible = Some(visible);
-    Ok(mesh)
-}
-
-/// The mesh of `model` whose halfspaces are `planes`, centred on the base's bounding-box
-/// centre. A convex rough is the mesh its planes bound (facet ids index `planes`); a
-/// non-convex one is its own clipped surface (see [`mesh_of_surface`]). A block, cylinder
-/// or pebble is always drawn from its planes, inclusions or not: its mesh IS the polytope
-/// of those planes, and the plane ids are what Face from View and the hover pick by. The
-/// inclusion shells are not part of this mesh for an analytic rough; they are their own
-/// drawing layer (see [`inclusion_layer`]).
-///
-/// # Errors
-///
-/// Returns why the model is invalid, or [`ShapeError::NothingLeft`] when nothing is left.
-fn mesh_of_model(model: &RoughModel, planes: &[(DVec3, f64)]) -> Result<SolidMesh, ShapeError> {
-    let centre = model.base.bounding_box_centre();
-    let Some(rough) = model
-        .mesh()
-        .filter(|_| matches!(model.base, RoughBase::Hull { .. }))
-    else {
-        return mesh_of_planes(planes, centre);
-    };
-    let base_facets = model.base.to_halfspaces(false)?.len();
-    let cuts = planes.get(base_facets..).unwrap_or_default();
-    mesh_of_surface(
-        &rough.clipped_surface(cuts),
-        base_facets,
-        centre,
-        CREASE_DEGREES,
-    )
-}
-
-/// The model's planes translated so the base's bounding-box centre is the origin, and
-/// the mesh they bound. The mesh's facet ids index the model's halfspaces: the base's
-/// planes first, then one per cut. A non-convex rough's surface is facet `0` and its caps
-/// keep the ids of their cuts.
-///
-/// # Errors
-///
-/// Returns why the model is invalid, or [`ShapeError::NothingLeft`] when the planes do not
-/// close into a solid.
-pub(super) fn centred_mesh(model: &RoughModel) -> Result<SolidMesh, ShapeError> {
-    let planes = model.halfspaces()?;
-    mesh_of_model(model, &planes)
-}
-
-/// The inclusion layer of `model` in the same centred frame as [`centred_mesh`]'s mesh (the
-/// shells clipped by the cuts; empty without inclusions), for the tests of the view.
-///
-/// # Errors
-///
-/// Returns why the model is invalid.
-#[cfg(test)]
-pub(super) fn centred_inclusion_layer(model: &RoughModel) -> Result<SolidMesh, ShapeError> {
-    let planes = model.halfspaces()?;
-    Ok(inclusion_layer(model, &planes))
-}
-
-/// The volume cut `index` removes: the model's volume without it minus with it.
-fn removed_volume(model: &RoughModel, index: usize, volume_mm3: f64) -> Option<f64> {
-    if index >= model.cuts.len() {
-        return None;
-    }
-    let mut without = model.clone();
-    without.cuts.remove(index);
-    let full = without.measure().ok()?;
-    Some((full.volume_mm3 - volume_mm3).max(0.0))
-}
-
-/// What the worker keeps of its last evaluated model: everything that depends on the
-/// model alone, so a request that only changes the selected cut, the material or the
-/// weighed carat does not measure and mesh the same solid again.
-struct Solid {
-    /// The model the figures belong to.
-    model: RoughModel,
-    /// The measured solid.
-    measure: RoughMeasure,
-    /// The solid's mesh in the centred frame.
-    mesh: Arc<SolidMesh>,
-    /// The inclusion layer in the centred frame.
-    inclusions: Arc<SolidMesh>,
-    /// The last removed-volume answer, with the cut it was asked for.
-    removed: Option<(usize, Option<f64>)>,
-}
-
-impl Solid {
-    /// Measures and meshes `model`; the halfspaces are computed once for both.
-    fn build(model: &RoughModel) -> Result<Self, ShapeError> {
-        let planes = model.halfspaces()?;
-        let measure = model.measure_with_halfspaces(&planes)?;
-        let mesh = mesh_of_model(model, &planes)?;
-        let inclusions = inclusion_layer(model, &planes);
-        Ok(Self {
-            model: model.clone(),
-            measure,
-            mesh: Arc::new(mesh),
-            inclusions: Arc::new(inclusions),
-            removed: None,
-        })
-    }
-
-    /// The volume cut `cut` removes (`None` without a cut, or for one that does not
-    /// exist), measured once per cut.
-    fn removed_by(&mut self, cut: Option<usize>) -> Option<f64> {
-        let index = cut?;
-        if let Some((_, value)) = self.removed.filter(|&(asked, _)| asked == index) {
-            return value;
-        }
-        let value = removed_volume(&self.model, index, self.measure.volume_mm3);
-        self.removed = Some((index, value));
-        value
-    }
-}
-
-/// A volume in mm³ rounded to a whole number for display (negative or NaN shows as 0).
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "volumes are non-negative and far below usize::MAX; `as` saturates and maps NaN to 0"
-)]
-const fn whole_mm3(volume_mm3: f64) -> usize {
-    volume_mm3.round() as usize
-}
-
-/// The readout line for a measured rough: its volume (the gross volume when it has
-/// inclusions, which it then says: "including 2 inclusions (128 mm³)").
-fn model_text(request: &ShapeRequest, measure: &RoughMeasure) -> String {
-    let volume_mm3 = measure.volume_mm3;
-    let line = if request.material_name.is_empty() {
-        format!("Model {} mm³", group_thousands(whole_mm3(volume_mm3)))
-    } else {
-        format_model_readout(volume_mm3, request.specific_gravity, &request.material_name)
-    };
-    if measure.inclusion_count == 0 {
-        line
-    } else {
-        format!(
-            "{line} {}",
-            including_text(measure.inclusion_count, measure.inclusion_mm3)
-        )
-    }
-}
-
-/// Evaluates `request`, reusing `previous` when it describes the same model. Returns the
-/// answer and the solid to keep for the next request (none when the model is invalid).
-/// Pure: no window, no session.
+/// Evaluates `request`, reusing `previous`'s readout when it describes the same model.
+/// Returns the answer and the readout to keep for the next request (none when the model is
+/// invalid). Pure: no window, no session.
 fn evaluate_reusing(
     request: &ShapeRequest,
-    previous: Option<Solid>,
-) -> (ShapeResult, Option<Solid>) {
-    let built = previous
-        .filter(|kept| kept.model == request.model)
-        .map_or_else(|| Solid::build(&request.model), Ok);
-    let mut solid = match built {
-        Ok(solid) => solid,
+    previous: Option<&Readout>,
+) -> (ShapeResult, Option<Readout>) {
+    let ask = &request.ask;
+    match readout::evaluate(&ask.readout_request(), previous) {
+        Ok(found) => {
+            let (check_text, check_level) = format_weight_check(
+                found.measure.volume_mm3,
+                ask.specific_gravity,
+                ask.weighed_ct,
+            );
+            let output = ShapeOutput {
+                model_text: model_text(
+                    &found.measure,
+                    ask.specific_gravity,
+                    &ask.material_name,
+                ),
+                measure: found.measure,
+                mesh: Arc::clone(&found.mesh),
+                inclusions: Arc::clone(&found.inclusions),
+                selected_cut: found.selected_cut,
+                removed_mm3: found.removed_mm3,
+                check_text,
+                check_level,
+                specific_gravity: ask.specific_gravity,
+            };
+            let result = ShapeResult {
+                asked: request.asked.clone(),
+                outcome: Ok(output),
+            };
+            (result, Some(found))
+        }
         Err(error) => {
             let result = ShapeResult {
-                revision: request.revision,
+                asked: request.asked.clone(),
                 outcome: Err(ShapeFailure::Invalid(error)),
             };
-            return (result, None);
+            (result, None)
         }
-    };
-    let removed_mm3 = solid.removed_by(request.selected_cut);
-    let (check_text, check_level) = format_weight_check(
-        solid.measure.volume_mm3,
-        request.specific_gravity,
-        request.weighed_ct,
-    );
-    let output = ShapeOutput {
-        model_text: model_text(request, &solid.measure),
-        measure: solid.measure,
-        mesh: Arc::clone(&solid.mesh),
-        inclusions: Arc::clone(&solid.inclusions),
-        selected_cut: request.selected_cut,
-        removed_mm3,
-        check_text,
-        check_level,
-        specific_gravity: request.specific_gravity,
-    };
-    let result = ShapeResult {
-        revision: request.revision,
-        outcome: Ok(output),
-    };
-    (result, Some(solid))
+    }
 }
 
 /// The background thread, its request mailbox and the pebble debounce.
@@ -457,7 +237,8 @@ pub(super) struct ShapeWorker {
     worker: Rc<LatestWorker<ShapeRequest>>,
     debounce: Timer,
     pending: Rc<RefCell<Option<ShapeRequest>>>,
-    last: RefCell<Option<ShapeRequest>>,
+    last: Rc<RefCell<Option<ShapeAsk>>>,
+    question: Question,
 }
 
 impl ShapeWorker {
@@ -467,84 +248,97 @@ impl ShapeWorker {
     /// internal-error result, so the window shows a message instead of stale figures.
     #[must_use]
     pub(super) fn new(window: Weak<RoughPlannerWindow>) -> Self {
-        let in_flight: Arc<Mutex<Option<u64>>> = Arc::new(Mutex::new(None));
-        let hook_in_flight = Arc::clone(&in_flight);
-        let hook_window = Mutex::new(window.clone());
-        let mut kept: Option<Solid> = None;
-        let worker = LatestWorker::spawn_with_panic_hook(
+        let failed_window = window.clone();
+        let mut kept: Option<Readout> = None;
+        let worker = LatestWorker::new(
             "rough-shape",
-            move |request: ShapeRequest| {
-                *in_flight.lock().unwrap_or_else(PoisonError::into_inner) = Some(request.revision);
-                let (result, solid) = evaluate_reusing(&request, kept.take());
+            |request: &ShapeRequest| request.asked.clone(),
+            move |request: ShapeRequest, _| {
+                let (result, solid) = evaluate_reusing(&request, kept.as_ref());
                 kept = solid;
                 let _ = window.upgrade_in_event_loop(move |_window| {
                     on_host(|host| apply_result(host, result));
                 });
-                in_flight
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .take();
             },
-            move || {
-                let revision = hook_in_flight
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .take();
-                let Some(revision) = revision else { return };
-                let _ = hook_window
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .upgrade_in_event_loop(move |_window| {
-                        on_host(|host| apply_internal_failure(host, revision));
-                    });
+            move |asked: Asked, _| {
+                let _ = failed_window.upgrade_in_event_loop(move |_window| {
+                    on_host(|host| apply_internal_failure(host, asked));
+                });
             },
         );
+        Self::with_worker(worker)
+    }
+
+    /// The worker's mailbox with an empty debounce and no question asked.
+    fn with_worker(worker: LatestWorker<ShapeRequest>) -> Self {
         Self {
             worker: Rc::new(worker),
             debounce: Timer::default(),
             pending: Rc::new(RefCell::new(None)),
-            last: RefCell::new(None),
+            last: Rc::new(RefCell::new(None)),
+            question: Question::default(),
         }
     }
 
-    /// Sends `request` unless it asks for exactly what the previous one did. Returns
-    /// whether it was sent (the caller then adopts the request's revision).
+    /// A worker whose thread is always refused.
+    #[cfg(test)]
+    #[must_use]
+    pub(super) fn refusing() -> Self {
+        Self::with_worker(LatestWorker::without_thread())
+    }
+
+    /// The mark of the newest request.
+    #[cfg(test)]
+    #[must_use]
+    pub(super) fn newest_asked(&self) -> Asked {
+        self.question.current()
+    }
+
+    /// Sends `ask` unless it asks for exactly what the previous one did. A request that is
+    /// sent withdraws the mark of every earlier one at once.
     ///
-    /// A pebble waits [`PEBBLE_DEBOUNCE`] for a further edit first.
-    pub(super) fn submit_changed(&self, request: ShapeRequest) -> bool {
+    /// A pebble waits [`PEBBLE_DEBOUNCE`] for a further edit first; a refusal after that wait
+    /// is shown by [`apply_not_started`].
+    pub(super) fn submit_changed(&self, ask: ShapeAsk) -> Submitted {
         if self
             .last
             .borrow()
             .as_ref()
-            .is_some_and(|last| last.same_inputs(&request))
+            .is_some_and(|last| last.same_inputs(&ask))
         {
-            return false;
+            return Submitted::Repeat;
         }
-        *self.last.borrow_mut() = Some(request.clone());
-        if matches!(request.model.base, RoughBase::Pebble { .. }) {
-            *self.pending.borrow_mut() = Some(request);
-            let pending = Rc::clone(&self.pending);
-            let worker = Rc::clone(&self.worker);
-            self.debounce
-                .start(TimerMode::SingleShot, PEBBLE_DEBOUNCE, move || {
-                    if let Some(request) = pending.borrow_mut().take() {
-                        worker.submit(request);
-                    }
-                });
-        } else {
+        *self.last.borrow_mut() = Some(ask.clone());
+        let pebble = matches!(ask.model.base, RoughBase::Pebble { .. });
+        let request = ShapeRequest {
+            asked: self.question.ask(),
+            ask,
+        };
+        if !pebble {
             self.pending.borrow_mut().take();
             self.debounce.stop();
-            if !self.worker.submit(request) {
-                self.last.borrow_mut().take();
-                return false;
-            }
+            return send(&self.worker, &self.last, request);
         }
-        true
+        *self.pending.borrow_mut() = Some(request);
+        let pending = Rc::clone(&self.pending);
+        let worker = Rc::clone(&self.worker);
+        let last = Rc::clone(&self.last);
+        self.debounce
+            .start(TimerMode::SingleShot, PEBBLE_DEBOUNCE, move || {
+                let request = pending.borrow_mut().take();
+                if let Some(request) = request
+                    && let Submitted::Refused { asked, error } = send(&worker, &last, request)
+                {
+                    on_host(|host| apply_not_started(host, asked, error));
+                }
+            });
+        Submitted::Sent
     }
 
     /// Forgets the last request, so the next [`ShapeWorker::submit_changed`] always
-    /// sends, and drops a debounced one that has not been sent yet.
+    /// sends, withdraws its mark and drops a debounced one that has not been sent yet.
     pub(super) fn invalidate(&self) {
+        self.question.withdraw();
         self.last.borrow_mut().take();
         self.pending.borrow_mut().take();
         self.debounce.stop();
@@ -554,6 +348,25 @@ impl ShapeWorker {
     /// debounced request that has not been sent yet stays queued.
     fn forget_last(&self) {
         self.last.borrow_mut().take();
+    }
+}
+
+/// Hands `request` to the thread. A refusal forgets `last`, so the same inputs are asked for
+/// again.
+fn send(
+    worker: &LatestWorker<ShapeRequest>,
+    last: &RefCell<Option<ShapeAsk>>,
+    request: ShapeRequest,
+) -> Submitted {
+    match worker.submit(request) {
+        Ok(_) => Submitted::Sent,
+        Err(refused) => {
+            last.borrow_mut().take();
+            Submitted::Refused {
+                asked: refused.request.asked,
+                error: refused.error.to_string(),
+            }
+        }
     }
 }
 
@@ -569,21 +382,12 @@ const fn error_row(error: &ShapeError) -> Option<usize> {
         ShapeError::NonPositiveSize
         | ShapeError::TooLarge
         | ShapeError::NothingLeft
+        | ShapeError::Incomplete(_)
         | ShapeError::OutlineUnavailable
         | ShapeError::BadInset { .. }
         // An inclusion index, not a cut row: the error shows on the model line.
         | ShapeError::Inclusion { .. } => None,
     }
-}
-
-/// The "removes 84 mm³ (0.22 ct)" line of the selected cut.
-#[must_use]
-fn removed_text(removed_mm3: f64, specific_gravity: f64) -> String {
-    format!(
-        "removes {} mm³ ({:.2} ct)",
-        group_thousands(whole_mm3(removed_mm3)),
-        carat_weight(removed_mm3, specific_gravity)
-    )
 }
 
 /// What the cut rows show after an evaluation.
@@ -625,34 +429,40 @@ fn set_row_notes(model: &RoughPlanModel<'_>, notes: &RowNotes, typing_errors: &B
     }
 }
 
-/// The weight check line and level to show: the evaluation's, unless the weighed carat
-/// field holds something that is not a positive number, which is reported instead (level
-/// 3). The model is evaluated either way; only the check depends on the field.
-fn weight_check_lines(weighed_text: &str, check_text: String, check_level: i32) -> (String, i32) {
-    match parse_weighed(weighed_text) {
-        Err(message) => (message, 3),
-        Ok(_) => (check_text, check_level),
-    }
-}
-
 /// Shows the weight check of the weighed carat field in the window.
-pub(super) fn set_weight_check(model: &RoughPlanModel<'_>, check_text: String, check_level: i32) {
-    let (text, level) = weight_check_lines(&model.get_weighed_ct(), check_text, check_level);
+///
+/// Only text typed over the model's own carat is checked: the carat the window wrote itself
+/// (which reads "0.00" for a tiny rough) is a display, not a weighing.
+pub(super) fn set_weight_check(
+    host: &Rc<Host>,
+    model: &RoughPlanModel<'_>,
+    check_text: String,
+    check_level: i32,
+) {
+    let typed = super::carat::typed_text(host);
+    let (text, level) = weight_check_lines(&typed, check_text, check_level);
     model.set_weight_check_text(text.into());
     model.set_weight_check_level(level);
+}
+
+/// Whether no newer request has withdrawn the one `result` answers.
+fn is_wanted(result: &ShapeResult) -> bool {
+    result.asked.still_wanted()
 }
 
 /// Applies a finished evaluation on the UI thread: stores the mesh and measurement in
 /// the session, fills the readout and the row notes, and tells the view.
 fn apply_result(host: &Rc<Host>, result: ShapeResult) {
-    let (current, typing_errors) = {
-        let session = host.session.borrow();
-        let rows: BTreeSet<usize> = session.bad_fields.iter().map(|&(row, _)| row).collect();
-        (session.revision == result.revision, rows)
-    };
-    if !current {
+    if !is_wanted(&result) {
         return;
     }
+    let typing_errors: BTreeSet<usize> = host
+        .session
+        .borrow()
+        .bad_fields
+        .keys()
+        .map(|&(row, _)| row)
+        .collect();
     let model = host.window.global::<RoughPlanModel>();
     match result.outcome {
         Ok(output) => {
@@ -667,7 +477,11 @@ fn apply_result(host: &Rc<Host>, result: ShapeResult) {
                 let mut session = host.session.borrow_mut();
                 session.model_mesh = Some(output.mesh);
                 session.model_inclusions = output.inclusions;
-                session.model_measure = Some(output.measure);
+                session.model_measure = Some(Measured {
+                    measure: output.measure,
+                    asked: result.asked,
+                });
+                session.impossible = None;
             }
             model.set_model_text(output.model_text.into());
             model.set_model_error("".into());
@@ -684,9 +498,13 @@ fn apply_result(host: &Rc<Host>, result: ShapeResult) {
                 session.model_mesh = None;
                 session.model_inclusions = Arc::default();
                 session.model_measure = None;
+                session.fit_pending = false;
+                if let Some(found) = failure.impossible(&session.history.model) {
+                    session.impossible = Some(found);
+                }
             }
             model.set_model_text("".into());
-            set_weight_check(&model, String::new(), 0);
+            set_weight_check(host, &model, String::new(), 0);
             let text = failure.message();
             model.set_model_error(text.clone().into());
             let notes = RowNotes {
@@ -699,17 +517,62 @@ fn apply_result(host: &Rc<Host>, result: ShapeResult) {
     }
     view::model_changed(host);
     super::steps::refresh(host);
+    // A Fit to Weight that waited for this measurement runs against it now.
+    let fit = super::carat::take_pending_fit(&mut host.session.borrow_mut());
+    if fit {
+        super::carat::fit_to_weight(host);
+    }
 }
 
-/// The worker panicked on the request of `revision`: shows the internal-error message
-/// for it (when it is still the current one) and lets the same inputs be submitted again.
-fn apply_internal_failure(host: &Rc<Host>, revision: u64) {
-    if host.session.borrow().revision == revision {
+/// Evaluates the session's model on the calling thread and applies the answer, as the worker's
+/// would be applied: in a unit test the worker's answer does not land.
+#[cfg(test)]
+pub(super) fn answer_now(host: &Rc<Host>) {
+    let inputs = super::editing::read_inputs(host);
+    let model = host.session.borrow().history.model.clone();
+    if pleochroma_editor::rough_planner::base::is_blank(&model) {
+        return;
+    }
+    let request = ShapeRequest {
+        asked: host.shape.question.ask(),
+        ask: ShapeAsk {
+            model,
+            specific_gravity: inputs.specific_gravity,
+            material_name: inputs.material_name,
+            weighed_ct: inputs.weighed_ct,
+            selected_cut: inputs.selected_cut,
+        },
+    };
+    let (result, _) = evaluate_reusing(&request, None);
+    apply_result(host, result);
+}
+
+/// The worker panics on the request for the model as it is now, on the calling thread.
+#[cfg(test)]
+pub(super) fn fail_now(host: &Rc<Host>) {
+    let asked = host.shape.question.ask();
+    apply_internal_failure(host, asked);
+}
+
+/// The worker panicked on the request marked `asked`: shows the internal-error message
+/// for it (when it is still wanted) and lets the same inputs be submitted again.
+fn apply_internal_failure(host: &Rc<Host>, asked: Asked) {
+    if asked.still_wanted() {
         host.shape.forget_last();
     }
     let result = ShapeResult {
-        revision,
+        asked,
         outcome: Err(ShapeFailure::Internal),
+    };
+    apply_result(host, result);
+}
+
+/// The thread for the request marked `asked` could not be started: shows why, like any other
+/// failed measurement (when the request is still wanted).
+pub(super) fn apply_not_started(host: &Rc<Host>, asked: Asked, error: String) {
+    let result = ShapeResult {
+        asked,
+        outcome: Err(ShapeFailure::NotStarted(error)),
     };
     apply_result(host, result);
 }
@@ -728,10 +591,11 @@ pub(super) fn show_blank(host: &Rc<Host>) {
         session.model_mesh = None;
         session.model_inclusions = Arc::default();
         session.model_measure = None;
+        session.fit_pending = false;
     }
     let model = host.window.global::<RoughPlanModel>();
     model.set_model_text("".into());
-    set_weight_check(&model, String::new(), 0);
+    set_weight_check(host, &model, String::new(), 0);
     model.set_model_error("".into());
     let notes = RowNotes {
         error_row: None,
@@ -742,16 +606,13 @@ pub(super) fn show_blank(host: &Rc<Host>) {
         .session
         .borrow()
         .bad_fields
-        .iter()
+        .keys()
         .map(|&(row, _)| row)
         .collect();
     set_row_notes(&model, &notes, &typing_errors);
     view::model_changed(host);
     super::steps::refresh(host);
 }
-
-mod inclusions;
-use inclusions::inclusion_layer;
 
 #[cfg(test)]
 mod tests;

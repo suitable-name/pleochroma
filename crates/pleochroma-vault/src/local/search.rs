@@ -57,6 +57,7 @@ mod parity_tests;
 #[cfg(test)]
 mod tests;
 
+pub use filter::filter_text;
 use filter::{Filter, parse_integer, parse_real};
 
 /// The most records [`search`] returns in [`SearchOutcome::items`].

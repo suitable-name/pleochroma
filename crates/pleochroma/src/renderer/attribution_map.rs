@@ -18,15 +18,17 @@ pub const ATTRIBUTION_CLASSES: usize = 9;
 
 /// Surface glare (the specular reflection off the outside of the stone).
 pub const CLASS_GLARE: usize = 0;
-/// Out through a pavilion facet.
+/// Out through a facet that faces down.
 pub const CLASS_WINDOWED: usize = 1;
-/// Up and out, visibly returned to the observer.
+/// Visibly returned to the observer.
 pub const CLASS_RETURNED: usize = 2;
-/// Exited upward into the observer's own head shadow.
+/// Left into the observer's own head shadow.
 pub const CLASS_SHADOW: usize = 3;
-/// Exited upward but not towards a light.
+/// Left toward a dim part of the sky.
 pub const CLASS_UNLIT: usize = 4;
-/// Exited neither up nor down.
+/// Exited neither up nor down. Unused from
+/// [`SPECTRAL_ATTRIBUTION_VERSION`](crate::color::metrics::SPECTRAL_ATTRIBUTION_VERSION) 2 on;
+/// the slot keeps its number.
 pub const CLASS_SIDE_EXIT: usize = 5;
 /// Left the stone without an exit event, plus any reason without a class of its own.
 pub const CLASS_NO_INTERSECTION: usize = 6;
@@ -100,10 +102,6 @@ impl AttributionPixel {
     ///
     /// A non-finite `y` still counts as a hit of its class, the renderer's own rule
     /// (`add_finite_sample` drops the value, not the sample).
-    #[expect(
-        clippy::suboptimal_flops,
-        reason = "the plain `+= y * y` keeps the pinned attribution sums bit-identical"
-    )]
     pub fn add(&mut self, class: Option<SpectralClass>, flags: Flags, y: f32) {
         self.samples = self.samples.saturating_add(1);
         let Some(class) = class else {
@@ -114,7 +112,9 @@ impl AttributionPixel {
         self.counts[k] = self.counts[k].saturating_add(1);
         if y.is_finite() {
             self.y_sum[k] += y;
-            self.y_sq_sum[k] += y * y;
+            // The plain product keeps the pinned attribution sums bit-identical (no fused add).
+            let square = y * y;
+            self.y_sq_sum[k] += square;
         }
         self.scattered = self.scattered.saturating_add(u32::from(flags.scattered));
         self.fluoresced = self.fluoresced.saturating_add(u32::from(flags.fluoresced));
@@ -430,6 +430,54 @@ mod tests {
         assert_eq!(total.samples, 2 * u64::from(u32::MAX));
         assert_eq!(total.scattered, 2 * u64::from(u32::MAX));
         assert_eq!(total.probability_share(CLASS_RETURNED), 1.0);
+    }
+
+    /// Fluorescence is summed on its own and in 64 bits. Fails
+    /// when it is added up in `u32`, left out, or copied from the scattered count.
+    #[test]
+    fn fluorescence_totals_do_not_alias_scattering_or_wrap() {
+        let fluoresced = Flags {
+            scattered: false,
+            fluoresced: true,
+        };
+        let scattered = Flags {
+            scattered: true,
+            fluoresced: false,
+        };
+        // Row 0 only fluoresces (3 + 2 hits), row 1 only scatters (4 + 3 hits), one miss.
+        let mut map = AttributionMap::new(2, 2);
+        for (pixel, flags, hits) in [
+            (0, fluoresced, 3),
+            (1, fluoresced, 2),
+            (2, scattered, 4),
+            (3, scattered, 3),
+        ] {
+            for _ in 0..hits {
+                map.add(pixel, RETURNED, flags, 1.0);
+            }
+        }
+        map.add(0, None, fluoresced, 1.0);
+        let total = map.totals();
+        assert_eq!(
+            (total.fluoresced, total.scattered, total.hits, total.samples),
+            (5, 7, 12, 13)
+        );
+
+        let saturated = |scattered, hits, samples| AttributionPixel {
+            fluoresced: u32::MAX,
+            scattered,
+            hits,
+            samples,
+            ..AttributionPixel::default()
+        };
+        let mut map = AttributionMap::new(2, 1);
+        map.pixels[0] = saturated(3, 10, 11);
+        map.pixels[1] = saturated(4, 20, 22);
+        let total = map.totals();
+        assert_eq!(
+            (total.fluoresced, total.scattered, total.hits, total.samples),
+            (8_589_934_590, 7, 30, 33)
+        );
     }
 
     #[test]

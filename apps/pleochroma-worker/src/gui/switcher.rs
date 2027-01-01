@@ -12,10 +12,18 @@
 //! coordinator, the network and backup settings), and the top bar's Disconnect comes back to
 //! this computer without forgetting the pairing.
 //!
+//! Everything that reads a file or opens a connection runs on a helper thread: the list of saved
+//! coordinators (the first one too: the window shows this computer's row until it is read), and
+//! the backend of the coordinator that is picked ([`Switcher::select_remote`]). The window only
+//! applies the answer. A newer list replaces an older one that arrives late, and a newer choice
+//! ("This computer", another coordinator, or the shown one again) drops an open that arrives
+//! late.
+//!
 //! Whether a saved remote answers is found with a short TCP connect to its addresses on a thread
 //! of its own each time the list opens; the remote that is shown reports its own state.
 
 use crate::{
+    blocks::thread_start::spawn_named,
     control::backend::{AccessRole, CoordinatorBackend, CoordinatorState},
     gui::{
         add_coordinator,
@@ -24,7 +32,8 @@ use crate::{
             SwitcherState,
         },
         local::LocalBackend,
-        remote,
+        remote, shell,
+        util::lock,
     },
     settings::remotes::{self, RemoteId},
 };
@@ -32,7 +41,10 @@ use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 use std::{
     collections::HashMap,
     net::{SocketAddr, TcpStream, ToSocketAddrs},
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
@@ -43,19 +55,79 @@ const PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
 /// Tools.
 const LOCAL_ONLY_PAGES: [i32; 2] = [7, 8];
 
+/// Where the switcher reads the saved coordinators.
+pub type SavedSource = Box<dyn Fn() -> Vec<remotes::RemoteEntry> + Send + Sync>;
+
+/// How the switcher opens the backend of a saved coordinator.
+pub type OpenRemote = Box<dyn Fn(&RemoteId) -> Arc<dyn CoordinatorBackend> + Send + Sync>;
+
+/// What a helper thread hands to the window to apply (on the window's thread, with the window
+/// when there is one).
+pub type Apply = Box<dyn FnOnce(Option<&AppWindow>) + Send>;
+
+/// Hands an [`Apply`] to the window's thread: the event loop in the program; a test may apply
+/// it at once or hold it back.
+pub type Deliver = Box<dyn Fn(&slint::Weak<AppWindow>, Apply) + Send + Sync>;
+
+/// The program's [`Deliver`]: runs the answer in the event loop; a window that is gone drops it.
+fn via_event_loop(window: &slint::Weak<AppWindow>, apply: Apply) {
+    let _ = window.upgrade_in_event_loop(move |window| apply(Some(&window)));
+}
+
+/// What the switcher works with besides the window and this computer's coordinator.
+pub struct Sources {
+    /// The saved coordinators.
+    pub saved: SavedSource,
+    /// Opens a saved coordinator's backend.
+    pub open: OpenRemote,
+    /// Hands a helper thread's answer to the window's thread.
+    pub deliver: Deliver,
+}
+
+impl Sources {
+    /// What the program uses: [`remotes::list`], [`remote::open`] and the event loop.
+    #[must_use]
+    pub fn program() -> Self {
+        Self {
+            saved: Box::new(remotes::list),
+            open: Box::new(remote::open),
+            deliver: Box::new(via_event_loop),
+        }
+    }
+}
+
+/// A saved coordinator the helper thread has opened, ready to be shown.
+struct Opened {
+    entry: remotes::RemoteEntry,
+    backend: Arc<dyn CoordinatorBackend>,
+    /// Why the backend refuses what it refuses (empty when it refuses nothing).
+    reason: &'static str,
+}
+
 /// What the switcher and its probe threads share.
 struct Shared {
     backend: ActiveBackend,
     local: Arc<LocalBackend>,
+    /// The saved coordinators ([`remotes::list`] in the program).
+    saved: SavedSource,
+    /// Opens a saved coordinator's backend ([`remote::open`] in the program).
+    open: OpenRemote,
     /// The id of the remote that is shown, `None` for this computer.
     active: Mutex<Option<String>>,
     /// Which saved remotes answered the last probe, by id.
     online: Mutex<HashMap<String, bool>>,
-}
-
-/// Locks a mutex and takes the data even when a thread panicked while holding it.
-fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+    /// The ticket of the newest row list asked for; only that one is shown, so a list that was
+    /// slow to build never replaces a newer one.
+    rows_epoch: AtomicU64,
+    /// The ticket of the newest probe; the answers of an older one are dropped.
+    probe_epoch: AtomicU64,
+    /// How many choices of the coordinator to show were made; an answer of an older choice is
+    /// dropped.
+    switch_epoch: AtomicU64,
+    /// The id of a coordinator paired again whose new backend is not installed yet: its running
+    /// backend has the old access level, so choosing it opens it anew.
+    outdated: Mutex<Option<String>>,
+    deliver: Deliver,
 }
 
 /// Selects the coordinator the pages show. Cheap to clone; the clones share their state.
@@ -69,16 +141,22 @@ pub struct Switcher {
 /// this process; it is what "This computer" selects.
 #[must_use]
 pub fn wire(window: &AppWindow, backend: &ActiveBackend, local: &Arc<LocalBackend>) -> Switcher {
-    let switcher = Switcher {
-        window: window.as_weak(),
-        shared: Arc::new(Shared {
-            backend: backend.clone(),
-            local: Arc::clone(local),
-            active: Mutex::new(None),
-            online: Mutex::new(HashMap::new()),
-        }),
-    };
-    set_rows(window, &switcher.shared);
+    wire_with(window, backend, local, Sources::program())
+}
+
+/// [`wire`] with the saved list, the opener and the delivery taken from `sources`.
+///
+/// The window shows this computer's row when this returns; the saved coordinators follow from
+/// a helper thread.
+#[must_use]
+pub fn wire_with(
+    window: &AppWindow,
+    backend: &ActiveBackend,
+    local: &Arc<LocalBackend>,
+    sources: Sources,
+) -> Switcher {
+    let switcher = Switcher::new_with(window.as_weak(), backend, local, sources);
+    show_rows(window, local_rows(&switcher.shared));
 
     let state = window.global::<SwitcherState>();
     state.on_opened({
@@ -113,10 +191,41 @@ pub fn wire(window: &AppWindow, backend: &ActiveBackend, local: &Arc<LocalBacken
         let switcher = switcher.clone();
         move || switcher.select_local()
     });
+    switcher.refresh_rows();
     switcher
 }
 
 impl Switcher {
+    /// A switcher over `window`, whose coordinators and answers come from `sources`.
+    fn new_with(
+        window: slint::Weak<AppWindow>,
+        backend: &ActiveBackend,
+        local: &Arc<LocalBackend>,
+        sources: Sources,
+    ) -> Self {
+        let Sources {
+            saved,
+            open,
+            deliver,
+        } = sources;
+        Self {
+            window,
+            shared: Arc::new(Shared {
+                backend: backend.clone(),
+                local: Arc::clone(local),
+                saved,
+                open,
+                active: Mutex::new(None),
+                online: Mutex::new(HashMap::new()),
+                rows_epoch: AtomicU64::new(0),
+                probe_epoch: AtomicU64::new(0),
+                switch_epoch: AtomicU64::new(0),
+                outdated: Mutex::new(None),
+                deliver,
+            }),
+        }
+    }
+
     /// A row was picked: the id of a saved remote, empty for this computer.
     fn pick(&self, id: &str) {
         if id.is_empty() {
@@ -128,10 +237,12 @@ impl Switcher {
 
     /// Shows the coordinator in this process again.
     pub fn select_local(&self) {
+        // A coordinator that is still being opened is no longer wanted.
+        self.shared.switch_epoch.fetch_add(1, Ordering::SeqCst);
         let Some(window) = self.window.upgrade() else {
             return;
         };
-        if locked(&self.shared.active).take().is_none() {
+        if lock(&self.shared.active).take().is_none() {
             return;
         }
         close_dialogs(&window);
@@ -141,56 +252,82 @@ impl Switcher {
         shell.set_remote(false);
         shell.set_coordinator_place("This computer".into());
         shell.set_denied_reason(SharedString::new());
-        set_rows(&window, &self.shared);
+        spawn_rows(&self.window, &self.shared);
     }
 
-    /// Shows the saved coordinator with `id` (a no-op for an id that is not saved or is shown).
+    /// Shows the saved coordinator with `id`. An id that is not saved changes nothing; the
+    /// shown one keeps its backend. Either way an open that is still on its way is dropped.
     pub fn select_remote(&self, id: &str) {
-        if locked(&self.shared.active).as_deref() == Some(id) {
+        self.show_remote(id, false);
+    }
+
+    /// Shows the coordinator that was just paired under `id`. When it is the one already shown
+    /// (pairing again with an administrator code, or after the addresses changed) its backend is
+    /// opened anew, because the running one keeps the access level and the addresses it was
+    /// opened with.
+    pub fn show_paired(&self, id: &str) {
+        self.show_remote(id, true);
+    }
+
+    /// Starts showing the saved coordinator `id`: the saved list is read and the backend opened
+    /// on a helper thread, and the answer is applied on the window's thread ([`apply_opened`]).
+    fn show_remote(&self, id: &str, reopen: bool) {
+        // Every choice outdates the ones before it, also one that keeps the shown backend.
+        let epoch = self.shared.switch_epoch.fetch_add(1, Ordering::SeqCst) + 1;
+        let reopen = {
+            let mut outdated = lock(&self.shared.outdated);
+            if reopen {
+                *outdated = Some(id.to_owned());
+            }
+            outdated.as_deref() == Some(id)
+        };
+        if !needs_switch(lock(&self.shared.active).as_deref(), id, reopen) {
             return;
         }
-        let Some(entry) = remotes::list().into_iter().find(|e| e.id.0 == id) else {
-            return;
-        };
-        let Some(window) = self.window.upgrade() else {
-            return;
-        };
-        close_dialogs(&window);
-        let backend = remote::open(&entry.id);
-        let reason = backend.capabilities().denied_reason();
-        self.shared.backend.set(backend);
-        *locked(&self.shared.active) = Some(entry.id.0.clone());
-        let shell = window.global::<ShellState>();
-        shell.set_remote(true);
-        shell.set_coordinator_name(entry.name.as_str().into());
-        shell.set_coordinator_place(format!("Remote · {}", first_host(&entry.addresses)).into());
-        shell.set_denied_reason(reason.into());
-        if LOCAL_ONLY_PAGES.contains(&shell.get_page()) {
-            shell.set_page(0);
+        let (shared, weak, id) = (Arc::clone(&self.shared), self.window.clone(), id.to_owned());
+        let spawned = spawn_named("switcher-open", move || {
+            let opened = open_saved(&shared, &id, epoch);
+            let target = Arc::clone(&shared);
+            let window = weak.clone();
+            (shared.deliver)(
+                &weak,
+                Box::new(move |shown| apply_opened(&target, &window, shown, epoch, opened)),
+            );
+        });
+        if let Err(e) = spawned {
+            tracing::warn!("could not start opening a saved coordinator: {e}");
         }
-        set_rows(&window, &self.shared);
     }
 
     /// Forgets the saved coordinator with `id`: back to this computer first when it is shown,
     /// then its credentials are deleted on a helper thread.
     fn forget(&self, id: &str) {
-        if locked(&self.shared.active).as_deref() == Some(id) {
+        if lock(&self.shared.active).as_deref() == Some(id) {
             self.select_local();
         }
         let id = RemoteId(id.to_owned());
         let weak = self.window.clone();
         let shared = Arc::clone(&self.shared);
-        let spawned = std::thread::Builder::new()
-            .name("remote-forget".to_owned())
-            .spawn(move || {
-                remotes::remove(&id);
-                locked(&shared.online).remove(&id.0);
-                let _ = slint::invoke_from_event_loop(move || {
-                    if let Some(window) = weak.upgrade() {
-                        set_rows(&window, &shared);
+        let spawned = spawn_named("remote-forget", move || {
+            let result = remotes::remove(&id);
+            if let Err(reason) = &result {
+                tracing::warn!("{reason}");
+            }
+            lock(&shared.online).remove(&id.0);
+            // The list is read here, on the helper thread, and only shown on the UI thread.
+            publish_rows(&weak, &shared, next_rows_ticket(&shared));
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(window) = weak.upgrade() {
+                    // A coordinator that could not be forgotten says so on the window: the
+                    // person must not believe its access is gone.
+                    if let Some((text, tone)) = forget_banner(&result) {
+                        let shell = window.global::<ShellState>();
+                        shell.set_banner_text(text.into());
+                        shell.set_banner_tone(tone);
                     }
-                });
+                }
             });
+        });
         if let Err(e) = spawned {
             tracing::warn!("could not start forgetting a coordinator: {e}");
         }
@@ -198,65 +335,206 @@ impl Switcher {
 
     /// Rebuilds the list from the saved coordinators and the last probe.
     fn refresh_rows(&self) {
-        if let Some(window) = self.window.upgrade() {
-            set_rows(&window, &self.shared);
-        }
+        spawn_rows(&self.window, &self.shared);
     }
 
     /// Asks every saved remote that is not shown whether it answers, on a helper thread, and
     /// rebuilds the list when the answers are in.
     fn probe(&self) {
-        let active = locked(&self.shared.active).clone();
-        let targets: Vec<(String, Vec<String>)> = remotes::list()
-            .into_iter()
-            .filter(|e| active.as_deref() != Some(e.id.0.as_str()))
-            .map(|e| (e.id.0, e.addresses))
-            .collect();
-        if targets.is_empty() {
-            return;
-        }
+        let active = lock(&self.shared.active).clone();
         let shared = Arc::clone(&self.shared);
         let weak = self.window.clone();
-        let spawned = std::thread::Builder::new()
-            .name("remote-probe".to_owned())
-            .spawn(move || {
-                let handles: Vec<_> = targets
-                    .into_iter()
-                    .map(|(id, addresses)| std::thread::spawn(move || (id, answers(&addresses))))
-                    .collect();
-                for handle in handles {
-                    if let Ok((id, up)) = handle.join() {
-                        locked(&shared.online).insert(id, up);
-                    }
+        let ticket = shared.probe_epoch.fetch_add(1, Ordering::SeqCst) + 1;
+        // The saved list is a file read and parse: it is read on the helper thread, never on
+        // the window's.
+        let spawned = spawn_named("remote-probe", move || {
+            let targets: Vec<(String, Vec<String>)> = (shared.saved)()
+                .into_iter()
+                .filter(|e| active.as_deref() != Some(e.id.0.as_str()))
+                .map(|e| (e.id.0, e.addresses))
+                .collect();
+            if targets.is_empty() {
+                return;
+            }
+            let handles: Vec<_> = targets
+                .into_iter()
+                .filter_map(|(id, addresses)| {
+                    spawn_named("remote-probe-address", move || (id, answers(&addresses)))
+                        .map_err(|e| tracing::warn!("could not start a probe: {e}"))
+                        .ok()
+                })
+                .collect();
+            let mut answered = Vec::with_capacity(handles.len());
+            for handle in handles {
+                if let Ok(answer) = handle.join() {
+                    answered.push(answer);
                 }
-                let _ = slint::invoke_from_event_loop(move || {
-                    if let Some(window) = weak.upgrade() {
-                        set_rows(&window, &shared);
-                    }
-                });
-            });
+            }
+            if record_probe(&shared, ticket, answered) {
+                publish_rows(&weak, &shared, next_rows_ticket(&shared));
+            }
+        });
         if let Err(e) = spawned {
             tracing::warn!("could not start the check for saved coordinators: {e}");
         }
     }
 }
 
-/// Puts the rows into the switcher's state.
-fn set_rows(window: &AppWindow, shared: &Shared) {
+/// Keeps the answers of the probe `ticket`, unless a newer probe was started meanwhile.
+/// Returns whether they were kept.
+fn record_probe(shared: &Shared, ticket: u64, answered: Vec<(String, bool)>) -> bool {
+    let mut online = lock(&shared.online);
+    if shared.probe_epoch.load(Ordering::SeqCst) != ticket {
+        return false;
+    }
+    online.extend(answered);
+    true
+}
+
+/// Reads the saved list and opens the backend of the coordinator `id` (on a helper thread).
+/// Nothing is opened for an id that is not saved or when a newer choice (`epoch` is no longer
+/// the newest) was made meanwhile.
+fn open_saved(shared: &Shared, id: &str, epoch: u64) -> Option<Opened> {
+    let entry = (shared.saved)().into_iter().find(|e| e.id.0 == id)?;
+    if shared.switch_epoch.load(Ordering::SeqCst) != epoch {
+        return None;
+    }
+    let backend = (shared.open)(&entry.id);
+    let reason = backend.capabilities().denied_reason();
+    Some(Opened {
+        entry,
+        backend,
+        reason,
+    })
+}
+
+/// Shows what the helper thread opened (on the window's thread), unless a newer choice was made
+/// meanwhile. `shown` is the window; a test without one only switches the backend.
+fn apply_opened(
+    shared: &Arc<Shared>,
+    window: &slint::Weak<AppWindow>,
+    shown: Option<&AppWindow>,
+    epoch: u64,
+    opened: Option<Opened>,
+) {
+    if shared.switch_epoch.load(Ordering::SeqCst) != epoch {
+        return;
+    }
+    let Some(opened) = opened else {
+        return;
+    };
+    if let Some(win) = shown {
+        close_dialogs(win);
+    }
+    let Opened {
+        entry,
+        backend,
+        reason,
+    } = opened;
+    shared.backend.set(backend);
+    *lock(&shared.active) = Some(entry.id.0.clone());
+    lock(&shared.outdated).take_if(|id| *id == entry.id.0);
+    let Some(win) = shown else {
+        return;
+    };
+    let shell = win.global::<ShellState>();
+    shell.set_remote(true);
+    shell.set_coordinator_name(entry.name.as_str().into());
+    shell.set_coordinator_place(format!("Remote · {}", first_host(&entry.addresses)).into());
+    shell.set_denied_reason(reason.into());
+    if LOCAL_ONLY_PAGES.contains(&shell.get_page()) {
+        shell.set_page(0);
+    }
+    spawn_rows(window, shared);
+}
+
+/// Whether showing the saved coordinator `id` has anything to do: it is not the one shown, or
+/// the caller asks for its backend to be opened anew (`reopen`).
+fn needs_switch(shown: Option<&str>, id: &str, reopen: bool) -> bool {
+    reopen || shown != Some(id)
+}
+
+/// The banner a failed "forget" shows: its plain-words reason, in the error tone (2); nothing
+/// when the coordinator was forgotten.
+fn forget_banner(result: &Result<(), String>) -> Option<(String, i32)> {
+    result.as_ref().err().map(|reason| (reason.clone(), 2))
+}
+
+/// This computer's row alone, shown until the saved list is read. It reads no file.
+fn local_rows(shared: &Shared) -> Vec<SwitcherRow> {
+    let local = shared.local.as_ref();
+    build_rows(local, local, None, &HashMap::new(), &[])
+}
+
+/// Puts built `rows` into the switcher's state.
+fn show_rows(window: &AppWindow, rows: Vec<SwitcherRow>) {
     window
         .global::<SwitcherState>()
-        .set_rows(ModelRc::new(VecModel::from(rows(shared))));
+        .set_rows(ModelRc::new(VecModel::from(rows)));
+}
+
+/// The ticket of a row list asked for now: it outdates every list asked for before.
+fn next_rows_ticket(shared: &Shared) -> u64 {
+    shared.rows_epoch.fetch_add(1, Ordering::SeqCst) + 1
+}
+
+/// Builds the rows on a helper thread (the saved coordinators are read from files) and shows
+/// them on the UI thread: the handler that asked returns first.
+fn spawn_rows(window: &slint::Weak<AppWindow>, shared: &Arc<Shared>) {
+    let ticket = next_rows_ticket(shared);
+    let (weak, shared) = (window.clone(), Arc::clone(shared));
+    let spawned = spawn_named("switcher-rows", move || {
+        publish_rows(&weak, &shared, ticket);
+    });
+    if let Err(e) = spawned {
+        tracing::warn!("could not start reading the saved coordinators: {e}");
+    }
+}
+
+/// Builds the rows on this (helper) thread and shows them on the UI thread, unless a list was
+/// asked for after `ticket`.
+fn publish_rows(window: &slint::Weak<AppWindow>, shared: &Arc<Shared>, ticket: u64) {
+    let built = rows(shared);
+    let current = Arc::clone(shared);
+    (shared.deliver)(
+        window,
+        Box::new(move |shown| {
+            if let Some(window) = shown
+                && current.rows_epoch.load(Ordering::SeqCst) == ticket
+            {
+                show_rows(window, built);
+            }
+        }),
+    );
 }
 
 /// The rows: this computer, then every saved remote.
 fn rows(shared: &Shared) -> Vec<SwitcherRow> {
-    let active = locked(&shared.active).clone();
-    let local_status = shared.local.status();
-    let (tag, level) = match local_status.state {
-        CoordinatorState::Running => ("Running", 0),
-        CoordinatorState::Starting | CoordinatorState::Stopping => ("Starting…", 1),
-        CoordinatorState::Stopped | CoordinatorState::Error(_) => ("Stopped", 3),
-    };
+    let active = lock(&shared.active).clone();
+    let online = lock(&shared.online).clone();
+    let shown = shared.backend.get();
+    build_rows(
+        shared.local.as_ref(),
+        shown.as_ref(),
+        active.as_deref(),
+        &online,
+        &(shared.saved)(),
+    )
+}
+
+/// The rows for `local` (this computer's coordinator), `shown` (the coordinator the pages
+/// show; only asked when a saved remote is `active`), the probe answers `online` and the
+/// `saved` coordinators. Each coordinator's status is built once per call: it is a full
+/// snapshot, so one row rebuild must not take two of the same coordinator.
+fn build_rows(
+    local: &dyn CoordinatorBackend,
+    shown: &dyn CoordinatorBackend,
+    active: Option<&str>,
+    online: &HashMap<String, bool>,
+    saved: &[remotes::RemoteEntry],
+) -> Vec<SwitcherRow> {
+    let local_status = local.status();
+    let (tag, level) = local_tag(&local_status.state);
     let mut rows = vec![SwitcherRow {
         id: SharedString::new(),
         name: local_status.name.as_str().into(),
@@ -266,10 +544,15 @@ fn rows(shared: &Shared) -> Vec<SwitcherRow> {
         selected: active.is_none(),
         remote: false,
     }];
-    let shown_state = shared.backend.get().status().state;
-    let online = locked(&shared.online).clone();
-    for entry in remotes::list() {
-        let selected = active.as_deref() == Some(entry.id.0.as_str());
+    // The shown coordinator is a remote only while one is selected; otherwise it is the local one
+    // whose status was just taken.
+    let shown_state = if active.is_some() {
+        shown.status().state
+    } else {
+        local_status.state.clone()
+    };
+    for entry in saved {
+        let selected = active == Some(entry.id.0.as_str());
         let (tag, level) = if selected {
             match shown_state {
                 CoordinatorState::Running => ("Online", 0),
@@ -296,6 +579,13 @@ fn rows(shared: &Shared) -> Vec<SwitcherRow> {
     rows
 }
 
+/// The tag and level of this computer's row: the words of the status pill, so the row and the
+/// pill agree.
+const fn local_tag(state: &CoordinatorState) -> (&'static str, i32) {
+    let (text, level, ..) = shell::pill(state, false);
+    (text, level)
+}
+
 /// Closes the dialogs that talk to the backend that is about to change, so a code is cancelled
 /// on the coordinator that made it.
 fn close_dialogs(window: &AppWindow) {
@@ -308,6 +598,9 @@ fn close_dialogs(window: &AppWindow) {
         settings.invoke_close_code();
     }
     window.global::<SwitcherState>().set_forget_open(false);
+    // Every dialog of a page (`Modal`) closes itself when the epoch moves.
+    let shell = window.global::<ShellState>();
+    shell.set_coordinator_epoch(shell.get_coordinator_epoch().wrapping_add(1));
 }
 
 /// "Full administration" or "Monitor only".
@@ -345,28 +638,4 @@ fn answers(addresses: &[String]) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_access_levels_have_plain_names() {
-        assert_eq!(access_label(AccessRole::Admin), "Full administration");
-        assert_eq!(access_label(AccessRole::Monitor), "Monitor only");
-    }
-
-    #[test]
-    fn the_first_host_loses_its_port() {
-        assert_eq!(
-            first_host(&["192.168.178.40:7878".to_owned()]),
-            "192.168.178.40"
-        );
-        assert_eq!(first_host(&[]), "unknown address");
-    }
-
-    #[test]
-    fn an_address_that_nobody_listens_on_does_not_answer() {
-        // Port 1 on the loopback address refuses at once.
-        assert!(!answers(&["127.0.0.1:1".to_owned()]));
-        assert!(!answers(&["not an address".to_owned()]));
-    }
-}
+mod tests;

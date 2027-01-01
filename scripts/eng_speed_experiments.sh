@@ -36,8 +36,8 @@
 #   --repo DIR              repository root (default: the current directory)
 #   --cli PATH              measure this pleochroma-cli binary and build nothing
 #   --no-build              measure <repo>/target/quick-release/pleochroma-cli as it is. Without
-#                           this the script builds it first (the command of bench_render_accel.sh
-#                           without --with-beam, a CLI without beam tracing; seconds when nothing
+#                           this the script builds it first (the command of bench_render_accel.sh;
+#                           seconds when nothing
 #                           changed), so the rows never time an old binary
 #   --spp N                 samples per pixel of the long rows of part H (default 2048)
 #   --parts LIST            comma list of S, E and H (default: S,E)
@@ -263,7 +263,7 @@ if [[ "$PARTS" == *",E,"* ]]; then
     RAW=0
     {
         echo
-        echo "## E: the sorted wavefront (E3) against the megakernel and the staged kernel"
+        echo "## E: the sorted wavefront against the megakernel and the staged kernel"
         echo
         echo "pass s = seconds of the GPU passes after the first (the first pass is left out of"
         echo "every rate, as in part S). vs mk / vs staged = the row's M samples/s (passes)"
