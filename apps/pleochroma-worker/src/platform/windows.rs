@@ -117,8 +117,8 @@ fn probe(ports: &[u16]) -> (FirewallState, NetworkProfile) {
                 COMMAND_TIMEOUT,
             )
         })
-        .map_or((FirewallState::Unknown, NetworkProfile::Unknown), |out| {
-            windows_decide(&parse_windows_probe(&out.stdout), ports)
+        .map_or((FirewallState::Unknown, NetworkProfile::Unknown), |stdout| {
+            windows_decide(&parse_windows_probe(&stdout), ports)
         });
     if let Ok(mut cache) = CACHE.lock() {
         *cache = Some((Instant::now(), ports.to_vec(), answer.0, answer.1));

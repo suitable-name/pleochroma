@@ -9,7 +9,7 @@
 
 use std::{
     io::Read,
-    process::{Command, Stdio},
+    process::{Command, ExitStatus, Stdio},
     sync::mpsc,
     time::{Duration, Instant},
 };
@@ -42,6 +42,7 @@ pub enum NetworkProfile {
 }
 
 /// The finished output of a helper program.
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 #[derive(Debug)]
 pub(crate) struct CmdOutput {
     /// The exit status was success. A caller trusts `stdout` only when this is set.
@@ -50,34 +51,46 @@ pub(crate) struct CmdOutput {
     pub stdout: String,
 }
 
-/// Runs a program with no window and no input, and waits at most `timeout`, for the program
-/// and for its output both. A program that cannot start, runs too long or leaves its output
-/// pipe open (a grandchild holds it) yields `None` (a timed-out program is killed).
+/// Runs a program as [`run_bounded_with`] does, with no environment variables of its own.
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 pub(crate) fn run_bounded(program: &str, args: &[&str], timeout: Duration) -> Option<CmdOutput> {
-    run_bounded_with(&SystemThreads, program, args, &[], timeout)
+    let (status, stdout) = run_bounded_with(&SystemThreads, program, args, &[], timeout)?;
+    Some(CmdOutput {
+        success: status.success(),
+        stdout,
+    })
 }
 
-/// [`run_bounded`] with environment variables for the program. The values reach it as data, so
-/// nothing in them is read as part of an argument.
+/// Runs a program as [`run_bounded_with`] does, with environment variables for it, and returns
+/// its standard output.
+///
+/// The exit status is left out on purpose: the program is PowerShell, whose status tells only
+/// how the last command of the script ended. The script goes on after a query that fails, so the
+/// answers of the other queries are good whatever the status is.
 #[cfg(windows)]
 pub(crate) fn run_bounded_env(
     program: &str,
     args: &[&str],
     env: &[(&str, String)],
     timeout: Duration,
-) -> Option<CmdOutput> {
-    run_bounded_with(&SystemThreads, program, args, env, timeout)
+) -> Option<String> {
+    run_bounded_with(&SystemThreads, program, args, env, timeout).map(|(_, stdout)| stdout)
 }
 
-/// [`run_bounded`] with the start of the thread that reads the output as a parameter, so a test
-/// reaches the case where the system refuses it.
+/// Runs a program with no window and no input, and returns its exit status and its standard
+/// output, lossily decoded.
+///
+/// It waits at most `timeout`, for the program and for its output both. A program that cannot
+/// start, runs too long or leaves its output pipe open (a grandchild holds it) yields `None` (a
+/// timed-out program is killed). The values of `env` reach the program as data, so nothing in
+/// them is read as part of an argument. `starter` starts the thread that reads the output.
 fn run_bounded_with(
     starter: &impl ThreadStarter,
     program: &str,
     args: &[&str],
     env: &[(&str, String)],
     timeout: Duration,
-) -> Option<CmdOutput> {
+) -> Option<(ExitStatus, String)> {
     let mut cmd = Command::new(program);
     cmd.args(args)
         .envs(env.iter().map(|(name, value)| (name, value)))
@@ -113,10 +126,7 @@ fn run_bounded_with(
     let bytes = output
         .recv_timeout(deadline.saturating_duration_since(Instant::now()))
         .ok()?;
-    Some(CmdOutput {
-        success: status.success(),
-        stdout: String::from_utf8_lossy(&bytes).into_owned(),
-    })
+    Some((status, String::from_utf8_lossy(&bytes).into_owned()))
 }
 
 /// Starts the thread that reads the standard output of `child`; the bytes arrive on the
@@ -433,8 +443,10 @@ mod tests {
             ("sh", &["-c", "printf '%s' \"$PLEOCHROMA_PROBE_VALUE\""])
         };
         let env = [("PLEOCHROMA_PROBE_VALUE", value.clone())];
-        let out = run_bounded_with(&SystemThreads, program, args, &env, COMMAND_TIMEOUT)
-            .expect("the program runs");
-        assert_eq!(out.stdout.trim(), value);
+        let (status, stdout) =
+            run_bounded_with(&SystemThreads, program, args, &env, COMMAND_TIMEOUT)
+                .expect("the program runs");
+        assert!(status.success());
+        assert_eq!(stdout.trim(), value);
     }
 }
