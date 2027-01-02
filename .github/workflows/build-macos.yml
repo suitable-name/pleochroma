@@ -101,10 +101,10 @@ jobs:
       PRODUCT: ${{ matrix.product }}
       RUST_TARGET: ${{ matrix.target }}
       RUSTUP_TOOLCHAIN: stable
-      CARGO_BUILD_JOBS: '1'
+      CARGO_BUILD_JOBS: '2'
       CARGO_TARGET_DIR: target
       CARGO_INCREMENTAL: '0'
-      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '1'
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '2'
       CARGO_PROFILE_RELEASE_LTO: 'off'
       CARGO_PROFILE_RELEASE_DEBUG: '0'
       RUSTC_WRAPPER: ''
@@ -162,7 +162,7 @@ jobs:
           fi
           # /usr/bin/time -l prints the build's wall time and the peak memory of its largest
           # compiler process, so each run's log shows how far the build is from the runner's limits.
-          /usr/bin/time -l cargo build --locked --release --jobs 1 \
+          /usr/bin/time -l cargo build --locked --release --jobs 2 \
             ${profile_config[@]+"${profile_config[@]}"} \
             -p "pleochroma-$PRODUCT" --bin "pleochroma-$PRODUCT" \
             --features "$BUILD_FEATURES" --target "$RUST_TARGET"
